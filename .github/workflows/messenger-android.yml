@@ -200,7 +200,7 @@ jobs:
             'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
           echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
           echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-      - name: Run JVM tests and lint and build both debug APKs
+      - name: Check debug and release builds and assemble the universal Messenger APK
         working-directory: apps/messenger/android
         shell: bash
         run: |
@@ -210,6 +210,16 @@ jobs:
           (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
           ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
             testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
+            -PmessengerUniversalApk=true -PmessengerProductionServerUrl=https://messenger.vellivex.com \
+            testReleaseUnitTest lintRelease assembleRelease
+      - name: Retain unsigned universal APK for offline release signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vellivex-messenger-unsigned-universal-${{ env.CHECK_SHA }}
+          path: apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
 
   backend-test:
     runs-on: ubuntu-24.04
@@ -331,6 +341,9 @@ jobs:
             ${{ runner.temp }}/messenger-evidence/MessengerChatLayoutTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerOnboardingSmokeTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerSavedSessionTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerAppLockFlowTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerAppLockSettingsFlowTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerLocalSynapseTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerOnboardingFlowTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerOnboardingRestartTest.log

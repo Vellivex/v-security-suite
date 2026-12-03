@@ -207,6 +207,9 @@ run_instrumentation MessengerChatLayoutTest || overall_status=1
 run_instrumentation MessengerOnboardingSmokeTest || overall_status=1
 if [[ $# == 1 ]]; then
   run_instrumentation MessengerSavedSessionTest || overall_status=1
+  run_instrumentation MessengerAppLockStoreTest || overall_status=1
+  run_instrumentation MessengerAppLockFlowTest || overall_status=1
+  run_instrumentation MessengerAppLockSettingsFlowTest || overall_status=1
 fi
 start_synapse core
 run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1

@@ -1,0 +1,195 @@
+package com.vellivex.messenger
+
+import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import java.io.DataInputStream
+import java.io.File
+import java.io.FileNotFoundException
+import java.nio.ByteBuffer
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+
+/** Per-installation screen lock. The Matrix service can still sync while the UI is locked. */
+internal class MessengerAppLockStore(context: Context, namespace: String = "primary") {
+    init { require(Regex("[A-Za-z0-9_-]{1,64}").matches(namespace)) }
+    private val context = context.applicationContext
+    private val record = AtomicFile(File(context.noBackupFilesDir, "messenger-app-lock-$namespace"))
+    private val keyAlias = "com.vellivex.messenger.app-lock.$namespace"
+
+    val enabled: Boolean get() = guarded(onError = true) { read() != null }
+    val biometricEnabled: Boolean get() = guarded(onError = false) { read()?.biometric == true }
+
+    fun enroll(pin: String): Boolean = guarded(false) {
+        if (!validPin(pin) || read() != null) return@guarded false
+        val existing = key()
+        val secret = existing ?: newKey()
+        try {
+            write(freshState(secret, pin), secret)
+        } catch (error: Exception) {
+            // Roll back a failed first enrollment only; never replace an existing lock key.
+            if (existing == null && !record.baseFile.exists()) keyStore().deleteEntry(keyAlias)
+            throw error
+        }
+        true
+    }
+
+    fun verify(pin: String): Boolean = authenticate(pin) { state, _ -> state }
+    fun disable(currentPin: String): Boolean = authenticate(currentPin) { _, _ -> null }
+    fun changePin(currentPin: String, newPin: String): Boolean =
+        validPin(newPin) && authenticate(currentPin) { state, secret ->
+            freshState(secret, newPin).copy(biometric = state.biometric)
+        }
+
+    fun setBiometricEnabled(currentPin: String, enabled: Boolean): Boolean =
+        authenticate(currentPin) { state, _ -> state.copy(biometric = enabled) }
+
+    fun retryAfterMillis(): Long = guarded(0L) { read()?.let(::remainingDelay) ?: 0L }
+
+    private fun authenticate(pin: String, update: (State, SecretKey) -> State?): Boolean = guarded(false) {
+        val state = read() ?: return@guarded false
+        if (!validPin(pin) || remainingDelay(state) > 0L) return@guarded false
+        val secret = checkNotNull(key())
+        if (!MessageDigest.isEqual(state.verifier, pinVerifier(secret, state.salt, pin))) {
+            write(state.copy(
+                failures = (state.failures + 1).coerceAtMost(MAX_FAILURES),
+                boot = bootCount(), elapsed = SystemClock.elapsedRealtime(),
+            ), secret)
+            return@guarded false
+        }
+        val next = update(state.copy(failures = 0, boot = -1, elapsed = 0L), secret)
+        // An authenticated tombstone distinguishes an intentionally disabled lock from a lost file.
+        write(next, secret)
+        true
+    }
+
+    private fun remainingDelay(state: State): Long {
+        if (state.failures < 5) return 0L
+        val delay = (30_000L shl (state.failures - 5)).coerceAtMost(3_600_000L)
+        val boot = bootCount()
+        val elapsed = SystemClock.elapsedRealtime()
+        // After a reboot require at most one full cooldown from boot. Using uptime
+        // prevents a clock adjustment from disabling the throttle.
+        val rebooted = (boot >= 0 && state.boot >= 0 && boot != state.boot) || elapsed < state.elapsed
+        val passed = if (rebooted) elapsed else elapsed - state.elapsed
+        return delay - passed.coerceIn(0L, delay)
+    }
+
+    private fun bootCount(): Int = try {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    } catch (_: SecurityException) {
+        -1
+    }
+
+    private fun freshState(secret: SecretKey, pin: String): State {
+        val salt = ByteArray(SALT_SIZE).also(SecureRandom()::nextBytes)
+        return State(salt, pinVerifier(secret, salt, pin))
+    }
+
+    private fun pinVerifier(secret: SecretKey, salt: ByteArray, pin: String): ByteArray {
+        val digits = pin.toByteArray(Charsets.US_ASCII)
+        try {
+            return mac(secret, PIN_DOMAIN).apply { update(salt) }.doFinal(digits)
+        } finally {
+            digits.fill(0)
+        }
+    }
+
+    private fun read(): State? {
+        val bytes = try {
+            record.openRead().use { input ->
+                val length = input.channel.size()
+                check(length == (1 + TAG_SIZE).toLong() || length == (STATE_SIZE + TAG_SIZE).toLong())
+                DataInputStream(input).let { stream -> ByteArray(length.toInt()).also(stream::readFully) }
+            }
+        } catch (error: FileNotFoundException) {
+            // A missing verifier with a surviving device key must never turn the lock off.
+            check(key() == null && !record.baseFile.exists())
+            return null
+        }
+        val size = bytes.size - TAG_SIZE
+        val expected = mac(checkNotNull(key()), RECORD_DOMAIN).apply { update(bytes, 0, size) }.doFinal()
+        check(MessageDigest.isEqual(expected, bytes.copyOfRange(size, bytes.size)))
+        val data = ByteBuffer.wrap(bytes, 0, size)
+        check(data.get() == FORMAT)
+        if (size == 1) return null
+        val salt = ByteArray(SALT_SIZE).also { data.get(it) }
+        val verifier = ByteArray(TAG_SIZE).also { data.get(it) }
+        val biometric = data.get()
+        check(biometric == 0.toByte() || biometric == 1.toByte())
+        return State(salt, verifier, biometric == 1.toByte(), data.int, data.int, data.long)
+            .also { check(it.failures in 0..MAX_FAILURES) }
+    }
+
+    private fun write(state: State?, secret: SecretKey) {
+        val payload = if (state == null) byteArrayOf(FORMAT) else ByteBuffer.allocate(STATE_SIZE).apply {
+            put(FORMAT)
+            put(state.salt)
+            put(state.verifier)
+            put(if (state.biometric) 1.toByte() else 0.toByte())
+            putInt(state.failures)
+            putInt(state.boot)
+            putLong(state.elapsed)
+        }.array()
+        val sealed = payload + mac(secret, RECORD_DOMAIN).doFinal(payload)
+        val output = record.startWrite()
+        try {
+            output.write(sealed)
+            output.fd.sync()
+            record.finishWrite(output)
+        } catch (error: Exception) {
+            record.failWrite(output)
+            throw error
+        }
+        // AtomicFile can log a failed rename without throwing. Confirm the committed version
+        // before allowing the UI to claim the PIN or privacy settings were changed.
+        record.openRead().use { input ->
+            check(input.channel.size() == sealed.size.toLong())
+            val committed = ByteArray(sealed.size)
+            DataInputStream(input).readFully(committed)
+            check(MessageDigest.isEqual(sealed, committed))
+        }
+    }
+
+    private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    private fun key(): SecretKey? = keyStore().getKey(keyAlias, null) as? SecretKey
+    private fun newKey(): SecretKey =
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(keyAlias, KeyProperties.PURPOSE_SIGN)
+                .setKeySize(256).setDigests(KeyProperties.DIGEST_SHA256).build())
+        }.generateKey()
+
+    // Different domains separate PIN verification from authentication of the persisted settings.
+    private fun mac(secret: SecretKey, domain: Byte): Mac = Mac.getInstance("HmacSHA256").apply {
+        init(secret)
+        update(domain)
+    }
+
+    private inline fun <T> guarded(onError: T, action: () -> T): T = synchronized(mutex) {
+        try { action() } catch (_: Exception) { onError }
+    }
+
+    private data class State(
+        val salt: ByteArray, val verifier: ByteArray, val biometric: Boolean = false,
+        val failures: Int = 0, val boot: Int = -1, val elapsed: Long = 0,
+    )
+
+    private companion object {
+        val mutex = Any()
+        const val FORMAT: Byte = 1
+        const val PIN_DOMAIN: Byte = 1
+        const val RECORD_DOMAIN: Byte = 2
+        const val SALT_SIZE = 16
+        const val TAG_SIZE = 32
+        const val STATE_SIZE = 1 + SALT_SIZE + TAG_SIZE + 1 + 4 + 4 + 8
+        const val MAX_FAILURES = 12
+        fun validPin(pin: String) = pin.length == 6 && pin.all { it in '0'..'9' }
+    }
+}
