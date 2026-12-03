@@ -1,19 +1,15 @@
 package com.vellivex.messenger
 
-import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
-import androidx.core.content.ContextCompat
 import java.util.UUID
 
 internal object MessengerCallNotifications {
@@ -72,11 +68,6 @@ internal object MessengerCallNotifications {
 
     @Synchronized fun invalidate() { current = null }
 
-    fun canPresentFullScreen(context: Context): Boolean =
-        if (Build.VERSION.SDK_INT >= 34) context.getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() == true
-        else Build.VERSION.SDK_INT < 29 ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.USE_FULL_SCREEN_INTENT) == PackageManager.PERMISSION_GRANTED
-
     @Synchronized fun notification(context: Context, invite: MessengerCallInvite): Notification {
         val ticket = Ticket(UUID.randomUUID().toString(), invite.callId, invite.expiresAt)
         current = ticket
@@ -105,7 +96,10 @@ internal object MessengerCallNotifications {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setTimeoutAfter((invite.expiresAt - System.currentTimeMillis()).coerceIn(1L, CALL_INVITE_LIFETIME + 10_000))
-        if (canPresentFullScreen(context)) builder.setFullScreenIntent(card, true)
+        // Android checks full-screen access when the notification is posted. If access is
+        // denied it strips this intent and can show a heads-up call with actionable content.
+        // Omitting it here can make Android reject this standalone CallStyle entirely.
+        builder.setFullScreenIntent(card, true)
         return builder.build().apply { this.flags = this.flags or Notification.FLAG_INSISTENT }
     }
 }

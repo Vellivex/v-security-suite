@@ -219,6 +219,35 @@ private fun finishRelay(relay: MessengerCallRelay, id: String) {
     CoroutineScope(Dispatchers.IO).launch { runCatching { relay.end(id) } }
 }
 
+private enum class CallStep(val failureMessage: String) {
+    VerifyPeer("Check that this contact is still verified and both phones are online."),
+    StartMedia("Couldn’t start the call. Check microphone, camera and Android System WebView access."),
+    CreateSession("Couldn’t open the private call service. Try again in a moment."),
+    Invite("Couldn’t send the call invitation. Check your connection and try again."),
+    SendSignal("Couldn’t send the call setup to the other phone. Check your connection."),
+    ReadSignals("Couldn’t receive the call setup from the private call service. Check your connection."),
+    OpenSignal("Couldn’t verify the other phone’s call setup. End the call and try again."),
+    SealSignal("Couldn’t prepare a secure call. End the call and try again."),
+    ApplySignal("The other phone’s call setup isn’t supported. Check that both phones are up to date."),
+}
+
+// Enabled only by a debug instrumentation test. Nothing is written to disk or emitted in a release.
+internal object MessengerCallTestDiagnostics {
+    @Volatile var observer: ((String) -> Unit)? = null
+}
+
+private fun reportCallFailure(step: CallStep, error: Exception) {
+    if (!BuildConfig.DEBUG) return
+    val observer = MessengerCallTestDiagnostics.observer ?: return
+    val location = if (error is MessengerCallRelay.RelayError) {
+        "http=${error.status}"
+    } else {
+        val frame = error.stackTrace.firstOrNull { it.className.startsWith("com.vellivex.messenger.") }
+        if (frame != null) "at=${frame.className.substringAfterLast('.')}.${frame.methodName}:${frame.lineNumber}" else ""
+    }
+    observer("step=${step.name} error=${error.javaClass.simpleName} $location".trimEnd())
+}
+
 @Composable
 private fun MessengerCallDialog(invite: MessengerCallInvite, self: String, peer: String, repository: MatrixRepository,
     relay: MessengerCallRelay, allowStun: Boolean, onFinish: (String) -> Unit) {
@@ -259,24 +288,31 @@ private fun MessengerCallDialog(invite: MessengerCallInvite, self: String, peer:
     }
     LaunchedEffect(browser) {
         val cipher = MessengerCallCipher(invite, self)
+        var step = CallStep.VerifyPeer
         try {
             lifecycle.withResumed {}
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) && repository.checkCallPeer(invite.roomId, peer))
+            step = CallStep.StartMedia
             withTimeout(10_000) { browser.ready.await() }
             if (caller) {
                 // The relay exists before publishing the invitation; a missing service can't ring a contact.
                 relayStarted = true
+                step = CallStep.CreateSession
                 withContext(Dispatchers.IO) { relay.create(invite) }
+                step = CallStep.Invite
                 check(repository.sendCallInvite(invite.roomId, invite))
                 stage = "Waiting for $peer to answer…"
             } else {
                 relayStarted = true
             }
+            step = CallStep.StartMedia
             browser.start(caller, allowStun)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
                 check(JSONObject(accept).getString("type") == "accept")
+                step = CallStep.SealSignal
                 val sealed = cipher.seal(accept)
+                step = CallStep.SendSignal
                 withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
             }
             var after = 0
@@ -290,23 +326,30 @@ private fun MessengerCallDialog(invite: MessengerCallInvite, self: String, peer:
                     break
                 }
                 if (now >= nextTrustCheck) {
+                    step = CallStep.VerifyPeer
                     check(repository.checkCallPeer(invite.roomId, peer))
                     nextTrustCheck = now + 12_000
                 }
                 while (true) {
                     val outgoing = browser.outgoing.tryReceive().getOrNull() ?: break
+                    step = CallStep.SealSignal
                     val sealed = cipher.seal(outgoing)
+                    step = CallStep.SendSignal
                     withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
                 }
+                step = CallStep.ReadSignals
                 val response = withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
+                step = CallStep.OpenSignal
                 if (response.getBoolean("ended")) { finish("Call ended."); break }
                 val events = response.getJSONArray("events")
                 require(events.length() <= 8)
                 for (index in 0 until events.length()) {
+                    step = CallStep.OpenSignal
                     val event = events.getJSONObject(index)
                     val seq = event.getInt("seq")
                     require(seq == after + 1)
                     val plain = cipher.open(event.getString("data"))
+                    step = CallStep.ApplySignal
                     val type = JSONObject(plain).getString("type")
                     require(if (caller) type == "accept" || type == "answer" else type == "offer")
                     if (type == "accept") answered = true
@@ -320,10 +363,12 @@ private fun MessengerCallDialog(invite: MessengerCallInvite, self: String, peer:
                 delay(if (connected) 3000 else 700)
             }
         } catch (error: CancellationException) {
-            if (error is kotlinx.coroutines.TimeoutCancellationException) finish("The call did not start in time.")
-            else throw error
-        } catch (_: Exception) {
-            finish("The call ended or the private call service is unavailable.")
+            if (error !is kotlinx.coroutines.TimeoutCancellationException) throw error
+            reportCallFailure(step, error)
+            finish(step.failureMessage)
+        } catch (error: Exception) {
+            reportCallFailure(step, error)
+            finish(step.failureMessage)
         } finally { cipher.close() }
     }
 

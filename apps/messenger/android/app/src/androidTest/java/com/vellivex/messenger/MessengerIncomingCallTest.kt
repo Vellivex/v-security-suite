@@ -109,6 +109,7 @@ class MessengerIncomingCallTest {
                 // The caller uses the guest's isolated virtual microphone and generated video.
                 // The Android camera belongs exclusively to the recipient's real call window.
                 val failure = AtomicReference<String?>()
+                val recipientFailure = AtomicReference<String?>()
                 val engine = MessengerCallWebView(video, {}, failure::set)
                 lateinit var peerWindow: FrameLayout
                 lateinit var peerWeb: WebView
@@ -118,6 +119,7 @@ class MessengerIncomingCallTest {
                     activity.findViewById<ViewGroup>(android.R.id.content).addView(peerWindow,
                         FrameLayout.LayoutParams(8, 8, android.view.Gravity.BOTTOM or android.view.Gravity.END))
                 }
+                MessengerCallTestDiagnostics.observer = recipientFailure::set
                 try {
                     withTimeout(12_000) { engine.ready.await() }
                     check(evaluate(peerWeb, TEST_TRACKS) == "true")
@@ -142,9 +144,9 @@ class MessengerIncomingCallTest {
                             withTimeout(85_000) {
                               while (true) {
                                 compose.waitForIdle()
-                                check(hasTextOnScreen("End call")) {
+                                check(recipientFailure.get() == null && hasTextOnScreen("End call")) {
                                     "Recipient ended before media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
-                                        callEvidence(peerWeb)
+                                        callEvidence(peerWeb, recipientFailure.get())
                                 }
                                 check(failure.get() == null) { "Second WebRTC endpoint failed: ${failure.get()}" }
                                 while (true) {
@@ -180,7 +182,7 @@ class MessengerIncomingCallTest {
                             }
                         } catch (timeout: TimeoutCancellationException) {
                             throw AssertionError("Call did not exchange media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
-                                callEvidence(peerWeb), timeout)
+                                callEvidence(peerWeb, recipientFailure.get()), timeout)
                         }
                         assertTrue(accepted && sentOffer && receivedAnswer)
                         awaitText("Connected")
@@ -195,6 +197,7 @@ class MessengerIncomingCallTest {
                         runCatching { withContext(Dispatchers.IO) { pair.relay.end(invite.callId) } }
                     }
                 } finally {
+                    MessengerCallTestDiagnostics.observer = null
                     scenario.onActivity {
                         engine.close()
                         (peerWindow.parent as? ViewGroup)?.removeView(peerWindow)
@@ -333,6 +336,12 @@ class MessengerIncomingCallTest {
 
     private fun assertPrivateCall(notification: Notification, pair: CallPair, invite: MessengerCallInvite) {
         assertTrue(notification.actions.size >= 2)
+        if (InstrumentationRegistry.getArguments().getString("messengerDenyFullScreen") == "true") {
+            check(android.os.Build.VERSION.SDK_INT >= 34)
+            assertFalse(context.getSystemService(NotificationManager::class.java).canUseFullScreenIntent())
+            assertNull("Android must remove the full-screen action when special access is denied", notification.fullScreenIntent)
+            assertNotNull("The Android incoming-call row must still open the ringing screen", notification.contentIntent)
+        }
         for (key in listOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT, Notification.EXTRA_SUB_TEXT)) {
             val value = notification.extras.getCharSequence(key)?.toString().orEmpty()
             assertFalse(value.contains(pair.callerId) || value.contains(pair.room) || value.contains(invite.secret))
@@ -494,14 +503,14 @@ class MessengerIncomingCallTest {
 
     private fun hasTextOnScreen(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
 
-    private fun callEvidence(web: WebView): String {
+    private fun callEvidence(web: WebView, fault: String?): String {
         val labels = listOf("Answering…", "Connecting…", "Connected", "End call", "Messenger is locked",
             "The call ended or the private call service is unavailable.", "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
         val visible = labels.filter(::hasTextOnScreen)
         val peer = evaluate(web, """({capture:window.fixtureCapture || 'none', ice:window.fixturePeer?.iceConnectionState || 'none',
            local:window.fixturePeer?.localDescription?.type || 'none', remote:window.fixturePeer?.remoteDescription?.type || 'none',
            audioRx:window.fixtureAudioRx || 0, videoRx:window.fixtureVideoRx || 0, audioTx:window.fixtureAudioTx || 0})""")
-        return "recipient=$visible peer=$peer"
+        return "recipient=$visible fault=$fault peer=$peer"
     }
 
     private fun evaluate(web: WebView, expression: String): String {

@@ -165,7 +165,7 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
     }
     fun end(id: String) { post("end", JSONObject().put("id", id)) }
 
-    private class RelayError(val status: Int) : IOException("Call service unavailable (HTTP $status).")
+    internal class RelayError(val status: Int) : IOException("Call service unavailable (HTTP $status).")
 
     private fun post(route: String, body: JSONObject): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")

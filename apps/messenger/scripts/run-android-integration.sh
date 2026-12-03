@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -259,10 +259,10 @@ run_incoming_call() {
     call-voice) method=voiceCanBeAnsweredFromInboxAndExchangesAudio ;;
     call-video) method=videoCanBeAnsweredFromInboxAndExchangesVideo ;;
     call-background) method=notificationAnswerWaitsForPinAndDeclineEndsTheCall ;;
-    call-card) method=notificationRowOpensRingingScreenAndAnswerRespectsPin ;;
+    call-card|call-card-denied) method=notificationRowOpensRingingScreenAndAnswerRespectsPin ;;
     *) return 2 ;;
   esac
-  if [[ $mode == call-background || $mode == call-card ]]; then
+  if [[ $mode == call-background || $mode == call-card* ]]; then
     [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || return 1
     # A fresh system image can still suppress ordinary apps' notifications during setup.
     local provisioned setup zen
@@ -278,17 +278,25 @@ run_incoming_call() {
     [[ "$("${adb[@]}" shell settings get global device_provisioned | tr -d '\r')" == 1 &&
        "$("${adb[@]}" shell settings get secure user_setup_complete | tr -d '\r')" == 1 ]] || return 1
   fi
+  local extra=()
+  if [[ $mode == call-card-denied ]]; then
+    "${adb[@]}" shell cmd appops set "$test_app" USE_FULL_SCREEN_INTENT deny || return 1
+    extra=(-e messengerDenyFullScreen true)
+  fi
   if start_synapse "$mode"; then
-    run_instrumentation "MessengerIncomingCallTest#$method" -e messengerMailboxKey "$mailbox_key" || result=1
+    run_instrumentation "MessengerIncomingCallTest#$method" -e messengerMailboxKey "$mailbox_key" "${extra[@]}" || result=1
   else
     result=1
   fi
   stop_synapse
+  if [[ $mode == call-card-denied ]]; then
+    "${adb[@]}" shell cmd appops set "$test_app" USE_FULL_SCREEN_INTENT default || result=1
+  fi
   return "$result"
 }
 
 case "$suite" in
-  call-voice|call-video|call-background|call-card)
+  call-voice|call-video|call-background|call-card|call-card-denied)
     result=0
     if [[ $suite == call-voice ]]; then
       "${adb[@]}" shell pm revoke "$test_app" android.permission.RECORD_AUDIO
@@ -373,7 +381,7 @@ run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_k
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
 if [[ $# == 1 ]]; then
-  for mode in call-voice call-video call-background call-card; do
+  for mode in call-voice call-video call-background call-card call-card-denied; do
     run_incoming_call "$mode" || overall_status=1
   done
   start_synapse groups
