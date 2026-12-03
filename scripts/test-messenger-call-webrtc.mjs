@@ -78,14 +78,21 @@ try {
       assert.equal(await pages[0].evaluate(()=>window.testTracks.length),0,'no capture before answer');
       assert.equal(stunRequests,previousRequests,'no STUN before acceptance');
       await pages[1].evaluate(([v,stun]) => window.callStart(false,v,stun),[video,consent[1]]);
-      for (const page of pages) {
-        await page.waitForFunction(async expectVideo => {
-          if (window.testStatus !== 'connected') return false;
-          const stats = [...(await window.testPeer.getStats()).values()];
-          return (expectVideo ? ['audio','video'] : ['audio']).every(kind => stats.some(report =>
-            report.type === 'inbound-rtp' && report.kind === kind && report.bytesReceived > 0 && report.packetsReceived > 0));
-        },video,{timeout:45000});
-      }
+      const deadline = Date.now() + 45_000;
+      let endpoints;
+      do {
+        assert.deepEqual(failures,[]);
+        endpoints = await Promise.all(pages.map(page => page.evaluate(async () => {
+          const inbound = window.testPeer ? [...(await window.testPeer.getStats()).values()]
+            .filter(report => report.type === 'inbound-rtp' && report.bytesReceived > 0 && report.packetsReceived > 0)
+            .map(report => report.kind) : [];
+          return {status:window.testStatus ?? 'waiting', inbound};
+        })));
+        const kinds = video ? ['audio','video'] : ['audio'];
+        if (endpoints.every(endpoint => endpoint.status === 'connected' && kinds.every(kind => endpoint.inbound.includes(kind)))) break;
+        if (Date.now() >= deadline) assert.fail('No bidirectional media before timeout: '+JSON.stringify(endpoints));
+        await new Promise(resolve => setTimeout(resolve,100));
+      } while (true);
       assert.deepEqual(failures,[]);
       for (const [i,page] of pages.entries()) {
         assert.deepEqual(await page.evaluate(()=>window.requestedIceServers),consent[i]?[{urls:'stun:stun.cloudflare.com:3478'}]:[]);
