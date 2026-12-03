@@ -546,7 +546,11 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     Scaffold(containerColor = Ink, snackbarHost = { if (!showNearby) SnackbarHost(snackbars) }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             if (showNearby) {
-                MessengerNearbyScreen(onClose = { showNearby = false })
+                var nearbyLockSettings by remember { mutableStateOf(false) }
+                var relayRevision by remember { mutableIntStateOf(0) }
+                MessengerNearbyScreen(onClose = { showNearby = false }, setupLock = { nearbyLockSettings = true }, relayRevision = relayRevision)
+                if (nearbyLockSettings) MessengerAppLockSettings(appLock, biometric, biometric.available(),
+                    onSettingsChanged = { relayRevision++; onAppLockChanged() }, onClose = { nearbyLockSettings = false })
             } else if (state.userId == null) {
                 SignIn(state, model, reset = { signOut = true }, nearby = { showNearby = true })
             } else if (!canUseMessages) {

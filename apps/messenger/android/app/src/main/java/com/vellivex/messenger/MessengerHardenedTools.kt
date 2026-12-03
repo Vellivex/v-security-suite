@@ -271,8 +271,23 @@ private fun CipherRelayPanel(initialPackage: String?, onUsePackage: (String) -> 
 @Composable
 private fun RelayOutput(verified: MessengerCipherRelay.Package, onUsePackage: ((String) -> Unit)?, canExport: () -> Boolean) {
     val context = LocalContext.current
-    var frame by remember(verified) { mutableIntStateOf(0) }
     var notice by remember(verified) { mutableStateOf("") }
+    MessengerCipherQrFrames(verified)
+    if (onUsePackage != null) Button(onClick = { if (canExport()) onUsePackage(verified.text) }) {
+        Text("Use in chat")
+    }
+    OutlinedButton(onClick = {
+        if (canExport()) try {
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, verified.text)
+            context.startActivity(Intent.createChooser(send, "Share V Cipher package"))
+        } catch (_: android.content.ActivityNotFoundException) { notice = "No sharing app is available." }
+    }) { Text("Share validated package") }
+    if (notice.isNotEmpty()) Text(notice)
+}
+
+@Composable
+internal fun MessengerCipherQrFrames(verified: MessengerCipherRelay.Package) {
+    var frame by remember(verified) { mutableIntStateOf(0) }
     val frames = verified.frames
     val bitmap by produceState<Bitmap?>(null, verified, frame) {
         value = null
@@ -285,16 +300,6 @@ private fun RelayOutput(verified: MessengerCipherRelay.Package, onUsePackage: ((
         TextButton(onClick = { frame-- }, enabled = frame > 0) { Text("Previous") }
         TextButton(onClick = { frame++ }, enabled = frame < frames.lastIndex) { Text("Next") }
     }
-    if (onUsePackage != null) Button(onClick = { if (canExport()) onUsePackage(verified.text) }) {
-        Text("Use in chat")
-    }
-    OutlinedButton(onClick = {
-        if (canExport()) try {
-            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, verified.text)
-            context.startActivity(Intent.createChooser(send, "Share V Cipher package"))
-        } catch (_: android.content.ActivityNotFoundException) { notice = "No sharing app is available." }
-    }) { Text("Share validated package") }
-    if (notice.isNotEmpty()) Text(notice)
 }
 
 private fun frameBitmap(frame: String): Bitmap {

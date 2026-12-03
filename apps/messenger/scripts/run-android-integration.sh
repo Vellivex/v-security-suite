@@ -239,6 +239,9 @@ run_instrumentation MessengerOnboardingSmokeTest || overall_status=1
 if [[ $# == 1 ]]; then
   run_instrumentation MessengerMediaUiTest || overall_status=1
   run_instrumentation MessengerNearbyTextTest || overall_status=1
+  run_instrumentation MessengerNearbyRelayWireTest || overall_status=1
+  run_instrumentation MessengerRelayCustodyTest || overall_status=1
+  node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}" || overall_status=1
   run_instrumentation MessengerCipherRelayTest || overall_status=1
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1
   run_instrumentation MessengerCallWebViewTest || overall_status=1

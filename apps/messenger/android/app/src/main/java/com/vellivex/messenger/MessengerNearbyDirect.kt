@@ -42,6 +42,8 @@ internal class MessengerNearbyDirect(private val app: Context) {
     private var task: Job? = null
     private val sockets = mutableSetOf<Closeable>()
     private val chat = NearbyConversation()
+    private val relay = NearbyRelayWire()
+    private var negotiated = false
     private var outbound: Channel<NearbyFrame>? = null
 
     var started by mutableStateOf(false); private set
@@ -52,6 +54,13 @@ internal class MessengerNearbyDirect(private val app: Context) {
     var verified by mutableStateOf(false); private set
     var connected by mutableStateOf(false); private set
     var messages by mutableStateOf(emptyList<NearbyMessage>()); private set
+    private var relayEnabledState by mutableStateOf(false)
+    val relayEnabled get() = relayEnabledState
+    var relayCapable by mutableStateOf(false); private set
+    var relayReady by mutableStateOf(false); private set
+    var relaySending by mutableStateOf(false); private set
+    var relayOffer by mutableStateOf<NearbyRelayOffer?>(null); private set
+    var relayReceipt by mutableStateOf<NearbyRelayReceipt?>(null); private set
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -175,7 +184,7 @@ internal class MessengerNearbyDirect(private val app: Context) {
                     listener.close()
                     inbound
                 } else dial(current, id, local, owner)
-                secureNearbySocket(socket, server)
+                val supportsRelay = secureNearbySocket(socket, server)
                 val cert = socket.session.peerCertificates.single() as X509Certificate
                 val fingerprint = nearbyFingerprint(cert)
                 val input = DataInputStream(socket.inputStream)
@@ -184,16 +193,18 @@ internal class MessengerNearbyDirect(private val app: Context) {
                     check(current == link && started && fingerprint != mine)
                     val first = chat.connected(fingerprint)
                     outbound = writes
+                    negotiated = supportsRelay
                     emit(first); refresh()
                 }
                 coroutineScope {
-                    launch { try { for (frame in writes) writeNearbyFrame(output, frame) } finally { socket.close() } }
+                    launch { try { for (frame in writes) writeNearbyFrame(output, frame, supportsRelay) } finally { socket.close() } }
                     try {
                         while (isActive) {
-                            val frame = readNearbyFrame(input)
+                            val frame = readNearbyFrame(input, supportsRelay)
                             withContext(Dispatchers.Main.immediate) {
                                 check(current == link && started)
-                                emit(chat.receive(frame)); refresh()
+                                val response = if (frame is NearbyFrame.Relay) relay.receive(frame) else chat.receive(frame)
+                                emit(response); refresh()
                             }
                         }
                     } finally { writes.close() }
@@ -237,6 +248,7 @@ internal class MessengerNearbyDirect(private val app: Context) {
         outbound?.cancel(); outbound = null
         task?.cancel(); task = null
         sockets.forEach { runCatching { it.close() } }; sockets.clear()
+        negotiated = false; relay.disconnected()
         chat.disconnected(); refresh(); status = reason
     }
 
@@ -258,7 +270,35 @@ internal class MessengerNearbyDirect(private val app: Context) {
         return true
     }
 
+    fun setRelayEnabled(enabled: Boolean) {
+        if (!started) return
+        runCatching { emit(relay.enable(enabled)); refresh() }.onFailure { lost("Nearby connection changed.") }
+    }
+
+    fun offerRelay(envelope: String): java.util.UUID? {
+        val offer = relay.send(envelope) ?: return null
+        return runCatching { emit(listOf(offer)); refresh(); offer.token }.getOrElse {
+            lost("Disconnected before the next phone confirmed saving a copy."); null
+        }
+    }
+
+    fun isCurrentRelayOffer(offer: NearbyRelayOffer) = relay.current(offer)
+
+    fun answerRelay(offer: NearbyRelayOffer, accepted: Boolean): Boolean {
+        val reply = relay.answer(offer, accepted) ?: return false
+        return runCatching { emit(listOf(reply)); refresh(); true }.getOrElse {
+            lost("Disconnected before the next-hop receipt was sent."); false
+        }
+    }
+
     private fun refresh() {
+        emit(relay.verified(chat.peer.takeIf { chat.ready }, negotiated))
+        relayEnabledState = relay.enabled
+        relayCapable = relay.capable
+        relayReady = relay.ready
+        relaySending = relay.sending != null
+        relayOffer = relay.offer
+        relayReceipt = relay.receipt
         peer = chat.peer
         verified = chat.pinned != null
         connected = chat.ready
@@ -281,7 +321,7 @@ internal class MessengerNearbyDirect(private val app: Context) {
         }
         channel = null; devices = emptyList()
         identity?.close(); identity = null; mine = ""
-        chat.clear(); refresh()
+        chat.clear(); relay.clear(); refresh()
     }
 
     fun dispose() { stop() }
