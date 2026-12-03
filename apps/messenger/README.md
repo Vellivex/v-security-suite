@@ -1,8 +1,14 @@
 # Vellivex Messenger Android alpha
 
-Messenger is an Android source alpha for one-to-one text conversations. The core is free. Use fictional conversations when testing the app or the local server described below.
+Messenger is an Android source alpha for one-to-one and private group text conversations. The core is free. Use fictional conversations when testing the app or the local server described below.
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
+
+## Private group chats
+
+Everyone in a group needs Alpha13 or later. Start a new conversation, choose **New group**, enter a name and select at least two verified contacts. A group can have up to 32 people including its creator. Each person can accept or decline the invitation. Open the member list to see who has joined, check verification, or leave. The creator can invite more verified contacts from the same service.
+
+Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
 
 ## App Lock
 

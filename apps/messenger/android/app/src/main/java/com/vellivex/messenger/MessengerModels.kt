@@ -12,6 +12,27 @@ enum class MessengerMembership { Invited, Joined }
 
 enum class MessengerDelivery { Received, Queued, Sent, Failed }
 
+internal const val GROUP_MAX_MEMBERS = 32
+internal const val GROUP_MAX_NAME_LENGTH = 60
+
+internal fun normalizedGroupName(value: String): String? {
+    val name = value.trim()
+    if (name.isEmpty() || name.length > GROUP_MAX_NAME_LENGTH) return null
+    // Room names are shared labels. Keep each on one line and preserve the surrounding text direction.
+    return name.takeUnless { label ->
+        label.any { char ->
+            char.isISOControl() || char in '\u2028'..'\u202e' || char in '\u2066'..'\u2069' ||
+                char == '\u061c' || char == '\u200e' || char == '\u200f'
+        }
+    }
+}
+
+data class MessengerGroupMember(
+    val userId: String,
+    val membership: MessengerMembership,
+    val verified: Boolean,
+)
+
 data class MessengerRoom(
     val id: String,
     val title: String,
@@ -19,6 +40,10 @@ data class MessengerRoom(
     val membership: MessengerMembership,
     val encrypted: Boolean,
     val peerVerified: Boolean,
+    val isGroup: Boolean = false,
+    val members: List<MessengerGroupMember> = emptyList(),
+    val canInvite: Boolean = false,
+    val canReadHistory: Boolean = false,
 )
 
 data class MessengerMessage(
@@ -62,7 +87,9 @@ data class MessengerState(
     val selectedRoom: MessengerRoom? get() = rooms.firstOrNull { it.id == selectedRoomId }
     val canSend: Boolean
         get() = recovery == MessengerRecovery.Ready && selectedRoom?.let {
-            it.membership == MessengerMembership.Joined && it.encrypted && it.peerVerified
+            it.membership == MessengerMembership.Joined && it.encrypted && it.peerVerified &&
+                (!it.isGroup || (connection == MessengerConnection.Synced &&
+                    it.members.any { member -> member.userId != userId && member.membership == MessengerMembership.Joined }))
         } == true
 }
 

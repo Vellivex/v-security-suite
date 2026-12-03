@@ -21,6 +21,29 @@ class MessengerStateTest {
     )
 
     @Test
+    fun groupSendButtonWaitsForConnectionAndAnotherJoinedMember() {
+        val me = MessengerGroupMember("@me:example.test", MessengerMembership.Joined, true)
+        val guest = MessengerGroupMember("@guest:example.test", MessengerMembership.Invited, true)
+        val group = verifiedRoom.copy(isGroup = true, peerId = null, members = listOf(me, guest))
+        val state = MessengerState(userId = me.userId, connection = MessengerConnection.Synced,
+            recovery = MessengerRecovery.Ready, selectedRoomId = group.id, rooms = listOf(group))
+        assertFalse(state.canSend)
+        val joined = state.copy(rooms = listOf(group.copy(members = listOf(me, guest.copy(membership = MessengerMembership.Joined)))))
+        assertTrue(joined.canSend)
+        assertFalse(joined.copy(connection = MessengerConnection.Offline).canSend)
+        assertFalse(joined.copy(rooms = joined.rooms.map { it.copy(peerVerified = false) }).canSend)
+    }
+
+    @Test
+    fun groupNameKeepsOrdinaryUnicodeAndRejectsHiddenDirectionChanges() {
+        assertEquals("Family 🎂", normalizedGroupName("  Family 🎂  "))
+        assertNull(normalizedGroupName(""))
+        assertNull(normalizedGroupName("a".repeat(GROUP_MAX_NAME_LENGTH + 1)))
+        assertNull(normalizedGroupName("Family\u202e123"))
+        assertNull(normalizedGroupName("Family\nroom"))
+    }
+
+    @Test
     fun savedSessionTakesPriorityOverAStaleEmailChallenge() {
         val pending = MessengerState(pendingSignInEmail = "fixture@example.test")
         assertTrue(pending.codeRequested)

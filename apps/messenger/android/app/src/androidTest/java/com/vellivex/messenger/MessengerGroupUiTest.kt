@@ -1,0 +1,105 @@
+package com.vellivex.messenger
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class MessengerGroupUiTest {
+    @get:Rule val compose = createComposeRule()
+
+    private val self = "@own:example.test"
+    private val alice = "@alice:example.test"
+    private val bob = "@bob:example.test"
+    private val cara = "@cara:example.test"
+
+    private fun contact(id: String, verified: Boolean = true) = MessengerRoom(
+        "!dm-${id.substringBefore(':').drop(1)}:example.test", id.substringBefore(':').drop(1), id,
+        MessengerMembership.Joined, encrypted = true, peerVerified = verified,
+    )
+
+    private val group get() = MessengerRoom("!group:example.test", "Fixture group", null, MessengerMembership.Joined,
+        encrypted = true, peerVerified = false, isGroup = true, members = listOf(
+            MessengerGroupMember(self, MessengerMembership.Joined, true),
+            MessengerGroupMember(alice, MessengerMembership.Joined, true),
+            MessengerGroupMember(bob, MessengerMembership.Invited, false),
+        ))
+
+    @Test
+    fun createRequiresANameAndTwoDistinctCurrentlyVerifiedContacts() {
+        var contacts by mutableStateOf(listOf(contact(alice), contact(alice).copy(id = "!duplicate:example.test"),
+            contact(bob), contact(cara, false), contact(self), group))
+        var submission: Pair<String, List<String>>? = null
+        compose.setContent { MaterialTheme {
+            NewGroupDialog(MessengerState(userId = self, rooms = contacts), creating = false, close = {},
+                create = { name, invitees -> submission = name to invitees })
+        } }
+        compose.onNodeWithText(cara).assertDoesNotExist()
+        compose.onNodeWithText(self).assertDoesNotExist()
+        compose.onNodeWithText(group.title).assertDoesNotExist()
+        compose.onNodeWithText(alice).performScrollTo().performClick()
+        compose.onNodeWithText("Create group").assertIsNotEnabled()
+        compose.onNodeWithText(bob).performScrollTo().performClick()
+        compose.onNodeWithText("Create group").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextReplacement("  Weekend  ")
+        compose.onNodeWithText("Create group").assertIsEnabled()
+        compose.runOnIdle { contacts = listOf(contact(alice), contact(bob, false)) }
+        compose.onNodeWithText("Create group").assertIsNotEnabled()
+        compose.runOnIdle { contacts = listOf(contact(alice), contact(bob)) }
+        compose.onNodeWithText("Create group").performClick()
+        compose.runOnIdle { assertEquals("Weekend" to listOf(alice, bob), submission) }
+    }
+
+    @Test
+    fun groupMessagesIdentifySenderAndRosterOffersVerificationForUnverifiedContact() {
+        val room = group
+        val state = MessengerState(userId = self, recovery = MessengerRecovery.Ready, connection = MessengerConnection.Synced,
+            rooms = listOf(room, contact(bob, false)), selectedRoomId = room.id,
+            messages = listOf(MessengerMessage("event", alice, "Hello group", 1L, false, MessengerDelivery.Received)))
+        var direct: String? = null
+        compose.setContent { MaterialTheme {
+            Chat(state, {}, { _, _ -> }, {}, {}, {}, openDirect = { direct = it })
+        } }
+        compose.onNodeWithText(alice).assertIsDisplayed()
+        compose.onNodeWithText("Write a message").assertDoesNotExist()
+        compose.onNodeWithText("Members").performClick()
+        compose.onNodeWithText("Invited · Unverified").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Add member").assertDoesNotExist()
+        compose.onNodeWithText("Open direct conversation").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(bob, direct) }
+    }
+
+    @Test
+    fun authorizedMemberCanOnlyInviteVerifiedContactsOutsideTheRoster() {
+        val room = group.copy(canInvite = true)
+        val state = MessengerState(userId = self, rooms = listOf(room, contact(alice), contact(bob), contact(cara), contact("@unverified:example.test", false)))
+        var invited: String? = null
+        compose.setContent { MaterialTheme {
+            GroupMembersDialog(room, state, close = {}, direct = {}, leave = {}, invite = { id, complete -> invited = id; complete(true) })
+        } }
+        compose.onNodeWithText("Add member").performClick()
+        compose.onNodeWithText("Send invitation").assertIsNotEnabled()
+        compose.onNodeWithText(alice).assertDoesNotExist()
+        compose.onNodeWithText(bob).assertDoesNotExist()
+        compose.onNodeWithText("@unverified:example.test").assertDoesNotExist()
+        compose.onNodeWithText(cara).performClick()
+        compose.onNodeWithText("Send invitation").performClick()
+        compose.runOnIdle { assertEquals(cara, invited) }
+        compose.onNodeWithText("Invitation sent to $cara.").assertIsDisplayed()
+    }
+}
