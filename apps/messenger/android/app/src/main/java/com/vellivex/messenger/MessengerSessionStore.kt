@@ -25,7 +25,8 @@ internal data class StoredMessengerSession(
     val recoveredWithKey: Boolean = false,
 )
 
-internal class MessengerSessionStore(context: Context, namespace: String) {
+internal class MessengerSessionStore(context: Context, private val namespace: String) {
+    private val app = context.applicationContext
     private val directory = File(context.noBackupFilesDir, "messenger/$namespace")
     private val record = AtomicFile(File(directory, "session.gcm"))
     private val keyAlias = "com.vellivex.messenger.session.$namespace"
@@ -45,6 +46,11 @@ internal class MessengerSessionStore(context: Context, namespace: String) {
 
     fun sdkDirectory(value: StoredMessengerSession): File =
         File(directory, value.storeId).apply { check(isDirectory || mkdirs()) }
+
+    fun inboxFolders(storeId: String, account: String): MessengerInboxFolderStore {
+        require(UUID.fromString(storeId).toString() == storeId)
+        return MessengerInboxFolderStore(File(directory, storeId), keyAlias, account)
+    }
 
     fun hasSdkStore(value: StoredMessengerSession): Boolean =
         File(File(directory, value.storeId), "matrix-sdk-crypto.sqlite3").let { it.isFile && it.length() > 0L }
@@ -133,6 +139,7 @@ internal class MessengerSessionStore(context: Context, namespace: String) {
 
     fun clear() {
         record.delete()
+        if (namespace == "default") MessengerGuardGate.clear(app)
         keyStore.deleteEntry(keyAlias)
         check(!directory.exists() || directory.deleteRecursively())
         check(!directory.exists() && !keyStore.containsAlias(keyAlias))

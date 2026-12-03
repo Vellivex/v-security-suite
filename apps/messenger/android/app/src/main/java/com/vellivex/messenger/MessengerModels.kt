@@ -31,6 +31,7 @@ data class MessengerGroupMember(
     val userId: String,
     val membership: MessengerMembership,
     val verified: Boolean,
+    val membershipEvent: String? = null,
 )
 
 data class MessengerRoom(
@@ -73,6 +74,11 @@ data class MessengerMessage(
     val callInvite: MessengerCallInvite? = null,
     val replyToId: String? = null,
     val reactions: List<MessengerReaction> = emptyList(),
+    val groupCallEvent: MessengerGroupCallEvent? = null,
+    val poll: MessengerPoll? = null,
+    val location: MessengerLocation? = null,
+    val editableText: Boolean = false,
+    val edited: Boolean = false,
 )
 
 enum class MessengerVerificationStage { Incoming, Waiting, Compare, Done, Failed }
@@ -99,6 +105,8 @@ data class MessengerState(
     val rooms: List<MessengerRoom> = emptyList(),
     val selectedRoomId: String? = null,
     val messages: List<MessengerMessage> = emptyList(),
+    val reachedHistoryStart: Boolean = false,
+    val inboxFolders: MessengerInboxFolders? = MessengerInboxFolders(),
     val verification: MessengerVerification? = null,
 ) {
     val needsSessionRestore: Boolean get() = hasSavedSession && userId == null

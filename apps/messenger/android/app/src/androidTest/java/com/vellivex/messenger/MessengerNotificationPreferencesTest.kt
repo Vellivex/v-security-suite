@@ -79,6 +79,58 @@ class MessengerNotificationPreferencesTest {
         assertFalse(prefs.isMuted(account, room))
     }
 
+    @Test fun incomingCallTicketsAreSingleUseAndBoundToTheVerifiedAccountAndRoom() {
+        val prefs = reopenPrefs()
+        val expiresAt = System.currentTimeMillis() + CALL_INVITE_LIFETIME
+        val target = MessengerRoom(room, "Fixture", "@bob:example.test", MessengerMembership.Joined, true, true)
+        prefs.setEnabled(true)
+        assertNull(prefs.issueCallTicket(account, room, expiresAt))
+        assertTrue(prefs.setCallAlerts(true))
+        assertNull(prefs.issueCallTicket(account, room, 1L))
+        val first = requireNotNull(prefs.issueCallTicket(account, room, expiresAt))
+        val second = requireNotNull(prefs.issueCallTicket(account, room, expiresAt))
+        assertNull(prefs.resolveCallTicket(first, account, listOf(target)))
+        assertNull(prefs.resolveCallTicket(second, "@other:example.test", listOf(target)))
+        assertNull(prefs.resolveCallTicket(second, account, listOf(target.copy(peerVerified = false))))
+        assertNull(prefs.resolveCallTicket(second, account, listOf(target.copy(encrypted = false))))
+        assertNull(prefs.resolveCallTicket(second, account, listOf(target.copy(membership = MessengerMembership.Invited))))
+        assertEquals(room, reopenPrefs().resolveCallTicket(second, account, listOf(target)))
+        assertFalse(raw.all.toString().contains(account))
+        assertFalse(raw.all.toString().contains(room))
+        prefs.clearCallAlert(first)
+        assertTrue(prefs.acceptsCallTicket(second))
+        assertTrue(prefs.setMuted(account, room, true))
+        assertFalse(prefs.acceptsCallTicket(second))
+        assertNull(prefs.issueCallTicket(account, room, expiresAt))
+        assertTrue(prefs.setMuted(account, room, false))
+        val third = requireNotNull(prefs.issueCallTicket(account, room, expiresAt))
+        prefs.silenceCall(account, "!other:example.test", expiresAt)
+        assertTrue(prefs.acceptsCallTicket(third))
+        prefs.silenceCall(account, room, expiresAt)
+        assertFalse(prefs.acceptsCallTicket(third))
+        val expired = requireNotNull(prefs.issueCallTicket(account, room, expiresAt))
+        assertTrue(raw.edit().putLong("call_expires", System.currentTimeMillis() - 1).commit())
+        assertFalse(prefs.acceptsCallTicket(expired))
+        val stopped = requireNotNull(prefs.issueCallTicket(account, room, expiresAt))
+        prefs.setEnabled(false)
+        assertFalse(prefs.acceptsCallTicket(stopped))
+    }
+
+    @Test fun androidCallAlertsContainOnlyGenericTextAndExpireWithTheInvitation() {
+        val call = MessengerBackgroundSyncService.incomingCallNotification(context, UUID.randomUUID().toString(),
+            System.currentTimeMillis() + 30_000L)
+        assertEquals(Notification.CATEGORY_CALL, call.category)
+        assertEquals(Notification.VISIBILITY_PRIVATE, call.visibility)
+        assertTrue(call.flags and Notification.FLAG_LOCAL_ONLY != 0)
+        assertTrue(call.timeoutAfter in 1L..30_000L)
+        for (variant in listOf(call, requireNotNull(call.publicVersion))) {
+            assertEquals("Incoming Vellivex call", variant.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+            assertFalse(variant.extras.containsKey(Notification.EXTRA_PEOPLE_LIST))
+        }
+        assertNull(call.fullScreenIntent)
+        assertTrue(call.actions.isNullOrEmpty())
+    }
+
     @Test fun androidRestartReceiverHandlesBootAndAppReplacementPrivately() {
         for (action in listOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) {
             val receiver = context.packageManager.queryBroadcastReceivers(Intent(action).setPackage(context.packageName), 0)

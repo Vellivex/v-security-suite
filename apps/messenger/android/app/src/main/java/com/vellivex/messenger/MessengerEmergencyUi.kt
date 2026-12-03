@@ -247,7 +247,7 @@ internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> 
             }, style = MaterialTheme.typography.headlineMedium)
             Text(when (phase) {
                 ErasurePhase.LocalPurgeRequired -> "Messenger is clearing this phone’s conversation data, session and encryption keys. Keep the app installed."
-                ErasurePhase.PendingServer -> "Local Messenger data has been cleared. Messenger will retry the account request when this phone is online. Keep the app installed and its storage intact until confirmation."
+                ErasurePhase.PendingServer -> "This phone’s Messenger session and keys have been cleared. Messenger retries any remaining tool storage cleanup and submits the account request when this phone is online. Keep the app installed and its storage intact until confirmation."
                 ErasurePhase.NeedsAttention -> "The server has not confirmed account deletion. Keep Messenger installed and retry."
                 ErasurePhase.Completed -> "The server has confirmed account deactivation. Other participants may retain their copies of messages. Android will ask you to confirm uninstalling this app."
                 else -> "Messenger could not confirm the saved deletion status. Keep the app installed and retry."

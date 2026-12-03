@@ -35,6 +35,8 @@ internal fun MessengerNotificationOptions() {
     val prefs = app.alertPreferences
     val scope = rememberCoroutineScope()
     val revision by prefs.revision.collectAsStateWithLifecycle()
+    val backgroundEnabled by prefs.enabled.collectAsStateWithLifecycle()
+    var callAlerts by remember { mutableStateOf(false) }
     var enabled by remember { mutableStateOf(false) }
     var appLocked by remember { mutableStateOf(true) }
     var systemAllowed by remember { mutableStateOf(false) }
@@ -48,6 +50,7 @@ internal fun MessengerNotificationOptions() {
         sound = channel?.sound != null
         vibration = channel?.shouldVibrate() == true
         enabled = prefs.previews
+        callAlerts = prefs.callAlerts
         appLocked = app.emergency.lock.enabled
         onPauseOrDispose { }
     }
@@ -64,6 +67,19 @@ internal fun MessengerNotificationOptions() {
             Text(if (systemAllowed) "Sound and vibration" else "Open Android notification settings")
         }
         if (systemAllowed) Text("Sound ${if (sound) "on" else "off"} · Vibration ${if (vibration) "on" else "off"}")
+        MessengerAlertSwitch("Ring for incoming calls", callAlerts, backgroundEnabled) { value ->
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { prefs.setCallAlerts(value) }
+                error = if (ok) null else "Could not save incoming call alerts."
+            }
+        }
+        if (!backgroundEnabled) Text("Turn on background alerts to receive calls outside the chat.")
+        if (callAlerts && backgroundEnabled) {
+            Text("Tap the alert to open the chat and answer. Your caller’s details stay hidden on the lock screen.")
+            OutlinedButton(onClick = {
+                context.startActivity(MessengerBackgroundSyncService.settingsIntent(context, MessengerBackgroundSyncService.INCOMING_CALLS_CHANNEL))
+            }) { Text("Call sound and vibration") }
+        }
         error?.let { Text(it) }
     }
 }

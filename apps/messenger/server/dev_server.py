@@ -26,7 +26,7 @@ def private_file(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def configure(state: Path, port: int) -> Path:
+def configure(state: Path, port: int, group_calls=False) -> Path:
     private_file(state / "otp-secret")
     private_file(state / "identity-secret")
     config = {
@@ -67,6 +67,8 @@ def configure(state: Path, port: int) -> Path:
             },
         }],
     }
+    if group_calls:
+        config["modules"].append({"module": "vellivex_group_calls.GroupCallRelay", "config": {}})
     path = state / "homeserver.yaml"
     with path.open("w", encoding="utf-8") as output:
         json.dump(config, output, indent=2)
@@ -119,13 +121,14 @@ def main():
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--port", type=int, default=8008)
     parser.add_argument("--mailbox-port", type=int)
+    parser.add_argument("--group-call-pilot", action="store_true", help="Enable the isolated three-person call pilot")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state_dir.resolve()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if state.stat().st_mode & 0o077:
         raise SystemExit("The local state directory must have mode 0700")
-    config_path = configure(state, args.port)
+    config_path = configure(state, args.port, args.group_call_pilot)
     print(f"Vellivex test homeserver: http://127.0.0.1:{args.port}", flush=True)
     server = None
     if args.mailbox_port is not None:

@@ -5,7 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
+import androidx.activity.compose.BackHandler
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,27 +40,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private const val TOOLS_ORIGIN = "https://www.vellivex.com"
-private data class CompanionTool(val name: String, val url: String)
-private val companionTools = listOf(
-    CompanionTool("V Cipher · two-phone guide", "$TOOLS_ORIGIN/apps/cipher"),
-    CompanionTool("V Cipher · browser relay and camera scanner", "$TOOLS_ORIGIN/apps/cipher/relay"),
-    CompanionTool("VVault · passphrase text encryption", "$TOOLS_ORIGIN/apps/vault"),
-    CompanionTool("VRelay · share VVault ciphertext", "$TOOLS_ORIGIN/apps/relay"),
-    CompanionTool("VGuard · Android app network controls", "$TOOLS_ORIGIN/apps/guard"),
-    CompanionTool("VMail · disposable inbox", "$TOOLS_ORIGIN/apps/mail"),
-    CompanionTool("VNumber · public SMS inboxes", "$TOOLS_ORIGIN/apps/sms"),
-    CompanionTool("Vellivex Call", "https://call.vellivex.com/call.html"),
-    CompanionTool("VPhone", "https://vphone.vellivex.com/"),
-    CompanionTool("VDecoy", "https://vdecoy.vellivex.com/"),
-    CompanionTool("VKey", "https://vkey.vellivex.com/"),
-    CompanionTool("VPhone Private", "https://private.vellivex.com/"),
-)
-
-private fun openCompanion(context: Context, tool: CompanionTool): Boolean = try {
-    CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(tool.url))
-    true
-} catch (_: android.content.ActivityNotFoundException) { false }
-
 @Composable
 internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
     onUsePackage: (String) -> Unit, initialPackage: String? = null) {
@@ -73,6 +52,8 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
     var status by remember(userId) { mutableStateOf("") }
     var revision by remember(userId) { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    var selected by remember(userId) { mutableStateOf<HardenedTool?>(null) }
+    var showGuide by remember(userId) { mutableStateOf(false) }
 
     fun checkAccess() {
         if (busy) return
@@ -135,14 +116,51 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
         } while (expiry != null)
     }
 
+
+    val vaultPackage = remember(initialPackage) { initialPackage?.takeIf { MessengerVVault.isChatPackage(it) } }
+    var offeredVaultPackage by remember(userId, vaultPackage) { mutableStateOf(false) }
+    val fileState = (androidx.activity.compose.LocalActivity.current as? MainActivity)?.toolFilePickers?.state
+    val returnedFile = fileState?.result
+    val tool = selected
+    val currentAccess = until?.let { System.currentTimeMillis() / 1000 < it } == true
+    LaunchedEffect(currentAccess) { if (!currentAccess) selected = null }
+    LaunchedEffect(returnedFile, currentAccess) {
+        if (currentAccess && returnedFile?.request?.owner == userId) selected = returnedFile.request.tool
+    }
+    LaunchedEffect(vaultPackage, currentAccess) {
+        if (currentAccess && vaultPackage != null && !offeredVaultPackage) {
+            offeredVaultPackage = true
+            selected = HardenedTool.Vault
+        }
+    }
+    if (showGuide) {
+        AlertDialog(onDismissRequest = { showGuide = false }, title = { Text("Set up V Cipher on two phones") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Use Messenger to carry encrypted messages. Scan the setup QR on your other phone. Install the Vault’s offline files, disconnect that phone, and create your keys there. Exchange public contact cards and verify their fingerprints before sending a message.")
+                VaultSetupLink()
+            } }, confirmButton = { TextButton(onClick = { showGuide = false }) { Text("Back") } })
+        return
+    }
+    if (currentAccess && tool != null) {
+        val back = { fileState?.clear(); selected = null }
+        BackHandler(onBack = back)
+        when (tool) {
+            HardenedTool.Guard -> MessengerGuardPanel(userId, back)
+            HardenedTool.Vault, HardenedTool.Relay ->
+                MessengerVaultRelayPanel(relay = tool == HardenedTool.Relay, onBack = back, onUsePackage = onUsePackage, initialPackage = vaultPackage)
+            else -> key(userId, tool) { MessengerToolScreen(userId, tool, back) }
+        }
+        return
+    }
+
     AlertDialog(onDismissRequest = onClose, title = { Text("Hardened tools") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val expiry = until
                 if (expiry == null) {
-                    Text("Hardened adds a V Cipher relay for an offline companion phone. Everyday Messenger stays free.")
+                    Text("Hardened includes the Vellivex tools inside Messenger and a V Cipher relay for a separate offline phone. Everyday Messenger stays free.")
                     if (subscription?.state == "available") Text("£4.99 per month")
-                    if (initialPackage != null) {
+                    if (initialPackage != null && vaultPackage == null) {
                         Text("Show this received package to your separate V Cipher Vault to open it with the recipient’s keys.")
                         val received = remember(initialPackage) {
                             runCatching { MessengerCipherRelay.inspect(initialPackage) }.getOrNull()
@@ -150,7 +168,7 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
                         if (received != null) RelayOutput(received, onUsePackage = null, canExport = { true })
                     }
                     VaultSetupLink()
-                    TextButton(onClick = { if (!openBrowser(context, "$TOOLS_ORIGIN/apps/cipher")) status = "No browser is available." }) {
+                    TextButton(onClick = { showGuide = true }) {
                         Text("Open the two-phone guide")
                     }
                     if (!access.issuerConfigured) Text("Activation is unavailable in this build.")
@@ -169,15 +187,16 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
                     if (subscription?.canManage == true) {
                         TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
                     }
-                    CipherRelayPanel(initialPackage, onUsePackage,
+                    CipherRelayPanel(initialPackage?.takeIf { vaultPackage == null }, onUsePackage,
                         canUse = { until?.let { System.currentTimeMillis() / 1000 < it } == true })
                     HorizontalDivider()
-                    Text("Companion tools", style = MaterialTheme.typography.titleMedium)
-                    Text("Set up the offline Vault on the separate phone using the V Cipher guide. These browser tools use Vellivex email sign-in.")
+                    Text("Tools in Messenger", style = MaterialTheme.typography.titleMedium)
+                    Text("Online tools may ask for your Vellivex email code here. Keep V Cipher Vault keys on your separate offline phone.")
                     VaultSetupLink()
-                    for (tool in companionTools) TextButton(onClick = {
-                        if (!openCompanion(context, tool)) status = "No browser is available."
-                    }) { Text(tool.name) }
+                    TextButton(onClick = { showGuide = true }) { Text("V Cipher · two-phone guide") }
+                    for (entry in HardenedTool.entries) TextButton(onClick = {
+                        if (until?.let { System.currentTimeMillis() / 1000 < it } == true) selected = entry
+                    }) { Text(entry.title) }
                 }
                 if (access.issuerConfigured) OutlinedButton(onClick = ::checkAccess, enabled = !busy) {
                     Text(if (busy) "Checking…" else "Refresh Hardened access")
@@ -271,8 +290,23 @@ private fun CipherRelayPanel(initialPackage: String?, onUsePackage: (String) -> 
 @Composable
 private fun RelayOutput(verified: MessengerCipherRelay.Package, onUsePackage: ((String) -> Unit)?, canExport: () -> Boolean) {
     val context = LocalContext.current
-    var frame by remember(verified) { mutableIntStateOf(0) }
     var notice by remember(verified) { mutableStateOf("") }
+    MessengerCipherQrFrames(verified)
+    if (onUsePackage != null) Button(onClick = { if (canExport()) onUsePackage(verified.text) }) {
+        Text("Use in chat")
+    }
+    OutlinedButton(onClick = {
+        if (canExport()) try {
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, verified.text)
+            context.startActivity(Intent.createChooser(send, "Share V Cipher package"))
+        } catch (_: android.content.ActivityNotFoundException) { notice = "No sharing app is available." }
+    }) { Text("Share validated package") }
+    if (notice.isNotEmpty()) Text(notice)
+}
+
+@Composable
+internal fun MessengerCipherQrFrames(verified: MessengerCipherRelay.Package) {
+    var frame by remember(verified) { mutableIntStateOf(0) }
     val frames = verified.frames
     val bitmap by produceState<Bitmap?>(null, verified, frame) {
         value = null
@@ -285,16 +319,6 @@ private fun RelayOutput(verified: MessengerCipherRelay.Package, onUsePackage: ((
         TextButton(onClick = { frame-- }, enabled = frame > 0) { Text("Previous") }
         TextButton(onClick = { frame++ }, enabled = frame < frames.lastIndex) { Text("Next") }
     }
-    if (onUsePackage != null) Button(onClick = { if (canExport()) onUsePackage(verified.text) }) {
-        Text("Use in chat")
-    }
-    OutlinedButton(onClick = {
-        if (canExport()) try {
-            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, verified.text)
-            context.startActivity(Intent.createChooser(send, "Share V Cipher package"))
-        } catch (_: android.content.ActivityNotFoundException) { notice = "No sharing app is available." }
-    }) { Text("Share validated package") }
-    if (notice.isNotEmpty()) Text(notice)
 }
 
 private fun frameBitmap(frame: String): Bitmap {

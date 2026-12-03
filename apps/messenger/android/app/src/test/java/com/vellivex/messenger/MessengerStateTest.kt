@@ -21,6 +21,45 @@ class MessengerStateTest {
     )
 
     @Test
+    fun inboxPinOrderAndArchiveWorkForBothGroupsAndDirectRooms() {
+        val second = verifiedRoom.copy(id = "!second:test")
+        val group = verifiedRoom.copy(id = "!group:test", isGroup = true)
+        val rooms = listOf(verifiedRoom, group, second)
+        val folders = MessengerInboxFolders().move(second.id, InboxDestination.Pinned)
+            .move(group.id, InboxDestination.Archived)
+        assertEquals(listOf(second, verifiedRoom), folders.roomsFor(rooms, InboxFilter.All))
+        assertTrue(folders.roomsFor(rooms, InboxFilter.Groups).isEmpty())
+        assertEquals(listOf(group), folders.roomsFor(rooms, InboxFilter.Archived))
+        val restored = folders.move(group.id, InboxDestination.Inbox)
+        assertEquals(listOf(group), restored.roomsFor(rooms, InboxFilter.Groups))
+        assertEquals(emptySet<String>(), restored.move(second.id, InboxDestination.Archived).pinned)
+        assertEquals(rooms, restored.move(second.id, InboxDestination.Inbox).roomsFor(rooms, InboxFilter.All))
+    }
+
+    @Test
+    fun onlyDeliveredOwnTextInTheEditWindowCanBeRevised() {
+        val now = 1_000_000L
+        val own = MessengerMessage("\$event", "@me:test", "original", now, true, MessengerDelivery.Sent, editableText = true)
+        assertTrue(own.canEditText(now))
+        assertTrue(own.canEditText(now + 15 * 60_000))
+        assertFalse(own.canEditText(now + 15 * 60_000 + 1))
+        assertFalse(own.copy(own = false).canDeleteOwn())
+        assertFalse(own.copy(id = "transaction").canDeleteOwn())
+        assertFalse(own.copy(delivery = MessengerDelivery.Queued).canDeleteOwn())
+        assertFalse(own.copy(editableText = false).canEditText(now))
+        assertTrue(own.copy(editableText = false).canDeleteOwn())
+    }
+
+    @Test
+    fun localSearchMatchesTextAndAttachmentNames() {
+        val file = MessengerAttachment(MessengerAttachmentKind.File, "Invoice.pdf", "application/pdf", 128)
+        val msg = MessengerMessage("\$event", "@me:test", "January summary", 1L, true, MessengerDelivery.Sent, file)
+        assertTrue(matchesChatSearch(msg, "JANUARY"))
+        assertTrue(matchesChatSearch(msg, " invoice "))
+        assertFalse(matchesChatSearch(msg, "February"))
+    }
+
+    @Test
     fun groupSendButtonWaitsForConnectionAndAnotherJoinedMember() {
         val me = MessengerGroupMember("@me:example.test", MessengerMembership.Joined, true)
         val guest = MessengerGroupMember("@guest:example.test", MessengerMembership.Invited, true)

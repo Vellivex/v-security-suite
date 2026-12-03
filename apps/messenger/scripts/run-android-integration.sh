@@ -145,9 +145,10 @@ fi
 
 start_synapse() {
   local name=$1
+  shift
   local state="$work_dir/$name"
   "$python" "$messenger_dir/server/dev_server.py" \
-    --state-dir "$state" --port 8008 --mailbox-port 8025 >"$work_dir/$name.log" 2>&1 &
+    --state-dir "$state" --port 8008 --mailbox-port 8025 "$@" >"$work_dir/$name.log" 2>&1 &
   synapse_pid=$!
   if ! curl --noproxy '*' --fail --silent --retry 30 --retry-connrefused --retry-delay 1 \
     --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null; then
@@ -254,7 +255,16 @@ run_instrumentation MessengerChatLayoutTest || overall_status=1
 run_instrumentation MessengerOnboardingSmokeTest || overall_status=1
 if [[ $# == 1 ]]; then
   run_instrumentation MessengerMediaUiTest || overall_status=1
+  run_instrumentation MessengerInboxFoldersTest || overall_status=1
+  run_instrumentation MessengerLocationUiTest || overall_status=1
+  run_instrumentation MessengerPollUiTest || overall_status=1
+  run_instrumentation MessengerToolProfileTest || overall_status=1
+  run_instrumentation MessengerVaultInteropTest || overall_status=1
+  run_instrumentation MessengerVaultUiTest || overall_status=1
   run_instrumentation MessengerNearbyTextTest || overall_status=1
+  run_instrumentation MessengerNearbyRelayWireTest || overall_status=1
+  run_instrumentation MessengerRelayCustodyTest || overall_status=1
+  node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}" || overall_status=1
   run_instrumentation MessengerCipherRelayTest || overall_status=1
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1
   run_instrumentation MessengerCallWebViewTest || overall_status=1
@@ -271,7 +281,7 @@ run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_k
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
 if [[ $# == 1 ]]; then
-  start_synapse groups
+  start_synapse groups --group-call-pilot
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse
   start_synapse media-open

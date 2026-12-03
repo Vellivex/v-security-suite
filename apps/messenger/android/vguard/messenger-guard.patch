@@ -1,0 +1,128 @@
+--- a/GuardService.java
++++ b/GuardService.java
+@@ -22,11 +22,7 @@
+ import android.system.StructPollfd;
+ 
+ import java.io.IOException;
+-import java.util.ArrayDeque;
+-import java.util.ArrayList;
+ import java.util.Collections;
+-import java.util.Deque;
+-import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.TreeMap;
+@@ -46,9 +42,7 @@
+ 
+     private static final String CHANNEL_ID = "vguard_blocking";
+     private static final int NOTIFICATION_ID = 41;
+-    private static final int EVENT_LIMIT = 200;
+     private static final Object LOCK = new Object();
+-    private static final Deque<PacketInfo> HISTORY = new ArrayDeque<PacketInfo>();
+     private static long ownerSequence;
+     private static long currentOwner;
+     private static long tokenSequence;
+@@ -130,16 +124,19 @@
+         }
+     }
+ 
+-    /** Newest first; metadata is kept only in this app process, never on disk. */
+-    public static List<PacketInfo> events() {
++    /** An erased or signed-out account leaves no selected package in status or counters. */
++    public static void forgetAccount() {
+         synchronized (LOCK) {
+-            return Collections.unmodifiableList(new ArrayList<PacketInfo>(HISTORY));
+-        }
+-    }
+-
+-    /** Clears history, without altering rules, a running session, or its counters. */
+-    public static void clearEvents(Context unusedContext) {
+-        synchronized (LOCK) { HISTORY.clear(); }
++            currentOwner = 0L;
++            currentToken = 0L;
++            phase = "OFF";
++            mode = RuleStore.MODE_NORMAL;
++            error = "";
++            blockedCount = 0;
++            droppedPackets = 0L;
++            droppedBytes = 0L;
++            startedAt = 0L;
++        }
+     }
+ 
+     @Override public void onCreate() {
+@@ -195,7 +192,24 @@
+         return RuleStore.normalizeMode(requested == null ? RuleStore.getMode(this) : requested);
+     }
+ 
++    // The native host authorizes only an explicit, unlocked Hardened user action.
++    // A process restart, account switch or expired signed receipt removes activation.
++    private final Runnable verifyAccess = new Runnable() {
++        @Override public void run() {
++            long until = com.vellivex.messenger.MessengerGuardGate.activeUntil(GuardService.this);
++            long remaining = until * 1000L - System.currentTimeMillis();
++            if (remaining <= 0) shutdown("OFF", "Hardened access ended. VGuard is off.");
++            else mainHandler.postDelayed(this, Math.min(remaining, 60000L));
++        }
++    };
++
+     private void configure(String requestedMode) {
++        mainHandler.removeCallbacks(verifyAccess);
++        if (com.vellivex.messenger.MessengerGuardGate.activeUntil(this) <= System.currentTimeMillis() / 1000L) {
++            shutdown("OFF", "Sign in to Hardened to start VGuard.");
++            return;
++        }
++        mainHandler.post(verifyAccess);
+         final long configurationEpoch;
+         final long configurationPackages;
+         synchronized (LOCK) {
+@@ -416,15 +430,10 @@
+                         throw unavailable;
+                     }
+                     if (count <= 0) throw new IOException("VPN reader ended");
+-                    PacketInfo metadata = PacketInfo.parse(packet, count);
+                     synchronized (LOCK) {
+                         if (!isCurrent(session)) break;
+                         droppedPackets++;
+                         droppedBytes += count;
+-                        if (metadata != null) {
+-                            HISTORY.addFirst(metadata);
+-                            while (HISTORY.size() > EVENT_LIMIT) HISTORY.removeLast();
+-                        }
+                     }
+                     // No write, forwarding socket, payload log, or allow event.
+                 }
+@@ -462,6 +471,7 @@
+     }
+ 
+     private void shutdown(String nextPhase, String explanation) {
++        mainHandler.removeCallbacks(verifyAccess);
+         final Session previous;
+         synchronized (LOCK) {
+             lifecycleEpoch++;
+@@ -504,6 +514,7 @@
+     }
+ 
+     @Override public void onDestroy() {
++        mainHandler.removeCallbacks(verifyAccess);
+         if (packageReceiverRegistered) {
+             packageReceiverRegistered = false;
+             unregisterReceiver(packageChanges);
+@@ -528,7 +539,7 @@
+     }
+ 
+     private PendingIntent openAppIntent() {
+-        Intent open = new Intent().setClassName(this, "app.vguard.firewall.MainActivity")
++        Intent open = new Intent(this, com.vellivex.messenger.MainActivity.class)
+                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+         return PendingIntent.getActivity(this, 0, open,
+                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+@@ -539,7 +550,7 @@
+         PendingIntent stopAction = PendingIntent.getService(this, 1, stop,
+                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+         Notification notification = new Notification.Builder(this, CHANNEL_ID)
+-                .setSmallIcon(R.drawable.ic_shield)
++                .setSmallIcon(com.vellivex.messenger.R.drawable.ic_messenger_notification)
+                 .setContentTitle("VGuard")
+                 .setContentText(text)
+                 .setContentIntent(openAppIntent())

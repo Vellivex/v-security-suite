@@ -104,6 +104,24 @@ class MessengerAppLockFlowTest {
             compose.onNodeWithText("Start a conversation").assertDoesNotExist()
         }
 
+        val prefs = (context.applicationContext as MessengerApplication).alertPreferences
+        prefs.setEnabled(true)
+        try {
+            assertTrue(prefs.setCallAlerts(true))
+            val ticket = requireNotNull(prefs.issueCallTicket("@alice:example.test", "!test:example.test",
+                System.currentTimeMillis() + CALL_INVITE_LIFETIME))
+            val callIntent = Intent(context, MainActivity::class.java)
+                .setAction(MessengerBackgroundSyncService.ACTION_OPEN_CALL)
+                .putExtra(MessengerBackgroundSyncService.EXTRA_CALL_TICKET, ticket)
+            ActivityScenario.launch<MainActivity>(callIntent).use {
+                assertLocked()
+                compose.onNodeWithText("Answer").assertDoesNotExist()
+            }
+        } finally {
+            prefs.setEnabled(false)
+            prefs.setCallAlerts(false)
+        }
+
         // The generic incoming-message notification opens MainActivity using these flags.
         val messageIntent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)

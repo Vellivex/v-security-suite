@@ -1,6 +1,7 @@
 package com.vellivex.messenger
 
 import android.Manifest
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
@@ -129,6 +130,26 @@ class MessengerLocalSynapseTest {
             assertEquals(listOf(received.id), reopened.messages.filter { it.text == offlineMessage }.map { it.id })
             assertFalse("A rejected pre-verification message was delivered", reopened.messages.any { it.text == refusedMessage })
             assertFalse("A message rejected after SAS mismatch was delivered", reopened.messages.any { it.text == refusedAfterMismatch })
+
+            val before = "synthetic correction $runId"
+            val after = "synthetic corrected text $runId"
+            assertTrue(alice.sendMessage(before))
+            val target = awaitState(alice, "editable sent event") { state ->
+                state.messages.any { it.text == before && it.canEditText() }
+            }.messages.single { it.text == before }
+            awaitState(bob, "recipient sees the original event") { state -> state.messages.any { it.id == target.id } }
+            assertFalse(bob.editMessage(roomId, target.id, before, after))
+            assertFalse(bob.deleteOwnMessage(roomId, target.id))
+            assertTrue(alice.editMessage(roomId, target.id, before, after))
+            for (client in listOf(alice, bob)) {
+                awaitState(client, "encrypted replacement of original event") { state ->
+                    state.messages.any { it.id == target.id && it.edited && it.text == after } &&
+                        state.messages.none { it.text == before }
+                }
+            }
+            assertFalse(alice.editMessage(roomId, target.id, before, "stale edit"))
+            assertTrue(alice.deleteOwnMessage(roomId, target.id))
+            awaitState(bob, "redaction of edited message") { state -> state.messages.none { it.id == target.id } }
 
             // A separate Matrix user creates a real plaintext invite through Synapse.
             fixture.withRawDevice("plain-$runId@example.test") { plainToken ->
@@ -343,6 +364,40 @@ class MessengerLocalSynapseTest {
             assertPrivateNotification(status, privateValues)
             assertPrivateNotification(alert, privateValues)
             assertPrivateNotification(redacted, privateValues)
+
+            assertTrue(prefs.setCallAlerts(true))
+            val callerRelay = MessengerCallRelay(context, senderId, "notification-$runId-sender")
+            val withdrawn = newMessengerCallInvite(roomId, senderId, receiverId, false)
+            callerRelay.create(withdrawn)
+            assertTrue(sender.sendCallInvite(roomId, withdrawn))
+            awaitNotification(notifications, MessengerBackgroundSyncService.INCOMING_CALLS_CHANNEL)
+            callerRelay.end(withdrawn.callId)
+            checkNotNull(withTimeoutOrNull(30_000L) {
+                while (hasNotification(notifications, MessengerBackgroundSyncService.INCOMING_CALLS_CHANNEL)) delay(250)
+                true
+            }) { "A withdrawn voice call kept ringing" }
+            val invitation = newMessengerCallInvite(roomId, senderId, receiverId, true)
+            callerRelay.create(invitation)
+            assertTrue(sender.sendCallInvite(roomId, invitation))
+            val callAlert = awaitNotification(notifications, MessengerBackgroundSyncService.INCOMING_CALLS_CHANNEL)
+            assertEquals(Notification.CATEGORY_CALL, callAlert.category)
+            assertPrivateNotification(callAlert, privateValues + listOf(invitation.secret, invitation.callId))
+            assertEquals(otherRoomId, receiver.state.value.selectedRoomId)
+            // Android grants System UI the right to launch the activity on a real tap. A
+            // test process can exercise the same PendingIntent while visibly in the foreground.
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    val options = if (Build.VERSION.SDK_INT >= 34) ActivityOptions.makeBasic()
+                        .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle()
+                    else null
+                    callAlert.contentIntent.send(activity, 0, null, null, null, null, options)
+                }
+                awaitState(receiver, "tapped background call opens the verified chat") { state ->
+                    state.selectedRoomId == roomId && state.messages.any { it.callInvite?.callId == invitation.callId }
+                }
+            }
+            callerRelay.end(invitation.callId)
+            assertFalse(hasNotification(notifications, MessengerBackgroundSyncService.INCOMING_CALLS_CHANNEL))
             assertTrue("The background recipient could not reopen the room", receiver.openRoom(roomId))
             awaitState(receiver, "the same background event decrypted in its conversation") { state ->
                 state.messages.any { it.id == event.id && it.text == backgroundSample && it.delivery == MessengerDelivery.Received }
