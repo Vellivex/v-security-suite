@@ -74,6 +74,7 @@
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerOnboardingSmokeTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerProductionHttpsTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerSavedSessionTest.kt",
+  "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerTestNotificationShade.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/PickerFixtureDocumentsProvider.java",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/PickerFixtureGrantActivity.java",
   "apps/messenger/android/app/src/debug/AndroidManifest.xml",

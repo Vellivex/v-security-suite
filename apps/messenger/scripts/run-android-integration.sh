@@ -288,6 +288,19 @@ run_incoming_call() {
   else
     result=1
   fi
+  if [[ $mode == call-background && $result != 0 ]] && command -v tesseract >/dev/null; then
+    # Only the failed synthetic shade test writes this screenshot. Keep it on this runner.
+    local shade_image="$work_dir/failed-call-shade.png"
+    if "${adb[@]}" exec-out run-as "$test_app" cat cache/synthetic-call-shade.png >"$shade_image" &&
+       [[ "$(file -b --mime-type "$shade_image")" == image/png ]]; then
+      tesseract "$shade_image" stdout --psm 11 tsv 2>/dev/null | awk -F '	' '
+        tolower($12) ~ /^(vellivex|caller|incoming|answer|decline|silent|connected|notification|notifications|alerts|call|voice)$/ {
+          print "Android shade pixels:", tolower($12), "left=" $7, "top=" $8, "width=" $9, "height=" $10
+        }' || true
+    fi
+    rm -f "$shade_image"
+    "${adb[@]}" shell run-as "$test_app" rm -f cache/synthetic-call-shade.png || true
+  fi
   stop_synapse
   if [[ $mode == call-card-denied ]]; then
     "${adb[@]}" shell cmd appops set "$test_app" USE_FULL_SCREEN_INTENT default || result=1

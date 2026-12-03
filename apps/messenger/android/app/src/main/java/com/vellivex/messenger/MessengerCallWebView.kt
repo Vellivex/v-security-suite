@@ -19,6 +19,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.Keep
+import androidx.annotation.MainThread
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -35,7 +36,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     val outgoing = Channel<String>(4)
     private val handler = Handler(Looper.getMainLooper())
     private var view: WebView? = null
-    private var started = false
+    @Volatile private var started = false
     private var rendererGone = false
     @Volatile private var closed = false
 
@@ -55,7 +56,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         } }
     }
 
+    @MainThread
     fun create(context: Context): FrameLayout = FrameLayout(context).also { frame ->
+        check(Looper.myLooper() === handler.looper)
         try { frame.addView(createWebView(context)) }
         catch (_: RuntimeException) { handler.post { if (!closed) onFailure("media") } }
     }
@@ -114,7 +117,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         loadUrl(CALL_DOCUMENT)
     }
 
-    fun start(caller: Boolean, allowStun: Boolean) {
+    @Synchronized fun start(caller: Boolean, allowStun: Boolean) {
         check(!closed && !started)
         started = true
         run("window.callStart($caller,$video,$allowStun)")
@@ -122,12 +125,26 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))")
     fun mute(value: Boolean) = run("window.callMute($value)")
     fun camera(value: Boolean) = run("window.callCamera($value)")
-    private fun run(js: String) { if (!closed) view?.evaluateJavascript(js, null) }
-    fun close() {
+    private fun run(js: String) {
+        // Network and permission continuations can resume off the View thread. Post every
+        // command to the same queue to preserve start/offer/answer order across callers.
+        handler.post {
+            if (!closed) {
+                try { view?.evaluateJavascript(js, null) }
+                catch (_: RuntimeException) { onFailure("media") }
+            }
+        }
+    }
+
+    @Synchronized fun close() {
         if (closed) return
         closed = true
         ready.cancel()
         outgoing.close()
+        if (Looper.myLooper() === handler.looper) destroyView() else handler.post { destroyView() }
+    }
+
+    @MainThread private fun destroyView() {
         view?.apply {
             if (!rendererGone) {
                 removeJavascriptInterface("MessengerCall")

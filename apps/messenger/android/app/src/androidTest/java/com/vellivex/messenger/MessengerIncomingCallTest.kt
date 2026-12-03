@@ -144,11 +144,15 @@ class MessengerIncomingCallTest {
                             withTimeout(85_000) {
                               while (true) {
                                 compose.waitForIdle()
+                                evaluate(peerWeb, "window.inspectFixtureMedia($video)")
                                 check(recipientFailure.get() == null && hasTextOnScreen("End call")) {
                                     "Recipient ended before media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
                                         callEvidence(peerWeb, recipientFailure.get())
                                 }
-                                check(failure.get() == null) { "Second WebRTC endpoint failed: ${failure.get()}" }
+                                check(failure.get() == null) {
+                                    "Second WebRTC endpoint failed: ${failure.get()}; accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
+                                        callEvidence(peerWeb, recipientFailure.get())
+                                }
                                 while (true) {
                                     val message = engine.outgoing.tryReceive().getOrNull() ?: break
                                     val type = JSONObject(message).getString("type")
@@ -403,6 +407,7 @@ class MessengerIncomingCallTest {
         val registered = requireNotNull(notification.extras.getParcelable(key, PendingIntent::class.java))
         val actionLabel = requireNotNull(notification.actions.firstOrNull { it.actionIntent == registered }).title.toString()
         val end = SystemClock.elapsedRealtime() + 20_000
+        val shade = MessengerTestNotificationShade(SystemClock.elapsedRealtime())
         var shadeAt = 0L
         var expanded = false
         var openedRow = false
@@ -468,8 +473,10 @@ class MessengerIncomingCallTest {
                         openedRow = true
                     }
                 }
+                shade.reveal(shadeRoots)
                 SystemClock.sleep(200)
             }
+            shade.saveSyntheticFailure(context, automation)
         } finally {
             original.flags = originalFlags
             automation.serviceInfo = original
@@ -483,7 +490,7 @@ class MessengerIncomingCallTest {
         fail("No $label button on the ringing card or System UI; provisioned=$provisioning setup=$setup running=$stillRinging " +
             "callPosted=${callNotification() != null} servicePosted=$status importance=${manager.getNotificationChannel(notification.channelId)?.importance} " +
             "interactive=${power.isInteractive} interruption=${manager.currentInterruptionFilter} shade=$shadeAt, expanded=$expanded, " +
-            "rowOpened=$openedRow, fullscreen=${notification.fullScreenIntent != null}, observedPackages=$packageNames, labels=$diagnostics, rowIds=$rowIds")
+            "rowOpened=$openedRow, fullscreen=${notification.fullScreenIntent != null}, observedPackages=$packageNames, labels=$diagnostics, rowIds=$rowIds, visibleRows=${shade.summary}")
     }
 
     private fun findLabel(root: AccessibilityNodeInfo, value: String): AccessibilityNodeInfo? =
@@ -507,9 +514,13 @@ class MessengerIncomingCallTest {
         val labels = listOf("Answering…", "Connecting…", "Connected", "End call", "Messenger is locked",
             "The call ended or the private call service is unavailable.", "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
         val visible = labels.filter(::hasTextOnScreen)
+        // Refresh as soon as a failure occurs too: a route failure can happen before the
+        // test ever reaches the normal received-answer packet counters.
+        evaluate(web, "window.inspectFixtureMedia(false)")
         val peer = evaluate(web, """({capture:window.fixtureCapture || 'none', ice:window.fixturePeer?.iceConnectionState || 'none',
            local:window.fixturePeer?.localDescription?.type || 'none', remote:window.fixturePeer?.remoteDescription?.type || 'none',
-           audioRx:window.fixtureAudioRx || 0, videoRx:window.fixtureVideoRx || 0, audioTx:window.fixtureAudioTx || 0})""")
+           audioRx:window.fixtureAudioRx || 0, videoRx:window.fixtureVideoRx || 0, audioTx:window.fixtureAudioTx || 0,
+           candidates:window.fixtureCandidates || {}, pairs:window.fixturePairs || {}, dtls:window.fixtureDtls || 'none'})""")
         return "recipient=$visible fault=$fault peer=$peer"
     }
 
@@ -553,6 +564,25 @@ class MessengerIncomingCallTest {
                     const pc = window.fixturePeer;
                     if (pc) pc.getStats().then(stats => {
                         const reports = Array.from(stats.values());
+                        const types = new Set(['host', 'srflx', 'prflx', 'relay']);
+                        const protocols = new Set(['udp','tcp','tls']);
+                        const modes = new Set(['succeeded','failed','waiting','frozen','in-progress']);
+                        const candidates = {};
+                        const pairs = {};
+                        for (const r of reports) {
+                            if (r.type === 'local-candidate' || r.type === 'remote-candidate') {
+                                const type = types.has(r.candidateType) ? r.candidateType : 'other';
+                                const protocol = protocols.has(r.protocol) ? r.protocol : 'other';
+                                const k = r.type + '/' + type + '/' + protocol;
+                                candidates[k] = (candidates[k] || 0) + 1;
+                            } else if (r.type === 'candidate-pair') {
+                                const k = modes.has(r.state) ? r.state : 'other';
+                                pairs[k] = (pairs[k] || 0) + 1;
+                            }
+                        }
+                        window.fixtureCandidates = candidates;
+                        window.fixturePairs = pairs;
+                        window.fixtureDtls = reports.find(r => r.type === 'transport')?.dtlsState || 'none';
                         window.fixtureAudioRx = reports.find(r => r.type === 'inbound-rtp' && r.kind === 'audio')?.bytesReceived || 0;
                         window.fixtureVideoRx = reports.find(r => r.type === 'inbound-rtp' && r.kind === 'video')?.framesDecoded || 0;
                         window.fixtureAudioTx = reports.find(r => r.type === 'outbound-rtp' && r.kind === 'audio')?.bytesSent || 0;
