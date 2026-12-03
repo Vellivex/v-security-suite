@@ -102,7 +102,10 @@ class MessengerNotificationPreferencesTest {
             assertEquals(MessengerCallNotifications.CHANNEL, notification.channelId)
             assertTrue(notification.flags and Notification.FLAG_LOCAL_ONLY != 0)
             assertTrue(notification.flags and Notification.FLAG_INSISTENT != 0)
+            assertNotNull(notification.contentIntent)
+            assertTrue(notification.contentIntent.isImmutable)
             assertEquals(MessengerCallNotifications.canPresentFullScreen(context), notification.fullScreenIntent != null)
+            if (notification.fullScreenIntent != null) assertEquals(notification.contentIntent, notification.fullScreenIntent)
             assertFalse(context.packageManager.getActivityInfo(ComponentName(context, MessengerRingingActivity::class.java), 0).exported)
             assertEquals("Vellivex caller", notification.extras.getParcelable(Notification.EXTRA_CALL_PERSON, Person::class.java)?.name)
             for (key in listOf(Notification.EXTRA_ANSWER_INTENT, Notification.EXTRA_DECLINE_INTENT)) {

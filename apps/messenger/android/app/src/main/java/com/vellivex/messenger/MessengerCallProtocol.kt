@@ -122,18 +122,50 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
         if (error.status in setOf(401, 403, 404)) false else throw error
     }
 
+    private var legacyCallId: String? = null
+
     suspend fun poll(id: String, after: Int): JSONObject {
-        val cursor = JSONObject().put("id", id).put("after", after)
-        return try { post("poll", cursor) } catch (error: RelayError) {
-            // A last ringing check may briefly occupy the recipient's long poll as they answer.
+        val started = System.nanoTime()
+        while (true) {
+            // An older relay fails while waiting with an empty cursor. Once identified,
+            // ask it to repeat the last immutable signal so the read returns immediately.
+            val replay = after > 0 && legacyCallId == id
+            val cursor = if (replay) after - 1 else after
+            val response = try {
+                readCursor(id, cursor)
+            } catch (error: RelayError) {
+                if (error.status != 500 || replay) throw error
+                legacyCallId = id
+                if (after == 0) {
+                    // No previous signal exists yet. Wait for a real answer/offer or stop
+                    // at the ringing deadline. An HTTP failure never accepts the call.
+                    if ((System.nanoTime() - started) / 1_000_000L >= CALL_INVITE_LIFETIME) throw error
+                    delay(700)
+                }
+                continue
+            }
+            if (replay && !response.getBoolean("ended")) {
+                val events = response.getJSONArray("events")
+                if (events.length() !in 1..2 || events.getJSONObject(0).getInt("seq") != after)
+                    throw IOException("The call signal sequence changed.")
+                events.remove(0)
+            }
+            return response
+        }
+    }
+
+    private suspend fun readCursor(id: String, cursor: Int): JSONObject {
+        val body = JSONObject().put("id", id).put("after", cursor)
+        return try { post("poll", body) } catch (error: RelayError) {
+            // A final ringing check may briefly occupy this device's long poll as it answers.
             if (error.status != 429) throw error
             delay(2_200)
-            post("poll", cursor)
+            post("poll", body)
         }
     }
     fun end(id: String) { post("end", JSONObject().put("id", id)) }
 
-    private class RelayError(val status: Int) : IOException("Call service unavailable.")
+    private class RelayError(val status: Int) : IOException("Call service unavailable (HTTP $status).")
 
     private fun post(route: String, body: JSONObject): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")

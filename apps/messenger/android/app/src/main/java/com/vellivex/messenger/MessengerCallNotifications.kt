@@ -87,10 +87,16 @@ internal object MessengerCallNotifications {
             .putExtra(EXTRA_TICKET, ticket.nonce), flags)
         val decline = PendingIntent.getService(context, ID, Intent(context, MessengerBackgroundSyncService::class.java)
             .setAction(ACTION_DECLINE).putExtra(EXTRA_TICKET, ticket.nonce), flags)
+        // Android may collapse the CallStyle actions. Tapping the notification itself
+        // always opens the same actionable card, even when full-screen alerts are disabled.
+        val ring = Intent(context, MessengerRingingActivity::class.java).setAction(ACTION_RING)
+            .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_TICKET, ticket.nonce)
+        val card = PendingIntent.getActivity(context, ID, ring, flags)
         val caller = Person.Builder().setName("Vellivex caller").build()
         val builder = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_messenger_notification)
-            .setContentIntent(PendingIntent.getActivity(context, ID, open, PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(card)
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer).setIsVideo(invite.video))
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -99,12 +105,7 @@ internal object MessengerCallNotifications {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setTimeoutAfter((invite.expiresAt - System.currentTimeMillis()).coerceIn(1L, CALL_INVITE_LIFETIME + 10_000))
-        if (canPresentFullScreen(context)) {
-            val ring = Intent(context, MessengerRingingActivity::class.java).setAction(ACTION_RING)
-                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(EXTRA_TICKET, ticket.nonce)
-            builder.setFullScreenIntent(PendingIntent.getActivity(context, ID, ring, flags), true)
-        }
+        if (canPresentFullScreen(context)) builder.setFullScreenIntent(card, true)
         return builder.build().apply { this.flags = this.flags or Notification.FLAG_INSISTENT }
     }
 }

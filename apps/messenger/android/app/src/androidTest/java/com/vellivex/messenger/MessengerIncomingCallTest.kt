@@ -2,8 +2,10 @@ package com.vellivex.messenger
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.KeyguardManager
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -125,7 +127,7 @@ class MessengerIncomingCallTest {
                         assertNull("Ringing must not open the sending chat", pair.recipient.state.value.selectedRoomId)
                         compose.onNodeWithTag("incoming_call_answer").performClick()
                         if (promptForMicrophone) {
-                            chooseSystemAction("While using the app", notification = false)
+                            allowMicrophone()
                             assertEquals(PackageManager.PERMISSION_GRANTED, context.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
                         }
                         // The broker queues the recipient's consent before the sender can issue an offer.
@@ -233,13 +235,14 @@ class MessengerIncomingCallTest {
                         shell("input keyevent KEYCODE_WAKEUP")
                         shell("wm dismiss-keyguard")
                         withTimeout(10_000) { while (!power.isInteractive || context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) delay(100) }
-                        chooseSystemAction("Decline")
+                        chooseCallAction(first, answer = false, allowAlreadyVisibleCard = true)
                         withTimeout(15_000) { while (!withContext(Dispatchers.IO) { pair.relay.poll(declined.callId, 0).getBoolean("ended") }) delay(100) }
                         withTimeout(10_000) { while (callNotification() != null) delay(100) }
                         assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
                         val answered = pair.ring(false)
-                        assertPrivateCall(awaitNotification(), pair, answered)
-                        chooseSystemAction("Answer")
+                        val second = awaitNotification()
+                        assertPrivateCall(second, pair, answered)
+                        chooseCallAction(second, answer = true, allowAlreadyVisibleCard = false)
                         awaitText("Messenger is locked")
                         compose.onNodeWithText("End call").assertDoesNotExist()
                         val before = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
@@ -310,33 +313,99 @@ class MessengerIncomingCallTest {
         }
     }
 
-    private fun chooseSystemAction(label: String, notification: Boolean = true) {
+    private fun allowMicrophone() {
+        val end = SystemClock.elapsedRealtime() + 15_000
+        while (SystemClock.elapsedRealtime() < end) {
+            val window = instrumentation.uiAutomation.rootInActiveWindow
+            if (window?.packageName?.toString()?.endsWith(".permissioncontroller") == true &&
+                findLabel(window, "While using the app")?.let(::click) == true) return
+            SystemClock.sleep(150)
+        }
+        fail("Android's microphone permission prompt did not offer While using the app")
+    }
+
+    private fun chooseCallAction(notification: Notification, answer: Boolean, allowAlreadyVisibleCard: Boolean) {
         val automation = instrumentation.uiAutomation
-        if (notification) assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS))
-        fun click(node: AccessibilityNodeInfo?): Boolean {
-            var current = node
-            while (current != null) {
-                if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-                current = current.parent
-            }
-            return false
-        }
-        val deadline = SystemClock.elapsedRealtime() + 12_000
+        val original = automation.serviceInfo
+        val originalFlags = original.flags
+        original.flags = original.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+            AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        automation.serviceInfo = original
+        val label = if (answer) "Answer" else "Decline"
+        val key = if (answer) Notification.EXTRA_ANSWER_INTENT else Notification.EXTRA_DECLINE_INTENT
+        val registered = requireNotNull(notification.extras.getParcelable(key, PendingIntent::class.java))
+        val actionLabel = requireNotNull(notification.actions.firstOrNull { it.actionIntent == registered }).title.toString()
+        val end = SystemClock.elapsedRealtime() + 20_000
+        var shadeAt = 0L
         var expanded = false
-        while (SystemClock.elapsedRealtime() < deadline) {
-            val root = automation.rootInActiveWindow
-            val packageName = root?.packageName?.toString().orEmpty()
-            if (root != null && (if (notification) packageName == "com.android.systemui" else packageName.endsWith(".permissioncontroller"))) {
-                val target = root.findAccessibilityNodeInfosByText(label).firstOrNull {
-                    it.isVisibleToUser && (it.text?.toString()?.startsWith(label, true) == true ||
-                        it.contentDescription?.toString()?.contains(label, true) == true)
+        var openedRow = false
+        var packageNames = emptySet<String>()
+        var diagnostics = emptySet<String>()
+        try {
+            while (SystemClock.elapsedRealtime() < end) {
+                val roots = (automation.windows.mapNotNull { it.root } + listOfNotNull(automation.rootInActiveWindow)).distinct()
+                packageNames = roots.mapNotNull { it.packageName?.toString() }.toSet()
+                if (allowAlreadyVisibleCard || openedRow) {
+                    val card = roots.firstOrNull { it.packageName == context.packageName &&
+                        findLabel(it, "Incoming Vellivex voice call") != null }
+                    if (card != null && findLabel(card, label)?.let(::click) == true) {
+                        android.util.Log.i("MessengerCallTest", "Pressed $label on Vellivex ringing screen.")
+                        return
+                    }
                 }
-                if (click(target)) return
-                if (notification && !expanded) expanded = root.findAccessibilityNodeInfosByText("Expand").any { it.isVisibleToUser && click(it) }
+                if (shadeAt == 0L) {
+                    // An API 35 guest may already be showing an expanded heads-up notification.
+                    // Opening the actual shade also covers a collapsed or sleeping presentation.
+                    assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS))
+                    shell("cmd statusbar expand-notifications")
+                    shadeAt = SystemClock.elapsedRealtime()
+                }
+                val shadeRoots = roots.filter { it.packageName?.toString() in setOf("com.android.systemui", "android") }
+                val labels = listOf("Vellivex caller", "Incoming call", "Expand", "Answer", "Decline")
+                diagnostics = labels.filterTo(mutableSetOf()) { target -> shadeRoots.any { findLabel(it, target) != null } }
+                for (root in shadeRoots) {
+                    if (findLabel(root, actionLabel)?.let(::click) == true) {
+                        android.util.Log.i("MessengerCallTest", "Pressed $label in Android notification shade.")
+                        return
+                    }
+                    val title = findLabel(root, "Vellivex caller") ?: continue
+                    var row: AccessibilityNodeInfo? = title
+                    while (row != null) {
+                        if (row.viewIdResourceName?.substringAfterLast('/') == "expandableNotificationRow" ||
+                            row.actionList.any { it.id == AccessibilityNodeInfo.ACTION_EXPAND }) break
+                        row = row.parent
+                    }
+                    if (!expanded) {
+                        expanded = row?.performAction(AccessibilityNodeInfo.ACTION_EXPAND) == true ||
+                            row?.findAccessibilityNodeInfosByViewId("android:id/expand_button")?.any(::click) == true
+                    }
+                    if (!openedRow && SystemClock.elapsedRealtime() - shadeAt > 4_000 && click(title)) {
+                        openedRow = true
+                    }
+                }
+                SystemClock.sleep(200)
             }
-            SystemClock.sleep(180)
+        } finally {
+            original.flags = originalFlags
+            automation.serviceInfo = original
         }
-        fail("Android did not show the system action: $label")
+        fail("No $label button on the ringing card or System UI; shade=$shadeAt, expanded=$expanded, " +
+            "rowOpened=$openedRow, fullscreen=${notification.fullScreenIntent != null}, observedPackages=$packageNames, labels=$diagnostics")
+    }
+
+    private fun findLabel(root: AccessibilityNodeInfo, value: String): AccessibilityNodeInfo? =
+        root.findAccessibilityNodeInfosByText(value).firstOrNull { node ->
+            node.isVisibleToUser && (node.text?.toString()?.trim()?.equals(value, ignoreCase = true) == true ||
+                node.contentDescription?.toString()?.contains(value, ignoreCase = true) == true)
+        }
+
+    private fun click(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            current = current.parent
+        }
+        return false
     }
 
     private fun evaluate(web: WebView, expression: String): String {

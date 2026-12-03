@@ -36,6 +36,11 @@ class CallsTest(unittest.IsolatedAsyncioTestCase):
             is_mine=lambda user: user.domain == "example.test",
             get_room_state=AsyncMock(side_effect=self.state),
             _store=SimpleNamespace(get_room_summary=AsyncMock(side_effect=self.summary)), sleep=AsyncMock())
+        self.api._auth = SimpleNamespace(get_access_token_from_request=lambda req: req.identity,
+            get_user_by_access_token=AsyncMock(side_effect=lambda identity: identity))
+        self.account_validity = SimpleNamespace(is_user_expired=AsyncMock(return_value=False))
+        self.api._hs = SimpleNamespace(get_account_validity_handler=lambda: self.account_validity)
+        self.api._store.get_user_locked_status = AsyncMock(return_value=False)
         self.relay = CallRelay(self.api, now=lambda: self.now)
 
     def summary(self, room):
@@ -170,6 +175,11 @@ class CallsTest(unittest.IsolatedAsyncioTestCase):
         await self.failure(404, self.post("poll", self.a, after=0))
         self.assertEqual(self.relay.calls, {})
         await self.create()
+        self.api._auth = SimpleNamespace(get_access_token_from_request=lambda req: req.identity,
+            get_user_by_access_token=AsyncMock(side_effect=lambda identity: identity))
+        self.account_validity = SimpleNamespace(is_user_expired=AsyncMock(return_value=False))
+        self.api._hs = SimpleNamespace(get_account_validity_handler=lambda: self.account_validity)
+        self.api._store.get_user_locked_status = AsyncMock(return_value=False)
         self.relay = CallRelay(self.api, now=lambda: self.now)
         await self.failure(404, self.post("poll", self.a, after=0))
         self.relay.starts.per_address = 1
@@ -196,10 +206,18 @@ class CallsTest(unittest.IsolatedAsyncioTestCase):
     async def test_token_revoked_during_poll_discards_result(self):
         await self.create()
         async def revoke(_):
-            self.api.get_user_by_req.side_effect = SynapseError(401, "Expired", "M_UNKNOWN_TOKEN")
+            self.api._auth.get_user_by_access_token.side_effect = SynapseError(401, "Expired", "M_UNKNOWN_TOKEN")
         self.api.sleep = revoke
         await self.failure(401, self.post("poll", self.a, after=0))
         self.assertFalse(self.relay.waiting)
+
+    async def test_account_locked_or_expired_during_wait(self):
+        await self.create()
+        for check in (self.api._store.get_user_locked_status, self.account_validity.is_user_expired):
+            check.return_value = True
+            await self.failure(403, self.post("poll", self.a, after=0))
+            check.return_value = False
+            self.assertFalse(self.relay.waiting)
 
     async def test_global_and_per_person_limits_and_ended_expiry(self):
         for _ in range(3):
