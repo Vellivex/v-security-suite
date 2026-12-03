@@ -61,7 +61,9 @@ class MessengerIncomingCallTest {
         suspend fun ring(video: Boolean): MessengerCallInvite {
             val invite = newMessengerCallInvite(room, callerId, calleeId, video)
             withContext(Dispatchers.IO) { relay.create(invite) }
-            assertTrue("Synthetic caller failed to send its encrypted invitation", caller.sendCallInvite(room, invite))
+            withTimeout(15_000) { caller.state.first { it.connection == MessengerConnection.Synced && it.canSend } }
+            val sent = caller.sendCallInvite(room, invite)
+            assertTrue("Synthetic invite failed (connection=${caller.state.value.connection}, verified=${caller.state.value.canSend}, error=${caller.state.value.error})", sent)
             return invite
         }
     }
@@ -135,6 +137,8 @@ class MessengerIncomingCallTest {
                             assertEquals(PackageManager.PERMISSION_GRANTED, context.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
                         }
                         awaitText("End call")
+                        val receivingWeb = observeRecipient(peerWeb)
+                        var lastReceiver = "{}"
                         // The broker queues the recipient's consent before the sender can issue an offer.
                         var last = 0
                         var accepted = false
@@ -143,15 +147,22 @@ class MessengerIncomingCallTest {
                         try {
                             withTimeout(85_000) {
                               while (true) {
+                                // In instrumentation this clock drives the actual recipient's
+                                // LaunchedEffect polling delay. Waiting for an idle UI does not.
+                                compose.mainClock.advanceTimeBy(700)
                                 compose.waitForIdle()
+                                if (hasTextOnScreen("End call")) {
+                                    val snapshot = evaluate(receivingWeb, "window.fixtureReadLocal()")
+                                    if (snapshot != "null" && snapshot != "undefined") lastReceiver = snapshot
+                                }
                                 evaluate(peerWeb, "window.inspectFixtureMedia($video)")
                                 check(recipientFailure.get() == null && hasTextOnScreen("End call")) {
                                     "Recipient ended before media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
-                                        callEvidence(peerWeb, recipientFailure.get())
+                                        callEvidence(peerWeb, recipientFailure.get()) + " receiverMedia=$lastReceiver"
                                 }
                                 check(failure.get() == null) {
                                     "Second WebRTC endpoint failed: ${failure.get()}; accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
-                                        callEvidence(peerWeb, recipientFailure.get())
+                                        callEvidence(peerWeb, recipientFailure.get()) + " receiverMedia=$lastReceiver"
                                 }
                                 while (true) {
                                     val message = engine.outgoing.tryReceive().getOrNull() ?: break
@@ -162,11 +173,18 @@ class MessengerIncomingCallTest {
                                 }
                                 if (receivedAnswer) {
                                     // Last poll returned the answer; wait for actual received RTP below.
-                                    if (evaluate(peerWeb, "window.inspectFixtureMedia($video)") == "true") break
+                                    val local = JSONObject(lastReceiver)
+                                    if (evaluate(peerWeb, "window.inspectFixtureMedia($video)") == "true" &&
+                                        local.optLong("audioRx") > 0 && (!video || local.optLong("videoRx") > 0)) break
                                     delay(200)
                                     continue
                                 }
-                                val result = withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, last) }
+                                val result = try {
+                                    withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, last) }
+                                } catch (error: MessengerCallRelay.RelayError) {
+                                    throw AssertionError("Caller poll HTTP ${error.status}; accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
+                                        callEvidence(peerWeb, recipientFailure.get()) + " receiverMedia=$lastReceiver", error)
+                                }
                                 check(!result.getBoolean("ended")) { "Call ended before media arrived at the caller" }
                                 val events = result.getJSONArray("events")
                                 for (n in 0 until events.length()) {
@@ -181,12 +199,12 @@ class MessengerIncomingCallTest {
                                     withContext(Dispatchers.Main) { engine.receive(message) }
                                     last++
                                 }
-                                delay(100)
+                                delay(700)
                               }
                             }
                         } catch (timeout: TimeoutCancellationException) {
                             throw AssertionError("Call did not exchange media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
-                                callEvidence(peerWeb, recipientFailure.get()), timeout)
+                                callEvidence(peerWeb, recipientFailure.get()) + " receiverMedia=$lastReceiver", timeout)
                         }
                         assertTrue(accepted && sentOffer && receivedAnswer)
                         awaitText("Connected")
@@ -280,6 +298,8 @@ class MessengerIncomingCallTest {
                         try {
                             withTimeout(25_000) {
                                 while (true) {
+                                    compose.mainClock.advanceTimeBy(700)
+                                    compose.waitForIdle()
                                     val reply = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
                                     check(!reply.getBoolean("ended"))
                                     val event = reply.getJSONArray("events").optJSONObject(0)
@@ -510,6 +530,23 @@ class MessengerIncomingCallTest {
 
     private fun hasTextOnScreen(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
 
+    private fun observeRecipient(peer: WebView): WebView {
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        var found: WebView? = null
+        fun find(view: android.view.View) {
+            if (view is WebView && view !== peer && view.isShown && view.url == "https://appassets.androidplatform.net/call.html") found = view
+            else if (view is ViewGroup) for (i in 0 until view.childCount) find(view.getChildAt(i))
+        }
+        while (SystemClock.elapsedRealtime() < deadline) {
+            instrumentation.runOnMainSync { android.view.inspector.WindowInspector.getGlobalWindowViews().forEach(::find) }
+            val web = found
+            if (web != null && evaluate(web, RECEIVER_OBSERVER) == "true") return web
+            compose.mainClock.advanceTimeBy(100)
+            SystemClock.sleep(100)
+        }
+        error("The real Android call window did not mount its WebRTC document")
+    }
+
     private fun callEvidence(web: WebView, fault: String?): String {
         val labels = listOf("Answering…", "Connecting…", "Connected", "End call", "Messenger is locked",
             "The call ended or the private call service is unavailable.", "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
@@ -533,6 +570,43 @@ class MessengerIncomingCallTest {
     }
 
     companion object {
+        // Pass all arguments through untouched. Read only stage, description types and media counters.
+        private val RECEIVER_OBSERVER = """
+            (() => {
+                if (typeof window.callReceive !== 'function') return false;
+                if (window.fixtureReadLocal) return true;
+                const receive = window.callReceive;
+                window.callReceive = function(data) {
+                    window.fixtureInput = ['offer','accept','answer'].includes(data.type) ? data.type : 'other';
+                    return receive(data);
+                };
+                const mic = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                navigator.mediaDevices.getUserMedia = async function(...args) {
+                    window.fixtureCapture = 'requesting';
+                    const stream = await mic(...args);
+                    window.fixtureCapture = 'live';
+                    return stream;
+                };
+                const Peer = window.RTCPeerConnection;
+                window.RTCPeerConnection = class extends Peer {
+                    constructor(...args) { super(...args); window.fixturePeer = this; }
+                };
+                window.fixtureReadLocal = () => {
+                    const pc = window.fixturePeer;
+                    if (pc && pc.iceConnectionState !== 'closed') pc.getStats().then(stats => {
+                        const rows = Array.from(stats.values());
+                        window.fixtureReceivedAudio = rows.find(r => r.type === 'inbound-rtp' && r.kind === 'audio')?.bytesReceived || 0;
+                        window.fixtureReceivedFrames = rows.find(r => r.type === 'inbound-rtp' && r.kind === 'video')?.framesDecoded || 0;
+                    });
+                    return {signal:window.fixtureInput || 'none', capture:window.fixtureCapture || 'none',
+                       ice:pc?.iceConnectionState || 'none', local:pc?.localDescription?.type || 'none',
+                       remote:pc?.remoteDescription?.type || 'none', audioRx:window.fixtureReceivedAudio || 0,
+                       videoRx:window.fixtureReceivedFrames || 0};
+                };
+                return true;
+            })()
+        """.trimIndent()
+
         private val TEST_TRACKS = """
             (() => {
                 const Peer = window.RTCPeerConnection;
@@ -562,7 +636,7 @@ class MessengerIncomingCallTest {
                 };
                 window.inspectFixtureMedia = video => {
                     const pc = window.fixturePeer;
-                    if (pc) pc.getStats().then(stats => {
+                    if (pc && pc.iceConnectionState !== 'closed') pc.getStats().then(stats => {
                         const reports = Array.from(stats.values());
                         const types = new Set(['host', 'srflx', 'prflx', 'relay']);
                         const protocols = new Set(['udp','tcp','tls']);

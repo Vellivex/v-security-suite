@@ -70,8 +70,11 @@ internal class MessengerTestNotificationShade(private val since: Long) {
     }
 
     fun saveSyntheticFailure(context: Context, automation: UiAutomation) {
-        if (Build.HARDWARE !in setOf("ranchu", "goldfish") ||
-            automation.windows.none { it.isFocused && it.root?.packageName == "com.android.systemui" }) return
+        if (Build.HARDWARE !in setOf("ranchu", "goldfish")) return
+        val windows = automation.windows.mapNotNull { it.root }
+        if (windows.any { it.packageName?.toString() !in setOf("com.android.systemui", "com.android.launcher3", "android") } ||
+            windows.none { root -> root.packageName == "com.android.systemui" && root
+                .findAccessibilityNodeInfosByViewId("com.android.systemui:id/notification_stack_scroller").any { it.isVisibleToUser } }) return
         val image = automation.takeScreenshot() ?: return
         // The runner only reports generic on-screen action labels from OCR, never the screenshot.
         try { File(context.cacheDir, "synthetic-call-shade.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) } }
