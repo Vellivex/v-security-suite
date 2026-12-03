@@ -88,3 +88,16 @@ Website v56 added the standalone Alpha12 installer. Version 57 updated the homep
 | `alpha12-download-guide.patch` | `036354acaf76c6230aedc100cd1f0ad3f0f94d6b54f8bfa36412058ba0ae1015` | `7427455e55bb048997bec85b41b30f49bb2aee6453a8675ad13a37302a128ac6` |
 
 For rollback, reverse the guide patch to recover v56, then reverse the download patch to recover the v55 module. The deployed site retained its other fourteen modules and nine bindings.
+
+## Alpha13 installer and private groups
+
+Website v58 added the standalone Alpha13 installer. Website v59 made it the homepage and setup guide download. The guide covers creating an invite-only group from verified contacts, accepting an invitation, and seeing the membership before sending a message. The server can see the group name and membership. Messages use end-to-end encryption.
+
+The original-signed APK contains 112,841,710 bytes and has SHA-256 `12676335f3440f65322f87a09bd886b069aac5d5797b707f2521dd35e028fa33`. Independent full downloads matched this digest at both stages. Two versioned byte ranges also matched. A stock Android 15 emulator updated the official Alpha12 installation to Alpha13 and verified a fresh install. [Official installer](https://www.vellivex.com/downloads/Vellivex-Messenger-0.1.0-alpha13-universal.apk) · [Signed upgrade and clean install](https://github.com/Vellivex/v-security-suite/actions/runs/47108268919)
+
+| Reviewed change to phone-shop.mjs | Starting SHA-256 | Resulting SHA-256 |
+| --- | --- | --- |
+| `alpha13-pinned-download.patch` | `7427455e55bb048997bec85b41b30f49bb2aee6453a8675ad13a37302a128ac6` | `ea3dc3700754495a4d1d26366cfcda5c82a2a71bf8790e3906aff421dba24975` |
+| `alpha13-download-guide.patch` | `ea3dc3700754495a4d1d26366cfcda5c82a2a71bf8790e3906aff421dba24975` | `38784ce289c2342c9f73b10a56d27611566ca9f3cacafd19ba8bd7f077339496` |
+
+Reverse the guide patch to recover the v58 module. Reverse the download patch to recover v57. Both reverse operations reproduce the recorded hashes. Production readback covered all fifteen modules and nine bindings.

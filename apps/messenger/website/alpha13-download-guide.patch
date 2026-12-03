@@ -1,0 +1,45 @@
+--- a/phone-shop.mjs
++++ b/phone-shop.mjs
+@@ -282,13 +282,13 @@
+   </section>`;
+ }
+ function messengerDownloadButton() {
+-  return `<a class="messenger-download" href="/downloads/${candidateAlpha12.key}">Download Alpha12 APK</a>`;
++  return `<a class="messenger-download" href="/downloads/${candidateAlpha13.key}">Download Alpha13 APK</a>`;
+ }
+ function messengerHero(downloadAvailable) {
+   return `<section id="vellivex-messenger-hero" class="wrap" aria-labelledby="vellivex-messenger-title">
+-    <p class="messenger-platform">Alpha12 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha13 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h2 id="vellivex-messenger-title">Vellivex Messenger</h2>
+-    <p class="messenger-description">End-to-end encrypted one-to-one messages with device verification.</p>
++    <p class="messenger-description">End-to-end encrypted messaging for private conversations and invite-only groups.</p>
+     <div class="messenger-actions">
+       ${downloadAvailable ? messengerDownloadButton() : ''}
+       <a class="messenger-guide-link" href="${MESSENGER_SETUP_PATH}">Setup guide ${arrow}</a>
+@@ -385,11 +385,11 @@
+ 
+ function messengerSetup(downloadAvailable) {
+   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+-    <meta name="description" content="Install or update Vellivex Messenger Alpha12 on Android. Set up message notifications, sign in, recover your account and verify a contact.">
++    <meta name="description" content="Install or update Vellivex Messenger Alpha13 on Android. Set up App Lock, message notifications and invite-only encrypted group chats.">
+     <title>Vellivex Messenger Android setup</title><link rel="canonical" href="${CANONICAL_ORIGIN}${MESSENGER_SETUP_PATH}">
+     <link rel="stylesheet" href="/phones-promotion.css"></head><body class="messenger-setup">
+     <main class="messenger-setup-content"><a class="messenger-guide-link" href="/">← Vellivex</a>
+-    <p class="messenger-platform">Alpha12 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha13 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h1>Set up Vellivex Messenger</h1>
+     <p>Use the email address for your test and an ARM64 or x86-64 device running Android 8.0 or later.</p>
+     <p>This is an early test build. Use test conversations during this alpha.</p>
+@@ -432,7 +432,10 @@
+       <li>After verification, type your message and tap <strong>Send message</strong>.</li>
+     </ol>
+     <p>If an older QR code opens a list of Matrix apps, copy the invitation link from your camera or browser. In Vellivex, tap <strong>New conversation</strong>, paste it into <strong>Contact ID or link</strong> and tap <strong>Continue</strong>. You can also enter the Vellivex ID shown below your contact’s QR code. Vellivex Messenger is the only app you need.</p>
+-    <p>This alpha supports end-to-end encrypted one-to-one text chats on Android.</p>
++    <h2>Start a private group chat</h2>
++    <p>In Alpha13, tap <strong>New conversation</strong>, then <strong>New group</strong>. Enter a group name, choose at least two contacts you have already verified in direct conversations and tap <strong>Create group</strong>. Each invited person can tap <strong>Accept invitation</strong> or decline. A group can hold up to 32 people, including its creator.</p>
++    <p>To send a group message, go online and wait for another person to join. If Messenger asks you to verify someone, open <strong>Members</strong>, open a direct conversation with that person and compare the verification codes. The creator can use <strong>Members</strong> and <strong>Add member</strong> to invite more verified contacts.</p>
++    <p>Group messages are end-to-end encrypted. The messaging server can see the group name and who belongs to it.</p>
+     </main></body></html>`;
+ }
+ function catalogue(config) {

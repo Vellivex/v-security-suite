@@ -106,6 +106,8 @@
   "apps/messenger/website/alpha11-pinned-download.patch",
   "apps/messenger/website/alpha12-download-guide.patch",
   "apps/messenger/website/alpha12-pinned-download.patch",
+  "apps/messenger/website/alpha13-download-guide.patch",
+  "apps/messenger/website/alpha13-pinned-download.patch",
   "apps/messenger/website/v44-invite-only-alpha09.patch",
   "apps/messenger/website/v45-alpha09-tester-wording.patch",
   "apps/messenger/website/v46-first-party-invites.patch",
