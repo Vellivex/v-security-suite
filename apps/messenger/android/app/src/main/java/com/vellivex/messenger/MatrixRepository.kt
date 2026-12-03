@@ -87,6 +87,7 @@ internal data class VerifiedMessageEvent(val id: String, val roomId: String)
 class MatrixRepository(context: Context, sessionNamespace: String = "default") {
     private val auth = MessengerEmailAuth(context.applicationContext)
     private val sessionStore = MessengerSessionStore(context.applicationContext, sessionNamespace)
+    private val erasure = MessengerErasure(context.applicationContext, sessionNamespace)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Mutex()
     private val mutableState = MutableStateFlow(MessengerState(hasSavedSession = sessionStore.exists()))
@@ -496,6 +497,10 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
     }
 
     suspend fun signOut(): Unit = operation(Unit, "Could not remove the local session.") {
+        erasure.withNormalSignOut { signOutNormally() }
+    }
+
+    private suspend fun signOutNormally() {
         val active = connection
         var alreadyEnded = false
         if (active != null && active.recoveryConfirmed &&
@@ -561,6 +566,25 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         sessionStore.clear()
         challenge = null
         mutableState.value = MessengerState()
+    }
+
+    /** Clear only this device's Matrix session, after an authenticated durable erasure request. */
+    internal suspend fun purgeForEmergency(): Boolean = withContext(Dispatchers.IO + NonCancellable) {
+        gate.withLock {
+            if (erasure.phase() != ErasurePhase.LocalPurgeRequired) return@withLock false
+            try {
+                // SDK database and cache paths both live under this session's no-backup directory.
+                // Disconnect the observers and native client before removing their open databases.
+                disconnect()
+                sessionStore.clear()
+                true
+            } catch (_: Exception) {
+                false
+            } finally {
+                challenge = null
+                mutableState.value = MessengerState()
+            }
+        }
     }
 
     suspend fun close() = withContext(Dispatchers.IO) {
@@ -1181,7 +1205,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
     ): T =
         withContext(Dispatchers.IO) {
             gate.withLock {
-                if (closed) return@withLock failure
+                if (closed || !erasure.permitsSessionAccess()) return@withLock failure
                 val savedSessionPresent = sessionStore.exists()
                 mutableState.update { it.withSavedSessionPresence(savedSessionPresent) }
                 // Keep the saved-session guard ahead of clearing a restore error or

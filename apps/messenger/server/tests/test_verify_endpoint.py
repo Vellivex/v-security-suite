@@ -36,7 +36,7 @@ class VerifyEndpointTests(unittest.IsolatedAsyncioTestCase):
             return function(*args)
 
         api = SimpleNamespace(
-            defer_to_thread=dispatch, check_user_exists=AsyncMock(return_value=None),
+            defer_to_thread=dispatch, get_userinfo_by_id=AsyncMock(return_value=None), check_user_exists=AsyncMock(return_value=None),
             register_user=AsyncMock(), create_login_token=AsyncMock(return_value="synthetic-login-token"),
             get_qualified_user_id=lambda localpart: f"@{localpart}:messenger.example.test",
         )

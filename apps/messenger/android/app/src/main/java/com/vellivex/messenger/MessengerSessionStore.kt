@@ -135,6 +135,7 @@ internal class MessengerSessionStore(context: Context, namespace: String) {
         record.delete()
         keyStore.deleteEntry(keyAlias)
         check(!directory.exists() || directory.deleteRecursively())
+        check(!directory.exists() && !keyStore.containsAlias(keyAlias))
     }
 
     private fun existingOrNewKey(): SecretKey {

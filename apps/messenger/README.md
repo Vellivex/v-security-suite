@@ -16,6 +16,14 @@ Open **Your profile → App Lock** to choose a separate six-digit Messenger PIN 
 
 App Lock protects access to the app on an unlocked phone. The background service can still receive messages and post the generic alert if you have enabled background alerts.
 
+### Emergency deletion
+
+Alpha14 adds an optional emergency PIN. To set it up, sign in, confirm account recovery and open **Your profile → App Lock → Emergency deletion**. Use your ordinary Messenger PIN, the fresh verification code sent to your account email and a different six-digit emergency PIN. Setup requires a connection to a homeserver that supports erasure. Keep the emergency PIN private. Entering it on the Messenger lock screen starts permanent deletion immediately.
+
+The app clears its local chats, session and keys even while offline. It keeps a protected request that can only close the enrolled account. Android retries delivery when a connection is available. Keep Messenger installed until it confirms account closure. If you force-stop Messenger, reopen it to resume. Uninstalling or clearing app storage before delivery discards the request.
+
+After the server confirms deactivation, Android asks you to confirm uninstall the next time Messenger is in the foreground. Copies saved by other people and historical server backups can remain. To turn off the feature before triggering it, open Emergency deletion and confirm with your ordinary PIN and a fresh email code.
+
 ## Build from source
 
 Use JDK 21, Android SDK command-line tools and Python 3.12. Set `JAVA_HOME` and `ANDROID_HOME`, and add `sdkmanager` and `adb` to `PATH`. Accept the Android SDK licenses locally before installing packages. The project uses the checked-in Gradle 8.14.3 wrapper with a SHA-256 distribution check, Android Gradle Plugin 8.13.2 and Kotlin 2.2.21. The minimum Android API is 26 and the compile and target API is 36.

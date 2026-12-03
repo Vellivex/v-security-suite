@@ -61,6 +61,8 @@ Generate a systemd unit from the installed checkout and deployment state. Instal
 
 The unit starts after Docker and the network. For named tunnels, start cloudflared via its own service.
 
+The account erasure service exposes four JSON POST routes under `/_synapse/client/vellivex/erasure/`. They are `request`, `confirm`, `status` and `execute`. For an existing deployment, add these exact paths to the existing Caddy `@matrix` matcher when updating the module. Keep the configured hostname and forwarding rules. The pinned Synapse 1.165.0 module invokes the same account lifecycle as Matrix client deactivation and denies administrator, application-service and guest accounts. Verify the module against disposable accounts before any Synapse version upgrade.
+
 Install age on the host to encrypt backups. Keep the age identity separately. A backup pauses Synapse while it captures PostgreSQL and media, then resumes it. It includes Matrix identity and signing state, encrypted room and media data, and the invite list. SMTP credentials, OTP challenges, the OTP secret and clear client encryption keys are outside the archive.
 
     python3 "$messenger_tool" --state-dir "$messenger_state" backup /path/to/new-backup.age \
@@ -73,6 +75,8 @@ To restore, initialize a fresh state directory on an unpublished host with the s
     python3 "$messenger_tool" --state-dir "$messenger_state" check
 
 If restore is interrupted, `restore-in-progress` blocks startup. The original destination files may be retained in `synapse-before-restore`. Keep both while checking the database, restored server keys and destination credentials; do not remove the guard just to start the service. Resolve the interrupted state on the unpublished host before exposing it.
+
+Backups include a separate erasure ledger for pending and completed account closures, containing pseudonymous Matrix account names, keyed credential digests and closure states. After restore, pending closures can resume and completed requests can return their original receipt. Restoring discards armed erasure credentials. Users who still want an emergency code for an open account must re-enrol with a fresh email code. Check any newer account closures against their trusted receipts before reopening a snapshot taken before those closures. Historical backups and copies already held by other devices follow their own retention.
 
 Use trusted backups made by this deployment. A snapshot may predate Matrix session revocations. Verify session state and restore results before reopening the public endpoint. Server backups cannot replace the separately saved Android recovery key. That key restores the account’s encryption keys; in this alpha, it may not restore any earlier messages. Recovered messages still need to pass the app’s normal sender and verified-device checks. Run backups on the owner's chosen schedule.
 

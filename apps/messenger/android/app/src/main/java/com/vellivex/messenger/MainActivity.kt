@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -23,7 +24,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
 import androidx.annotation.MainThread
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -69,13 +69,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.set
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,11 +93,13 @@ private const val RECOVERED_HISTORY_NOTE = "Your recovery key restores your acco
 
 class MessengerApplication : Application() {
     val repository by lazy { MatrixRepository(this) }
+    internal val emergency by lazy { MessengerEmergencyCoordinator(this) }
     internal val alertPreferences by lazy { MessengerAlertPreferences(this) }
 
     override fun onCreate() {
         super.onCreate()
         initializeMessengerPlatform(this)
+        emergency.resumePending()
     }
 }
 
@@ -114,7 +120,7 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
     var recoveryKeyToSave by mutableStateOf<String?>(null)
         private set
 
-    init { restoreSignInSession() }
+    init { if (!(application as MessengerApplication).emergency.phase().blocksMessenger) restoreSignInSession() }
 
     @MainThread
     fun requestSignInCode(): Boolean {
@@ -239,7 +245,11 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
 }
 
 class MainActivity : FragmentActivity() {
-    private val appLock by lazy { MessengerAppLockStore(this) }
+    private val coordinator get() = (application as MessengerApplication).emergency
+    private val appLock get() = coordinator.lock
+    private var erasurePhase by mutableStateOf(ErasurePhase.Unavailable)
+    private var erasureMessage by mutableStateOf<String?>(null)
+    private var clearedForErasure = false
     private lateinit var biometric: MessengerBiometricUnlock
     private var locked by mutableStateOf(true)
     private var biometricMessage by mutableStateOf<String?>(null)
@@ -257,12 +267,13 @@ class MainActivity : FragmentActivity() {
         gateGeneration++
         biometric.cancel()
         biometricMessage = null
-        locked = appLock.enabled
+        locked = erasurePhase.blocksMessenger || appLock.enabled
         MessengerBackgroundSyncService.setAppVisible(false)
     }
 
     private fun unlock(generation: Long) {
-        if (generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed) return
+        readErasurePhase()
+        if (erasurePhase.blocksMessenger || generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed) return
         if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
             getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) return
         biometricMessage = null
@@ -270,32 +281,102 @@ class MainActivity : FragmentActivity() {
         MessengerBackgroundSyncService.setAppVisible(true)
     }
 
-    private val model: MessengerViewModel by viewModels()
+    // Accessing this getter creates a VM, so call it only when the erasure gate permits normal operation.
+    private val model: MessengerViewModel get() = ViewModelProvider(this)[MessengerViewModel::class.java]
     private var invitedContact by mutableStateOf<String?>(null)
 
     private fun receiveInvitation(intent: Intent) {
-        if (intent.action != Intent.ACTION_VIEW) return
+        if (erasurePhase.blocksMessenger || intent.action != Intent.ACTION_VIEW) return
         intent.dataString?.let(::vellivexInvitationContact)?.let { invitedContact = it }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        readErasurePhase()
         receiveInvitation(intent)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString("invitedContact", invitedContact)
+        if (coordinator.phase().blocksMessenger) {
+            // No draft, invitation or navigation state belongs on the erased screen.
+            outState.clear()
+        } else outState.putString("invitedContact", invitedContact)
     }
 
     override fun onResume() {
         super.onResume()
+        readErasurePhase()
         if (recheckOnReturn) {
-            locked = appLock.enabled
+            locked = erasurePhase.blocksMessenger || appLock.enabled
             recheckOnReturn = false
         }
         resumed = true
-        MessengerBackgroundSyncService.setAppVisible(!locked)
+        MessengerBackgroundSyncService.setAppVisible(!erasurePhase.blocksMessenger && !locked)
+    }
+
+    // Check the durable record at security boundaries as well as when workers publish a phase change.
+    private fun readErasurePhase() {
+        val next = coordinator.phase()
+        if (next.blocksMessenger) {
+            if (!clearedForErasure) {
+                clearedForErasure = true
+                gateGeneration++
+                biometric.cancel()
+                // Keep launcher identity for Android lifecycle tracking. Drop all payloads,
+                // including an invitation URI, extras, ClipData and nested selector intents.
+                setIntent(intent.cloneFilter().apply { setDataAndType(null, type) })
+                viewModelStore.clear()
+            }
+            locked = true
+            biometricMessage = null
+            invitedContact = null
+            MessengerBackgroundSyncService.setAppVisible(false)
+        } else if (clearedForErasure) {
+            clearedForErasure = false
+            locked = appLock.enabled
+        }
+        if (erasurePhase != next) erasureMessage = null
+        erasurePhase = next
+    }
+
+    private fun retryErasure() {
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    when (coordinator.phase()) {
+                        ErasurePhase.PendingServer, ErasurePhase.NeedsAttention -> coordinator.ticket.retryServer()
+                        else -> coordinator.resumePending()
+                    }
+                }
+                erasureMessage = null
+            } catch (_: MessengerFailure) {
+                erasureMessage = "Messenger could not retry yet. Keep it installed and try again."
+            }
+            readErasurePhase()
+        }
+    }
+
+    private fun offerUninstall(automatic: Boolean) {
+        if (!resumed || coordinator.phase() != ErasurePhase.Completed) return
+        val prefs = getSharedPreferences("messenger_erasure_ui", MODE_PRIVATE)
+        val alreadyOffered = prefs.getBoolean("offered_uninstall", false)
+        if (automatic && alreadyOffered) return
+        // Only a visible, user-confirmed Android uninstall of this specific application is requested.
+        // Persist the offer before leaving the activity, so cancelling never launches a prompt loop.
+        if (!alreadyOffered && !prefs.edit().putBoolean("offered_uninstall", true).commit() && automatic) return
+        try {
+            startActivity(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", packageName, null)))
+        } catch (_: android.content.ActivityNotFoundException) {
+            erasureMessage = "Open Android’s App info for Vellivex and tap Uninstall."
+        } catch (_: SecurityException) {
+            erasureMessage = "Android could not open the uninstall prompt. Open App info for Vellivex to uninstall it."
+        }
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        if (erasurePhase == ErasurePhase.Completed) offerUninstall(automatic = true)
     }
 
     override fun onUserLeaveHint() {
@@ -322,12 +403,13 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         biometric = MessengerBiometricUnlock(this)
-        locked = appLock.enabled
+        readErasurePhase()
+        locked = erasurePhase.blocksMessenger || appLock.enabled
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF),
             ContextCompat.RECEIVER_NOT_EXPORTED)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         if (savedInstanceState == null) receiveInvitation(intent)
-        else invitedContact = savedInstanceState.getString("invitedContact")
+        else if (!erasurePhase.blocksMessenger) invitedContact = savedInstanceState.getString("invitedContact")
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -339,27 +421,41 @@ class MainActivity : FragmentActivity() {
                 onBackground = Color(0xFFF0F6F9), onSurface = Color(0xFFF0F6F9),
                 surfaceVariant = Color(0xFF20323F), outline = Color(0xFF435866),
             )) {
-                RestoreBackgroundAlerts(model)
-                if (locked) {
-                    val generation = gateGeneration
-                    key(generation) {
-                        MessengerLockedScreen(
-                            store = appLock,
-                            canUseBiometrics = appLock.biometricEnabled && biometric.available(),
-                            onBiometricUnlock = {
-                                biometric.unlock(
-                                    onSuccess = { if (appLock.biometricEnabled) unlock(generation) },
-                                    onError = { if (generation == gateGeneration) biometricMessage = it },
-                                )
-                            },
-                            onPinUnlocked = { unlock(generation) },
-                            biometricMessage = biometricMessage,
-                        )
+                val erasureRevision by MessengerErasure.revision.collectAsStateWithLifecycle()
+                LaunchedEffect(erasureRevision) { readErasurePhase() }
+                if (erasurePhase.blocksMessenger) {
+                    MessengerEmergencyStatusScreen(erasurePhase, onRetry = ::retryErasure,
+                        onUninstall = { offerUninstall(automatic = false) }, message = erasureMessage)
+                    if (erasurePhase == ErasurePhase.Completed) LifecycleResumeEffect(Unit) {
+                        offerUninstall(automatic = true)
+                        onPauseOrDispose { }
                     }
                 } else {
-                    MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
-                        appLock = appLock, biometric = biometric,
-                        onAppLockChanged = { if (!resumed || recheckOnReturn) lockWhenAway() })
+                    val alertsEnabled by (application as MessengerApplication).alertPreferences.enabled.collectAsStateWithLifecycle()
+                    if (!locked || alertsEnabled) RestoreBackgroundAlerts(model)
+                    if (locked) {
+                        val generation = gateGeneration
+                        key(generation) {
+                            MessengerLockedScreen(
+                                store = appLock,
+                                canUseBiometrics = appLock.biometricEnabled && biometric.available(),
+                                onBiometricUnlock = {
+                                    biometric.unlock(
+                                        onSuccess = { if (appLock.biometricEnabled) unlock(generation) },
+                                        onError = { if (generation == gateGeneration) biometricMessage = it },
+                                    )
+                                },
+                                checkPin = coordinator::unlock,
+                                onPinUnlocked = { unlock(generation) },
+                                onEmergencyTriggered = { readErasurePhase(); coordinator.resumePending() },
+                                biometricMessage = biometricMessage,
+                            )
+                        }
+                    } else {
+                        MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
+                            appLock = appLock, biometric = biometric,
+                            onAppLockChanged = { if (!resumed || recheckOnReturn) lockWhenAway() })
+                    }
                 }
             }
         }
@@ -477,6 +573,9 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     if (showAppLock) MessengerAppLockSettings(
         store = appLock, biometric = biometric, canUseBiometrics = biometric.available(),
         onSettingsChanged = onAppLockChanged, onClose = { showAppLock = false; showProfile = true },
+        emergency = state.userId?.takeIf { canUseMessages }?.let { id ->
+            emergencySettingsActions((context.applicationContext as MessengerApplication), id)
+        },
     )
     if ((showNewChat || invitedContact != null) && canUseMessages && state.userId != null &&
         !showProfile && !showAppLock && !signOut && state.verification == null) {

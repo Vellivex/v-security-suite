@@ -17,15 +17,21 @@ import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 
+internal enum class MessengerUnlockResult { Unlocked, Emergency, Denied }
+
 /** Per-installation screen lock. The Matrix service can still sync while the UI is locked. */
 internal class MessengerAppLockStore(context: Context, namespace: String = "primary") {
     init { require(Regex("[A-Za-z0-9_-]{1,64}").matches(namespace)) }
     private val context = context.applicationContext
     private val record = AtomicFile(File(context.noBackupFilesDir, "messenger-app-lock-$namespace"))
     private val keyAlias = "com.vellivex.messenger.app-lock.$namespace"
+    internal val biometricKeyAlias = if (namespace == "primary") BIOMETRIC_KEY else "$BIOMETRIC_KEY.$namespace"
 
     val enabled: Boolean get() = guarded(onError = true) { read() != null }
-    val biometricEnabled: Boolean get() = guarded(onError = false) { read()?.biometric == true }
+    val biometricEnabled: Boolean get() = guarded(false) { read()?.let { it.biometric && !it.pending } == true }
+    val emergencyEnabled: Boolean get() = guarded(false) { read()?.emergency != null }
+    // Only an authenticated, committed record can start the emergency operation.
+    val emergencyPending: Boolean get() = guarded(false) { read()?.pending == true }
 
     fun enroll(pin: String): Boolean = guarded(false) {
         if (!validPin(pin) || read() != null) return@guarded false
@@ -42,33 +48,80 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
     }
 
     fun verify(pin: String): Boolean = authenticate(pin) { state, _ -> state }
-    fun disable(currentPin: String): Boolean = authenticate(currentPin) { _, _ -> null }
+    /** Only called by the unlock screen. Settings PIN fields must use ordinary authentication. */
+    fun unlock(pin: String): MessengerUnlockResult =
+        checkPin(pin, acceptEmergency = true) { state, _ -> state }
+
+    fun disable(currentPin: String): Boolean = authenticate(currentPin) { state, _ ->
+        require(state.emergency == null)
+        null
+    }
     fun changePin(currentPin: String, newPin: String): Boolean =
         validPin(newPin) && authenticate(currentPin) { state, secret ->
-            freshState(secret, newPin).copy(biometric = state.biometric)
+            require(!matchesEmergency(state, secret, newPin))
+            freshState(secret, newPin).copy(biometric = state.biometric, emergency = state.emergency)
         }
+
+    fun setEmergencyPin(currentPin: String, emergencyPin: String, confirmation: String): Boolean =
+        validPin(emergencyPin) && emergencyPin == confirmation && authenticate(currentPin) { state, secret ->
+            require(currentPin != emergencyPin)
+            val salt = ByteArray(SALT_SIZE).also(SecureRandom()::nextBytes)
+            state.copy(emergency = EmergencyCredential(salt, pinVerifier(secret, EMERGENCY_DOMAIN, salt, emergencyPin)))
+        }
+
+    fun removeEmergencyPin(currentPin: String): Boolean =
+        authenticate(currentPin) { state, _ -> state.copy(emergency = null) }
+
+    /** The account erasure coordinator must durably own the request before calling this,
+     * including on retries after the pending App Lock record has been removed. */
+    fun clearAfterEmergencyHandoff(): Boolean = guarded(false) {
+        val keys = keyStore()
+        keys.deleteEntry(biometricKeyAlias)
+        check(!keys.containsAlias(biometricKeyAlias))
+        // Removing the record before the lock key makes a partial cleanup fail closed.
+        record.delete()
+        check(!record.baseFile.exists() && !File(record.baseFile.path + ".bak").exists() &&
+            !File(record.baseFile.path + ".new").exists())
+        keys.deleteEntry(keyAlias)
+        !keys.containsAlias(keyAlias)
+    }
 
     fun setBiometricEnabled(currentPin: String, enabled: Boolean): Boolean =
         authenticate(currentPin) { state, _ -> state.copy(biometric = enabled) }
 
     fun retryAfterMillis(): Long = guarded(0L) { read()?.let(::remainingDelay) ?: 0L }
 
-    private fun authenticate(pin: String, update: (State, SecretKey) -> State?): Boolean = guarded(false) {
-        val state = read() ?: return@guarded false
-        if (!validPin(pin) || remainingDelay(state) > 0L) return@guarded false
+    private fun authenticate(pin: String, update: (State, SecretKey) -> State?): Boolean =
+        checkPin(pin, acceptEmergency = false, update) == MessengerUnlockResult.Unlocked
+
+    private fun checkPin(pin: String, acceptEmergency: Boolean,
+                         update: (State, SecretKey) -> State?): MessengerUnlockResult = guarded(MessengerUnlockResult.Denied) {
+        val state = read() ?: return@guarded MessengerUnlockResult.Denied
+        if (state.pending || !validPin(pin) || remainingDelay(state) > 0L) return@guarded MessengerUnlockResult.Denied
         val secret = checkNotNull(key())
-        if (!MessageDigest.isEqual(state.verifier, pinVerifier(secret, state.salt, pin))) {
+        val normal = MessageDigest.isEqual(state.verifier, pinVerifier(secret, PIN_DOMAIN, state.salt, pin))
+        val emergency = acceptEmergency && matchesEmergency(state, secret, pin)
+        if (normal && emergency) return@guarded MessengerUnlockResult.Denied
+        if (!normal && !emergency) {
             write(state.copy(
                 failures = (state.failures + 1).coerceAtMost(MAX_FAILURES),
                 boot = bootCount(), elapsed = SystemClock.elapsedRealtime(),
             ), secret)
-            return@guarded false
+            return@guarded MessengerUnlockResult.Denied
         }
-        val next = update(state.copy(failures = 0, boot = -1, elapsed = 0L), secret)
+        val cleared = state.copy(failures = 0, boot = -1, elapsed = 0L)
+        if (emergency) {
+            write(cleared.copy(pending = true), secret)
+            return@guarded MessengerUnlockResult.Emergency
+        }
+        val next = update(cleared, secret)
         // An authenticated tombstone distinguishes an intentionally disabled lock from a lost file.
         write(next, secret)
-        true
+        MessengerUnlockResult.Unlocked
     }
+
+    private fun matchesEmergency(state: State, secret: SecretKey, pin: String): Boolean =
+        state.emergency?.let { MessageDigest.isEqual(it.verifier, pinVerifier(secret, EMERGENCY_DOMAIN, it.salt, pin)) } == true
 
     private fun remainingDelay(state: State): Long {
         if (state.failures < 5) return 0L
@@ -90,13 +143,13 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
 
     private fun freshState(secret: SecretKey, pin: String): State {
         val salt = ByteArray(SALT_SIZE).also(SecureRandom()::nextBytes)
-        return State(salt, pinVerifier(secret, salt, pin))
+        return State(salt, pinVerifier(secret, PIN_DOMAIN, salt, pin))
     }
 
-    private fun pinVerifier(secret: SecretKey, salt: ByteArray, pin: String): ByteArray {
+    private fun pinVerifier(secret: SecretKey, domain: Byte, salt: ByteArray, pin: String): ByteArray {
         val digits = pin.toByteArray(Charsets.US_ASCII)
         try {
-            return mac(secret, PIN_DOMAIN).apply { update(salt) }.doFinal(digits)
+            return mac(secret, domain).apply { update(salt) }.doFinal(digits)
         } finally {
             digits.fill(0)
         }
@@ -106,7 +159,8 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         val bytes = try {
             record.openRead().use { input ->
                 val length = input.channel.size()
-                check(length == (1 + TAG_SIZE).toLong() || length == (STATE_SIZE + TAG_SIZE).toLong())
+                check(length == (1 + TAG_SIZE).toLong() || length == (STATE_SIZE + TAG_SIZE).toLong() ||
+                    length == (EMERGENCY_STATE_SIZE + TAG_SIZE).toLong())
                 DataInputStream(input).let { stream -> ByteArray(length.toInt()).also(stream::readFully) }
             }
         } catch (error: FileNotFoundException) {
@@ -118,25 +172,40 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         val expected = mac(checkNotNull(key()), RECORD_DOMAIN).apply { update(bytes, 0, size) }.doFinal()
         check(MessageDigest.isEqual(expected, bytes.copyOfRange(size, bytes.size)))
         val data = ByteBuffer.wrap(bytes, 0, size)
-        check(data.get() == FORMAT)
+        val format = data.get()
+        check((format == FORMAT && (size == 1 || size == STATE_SIZE)) ||
+            (format == EMERGENCY_FORMAT && size == EMERGENCY_STATE_SIZE))
         if (size == 1) return null
         val salt = ByteArray(SALT_SIZE).also { data.get(it) }
         val verifier = ByteArray(TAG_SIZE).also { data.get(it) }
         val biometric = data.get()
         check(biometric == 0.toByte() || biometric == 1.toByte())
-        return State(salt, verifier, biometric == 1.toByte(), data.int, data.int, data.long)
+        val state = State(salt, verifier, biometric == 1.toByte(), data.int, data.int, data.long)
             .also { check(it.failures in 0..MAX_FAILURES) }
+        if (format == FORMAT) return state
+        val emergency = EmergencyCredential(ByteArray(SALT_SIZE).also { data.get(it) },
+            ByteArray(TAG_SIZE).also { data.get(it) })
+        val pending = data.get()
+        check(pending == 0.toByte() || pending == 1.toByte())
+        return state.copy(emergency = emergency, pending = pending == 1.toByte())
     }
 
     private fun write(state: State?, secret: SecretKey) {
-        val payload = if (state == null) byteArrayOf(FORMAT) else ByteBuffer.allocate(STATE_SIZE).apply {
-            put(FORMAT)
+        val size = if (state?.emergency != null) EMERGENCY_STATE_SIZE else STATE_SIZE
+        val payload = if (state == null) byteArrayOf(FORMAT) else ByteBuffer.allocate(size).apply {
+            check(!state.pending || state.emergency != null)
+            put(if (state.emergency != null) EMERGENCY_FORMAT else FORMAT)
             put(state.salt)
             put(state.verifier)
             put(if (state.biometric) 1.toByte() else 0.toByte())
             putInt(state.failures)
             putInt(state.boot)
             putLong(state.elapsed)
+            state.emergency?.let {
+                put(it.salt)
+                put(it.verifier)
+                put(if (state.pending) 1.toByte() else 0.toByte())
+            }
         }.array()
         val sealed = payload + mac(secret, RECORD_DOMAIN).doFinal(payload)
         val output = record.startWrite()
@@ -176,19 +245,26 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         try { action() } catch (_: Exception) { onError }
     }
 
+    private data class EmergencyCredential(val salt: ByteArray, val verifier: ByteArray)
+
     private data class State(
         val salt: ByteArray, val verifier: ByteArray, val biometric: Boolean = false,
         val failures: Int = 0, val boot: Int = -1, val elapsed: Long = 0,
+        val emergency: EmergencyCredential? = null, val pending: Boolean = false,
     )
 
     private companion object {
         val mutex = Any()
         const val FORMAT: Byte = 1
+        const val EMERGENCY_FORMAT: Byte = 2
         const val PIN_DOMAIN: Byte = 1
         const val RECORD_DOMAIN: Byte = 2
+        const val EMERGENCY_DOMAIN: Byte = 3
+        const val BIOMETRIC_KEY = "vellivex.messenger.app-lock.biometric.v1"
         const val SALT_SIZE = 16
         const val TAG_SIZE = 32
         const val STATE_SIZE = 1 + SALT_SIZE + TAG_SIZE + 1 + 4 + 4 + 8
+        const val EMERGENCY_STATE_SIZE = STATE_SIZE + SALT_SIZE + TAG_SIZE + 1
         const val MAX_FAILURES = 12
         fun validPin(pin: String) = pin.length == 6 && pin.all { it in '0'..'9' }
     }

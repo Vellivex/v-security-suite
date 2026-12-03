@@ -36,6 +36,11 @@ internal class MessengerAlertPreferences(context: Context) {
     private val requested = MutableStateFlow(store.getBoolean("enabled", false))
     val enabled: StateFlow<Boolean> = requested.asStateFlow()
 
+    fun clearForEmergency(): Boolean {
+        requested.value = false
+        return store.edit().clear().commit()
+    }
+
     fun setEnabled(value: Boolean) {
         if (requested.value != value) {
             store.edit().putBoolean("enabled", value).apply()
@@ -55,6 +60,11 @@ class MessengerBackgroundSyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) messenger.alertPreferences.setEnabled(false)
+        if (messenger.emergency.phase().blocksMessenger) {
+            messenger.emergency.resumePending()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val state = repository.state.value
         if ((intent != null && intent.action != ACTION_START) || !messenger.alertPreferences.enabled.value ||
             (!state.hasSavedSession && state.userId == null) || !canShowNotifications(this)
@@ -161,7 +171,7 @@ class MessengerBackgroundSyncService : Service() {
 
     @SuppressLint("MissingPermission") // Checked below, including channel and app-level settings.
     private fun postNotification(id: Int, notification: Notification) {
-        if (!notificationsAllowed(this)) {
+        if (messenger.emergency.phase().blocksMessenger || !notificationsAllowed(this)) {
             stopSelf()
             return
         }
@@ -209,8 +219,9 @@ class MessengerBackgroundSyncService : Service() {
 
         /** Call from a visible activity after the user enables background alerts. */
         fun start(context: Context): Boolean {
-            if (!canShowNotifications(context)) return false
-            val settings = (context.applicationContext as MessengerApplication).alertPreferences
+            val app = context.applicationContext as MessengerApplication
+            if (app.emergency.phase().blocksMessenger || !canShowNotifications(context)) return false
+            val settings = app.alertPreferences
             settings.setEnabled(true)
             return try {
                 val intent = Intent(context, MessengerBackgroundSyncService::class.java).setAction(ACTION_START)

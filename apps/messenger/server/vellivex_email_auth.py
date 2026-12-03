@@ -20,7 +20,7 @@ from synapse.module_api.errors import ConfigError
 from twisted.internet.defer import DeferredSemaphore
 
 from vellivex_email_state import (
-    CODE_TTL, AddressBudget, CapacityExhausted, Challenge, EmailState, InvalidEmail, RateLimited,
+    CODE_TTL, AccountClosed, AddressBudget, CapacityExhausted, Challenge, EmailState, InvalidEmail, RateLimited,
     client_bucket, normalize_email, signup_limits,
 )
 
@@ -71,9 +71,15 @@ class SmtpMailer:
         message = EmailMessage()
         message["From"] = self.sender
         message["To"] = email
-        message["Subject"] = "Your Vellivex Messenger sign-in code"
+        subject, operation = {
+            "login": ("Your Vellivex Messenger sign-in code", "sign in to Messenger"),
+            "enroll": ("Set up Vellivex Messenger account erasure", "enable permanent account erasure from your phone"),
+            "revoke": ("Turn off Vellivex Messenger account erasure", "disable account erasure from your phone"),
+        }[challenge.purpose]
+        message["Subject"] = subject
         message.set_content(
-            f"Your Vellivex Messenger sign-in code is {challenge.code}.\n"
+            (f"Your Vellivex Messenger sign-in code is {challenge.code}.\n" if challenge.purpose == "login"
+             else f"Use {challenge.code} to {operation}.\n") +
             f"It expires in {CODE_TTL // 60} minutes. Keep it private.\n"
             "If you did not request this code, you can ignore this message.\n"
         )
@@ -85,7 +91,7 @@ class SmtpMailer:
             connection.send_message(message, from_addr=self.sender, to_addrs=[email])
 
 
-def require_fields(request, fields: set[str]) -> dict:
+def require_fields(request, fields: set[str], *, optional=frozenset()) -> dict:
     request.setHeader(b"Cache-Control", b"no-store")
     if request.args or (request.getHeader("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
         raise SynapseError(400, "Send an application/json request.", Codes.INVALID_PARAM)
@@ -96,7 +102,7 @@ def require_fields(request, fields: set[str]) -> dict:
         value = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError):
         raise SynapseError(400, "The request is invalid.", Codes.BAD_JSON) from None
-    if not isinstance(value, dict) or set(value) != fields:
+    if not isinstance(value, dict) or not fields <= set(value) <= fields | optional:
         raise SynapseError(400, "The request is invalid.", Codes.INVALID_PARAM)
     return value
 
@@ -132,6 +138,8 @@ class RequestCode(DirectServeJsonResource):
         run = self.module.api.defer_to_thread
         try:
             challenge = await run(self.module.state.issue, email, address)
+        except AccountClosed:
+            return 200, {"challenge_id": secrets.token_urlsafe(32)}
         except CapacityExhausted as error:
             if self.module.invited_emails is not None or self.module.dev:
                 raise SynapseError(429, "Try again later.", Codes.LIMIT_EXCEEDED) from None
@@ -144,17 +152,22 @@ class RequestCode(DirectServeJsonResource):
             }
         except RateLimited:
             raise SynapseError(429, "Try again later.", Codes.LIMIT_EXCEEDED) from None
-        await self.module.mail_slots.acquire()
-        try:
-            await run(self.module.mailer.send, email, challenge)
-        except Exception as error:
-            await run(self.module.state.set_delivery, challenge.id, False)
-            logger.warning("Vellivex code transport failed (%s)", type(error).__name__)
-            raise SynapseError(503, "The code could not be delivered.") from None
-        finally:
-            self.module.mail_slots.release()
-        await run(self.module.state.set_delivery, challenge.id, True)
-        return 200, {"challenge_id": challenge.id}
+        return await deliver_challenge(self.module, email, challenge)
+
+
+async def deliver_challenge(module, email, challenge):
+    run = module.api.defer_to_thread
+    await module.mail_slots.acquire()
+    try:
+        await run(module.mailer.send, email, challenge)
+    except Exception as error:
+        await run(module.state.set_delivery, challenge.id, False)
+        logger.warning("Vellivex code transport failed (%s)", type(error).__name__)
+        raise SynapseError(503, "The code could not be delivered.") from None
+    finally:
+        module.mail_slots.release()
+    await run(module.state.set_delivery, challenge.id, True)
+    return 200, {"challenge_id": challenge.id}
 
 
 class VerifyCode(DirectServeJsonResource):
@@ -173,12 +186,18 @@ class VerifyCode(DirectServeJsonResource):
         if localpart is None or (invited is not None and localpart not in invited):
             raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
         user_id = api.get_qualified_user_id(localpart)
-        if not await api.check_user_exists(user_id):
+        account = await api.get_userinfo_by_id(user_id)
+        if account is not None and account.is_deactivated:
+            # Native account state remains authoritative if OTP storage was reset or restored.
+            raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
+        if account is None and not await api.check_user_exists(user_id):
             try:
                 await api.register_user(localpart)
             except SynapseError as error:
                 if error.errcode != Codes.USER_IN_USE or not await api.check_user_exists(user_id):
                     raise
+        if await api.defer_to_thread(self.module.state.erasure_status, localpart) in ("pending", "complete"):
+            raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
         token = await api.create_login_token(user_id, duration_in_ms=TOKEN_LIFETIME_MS)
         return 200, {"login_token": token, "expires_in_ms": TOKEN_LIFETIME_MS}
 
@@ -259,4 +278,6 @@ class EmailCodeModule:
         self.mail_slots = DeferredSemaphore(2)
         api.register_web_resource(REQUEST_PATH, RequestCode(self))
         api.register_web_resource(VERIFY_PATH, VerifyCode(self))
+        from vellivex_erasure import AccountErasure
+        self.erasure = AccountErasure(self)
         api.looping_background_call(api.defer_to_thread, 60_000, self.state.prune, desc="vellivex_email_expiry")
