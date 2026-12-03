@@ -284,7 +284,9 @@ run_incoming_call() {
     extra=(-e messengerDenyFullScreen true)
   fi
   if start_synapse "$mode"; then
-    run_instrumentation "MessengerIncomingCallTest#$method" -e messengerMailboxKey "$mailbox_key" "${extra[@]}" || result=1
+    local call_class=MessengerIncomingCallTest
+    if [[ "$1" == call-voice || "$1" == call-video ]]; then call_class=MessengerNativeCallTest; fi
+    run_instrumentation "$call_class#$method" -e messengerMailboxKey "$mailbox_key" "${extra[@]}" || result=1
   else
     result=1
   fi

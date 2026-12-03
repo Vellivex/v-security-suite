@@ -68,6 +68,7 @@
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerLocalSynapseTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerLockedMediaOpenTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerMediaUiTest.kt",
+  "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerNativeCallTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerNearbyTextTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerNotificationPreferencesTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerOnboardingFlowTest.kt",
