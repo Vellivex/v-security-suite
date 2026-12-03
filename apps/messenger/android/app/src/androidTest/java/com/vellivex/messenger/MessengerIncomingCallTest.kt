@@ -59,11 +59,26 @@ class MessengerIncomingCallTest {
         val relay = MessengerCallRelay(context, callerId, namespace)
 
         suspend fun ring(video: Boolean): MessengerCallInvite {
+            assertTrue("Synthetic caller could not open its own conversation", caller.openRoom(room))
+            try {
+                withTimeout(15_000) {
+                    caller.state.first { state ->
+                        state.connection == MessengerConnection.Synced && state.recovery == MessengerRecovery.Ready &&
+                            state.selectedRoomId == room && state.rooms.any {
+                                it.id == room && it.peerId == calleeId && it.peerVerified && it.encrypted &&
+                                    !it.isGroup && it.membership == MessengerMembership.Joined
+                            }
+                    }
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                throw AssertionError("Synthetic caller did not reach a synced verified conversation: " +
+                    "connection=${caller.state.value.connection}, selected=${caller.state.value.selectedRoomId == room}, verified=${caller.state.value.canSend}", timeout)
+            }
             val invite = newMessengerCallInvite(room, callerId, calleeId, video)
             withContext(Dispatchers.IO) { relay.create(invite) }
-            withTimeout(15_000) { caller.state.first { it.connection == MessengerConnection.Synced && it.canSend } }
             val sent = caller.sendCallInvite(room, invite)
             assertTrue("Synthetic invite failed (connection=${caller.state.value.connection}, verified=${caller.state.value.canSend}, error=${caller.state.value.error})", sent)
+            mark("encrypted invitation sent")
             return invite
         }
     }
@@ -207,13 +222,23 @@ class MessengerIncomingCallTest {
                                 callEvidence(peerWeb, recipientFailure.get()) + " receiverMedia=$lastReceiver", timeout)
                         }
                         assertTrue(accepted && sentOffer && receivedAnswer)
+                        mark(if (video) "both endpoints received audio and decoded video frames" else "both endpoints received audio")
                         awaitText("Connected")
                         awaitText("Mute")
                         if (video) awaitText("Camera off")
                         compose.onNodeWithText("End call").performClick()
-                        withTimeout(15_000) {
-                            while (!withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, last).getBoolean("ended") }) delay(200)
+                        awaitCallClosed()
+                        try {
+                            withTimeout(15_000) {
+                                while (!withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, last).getBoolean("ended") }) {
+                                    compose.mainClock.advanceTimeBy(700)
+                                    delay(700)
+                                }
+                            }
+                        } catch (timeout: TimeoutCancellationException) {
+                            throw AssertionError("Both endpoints received media and the recipient closed its window, but the caller did not receive hangup", timeout)
                         }
+                        mark("callee hangup confirmed at caller")
                     } finally {
                         cipher.close()
                         runCatching { withContext(Dispatchers.IO) { pair.relay.end(invite.callId) } }
@@ -233,6 +258,7 @@ class MessengerIncomingCallTest {
                 compose.onNodeWithText(mode).performClick()
                 awaitText("Call")
                 compose.onNodeWithText("Call").performClick()
+                awaitText("End call")
                 val outgoing = withTimeout(35_000) {
                     pair.caller.state.first { state -> state.messages.any { event ->
                         !event.own && event.callInvite?.isCurrent(pair.room, pair.calleeId, pair.callerId) == true
@@ -243,7 +269,8 @@ class MessengerIncomingCallTest {
                 assertEquals(video, outgoing.video)
                 awaitText("End call")
                 withContext(Dispatchers.IO) { pair.relay.end(outgoing.callId) }
-                compose.waitUntil(15_000) { compose.onAllNodes(hasText("End call")).fetchSemanticsNodes().isEmpty() }
+                awaitCallClosed()
+                mark("reverse call initiated with Android UI and remote decline received")
             }
         }
     }
@@ -325,6 +352,21 @@ class MessengerIncomingCallTest {
                 assertTrue(lock.disable(pin))
             }
         }
+    }
+
+    private fun mark(stage: String) {
+        instrumentation.sendStatus(2, android.os.Bundle().apply { putString("messengerCallTestStage", stage) })
+    }
+
+    private fun awaitCallClosed() {
+        val deadline = SystemClock.elapsedRealtime() + 15_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            compose.mainClock.advanceTimeBy(700)
+            compose.waitForIdle()
+            if (!hasTextOnScreen("End call")) return
+            SystemClock.sleep(100)
+        }
+        throw AssertionError("Call dialog still visible after hangup")
     }
 
     private fun unlock(pin: String) {
