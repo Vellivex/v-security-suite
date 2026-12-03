@@ -32,6 +32,23 @@ ALPHA15_BASELINE = {
 }
 
 
+# Previous reviewed Stockholm pilot (ddb6070) with either original or repaired direct calls (9190b8d).
+ALPHA21_BASELINE = {
+    "vellivex_calls.py": ['35c9fe209210802d053b9ebee7f3f577163e2e224107a74c621b6bd9a14a679c', '97f1fb299018d7fcc60de2e2bcb11d5aaf08937f7271568e94cc017b82475159'],
+    "vellivex_email_auth.py": ['eadbcf3b029b5d4921ae5216e5fd5512b8c0735c1ab6203914dd107423ed6cf1'],
+    "vellivex_email_state.py": ['30329d340f9eb4cab78c2ffc5c3efa3e6da31042bc6ad73746ff06a0be4c7d79'],
+    "vellivex_erasure.py": ['ec6e0799403bde1cdb28ca92a16c64ead9767719cce6ef0907926c302f544ba3'],
+    "vellivex_hardened.py": ['634ba389ac13e4d143e82338e1a53491e2d1abaff66d1796bf9aaaab887ec210'],
+    "vellivex_hardened_pilot.py": ['c703cf63dddda0d169e7beb5d0e07e06eeac449042a2b5b517546da8b09656f8'],
+    "vellivex_media_budget.py": ['a0cd5421c55f1ef3bfaab73601d2e7f8a12819cd24cfdc95c32c61140a3e63c3'],
+    "vellivex_group_calls.py": [None],
+    "vellivex_tools_sso.py": [None],
+    "deploy/manage.py": ['f8ea90661fa2d0876742603e0b1692973595ca18832a78ba99e5d24c8ff44797'],
+    "deploy/hardened_billing.py": ['102b617ec0db81484179d6b10c5432b5e1276599e825390d822385685ae2fa24'],
+    "deploy/hardened_pilot.py": ['fef148c1b50ae72a7cc6745b5b49ae753d92dc08d9a0ef6b82d5536ae83131d9'],
+}
+
+
 def git(*args):
     return subprocess.check_output(["git", *args])
 
@@ -48,14 +65,26 @@ def build(revision, output):
     pins = {}
     alpha = 15 if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/vellivex_hardened.py"],
                                  stderr=subprocess.DEVNULL).returncode == 0 else 14
-    for name, old in (ALPHA15_BASELINE if alpha == 15 else BASELINE).items():
+    baseline = dict(ALPHA15_BASELINE if alpha == 15 else BASELINE)
+    if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/vellivex_hardened_pilot.py"],
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        baseline.update({"vellivex_hardened_pilot.py": None, "deploy/hardened_pilot.py": None})
+    if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/deploy/release_alpha21.py"],
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        alpha, baseline = 21, ALPHA21_BASELINE
+    for name, old in baseline.items():
         source = git("show", commit + ":" + ROOT + "/" + name)
         compile(source, name, "exec")
         payload["payload/" + name] = source
         pins[name] = {"before": old, "after": sha(source)}
-    payload["manifest.json"] = (
-        json.dumps({"revision": commit, "files": pins}, sort_keys=True, indent=2) + "\n"
-    ).encode()
+    record = {"revision": commit, "files": pins}
+    if alpha == 21:
+        issuer = git("show", commit + ":apps/messenger/android/app/src/main/assets/messenger-hardened-issuer.spki.b64")
+        payload["issuer.spki.b64"] = issuer
+        record["issuer_sha256"] = sha(issuer)
+        payload["release_alpha21.py"] = git("show", commit + ":" + ROOT + "/deploy/release_alpha21.py")
+        payload["HARDENED-FREE-UPGRADES.md"] = git("show", commit + ":" + ROOT + "/deploy/HARDENED-FREE-UPGRADES.md")
+    payload["manifest.json"] = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
     for source, target in [
         ("release_broker.py", "release_broker.py"),
         (f"ALPHA{alpha}-BROKER-ROLLOUT.md", "README.md"),
