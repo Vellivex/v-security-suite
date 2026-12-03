@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [call-voice, call-video, call-background, call-card, call-voice-legacy]
+        test: [call-voice, call-video, call-background, call-card-denied, call-voice-legacy]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
