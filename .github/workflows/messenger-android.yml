@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [call-voice, call-video, call-background]
+        test: [call-voice, call-video, call-background, call-voice-legacy]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -84,6 +84,21 @@ jobs:
             sudo chown "$(id -u):$(id -g)" /dev/kvm
             sudo chmod u+rw /dev/kvm
           fi
+      - name: Restore the published relay for the backward compatibility test
+        if: matrix.test == 'call-voice-legacy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          legacy=8d06e10a9bda7691c1e58e33c0562de1428982ab
+          relay=apps/messenger/server/vellivex_calls.py
+          expected_blob=99aa0467c8c42267bc5d051cf7cecdde526ab9b9
+          git fetch --depth=1 origin "$legacy"
+          test "$(git rev-parse "$legacy:$relay")" = "$expected_blob"
+          test "$(git rev-parse "HEAD:$relay")" != "$expected_blob"
+          git show "$legacy:$relay" > "$relay"
+          test "$(git hash-object "$relay")" = "$expected_blob"
+          test "$(git diff --name-only HEAD)" = "$relay"
+          echo "Using the original relay blob $expected_blob with Android source $CHECK_SHA."
       - name: Install the private virtual audio backend
         shell: bash
         run: |
@@ -100,6 +115,9 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           export ORG_GRADLE_PROJECT_matrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar"
+          if [[ "$MESSENGER_INTEGRATION_SUITE" == call-voice-legacy ]]; then
+            export MESSENGER_INTEGRATION_SUITE=call-voice
+          fi
           bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
       - name: Keep the synthetic Android test report
         if: ${{ !cancelled() && steps.instrument.outcome != 'skipped' }}
