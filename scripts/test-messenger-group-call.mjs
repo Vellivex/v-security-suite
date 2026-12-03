@@ -110,7 +110,7 @@ try {
         await page.evaluate(({event,device})=>fixture.seat.addVerifiedAcceptance(event,device,fixture.room),{event,device});
       }
       await Promise.all(fixture.map(({page})=>page.evaluate(async()=>{fixture.init();await fixture.mesh.start();})));
-      const deliverUntil=Date.now()+45_000;let connected=false;
+      const deliverUntil=Date.now()+45_000;let connected=false, endpoints=[];
       while(Date.now()<deliverUntil){
         for(const [i,{page}] of fixture.entries()){
           for(const sender of users.filter(u=>u!==users[i])){
@@ -121,20 +121,23 @@ try {
             }
           }
         }
-        const counts=await Promise.all(fixture.map(({page})=>page.evaluate(async video=>{
-          if(fixture.ended)throw Error('Call ended before all six directed streams received RTP');
-          if(fixture.captureCount!==1||fixture.remote.size!==2||fixture.connections.length!==2)return false;
-          const kinds=video?['audio','video']:['audio'];
+        endpoints=await Promise.all(fixture.map(({page})=>page.evaluate(async()=>{
+          const links=[];
           for(const pc of fixture.connections){
-            const reports=[...(await pc.getStats()).values()];
-            if(!kinds.every(k=>reports.some(r=>r.type==='inbound-rtp'&&r.kind===k&&r.packetsReceived>0&&r.bytesReceived>0)))return false;
+            const inbound=[...(await pc.getStats()).values()].filter(r=>r.type==='inbound-rtp'&&r.bytesReceived>0&&r.packetsReceived>0);
+            links.push({ice:pc.iceConnectionState,
+              audio:inbound.some(r=>r.kind==='audio'&&r.totalSamplesReceived>0),
+              video:inbound.some(r=>r.kind==='video'&&r.framesDecoded>0)});
           }
-          return true;
-        },video)));
-        if(counts.every(Boolean)){connected=true;break;}
+          return {ended:fixture.ended,captures:fixture.captureCount,streams:fixture.remote.size,links};
+        })));
+        if(endpoints.some(p=>p.ended))break;
+        connected=endpoints.every(p=>p.captures===1&&p.streams===2&&p.links.length===2&&
+          p.links.every(link=>link.audio&&(!video||link.video)));
+        if(connected)break;
         await new Promise(resolve=>setTimeout(resolve,100));
       }
-      assert.equal(connected,true,'all six directed media flows received RTP');
+      assert.equal(connected,true,'Expected received RTP and decoded media at all six links: '+JSON.stringify(endpoints));
       for(const {page} of fixture) {
         assert.equal(await page.evaluate(video=>{
           fixture.mesh.setMuted(true);if(video)fixture.mesh.setCamera(false);
