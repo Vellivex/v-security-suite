@@ -4,6 +4,14 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.view.ViewGroup
+import android.view.View
+import android.view.MotionEvent
+import android.view.InputDevice
+import android.view.inspector.WindowInspector
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import android.widget.FrameLayout
@@ -234,14 +242,62 @@ class MessengerNativeCallTest {
             if (ready()) return
             SystemClock.sleep(80)
         }
-        throw AssertionError("Android accessibility did not reach $label")
+        val focusedPackage = instrumentation.uiAutomation.rootInActiveWindow?.packageName
+        throw AssertionError("Android did not reach $label (focusedPackage=$focusedPackage, connection=${app.repository.state.value.connection}, recovery=${app.repository.state.value.recovery})")
     }
 
     private fun awaitText(value: String) = awaitSurface(value) { hasTextOnScreen(value) }
     private fun tapText(value: String) = awaitSurface(value) {
-        instrumentation.uiAutomation.rootInActiveWindow?.let { root -> findLabel(root, value)?.let(::click) } == true
+        val point = targetOnScreen(value)
+        if (point == null) false else {
+            val now = SystemClock.uptimeMillis()
+            for (action in intArrayOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(now, SystemClock.uptimeMillis(), action, point.first, point.second, 0)
+                try {
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    instrumentation.sendPointerSync(event)
+                } finally { event.recycle() }
+            }
+            true
+        }
     }
-    private fun allowMicrophone() = tapText("While using the app")
+
+    private fun allowMicrophone() = awaitSurface("microphone permission") {
+        val root = instrumentation.uiAutomation.rootInActiveWindow
+        root != null && root.packageName?.toString()?.endsWith(".permissioncontroller") == true &&
+            findLabel(root, "While using the app")?.let(::click) == true
+    }
+
+    // Read the running Activity and dialog trees on their normal looper. No Compose test
+    // rule or test dispatcher controls the application or any signaling coroutine.
+    private fun targetOnScreen(value: String): Pair<Float, Float>? {
+        var point: Pair<Float, Float>? = null
+        fun match(node: SemanticsNode): Boolean {
+            val text = node.config.getOrNull(SemanticsProperties.Text).orEmpty()
+            val descriptions = node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+            return text.any { it.text.equals(value, ignoreCase = true) } ||
+                descriptions.any { it.equals(value, ignoreCase = true) }
+        }
+        fun visitNode(node: SemanticsNode, root: View) {
+            if (point != null) return
+            val bounds = node.boundsInRoot
+            if (match(node) && !bounds.isEmpty) {
+                val screen = IntArray(2)
+                root.getLocationOnScreen(screen)
+                point = screen[0] + bounds.center.x to screen[1] + bounds.center.y
+            } else node.children.forEach { visitNode(it, root) }
+        }
+        fun visitView(view: View) {
+            if (point != null || !view.isShown) return
+            if (view is ViewRootForTest) {
+                visitNode(view.semanticsOwner.rootSemanticsNode, view.view)
+            } else if (view is ViewGroup) for (n in 0 until view.childCount) visitView(view.getChildAt(n))
+        }
+        instrumentation.runOnMainSync {
+            WindowInspector.getGlobalWindowViews().asReversed().filter { it.hasWindowFocus() }.forEach(::visitView)
+        }
+        return point
+    }
 
     private fun findLabel(root: AccessibilityNodeInfo, value: String): AccessibilityNodeInfo? =
         root.findAccessibilityNodeInfosByText(value).firstOrNull { node ->
@@ -258,7 +314,7 @@ class MessengerNativeCallTest {
         return false
     }
 
-    private fun hasTextOnScreen(text: String) = instrumentation.uiAutomation.rootInActiveWindow?.let { findLabel(it, text) } != null
+    private fun hasTextOnScreen(text: String) = targetOnScreen(text) != null
 
     private fun observeRecipient(peer: WebView): WebView {
         val deadline = SystemClock.elapsedRealtime() + 10_000
