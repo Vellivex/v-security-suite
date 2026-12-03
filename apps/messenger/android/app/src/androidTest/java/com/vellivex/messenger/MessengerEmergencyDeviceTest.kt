@@ -92,7 +92,7 @@ class MessengerEmergencyDeviceTest {
         check(runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", 8008), 500) } }.isFailure)
         val sessions = MessengerSessionStore(context, "default")
         check(sessions.exists())
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch(MainActivity::class.java).use {
             waitForText("Messenger is locked")
             compose.onNodeWithTag("app_lock_pin").performTextReplacement(EMERGENCY_PIN)
             compose.onNodeWithTag("app_lock_submit").performClick()
@@ -116,8 +116,6 @@ class MessengerEmergencyDeviceTest {
             assertTrue(application.repository.state.value.messages.isEmpty())
             val fresh = MatrixRepository(context, "default")
             runBlocking { try { assertFalse(fresh.restore()) } finally { fresh.close() } }
-            scenario.recreate()
-            waitForText("Account deletion pending")
             compose.onNodeWithText("Messages").assertDoesNotExist()
         }
     }

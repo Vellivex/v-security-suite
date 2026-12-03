@@ -29,6 +29,26 @@ def main():
 
     assert shell("getprop", "ro.kernel.qemu") == "1"
     assert shell("pm", "path", package).startswith("package:")
+    def nodes():
+        try:
+            shell("uiautomator", "dump", "/data/local/tmp/vellivex-uninstall.xml")
+            return list(ElementTree.fromstring(shell("cat", "/data/local/tmp/vellivex-uninstall.xml")).iter("node"))
+        except (ElementTree.ParseError, subprocess.SubprocessError):
+            return []
+
+    if database == "--pending-offline":
+        def pending_after_restart():
+            labels = {node.get("text") for node in nodes() if node.get("package") == package}
+            if "Account deletion pending" not in labels:
+                return False
+            assert labels.isdisjoint({"Messages", "Uninstall Messenger", "Messenger is locked",
+                                      "Continue with email", "Account deletion confirmed"})
+            return True
+
+        wait_for(pending_after_restart, "pending deletion after an offline cold start", 60)
+        print("PASS offline cold start preserves pending deletion with no chat, App Lock or uninstall action", flush=True)
+        return
+
     # Read only the newly created fixture. No activity is launched until the background worker
     # has closed its own synthetic account whilst its correspondent remains active.
     with sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True) as db:
@@ -38,13 +58,6 @@ def main():
 
         wait_for(receiver_closed, "background closure after reconnect", 240)
     print("PASS server observed exactly one deactivated synthetic account after reconnect with Messenger closed", flush=True)
-
-    def nodes():
-        try:
-            shell("uiautomator", "dump", "/data/local/tmp/vellivex-uninstall.xml")
-            return list(ElementTree.fromstring(shell("cat", "/data/local/tmp/vellivex-uninstall.xml")).iter("node"))
-        except (ElementTree.ParseError, subprocess.SubprocessError):
-            return []
 
     def tap(node):
         left, top, right, bottom = map(int, re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds")).groups())

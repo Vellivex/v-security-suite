@@ -257,12 +257,15 @@ if [[ $# == 1 && $overall_status == 0 ]]; then
     -e messengerEmergencyFixture isolated
   # Instrumentation teardown stops its target. Cold-launch the real app offline and
   # leave it on Home, so reconnection exercises normal background scheduling.
+  "${adb[@]}" shell am force-stop "$test_app"
   "${adb[@]}" shell am start -W -n "$test_app/com.vellivex.messenger.MainActivity" >/dev/null
+  "$python" "$messenger_dir/scripts/check-emergency-uninstall.py" "${adb[0]}" --pending-offline \
+    | tee "$evidence_dir/MessengerEmergencyUninstall.log"
   "${adb[@]}" shell input keyevent KEYCODE_HOME
   "${adb[@]}" reverse tcp:8008 tcp:8008
   "${adb[@]}" shell svc data enable
   "${adb[@]}" shell svc wifi enable
   "$python" "$messenger_dir/scripts/check-emergency-uninstall.py" "${adb[0]}" "$work_dir/emergency/homeserver.sqlite" \
-    | tee "$evidence_dir/MessengerEmergencyUninstall.log"
+    | tee -a "$evidence_dir/MessengerEmergencyUninstall.log"
 fi
 exit "$overall_status"
