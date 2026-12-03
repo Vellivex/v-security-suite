@@ -3,7 +3,9 @@ name: Messenger locked media baseline on Android
 on:
   push:
     branches: [qa/messenger-media-locked-baseline]
-    paths: [.github/workflows/messenger-android.yml]
+    paths:
+      - .github/workflows/messenger-android.yml
+      - apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerLockedMediaOpenTest.kt
 permissions:
   actions: read
   contents: read
