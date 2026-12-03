@@ -738,6 +738,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         if (!revoked) fail("Could not confirm sign-out. Your session and keys are still on this phone. Connect and try again.")
         disconnect()
         if (primarySession) {
+            check(MessengerRelayStore(appContext).clear())
             check(clearMessengerMediaData(appContext))
             check((appContext as MessengerApplication).alertPreferences.clearForSignOut())
         }

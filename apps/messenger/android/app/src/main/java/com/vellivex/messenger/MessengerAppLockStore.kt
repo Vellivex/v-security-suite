@@ -22,12 +22,14 @@ internal enum class MessengerUnlockResult { Unlocked, Emergency, Denied }
 /** Per-installation screen lock. The Matrix service can still sync while the UI is locked. */
 internal class MessengerAppLockStore(context: Context, namespace: String = "primary") {
     init { require(Regex("[A-Za-z0-9_-]{1,64}").matches(namespace)) }
+    private val primaryLock = namespace == "primary"
     private val context = context.applicationContext
     private val record = AtomicFile(File(context.noBackupFilesDir, "messenger-app-lock-$namespace"))
     private val keyAlias = "com.vellivex.messenger.app-lock.$namespace"
     internal val biometricKeyAlias = if (namespace == "primary") BIOMETRIC_KEY else "$BIOMETRIC_KEY.$namespace"
 
     val enabled: Boolean get() = guarded(onError = true) { read() != null }
+    val relayAllowed: Boolean get() = guarded(false) { read()?.pending == false }
     val biometricEnabled: Boolean get() = guarded(false) { read()?.let { it.biometric && !it.pending } == true }
     val emergencyEnabled: Boolean get() = guarded(false) { read()?.emergency != null }
     // Only an authenticated, committed record can start the emergency operation.
@@ -54,6 +56,7 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
 
     fun disable(currentPin: String): Boolean = authenticate(currentPin) { state, _ ->
         require(state.emergency == null)
+        if (primaryLock) check(MessengerRelayStore(context).clear())
         null
     }
     fun changePin(currentPin: String, newPin: String): Boolean =

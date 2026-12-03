@@ -25,7 +25,7 @@ internal fun nearbyPermissions(sdk: Int): Array<String> =
     else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
 
 @Composable
-internal fun MessengerNearbyScreen(onClose: () -> Unit) {
+internal fun MessengerNearbyScreen(onClose: () -> Unit, setupLock: () -> Unit, relayRevision: Int) {
     val app = LocalContext.current.applicationContext
     val controller = remember(app) { MessengerNearbyDirect(app) }
     var draft by remember { mutableStateOf("") }
@@ -49,6 +49,7 @@ internal fun MessengerNearbyScreen(onClose: () -> Unit) {
         Text("Nearby text", style = MaterialTheme.typography.headlineMedium)
         Text("Use Wi-Fi Direct to exchange text with someone beside you. Both people must keep this screen open. Closing it or leaving Messenger clears this nearby conversation, including queued texts.")
         Text("Nearby messages stay in this session. They do not appear in your account’s chats.")
+        MessengerRelayPanel(controller, setupLock, relayRevision)
         Text(controller.status)
         if (!controller.started) {
             if (permissionDenied) Text("Allow nearby access in Android settings or try again. On Android 12 and earlier, choose precise location for Wi-Fi Direct discovery.")
