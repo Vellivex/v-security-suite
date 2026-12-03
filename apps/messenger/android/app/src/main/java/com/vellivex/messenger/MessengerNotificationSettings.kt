@@ -64,6 +64,9 @@ internal fun MessengerNotificationOptions() {
             Text(if (systemAllowed) "Sound and vibration" else "Open Android notification settings")
         }
         if (systemAllowed) Text("Sound ${if (sound) "on" else "off"} · Vibration ${if (vibration) "on" else "off"}")
+        OutlinedButton(onClick = {
+            context.startActivity(MessengerBackgroundSyncService.settingsIntent(context, MessengerCallNotifications.CHANNEL))
+        }) { Text("Incoming call ringtone and vibration") }
         error?.let { Text(it) }
     }
 }

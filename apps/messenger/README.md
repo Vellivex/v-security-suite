@@ -10,6 +10,14 @@ Everyone in a group needs Alpha13 or later. Start a new conversation, choose **N
 
 Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
 
+## Voice and video calls
+
+Open a verified direct chat and tap **Voice call** or **Video call**. On Alpha20, the other person sees **Answer** and **Decline** even when they are in their inbox or another conversation. Android asks for microphone access the first time they answer a voice call, and for camera access when answering a video call.
+
+To receive a call while Messenger is in the background, enable **Your profile → Enable background alerts** and allow Android notifications. With App Lock on, tapping **Answer** takes you through your usual unlock before Messenger connects. You can decline from the call notification.
+
+For a first test, connect both phones to the same Wi-Fi network. On different networks, each person can opt in to **Help connect across networks**. Calls use a direct media connection. Some mobile networks require a media relay and cannot connect in this pilot.
+
 ## App Lock
 
 Open **Your profile → App Lock** to choose a separate six-digit Messenger PIN for this phone. Once enabled, Messenger asks you to unlock when returning to the app, including from an invitation or a notification. If you have enrolled a strong biometric on the phone, you can enable it as a shortcut. Changing the PIN or turning off App Lock requires the current PIN. Your email code and account recovery key cannot reset the local PIN.

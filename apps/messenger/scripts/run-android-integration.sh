@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -103,7 +103,11 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # The call and voice-note tests exercise microphone capture. Use an isolated virtual input tone and
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
-if [[ $# == 1 && ( $suite == all || $suite == attachments-extra ) ]]; then
+emulator_camera=()
+if [[ $# == 1 && ( $suite == all || $suite == call-* ) ]]; then
+  emulator_camera=(-camera-front emulated -camera-back emulated)
+fi
+if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* ) ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -128,7 +132,7 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra ) ]]; then
 fi
 "${adb[0]}" start-server
 "$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader \
-  -no-window "${emulator_audio[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
+  -no-window "${emulator_audio[@]}" "${emulator_camera[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
 emulator_pid=$!
 
 boot_complete=''
@@ -249,7 +253,35 @@ run_additional_attachment_send() {
   run_instrumentation MessengerAdditionalAttachmentSendTest -e messengerMailboxKey "$mailbox_key"
 }
 
+run_incoming_call() {
+  local mode=$1 method result=0
+  case "$mode" in
+    call-voice) method=voiceCanBeAnsweredFromInboxAndExchangesAudio ;;
+    call-video) method=videoCanBeAnsweredFromInboxAndExchangesVideo ;;
+    call-background) method=notificationAnswerWaitsForPinAndDeclineEndsTheCall ;;
+    *) return 2 ;;
+  esac
+  if start_synapse "$mode"; then
+    run_instrumentation "MessengerIncomingCallTest#$method" -e messengerMailboxKey "$mailbox_key" || result=1
+  else
+    result=1
+  fi
+  stop_synapse
+  return "$result"
+}
+
 case "$suite" in
+  call-voice|call-video|call-background)
+    result=0
+    if [[ $suite == call-voice ]]; then
+      "${adb[@]}" shell pm revoke "$test_app" android.permission.RECORD_AUDIO
+      "${adb[@]}" shell pm clear-permission-flags "$test_app" android.permission.RECORD_AUDIO user-set user-fixed
+    fi
+    run_incoming_call "$suite" || result=1
+    if [[ $suite == call-background ]]; then
+      run_instrumentation 'MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer' || result=1
+    fi
+    exit "$result" ;;
   attachment-component)
     run_instrumentation MessengerAttachmentGalleryTest
     exit ;;
@@ -324,6 +356,9 @@ run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_k
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
 if [[ $# == 1 ]]; then
+  for mode in call-voice call-video call-background; do
+    run_incoming_call "$mode" || overall_status=1
+  done
   start_synapse groups
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse

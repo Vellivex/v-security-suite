@@ -104,6 +104,10 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
 
     @Synchronized private fun clear(): Boolean {
         clearPosted()
+        if (primary) {
+            MessengerCallNotifications.invalidate()
+            app.getSystemService(NotificationManager::class.java)?.cancel(MessengerCallNotifications.ID)
+        }
         requested.value = false
         changes.value++
         if (!store.edit().clear().commit()) return false

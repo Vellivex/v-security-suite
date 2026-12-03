@@ -39,6 +39,7 @@ import org.matrix.rustcomponents.sdk.Encryption
 import org.matrix.rustcomponents.sdk.ErrorKind
 import org.matrix.rustcomponents.sdk.EventOrTransactionId
 import org.matrix.rustcomponents.sdk.EventSendState
+import org.matrix.rustcomponents.sdk.LatestEventValue
 import org.matrix.rustcomponents.sdk.JoinRule
 import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MembershipState
@@ -84,7 +85,7 @@ import uniffi.ruma_events.MessageLikeEventType
 
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null)
 
-class MatrixRepository(context: Context, sessionNamespace: String = "default") {
+class MatrixRepository(context: Context, private val sessionNamespace: String = "default") {
     private val appContext = context.applicationContext
     private val primarySession = sessionNamespace == "default"
     private val mediaTransfers = Mutex()
@@ -100,6 +101,23 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
 
     /** In-process routing only. Neither identifier is included in an Android notification. */
     internal val backgroundMessageEvents: SharedFlow<VerifiedMessageEvent> = mutableBackgroundMessageEvents.asSharedFlow()
+
+    private val incomingCalls = MessengerIncomingCalls(scope, { invite ->
+        MessengerCallRelay(appContext, invite.callee, sessionNamespace).isRinging(invite.callId)
+    })
+    internal val incomingCall: StateFlow<MessengerCallInvite?> = incomingCalls.incoming
+    internal fun consumeIncomingCall(callId: String): Boolean = incomingCalls.take(callId) != null
+
+    internal suspend fun declineIncomingCall(callId: String): Boolean {
+        val invite = incomingCalls.take(callId) ?: return false
+        return withContext(Dispatchers.IO) {
+            try {
+                MessengerCallRelay(appContext, invite.callee, sessionNamespace).end(callId)
+                true
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { false }
+        }
+    }
 
     private var connection: Connection? = null
     private var opened: OpenTimeline? = null
@@ -964,19 +982,49 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         c.syncedRoomIds = roomIds
     }
 
-    private fun updateBackgroundSubscriptions(c: Connection, rooms: List<MessengerRoom>) {
-        val eligibleIds = rooms.filter(::isNotificationRoom).mapTo(mutableSetOf()) { it.id }
-        for (roomId in c.backgroundSubscriptions.keys - eligibleIds) {
+    private suspend fun updateBackgroundSubscriptions(c: Connection, rooms: List<MessengerRoom>) {
+        incomingCalls.retainOnly(rooms)
+        val eligible = rooms.filter(::isNotificationRoom).associateBy { it.id }
+        for (roomId in c.backgroundSubscriptions.keys - eligible.keys) {
             c.backgroundSubscriptions.remove(roomId)?.apply { cancel(); close() }
         }
-        for (roomId in eligibleIds - c.backgroundSubscriptions.keys) {
+        for (roomId in eligible.keys - c.backgroundSubscriptions.keys) {
             val room = c.client.getRoom(roomId) ?: continue
-            c.backgroundSubscriptions[roomId] = room.use {
-                it.subscribeToMessageLikeEvents(MessageLikeEventType.RoomMessage, object : RoomMessageLikeEventsListener {
-                    override fun onEvent(event: RoomMessageLikeEvent) = onBackgroundMessage(c, roomId, event)
-                })
+            room.use {
+                c.backgroundSubscriptions[roomId] = it.subscribeToMessageLikeEvents(MessageLikeEventType.RoomMessage,
+                    object : RoomMessageLikeEventsListener {
+                        override fun onEvent(event: RoomMessageLikeEvent) = onBackgroundMessage(c, roomId, event)
+                    })
+                // The live subscription starts with the next sync. A cold restore can already
+                // have received the ringing event before recovery made this room eligible.
+                val info = eligible.getValue(roomId)
+                if (!info.isGroup) catchUpLatestCall(c, it, info)
             }
         }
+    }
+
+    private suspend fun catchUpLatestCall(c: Connection, room: Room, info: MessengerRoom) {
+        try {
+            val latest = room.latestEvent()
+            try {
+                if (latest !is LatestEventValue.Remote || latest.isOwn || latest.sender != info.peerId ||
+                    latest.timestamp.toLong() < System.currentTimeMillis() - CALL_INVITE_LIFETIME) return
+                val kind = (latest.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message
+                val text = kind?.content?.msgType as? MessageType.Text ?: return
+                if (text.content.body !in CALL_INVITE_BODIES) return
+            } finally { latest.destroy() }
+            room.timeline().use { timeline ->
+                val id = timeline.latestEventId() ?: return
+                val event = timeline.getEventTimelineItemByEventId(id)
+                try {
+                    if (!event.isRemote || event.isOwn || event.sender != info.peerId ||
+                        !canRenderStrictTimelineText(true, event.lazyProvider.getShields(true))) return
+                    val invite = originalContent(event)?.let(::parseMessengerCallInvite) ?: return
+                    if (invite.isCurrent(info.id, event.sender, c.client.userId())) incomingCalls.offer(invite)
+                } finally { event.destroy() }
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: ClientException) { /* Live sync remains subscribed even if the cache is unavailable. */ }
     }
 
     private fun onBackgroundMessage(c: Connection, roomId: String, event: RoomMessageLikeEvent) {
@@ -1008,9 +1056,16 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                 c.notifiedEvents += eventId
                 if (c.notifiedEvents.size > MAX_NOTIFIED_EVENTS) c.notifiedEvents.remove(c.notifiedEvents.first())
                 if (!textMessage && MatrixMediaFile.parse(content.optJSONObject("file"), c.client.userIdServerName()) == null) return@withLock
+                if (content.has(CALL_INVITE_KEY)) {
+                    if (textMessage && !room.isGroup && room.peerId == sender) {
+                        parseMessengerCallInvite(content)?.takeIf { it.isCurrent(roomId, sender, c.client.userId()) }
+                            ?.let(incomingCalls::offer)
+                    }
+                    return@withLock
+                }
                 val app = appContext as MessengerApplication
                 val text = content.optString("body")
-                val preview = if (textMessage && primarySession && !content.has("com.vellivex.call") &&
+                val preview = if (textMessage && primarySession &&
                     !MessengerCipherRelay.isPackage(text)) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
                 else null
                 mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview))
@@ -1170,7 +1225,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         opened = slot
         try {
             slot.listener = timeline.addListener(object : TimelineListener {
-                override fun onUpdate(diff: List<TimelineDiff>) = applyTimelineDiffs(slot, diff)
+                override fun onUpdate(diff: List<TimelineDiff>) = applyTimelineDiffs(c, slot, diff)
             })
         } catch (e: Exception) {
             closeTimeline()
@@ -1178,7 +1233,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         }
     }
 
-    private fun applyTimelineDiffs(slot: OpenTimeline, diffs: List<TimelineDiff>) {
+    private fun applyTimelineDiffs(c: Connection, slot: OpenTimeline, diffs: List<TimelineDiff>) {
         try {
             synchronized(slot) {
                 if (slot.closed) return
@@ -1200,6 +1255,15 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                     }
                 }
                 val rendered = visibleMessages(slot)
+                // Timeline decryption can complete after the sync-only background callback.
+                rendered.asReversed().firstNotNullOfOrNull { it.callInvite }?.let { invite ->
+                    scope.launch {
+                        gate.withLock {
+                            if (connection === c && opened === slot && state.value.recovery == MessengerRecovery.Ready)
+                                incomingCalls.offer(invite)
+                        }
+                    }
+                }
                 mutableState.update {
                     if (it.selectedRoomId == slot.room.id) it.copy(messages = rendered) else it
                 }
@@ -1310,13 +1374,24 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                         return TimelineEntry(message, reaction = PrivateReaction(target, emoji, active))
                     }
                 }
-                val invite = if (!event.isOwn && event.isRemote && !slot.room.isGroup && slot.room.peerVerified &&
-                    event.sender == slot.room.peerId && raw in setOf("Voice call invitation", "Video call invitation")) {
+                val peer = slot.room.peerId
+                val caller = if (event.isOwn) slot.ownUserId else peer
+                val callee = if (event.isOwn) peer else slot.ownUserId
+                val call = if (event.isRemote && !slot.room.isGroup && slot.room.encrypted && slot.room.peerVerified &&
+                    caller == event.sender && callee != null && raw in CALL_INVITE_BODIES) {
                     originalContent(event)?.let(::parseMessengerCallInvite)?.takeIf {
-                        it.isCurrent(slot.room.id, event.sender, slot.ownUserId)
+                        // History remains recognisable after ringing ends. Validate the original room event and its time.
+                        it.isCurrent(slot.room.id, event.sender, callee, event.timestamp.toLong()) ||
+                            it.isCurrent(slot.room.id, event.sender, callee)
                     }
                 } else null
-                return TimelineEntry(MessengerMessage(id, event.sender, text, event.timestamp.toLong(), event.isOwn, delivery, callInvite = invite, replyToId = replyToId))
+                val label = if (call == null) text else {
+                    val direction = if (event.isOwn) "Outgoing" else "Incoming"
+                    if (call.video) "$direction video call" else "$direction voice call"
+                }
+                val ringing = call?.takeIf { !event.isOwn && it.isCurrent(slot.room.id, event.sender, slot.ownUserId) }
+                return TimelineEntry(MessengerMessage(id, event.sender, label, event.timestamp.toLong(), event.isOwn,
+                    delivery, callInvite = ringing, replyToId = replyToId))
             }
             val media = incomingMedia(type, slot.ownUserId.substringAfter(':')) ?: return null
             return TimelineEntry(MessengerMessage(id, event.sender, media.caption, event.timestamp.toLong(), event.isOwn,
@@ -1424,6 +1499,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
     private suspend fun disconnect() = withContext(NonCancellable) {
         val old = connection
         connection = null
+        incomingCalls.reset()
         closeTimeline()
         if (old != null) {
             old.pendingRecoveryKey?.close()

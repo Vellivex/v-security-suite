@@ -1,13 +1,18 @@
 package com.vellivex.messenger
 
 import android.app.Notification
+import android.app.PendingIntent
+import android.app.Person
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,6 +91,30 @@ class MessengerNotificationPreferencesTest {
             assertFalse(receiver.exported)
             assertTrue(receiver.enabled)
         }
+    }
+
+    @SdkSuppress(minSdkVersion = 33)
+    @Test fun lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer() {
+        val invite = newMessengerCallInvite(room, "@bob:example.test", account, video = true)
+        try {
+            val notification = MessengerCallNotifications.notification(context, invite)
+            assertEquals(Notification.CATEGORY_CALL, notification.category)
+            assertEquals(MessengerCallNotifications.CHANNEL, notification.channelId)
+            assertTrue(notification.flags and Notification.FLAG_LOCAL_ONLY != 0)
+            assertTrue(notification.flags and Notification.FLAG_INSISTENT != 0)
+            assertEquals(MessengerCallNotifications.canPresentFullScreen(context), notification.fullScreenIntent != null)
+            assertFalse(context.packageManager.getActivityInfo(ComponentName(context, MessengerRingingActivity::class.java), 0).exported)
+            assertEquals("Vellivex caller", notification.extras.getParcelable(Notification.EXTRA_CALL_PERSON, Person::class.java)?.name)
+            for (key in listOf(Notification.EXTRA_ANSWER_INTENT, Notification.EXTRA_DECLINE_INTENT)) {
+                val action = notification.extras.getParcelable(key, PendingIntent::class.java)
+                assertNotNull(action)
+                assertTrue(requireNotNull(action).isImmutable)
+            }
+            val forged = Intent(context, MainActivity::class.java).setAction("com.vellivex.messenger.action.ANSWER_CALL")
+                .putExtra("vellivex_call_action_ticket", invite.callId)
+            assertNull(MessengerCallNotifications.answerRequest(forged))
+            assertNull(MessengerCallNotifications.answerRequest(Intent(Intent.ACTION_VIEW)))
+        } finally { MessengerCallNotifications.invalidate() }
     }
 
     @Test fun androidReceivesOnlyGenericLockScreenContentForOptedInAndDefaultAlerts() {

@@ -63,6 +63,14 @@ class MessengerGroupSynapseTest {
                 state.messages.any { it.callInvite?.callId == invite.callId }
             }.messages.single { it.callInvite?.callId == invite.callId }
             assertEquals(alice.userId, incomingCall.sender)
+            assertEquals("Incoming video call", incomingCall.text)
+            alice.await("outgoing video call in conversation history") { state ->
+                state.messages.any { it.own && it.id == incomingCall.id && it.text == "Outgoing video call" && it.callInvite == null }
+            }
+            assertTrue(alice.sendMessage("Video call invitation"))
+            bob.await("ordinary message using the call fallback stays ordinary") { state ->
+                state.messages.any { !it.own && it.text == "Video call invitation" && it.callInvite == null }
+            }
             assertTrue(bob.checkCallPeer(aliceBob, alice.userId))
             val binary = ByteArray(2203) { index -> (index * 71).toByte() }
             val caption = "Synthetic attachment $run"
