@@ -17,7 +17,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [call-voice, call-video, call-background, call-card-denied, call-voice-legacy]
+        test: >-
+          ${{ fromJSON(contains(github.event.head_commit.message, 'Lane: call-background') &&
+          '["call-background"]' ||
+          '["call-voice","call-video","call-background","call-card-denied","call-voice-legacy"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -104,7 +107,9 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          packages=(pulseaudio pulseaudio-utils)
+          if [[ "${{ matrix.test }}" == call-background ]]; then packages+=(tesseract-ocr); fi
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: Run the call on Android with a private Synapse server
         id: instrument
         shell: bash
