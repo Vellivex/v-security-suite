@@ -1,0 +1,74 @@
+name: Messenger Alpha12 ARM64 package acceptance
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/messenger-alpha12-arm64-package.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  signed-android:
+    if: >-
+      github.repository == 'Vellivex/v-security-suite' &&
+      (github.event_name != 'pull_request' || (github.head_ref == 'qa/messenger-alpha12-arm64-public-package' &&
+      github.event.pull_request.head.repo.full_name == github.repository))
+    env:
+      SIGNED_ALPHA12_SHA256: "18934bfb8b41c6a08fadde176811963a4b0ac923fed062db60d92eecc0f77d69"
+      RELEASE_TEST_SOURCE: "3373229b6f89dc40f47aa85e4fbde87a3746c205"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch the pinned signed-release verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/Vellivex/v-security-suite.git
+          git fetch --depth=1 origin "$RELEASE_TEST_SOURCE"
+          test "$(git rev-parse FETCH_HEAD)" = "$RELEASE_TEST_SOURCE"
+          git show FETCH_HEAD:.github/scripts/test-installed-alpha12.py > "$RUNNER_TEMP/release_verifier.py"
+      - name: Install the signed Alpha12 APK with the ARM64 ABI selected
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image='system-images;android-35;google_apis;x86_64'
+          "$tools/sdkmanager" --install 'build-tools;36.0.0' 'platform-tools' emulator "$image"
+          test -c /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/installed-avd"
+          mkdir -m 700 "$ANDROID_AVD_HOME"
+          "$tools/avdmanager" create avd --name vellivex-installed --package "$image" <<< no
+          "$ANDROID_HOME/emulator/emulator" -avd vellivex-installed -port 5554 -accel on -cores 2 -memory 2048 \
+            -gpu swiftshader -no-window -no-audio -no-snapshot -no-boot-anim >"$RUNNER_TEMP/installed-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+          import tempfile
+
+          verifier = runpy.run_path(str(Path(os.environ["RUNNER_TEMP"]) / "release_verifier.py"))
+          adb, wait_for = verifier["adb"], verifier["wait_for"]
+          adb("wait-for-device")
+          wait_for(lambda: adb("shell", "getprop", "sys.boot_completed") == "1", "Android boot", timeout=270)
+          assert adb("shell", "getprop", "ro.build.version.sdk") == "35"
+          abi_list = adb("shell", "getprop", "ro.product.cpu.abilist").split(",")
+          assert "arm64-v8a" in abi_list, f"Image cannot exercise ARM64: {abi_list}"
+          adb("shell", "wm", "dismiss-keyguard")
+          with tempfile.TemporaryDirectory() as directory:
+              package = Path(directory) / "alpha12.apk"
+              verifier["download"](12, package)
+              assert "Success" in adb("install", "--abi", "arm64-v8a", package)
+              state = verifier["package_state"]()
+              assert re.search(r"^\s*primaryCpuAbi=arm64-v8a\s*$", state, flags=re.MULTILINE)
+              verifier["check_installed"](12)
+              print("PASS Android 15 selected arm64-v8a for the verified Alpha12 APK and showed sign-in")
+          PY
