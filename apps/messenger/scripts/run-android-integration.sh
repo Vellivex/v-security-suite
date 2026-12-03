@@ -254,6 +254,7 @@ run_instrumentation MessengerChatLayoutTest || overall_status=1
 run_instrumentation MessengerOnboardingSmokeTest || overall_status=1
 if [[ $# == 1 ]]; then
   run_instrumentation MessengerMediaUiTest || overall_status=1
+  run_instrumentation MessengerAttachmentGalleryTest || overall_status=1
   run_instrumentation MessengerNearbyTextTest || overall_status=1
   run_instrumentation MessengerCipherRelayTest || overall_status=1
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1

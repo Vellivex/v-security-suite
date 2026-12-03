@@ -351,6 +351,7 @@ jobs:
             ${{ runner.temp }}/messenger-evidence/MessengerNotificationPreferencesTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerCallWebViewTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerMediaUiTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerAttachmentGalleryTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerNearbyTextTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
