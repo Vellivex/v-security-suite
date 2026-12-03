@@ -27,6 +27,7 @@ messenger_text_files = {
     messenger_root + 'NOTICE',
     messenger_android + '.gitattributes',
     messenger_android + 'app/src/main/assets/messenger-call/index.html',
+    messenger_android + 'app/src/main/assets/messenger-group-call/index.html',
     messenger_android + 'app/src/main/assets/messenger-hardened-issuer.spki.b64',
     messenger_android + 'gradle.properties',
     messenger_ui_driver + 'gradle.properties',

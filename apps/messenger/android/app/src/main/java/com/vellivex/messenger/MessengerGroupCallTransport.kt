@@ -1,0 +1,69 @@
+package com.vellivex.messenger
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Base64
+
+internal data class GroupCallDevice(val user:String,val device:String,val publicKey:String) {
+    fun json(callId:String)=JSONObject().put("user",user).put("device",device).put("publicKey",publicKey).put("call",callId)
+}
+internal data class GroupCallLease(val binding:MessengerGroupCallBinding,val devices:Map<String,GroupCallDevice>)
+
+internal class MessengerGroupCallTransport(context:Context,private val self:String,namespace:String="default") {
+    private val http=MessengerCallHttp(context,self,namespace,group=true)
+    fun available():Boolean=runCatching {
+        val result=http.post("capabilities",JSONObject())
+        result.getInt("version")==1 && result.getInt("maxMembers")==3
+    }.getOrDefault(false)
+    fun deviceId():String=http.deviceId()
+    fun create(roomId:String,users:List<String>,callId:String):MessengerGroupCallBinding {
+        require(validGroupBase64(callId,16) && users.size==3 && users.distinct().size==3 && self in users)
+        val body=JSONObject().put("id",callId).put("room",roomId).put("users",JSONArray(users))
+        val bound=MessengerGroupCallBinding.parse(http.post("create",body).getJSONArray("binding"))
+        require(bound.roomId==roomId && bound.members.map { it.userId }==users.sorted())
+        return bound
+    }
+    fun accept(event:MessengerGroupCallEvent) {
+        require(!event.isInvitation && event.sender==self && event.deviceId==deviceId() && event.publicKey!=null)
+        http.post("accept",JSONObject().put("id",event.call.id).put("key",event.publicKey))
+    }
+    fun lease(call:MessengerGroupCall):GroupCallLease {
+        val body=http.post("lease",JSONObject().put("id",call.id))
+        val binding=MessengerGroupCallBinding.parse(body.getJSONArray("binding"))
+        require(binding==call.binding)
+        val devices=body.getJSONArray("devices")
+        require(devices.length() in 1..3)
+        val bound=(0 until devices.length()).map { index ->
+            val seat=devices.getJSONArray(index)
+            val user=seat.getString(0)
+            val device=seat.getString(1)
+            val key=seat.getString(2)
+            require(seat.length()==3 && binding.members.any { it.userId==user } && safeGroupValue(device,128) && validGroupBase64(key,65))
+            GroupCallDevice(user,device,key)
+        }.associateBy { it.user }
+        require(bound.size==devices.length() && bound[self]?.device==deviceId())
+        return GroupCallLease(binding,bound)
+    }
+    fun send(call:MessengerGroupCall,box:JSONObject) {
+        val to=box.getString("to")
+        require(box.getString("id")==call.id && box.getString("from")==self && to!=self && call.members.any { it.userId==to })
+        val payload=groupBase64.encodeToString(box.toString().encodeToByteArray())
+        require(payload.length<=131072)
+        http.post("send",JSONObject().put("id",call.id).put("to",to).put("data",payload))
+    }
+    fun poll(call:MessengerGroupCall,sender:String,after:Int):Pair<Int,JSONObject>? {
+        require(sender!=self && call.members.any { it.userId==sender } && after in 0..3)
+        val result=http.post("poll",JSONObject().put("id",call.id).put("from",sender).put("after",after)).getJSONArray("events")
+        if (result.length()==0) return null
+        require(result.length()==1)
+        val event=result.getJSONObject(0)
+        val seq=event.getInt("seq")
+        val data=event.getString("data")
+        require(seq==after+1 && seq<=3 && data.length in 39..131072)
+        val box=JSONObject(Base64.getUrlDecoder().decode(data).decodeToString(throwOnInvalidSequence=true))
+        require(box.getString("id")==call.id && box.getString("from")==sender && box.getString("to")==self && box.getInt("seq")==seq)
+        return seq to box
+    }
+    fun end(id:String) { http.post("end",JSONObject().put("id",id)) }
+}

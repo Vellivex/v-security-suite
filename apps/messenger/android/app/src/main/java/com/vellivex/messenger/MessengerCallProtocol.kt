@@ -103,8 +103,7 @@ internal class MessengerCallCipher(private val invite: MessengerCallInvite, priv
 }
 
 internal class MessengerCallRelay(context: Context, private val self: String, namespace: String = "default") {
-    private val store = MessengerSessionStore(context.applicationContext, namespace)
-    private val auth = MessengerEmailAuth(context.applicationContext)
+    private val http = MessengerCallHttp(context,self,namespace,group=false)
 
     fun create(invite: MessengerCallInvite) {
         require(invite.caller == self)
@@ -114,18 +113,33 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
     fun poll(id: String, after: Int): JSONObject = post("poll", JSONObject().put("id", id).put("after", after))
     fun end(id: String) { post("end", JSONObject().put("id", id)) }
 
-    private fun post(route: String, body: JSONObject): JSONObject {
+    private fun post(route:String,body:JSONObject) = http.post(route,body)
+}
+
+internal class MessengerCallHttp(context:Context, private val self:String, namespace:String, private val group:Boolean) {
+    private val store = MessengerSessionStore(context.applicationContext, namespace)
+    private val auth = MessengerEmailAuth(context.applicationContext)
+
+    fun deviceId():String {
+        val saved=store.read() ?: throw IOException("Sign in to make a call.")
+        saved.storeKey.fill(0)
+        require(saved.session.userId==self)
+        return saved.session.deviceId
+    }
+    fun post(route: String, body: JSONObject): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")
         saved.storeKey.fill(0)
         require(saved.session.userId == self)
         val base = auth.checkedBaseUrl(saved.session.homeserverUrl)
-        val connection = URI("$base/_synapse/client/vellivex/call/$route").toURL().openConnection() as HttpURLConnection
+        val service = if (group) "group-call/v1" else "call"
+        require(route in setOf("capabilities","create","accept","lease","send","poll","end"))
+        val connection = URI("$base/_synapse/client/vellivex/$service/$route").toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false
             connection.useCaches = false
-            connection.connectTimeout = 6500
-            connection.readTimeout = 8500
+            connection.connectTimeout = if (group) 3500 else 6500
+            connection.readTimeout = if (group) 3500 else 8500
             connection.doOutput = true
             connection.setRequestProperty("Authorization", "Bearer ${saved.session.accessToken}")
             connection.setRequestProperty("Content-Type","application/json")

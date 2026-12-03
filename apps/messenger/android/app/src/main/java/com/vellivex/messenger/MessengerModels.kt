@@ -31,6 +31,7 @@ data class MessengerGroupMember(
     val userId: String,
     val membership: MessengerMembership,
     val verified: Boolean,
+    val membershipEvent: String? = null,
 )
 
 data class MessengerRoom(
@@ -73,6 +74,7 @@ data class MessengerMessage(
     val callInvite: MessengerCallInvite? = null,
     val replyToId: String? = null,
     val reactions: List<MessengerReaction> = emptyList(),
+    val groupCallEvent: MessengerGroupCallEvent? = null,
 )
 
 enum class MessengerVerificationStage { Incoming, Waiting, Compare, Done, Failed }

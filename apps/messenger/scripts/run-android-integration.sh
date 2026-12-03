@@ -145,9 +145,10 @@ fi
 
 start_synapse() {
   local name=$1
+  shift
   local state="$work_dir/$name"
   "$python" "$messenger_dir/server/dev_server.py" \
-    --state-dir "$state" --port 8008 --mailbox-port 8025 >"$work_dir/$name.log" 2>&1 &
+    --state-dir "$state" --port 8008 --mailbox-port 8025 "$@" >"$work_dir/$name.log" 2>&1 &
   synapse_pid=$!
   if ! curl --noproxy '*' --fail --silent --retry 30 --retry-connrefused --retry-delay 1 \
     --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null; then
@@ -198,7 +199,9 @@ run_instrumentation() {
   local test_class=$1
   shift
   local result="$evidence_dir/$test_class.log"
-  if ! timeout 8m "${adb[@]}" shell am instrument -w -r \
+  local duration=8m
+  if [[ "$test_class" == MessengerGroupSynapseTest ]]; then duration=15m; fi
+  if ! timeout "$duration" "${adb[@]}" shell am instrument -w -r \
     -e class "com.vellivex.messenger.$test_class" -e disableAnalytics true "$@" "$runner" \
     | tr -d '\r' | tee "$result"; then
     printf 'Android instrumentation did not complete: %s\n' "$test_class" >&2
@@ -213,6 +216,13 @@ run_instrumentation() {
     return 1
   fi
 }
+
+if [[ ${MESSENGER_GROUP_CALL_QA:-} == 1 ]]; then
+  [[ $# == 1 ]]
+  start_synapse groups --group-call-pilot
+  run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key"
+  exit
+fi
 
 if [[ $# == 5 ]]; then
   start_synapse upgrade
@@ -255,7 +265,7 @@ run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_k
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
 if [[ $# == 1 ]]; then
-  start_synapse groups
+  start_synapse groups --group-call-pilot
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse
 fi

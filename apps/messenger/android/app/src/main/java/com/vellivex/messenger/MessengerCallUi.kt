@@ -47,9 +47,13 @@ import org.json.JSONObject
 @Composable
 internal fun MessengerCallControls(state: MessengerState, repository: MatrixRepository) {
     val room = state.selectedRoom ?: return
+    if (room.isGroup) {
+        MessengerGroupCallControls(state, repository)
+        return
+    }
     val self = state.userId ?: return
     val peer = room.peerId ?: return
-    if (room.isGroup || !state.canSend || state.connection != MessengerConnection.Synced) return
+    if (!state.canSend || state.connection != MessengerConnection.Synced) return
 
     val context = LocalContext.current
     val relay = remember(self) { MessengerCallRelay(context.applicationContext, self) }

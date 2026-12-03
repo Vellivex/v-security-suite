@@ -80,6 +80,7 @@ import uniffi.matrix_sdk_crypto.CollectStrategy
 import uniffi.matrix_sdk_crypto.DecryptionSettings
 import uniffi.matrix_sdk_crypto.TrustRequirement
 import uniffi.matrix_sdk_crypto.UtdCause
+import uniffi.ruma_events.StateEventType
 import uniffi.ruma_events.MessageLikeEventType
 
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null)
@@ -456,6 +457,45 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                 room.latestEncryptionState() != EncryptionState.ENCRYPTED) fail("Verify this contact before calling.")
         }
     }
+
+    /** Read the SDK's complete current roster under the same session guard used for messaging. */
+    suspend fun checkedGroupCallRoom(roomId: String): MessengerRoom? = withContext(Dispatchers.IO) {
+        gate.withLock {
+            if (closed || !erasure.permitsSessionAccess() || state.value.recovery != MessengerRecovery.Ready) return@withLock null
+            val c = connection ?: return@withLock null
+            try {
+                c.client.getRoom(roomId)?.use { currentGroupCallRoom(c, it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: ClientException) {
+                null
+            }
+        }
+    }
+
+    private suspend fun currentGroupCallRoom(c: Connection, room: Room): MessengerRoom? {
+        if (state.value.connection != MessengerConnection.Synced || !c.client.encryption().use { it.recoveryIsUsable() } ||
+            room.latestEncryptionState() != EncryptionState.ENCRYPTED) return null
+        return roomSnapshot(c, room)?.takeIf { snapshot ->
+            snapshot.isGroup && snapshot.encrypted && snapshot.peerVerified && snapshot.canReadHistory &&
+                snapshot.membership == MessengerMembership.Joined && snapshot.members.size == 3 &&
+                snapshot.members.all { it.verified && it.membership == MessengerMembership.Joined && it.membershipEvent != null }
+        }
+    }
+
+    suspend fun sendGroupCallEvent(event: MessengerGroupCallEvent): Boolean =
+        operation(false, "Could not send the group call update. Check the room and try again.") {
+            val c = requireConnection()
+            val self = c.client.userId()
+            if (event.sender != self || (!event.isInvitation && event.deviceId != c.client.deviceId())) return@operation false
+            requireRoom(c, event.call.roomId).use { room ->
+                val current = currentGroupCallRoom(c, room) ?: return@operation false
+                val content = event.toGroupCallContent()
+                if (parseMessengerGroupCallEvent(JSONObject(content), current, self) != event) return@operation false
+                room.sendRaw("m.room.message", content, RequestConfigOverride(retryLimit = 0uL, timeout = null))
+            }
+            true
+        }
 
     suspend fun sendCallInvite(roomId: String, invite: MessengerCallInvite): Boolean =
         operation(false, "Could not send the call invitation.") {
@@ -973,8 +1013,41 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
             val room = c.client.getRoom(roomId) ?: continue
             c.backgroundSubscriptions[roomId] = room.use {
                 it.subscribeToMessageLikeEvents(MessageLikeEventType.RoomMessage, object : RoomMessageLikeEventsListener {
-                    override fun onEvent(event: RoomMessageLikeEvent) = onBackgroundMessage(c, roomId, event)
+                    override fun onEvent(event: RoomMessageLikeEvent) {
+                        rememberGroupCallOrigin(c, roomId, event)
+                        onBackgroundMessage(c, roomId, event)
+                    }
                 })
+            }
+        }
+    }
+
+    // The timeline exposes the remote event shield but omits its sending device. Only the
+    // crypto SDK's decryption metadata can associate a verified device with this event ID.
+    private fun rememberGroupCallOrigin(c: Connection, roomId: String, event: RoomMessageLikeEvent) {
+        val encryption = event.encryptionInfo ?: return
+        if (encryption.senderId != event.sender || encryption.shieldStateStrict != ShieldState.None ||
+            encryption.senderCurve25519Key.isNullOrBlank() || encryption.sessionId.isNullOrBlank()) return
+        val content = try { JSONObject(event.contentJson) } catch (_: JSONException) { return }
+        if (content.has("m.relates_to") || content.optString("body") != "Group call accepted" ||
+            content.optJSONObject("com.vellivex.group_call")?.optString("type") != "accept") return
+        val sender = event.sender
+        val eventId = event.eventId
+        val device = encryption.senderDeviceId ?: return
+        scope.launch {
+            gate.withLock {
+                if (connection !== c || state.value.recovery != MessengerRecovery.Ready) return@withLock
+                val origin = GroupCallOrigin(roomId, sender, device)
+                synchronized(c.groupCallOrigins) {
+                    c.groupCallOrigins[eventId] = origin
+                    if (c.groupCallOrigins.size > MAX_NOTIFIED_EVENTS) c.groupCallOrigins.remove(c.groupCallOrigins.keys.first())
+                }
+                val slot = opened?.takeIf { it.room.id == roomId } ?: return@withLock
+                synchronized(slot) {
+                    if (!slot.closed) mutableState.update {
+                        if (it.selectedRoomId == roomId) it.copy(messages = visibleMessages(slot)) else it
+                    }
+                }
             }
         }
     }
@@ -990,6 +1063,8 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
             return
         }
         if (content.has(REACTION_FIELD) || content.opt("body") !is String || content.optJSONObject("m.relates_to")?.optString("rel_type") == "m.replace") return
+        val groupControl = content.has(GROUP_CALL_FIELD)
+        if (groupControl && content.optJSONObject(GROUP_CALL_FIELD)?.optString("type") != "invite") return
         val textMessage = content.optString("msgtype") == "m.text"
         if (!textMessage && content.optString("msgtype") !in setOf("m.image", "m.video", "m.audio", "m.file")) return
 
@@ -1005,12 +1080,13 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                     return@withLock
                 }
                 if (room == null || !isNotificationRoom(room) || sender == c.client.userId() || !room.acceptsSender(sender)) return@withLock
+                if (groupControl && parseMessengerGroupCallEvent(content, room, sender)?.isInvitation != true) return@withLock
                 c.notifiedEvents += eventId
                 if (c.notifiedEvents.size > MAX_NOTIFIED_EVENTS) c.notifiedEvents.remove(c.notifiedEvents.first())
                 if (!textMessage && MatrixMediaFile.parse(content.optJSONObject("file"), c.client.userIdServerName()) == null) return@withLock
                 val app = appContext as MessengerApplication
                 val text = content.optString("body")
-                val preview = if (textMessage && primarySession && !content.has("com.vellivex.call") &&
+                val preview = if (textMessage && primarySession && !groupControl && !content.has("com.vellivex.call") &&
                     !MessengerCipherRelay.isPackage(text)) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
                 else null
                 mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview))
@@ -1121,13 +1197,37 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
             roster.distinctBy { it.userId }.size == roster.size &&
             roster.any { it.userId == ownId && it.membership == MessengerMembership.Joined }
         val trusted = complete && roster.all { it.verified }
+        val revisions = if (trusted && joinedCount == 3 && roster.size == 3) joinedMembershipEvents(room, roster) else emptyMap()
         return base.copy(
-            members = roster.sortedBy { it.userId },
+            members = roster.sortedBy { it.userId }.map { it.copy(membershipEvent = revisions[it.userId]) },
             peerVerified = trusted && joinedCount >= 2,
             canReadHistory = trusted,
             canInvite = trusted && roster.size < GROUP_MAX_MEMBERS && info.creators?.contains(ownId) == true &&
                 info.powerLevels?.canOwnUserInvite() == true,
         )
+    }
+
+    private suspend fun joinedMembershipEvents(room: Room, roster: List<MessengerGroupMember>): Map<String, String> {
+        // Membership events distinguish an uninterrupted join from a leave followed by rejoining.
+        // Incomplete or changing state disables calls while leaving verified text history usable.
+        val revisions = mutableMapOf<String, String>()
+        try {
+            for (event in room.stateEvents(StateEventType.RoomMember)) {
+                when (JSONObject(event.contentJson).optString("membership")) {
+                    "invite", "knock" -> return emptyMap()
+                    "join" -> {
+                        val id = event.eventId ?: return emptyMap()
+                        if (event.sender != event.stateKey || !id.startsWith('$') || id.length !in 2..255 ||
+                            revisions.put(event.stateKey, id) != null) return emptyMap()
+                    }
+                }
+            }
+        } catch (_: ClientException) {
+            return emptyMap()
+        } catch (_: JSONException) {
+            return emptyMap()
+        }
+        return revisions.takeIf { it.keys == roster.map { member -> member.userId }.toSet() && it.values.toSet().size == 3 } ?: emptyMap()
     }
 
     private fun MessengerRoom.acceptsSender(id: String): Boolean = if (isGroup) {
@@ -1166,7 +1266,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
 
     private suspend fun attachTimeline(c: Connection, room: Room, info: MessengerRoom) {
         val timeline = room.timeline()
-        val slot = OpenTimeline(info, c.client.userId(), timeline)
+        val slot = OpenTimeline(info, c.client.userId(), timeline, c.groupCallOrigins)
         opened = slot
         try {
             slot.listener = timeline.addListener(object : TimelineListener {
@@ -1242,7 +1342,16 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
 
     private fun visibleMessages(slot: OpenTimeline): List<MessengerMessage> {
         val entries = slot.items.filterNotNull()
-        val messages = entries.asSequence().filter { it.reaction == null }.map { it.message }.toList().takeLast(MAX_VISIBLE_MESSAGES)
+        val messages = entries.filter { it.reaction == null }.takeLast(MAX_VISIBLE_MESSAGES).map { entry ->
+            val control = entry.groupCall
+            if (control == null || !control.call.current()) return@map entry.message
+            if (!control.isInvitation) {
+                val origin = synchronized(slot.groupCallOrigins) { slot.groupCallOrigins[entry.message.id] }
+                if (origin == null || origin.roomId != slot.room.id || origin.sender != control.sender ||
+                    origin.deviceId != control.deviceId) return@map entry.message
+            }
+            entry.message.copy(groupCallEvent = control)
+        }
         val visibleIds = messages.mapTo(hashSetOf()) { it.id }
         val reactions = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
         for (entry in entries) {
@@ -1316,7 +1425,14 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                         it.isCurrent(slot.room.id, event.sender, slot.ownUserId)
                     }
                 } else null
-                return TimelineEntry(MessengerMessage(id, event.sender, text, event.timestamp.toLong(), event.isOwn, delivery, callInvite = invite, replyToId = replyToId))
+                val groupCall = if (slot.room.isGroup && event.isRemote && event.eventOrTransactionId is EventOrTransactionId.EventId &&
+                    raw in GROUP_CALL_FALLBACKS) {
+                    originalContent(event)?.takeUnless { it.has("m.relates_to") }?.let {
+                        parseMessengerGroupCallEvent(it, slot.room, event.sender)
+                    }
+                } else null
+                return TimelineEntry(MessengerMessage(id, event.sender, text, event.timestamp.toLong(), event.isOwn,
+                    delivery, callInvite = invite, replyToId = replyToId), groupCall = groupCall)
             }
             val media = incomingMedia(type, slot.ownUserId.substringAfter(':')) ?: return null
             return TimelineEntry(MessengerMessage(id, event.sender, media.caption, event.timestamp.toLong(), event.isOwn,
@@ -1498,6 +1614,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         var pendingRecoveryKey: SecretStorageKey? = null
         val backgroundSubscriptions = mutableMapOf<String, TaskHandle>()
         val notifiedEvents = linkedSetOf<String>()
+        val groupCallOrigins = linkedMapOf<String, GroupCallOrigin>()
         var syncedRoomIds: Set<String>? = null
         var syncObserver: TaskHandle? = null
         var roomWatch: Job? = null
@@ -1506,10 +1623,21 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
     }
 
     // Keep the file key in the selected timeline. UI state contains only displayable metadata.
-    private class TimelineEntry(val message: MessengerMessage, val file: MatrixMediaFile? = null, val reaction: PrivateReaction? = null)
+    private data class GroupCallOrigin(val roomId: String, val sender: String, val deviceId: String)
+    private class TimelineEntry(
+        val message: MessengerMessage,
+        val file: MatrixMediaFile? = null,
+        val reaction: PrivateReaction? = null,
+        val groupCall: MessengerGroupCallEvent? = null,
+    )
     private class PrivateReaction(val target: String, val emoji: String, val active: Boolean)
 
-    private class OpenTimeline(val room: MessengerRoom, val ownUserId: String, val timeline: Timeline) {
+    private class OpenTimeline(
+        val room: MessengerRoom,
+        val ownUserId: String,
+        val timeline: Timeline,
+        val groupCallOrigins: Map<String, GroupCallOrigin>,
+    ) {
         fun matches(current: MessengerRoom): Boolean = current.id == room.id &&
             current.membership == MessengerMembership.Joined && current.encrypted && current.isGroup == room.isGroup &&
             current.peerId == room.peerId && (!current.isGroup || (current.canReadHistory && current.members == room.members))
@@ -1525,6 +1653,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         const val E2EE_SETUP_TIMEOUT_MS = 20_000L
         const val RECOVERY_TIMEOUT_MS = 30_000L
         const val MAX_NOTIFIED_EVENTS = 256
+        val GROUP_CALL_FALLBACKS = setOf("Group voice call invitation", "Group video call invitation", "Group call accepted")
         const val REACTION_FIELD = "com.vellivex.reaction"
         const val REACTION_FALLBACK = "Reacted to a message"
         const val MAX_TEXT_BYTES = 4_096
