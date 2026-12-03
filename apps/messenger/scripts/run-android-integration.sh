@@ -194,6 +194,22 @@ else
 fi
 "${adb[@]}" install -t "$test_apk"
 
+# Generate only synthetic test media, then deliver it to the test app's private data directory.
+stage_media_open_fixture() {
+  local clip fixture_dir="$work_dir/media-open-clips"
+  mkdir -p "$fixture_dir" || return 1
+  ffmpeg -nostdin -v error -f lavfi -i 'sine=frequency=440:duration=4' \
+    -c:a aac -b:a 32k -movflags +faststart "$fixture_dir/voice.m4a" || return 1
+  ffmpeg -nostdin -v error -f lavfi -i 'color=c=blue:s=96x64:r=8:d=4' \
+    -c:v libx264 -preset ultrafast -profile:v baseline -pix_fmt yuv420p -movflags +faststart "$fixture_dir/video.mp4" || return 1
+  "${adb[@]}" shell run-as "$test_app" mkdir -p no_backup/media-open-fixture || return 1
+  for clip in voice.m4a video.mp4; do
+    "${adb[@]}" shell -T run-as "$test_app" sh -c "'cat > no_backup/media-open-fixture/$clip'" < "$fixture_dir/$clip" || return 1
+    test "$(sha256sum "$fixture_dir/$clip" | cut -d' ' -f1)" = \
+      "$("${adb[@]}" shell run-as "$test_app" sha256sum "no_backup/media-open-fixture/$clip" | cut -d' ' -f1)" || return 1
+  done
+}
+
 run_instrumentation() {
   local test_class=$1
   shift
@@ -257,6 +273,14 @@ stop_synapse
 if [[ $# == 1 ]]; then
   start_synapse groups
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
+  stop_synapse
+  start_synapse media-open
+  "${adb[@]}" shell svc data enable
+  "${adb[@]}" shell svc wifi disable
+  if ! stage_media_open_fixture || ! run_instrumentation MessengerLockedMediaOpenTest -e messengerMailboxKey "$mailbox_key"; then
+    overall_status=1
+  fi
+  "${adb[@]}" shell svc wifi enable
   stop_synapse
 fi
 start_synapse onboarding
