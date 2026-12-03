@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  CHECK_SHA: d3f66b854e3ffbfe6f80e0f80bce79f815baf571
+  CHECK_SHA: 525768f17fdd444a54fb6d834810f87a4d68e6ce
   SDK_SOURCE: 464571894e39f9066504a1bf45fc77119082d3a3
 
 jobs:
