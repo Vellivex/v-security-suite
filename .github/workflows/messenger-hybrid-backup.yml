@@ -1,0 +1,33 @@
+name: Messenger backup recovery
+on:
+  push:
+    branches: [security/messenger-hybrid-backup-pilot]
+    paths:
+      - '.github/workflows/messenger-hybrid-backup.yml'
+      - 'apps/messenger/server/deploy/**'
+      - 'apps/messenger/server/tests/hybrid_backup.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned age for the disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output age.tar.gz \
+            https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz
+          echo 'cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  age.tar.gz' | sha256sum --check
+          tar -xzf age.tar.gz age/age age/age-keygen
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+      - name: Restore hybrid and classic backups on fresh synthetic databases
+        run: python3 apps/messenger/server/tests/hybrid_backup.py
