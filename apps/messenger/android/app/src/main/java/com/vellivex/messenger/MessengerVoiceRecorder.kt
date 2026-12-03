@@ -1,0 +1,127 @@
+package com.vellivex.messenger
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.SystemClock
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import java.io.File
+import java.io.RandomAccessFile
+import kotlinx.coroutines.delay
+
+private const val MAX_VOICE_MILLIS = 120_000
+
+// Keep the encoder's descriptor open but unlink its file immediately. Android can reclaim
+// it even if the process is killed before the recorder gets a lifecycle callback.
+private class VoiceCapture(private val context: Context) {
+    private var recorder: MediaRecorder? = null
+    private var stream: RandomAccessFile? = null
+    var startedAt = 0L
+        private set
+
+    fun start() {
+        val dir = File(context.cacheDir, "messenger-voice-drafts")
+        check(dir.isDirectory || dir.mkdirs())
+        val temp = File.createTempFile("capture-", ".m4a", dir)
+        try {
+            stream = RandomAccessFile(temp, "rw")
+            check(temp.delete())
+            @Suppress("DEPRECATION") val active = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+            recorder = active
+            active.setAudioSource(MediaRecorder.AudioSource.MIC)
+            active.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            active.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            active.setAudioChannels(1)
+            active.setAudioSamplingRate(24_000)
+            active.setAudioEncodingBitRate(48_000)
+            active.setMaxDuration(MAX_VOICE_MILLIS)
+            active.setMaxFileSize(MAX_ATTACHMENT_BYTES.toLong())
+            active.setOutputFile(checkNotNull(stream).fd)
+            active.prepare()
+            active.start()
+            startedAt = SystemClock.elapsedRealtime()
+        } catch (e: Exception) { close(); throw e } finally { if (temp.exists()) temp.delete() }
+    }
+
+    fun finish(): MessengerMediaDraft {
+        val active = checkNotNull(recorder)
+        val source = checkNotNull(stream)
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        try {
+            try { active.stop() } catch (e: RuntimeException) { if (elapsed < MAX_VOICE_MILLIS) throw e }
+            val size = source.length()
+            if (elapsed < 350 || size !in 1L..MAX_ATTACHMENT_BYTES.toLong()) throw MessengerFailure("Record a longer voice note and try again.")
+            source.seek(0)
+            val bytes = ByteArray(size.toInt())
+            try { source.readFully(bytes) } catch (e: Exception) { bytes.fill(0); throw e }
+            return MessengerMediaDraft("Voice note.m4a", "audio/mp4", bytes, voice = true,
+                durationMillis = elapsed.coerceIn(1L, MAX_VOICE_MILLIS.toLong()))
+        } finally { close() }
+    }
+
+    fun close() {
+        val active = recorder
+        recorder = null
+        try { active?.release() } catch (_: RuntimeException) { }
+        try { stream?.close() } catch (_: java.io.IOException) { }
+        stream = null
+    }
+}
+
+@Composable
+internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, close: () -> Unit) {
+    val context = LocalContext.current
+    var recording by remember { mutableStateOf<VoiceCapture?>(null) }
+    var seconds by remember { mutableLongStateOf(0L) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var allowed by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        allowed = granted
+        if (!granted) error = "Allow microphone access in Android to record a voice note."
+    }
+    fun cancel() { recording?.close(); recording = null; close() }
+    fun finish() {
+        val capture = recording ?: return
+        recording = null
+        try { onDraft(capture.finish()) } catch (_: Exception) { error = "The recording could not be read. Try recording again." }
+    }
+    DisposableEffect(Unit) { onDispose { recording?.close() } }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (recording != null) cancel() }
+    LaunchedEffect(recording) {
+        val capture = recording ?: return@LaunchedEffect
+        while (recording === capture) {
+            seconds = (SystemClock.elapsedRealtime() - capture.startedAt) / 1000
+            if (seconds * 1000 >= MAX_VOICE_MILLIS) { finish(); break }
+            delay(200)
+        }
+    }
+    AlertDialog(onDismissRequest = ::cancel, title = { Text("Voice note") },
+        text = { Text(error ?: if (recording == null) "Record up to two minutes. You can review your note before sending."
+            else "Recording · ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}") },
+        confirmButton = { TextButton(onClick = {
+            error = null
+            if (recording != null) finish()
+            else if (!allowed) permission.launch(Manifest.permission.RECORD_AUDIO)
+            else try { recording = VoiceCapture(context).also { it.start() }; seconds = 0L }
+            catch (_: Exception) { error = "The microphone is unavailable. Check microphone access and try again." }
+        }) { Text(if (recording != null) "Stop and review" else if (allowed) "Record" else "Allow microphone") } },
+        dismissButton = { TextButton(onClick = ::cancel) { Text("Cancel") } })
+}

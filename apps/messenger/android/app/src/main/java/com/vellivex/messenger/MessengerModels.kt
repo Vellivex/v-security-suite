@@ -46,6 +46,22 @@ data class MessengerRoom(
     val canReadHistory: Boolean = false,
 )
 
+internal const val MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+
+enum class MessengerAttachmentKind { Image, Gif, Video, File, Audio, Voice }
+
+data class MessengerAttachment(
+    val kind: MessengerAttachmentKind,
+    val name: String,
+    val mimeType: String,
+    val size: Long,
+    val durationMillis: Long? = null,
+)
+
+internal val MESSENGER_REACTIONS = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
+
+data class MessengerReaction(val emoji: String, val count: Int, val mine: Boolean)
+
 data class MessengerMessage(
     val id: String,
     val sender: String,
@@ -53,6 +69,10 @@ data class MessengerMessage(
     val timestampMillis: Long,
     val own: Boolean,
     val delivery: MessengerDelivery,
+    val attachment: MessengerAttachment? = null,
+    val callInvite: MessengerCallInvite? = null,
+    val replyToId: String? = null,
+    val reactions: List<MessengerReaction> = emptyList(),
 )
 
 enum class MessengerVerificationStage { Incoming, Waiting, Compare, Done, Failed }

@@ -1,0 +1,231 @@
+package com.vellivex.messenger
+
+import android.net.Uri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal class ChatMediaActions(val attach: () -> Unit, val preview: (MessengerMessage) -> Unit, val save: (MessengerMessage) -> Unit)
+private data class MediaRead(val event: MessengerMessage, val export: Uri? = null)
+private data class OpenMedia(val event: MessengerMessage, val bytes: ByteArray)
+
+internal fun MessengerRoom?.allowsMediaRead(): Boolean = this != null && encrypted && membership == MessengerMembership.Joined &&
+    (if (isGroup) canReadHistory else peerVerified)
+
+internal fun mediaDetails(attachment: MessengerAttachment): String {
+    val size = if (attachment.size < 1024 * 1024) "${(attachment.size.coerceAtLeast(0) + 1023) / 1024} KiB"
+        else java.lang.String.format(java.util.Locale.ROOT, "%.1f MiB", attachment.size / 1_048_576.0)
+    val kind = when (attachment.kind) {
+        MessengerAttachmentKind.Image -> "Photo"
+        MessengerAttachmentKind.Gif -> "GIF"
+        MessengerAttachmentKind.Video -> "Video"
+        MessengerAttachmentKind.File -> "File"
+        MessengerAttachmentKind.Audio -> "Audio"
+        MessengerAttachmentKind.Voice -> "Voice note"
+    }
+    return listOfNotNull(kind, attachment.durationMillis?.takeIf { it > 0 }?.let { "${it / 1000}s" }, size).joinToString(" · ")
+}
+
+@Composable
+internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, pickers: MessengerMediaPickers,
+    routing: MessengerPickerState): ChatMediaActions {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val owner = requireNotNull(state.userId)
+    val room = requireNotNull(state.selectedRoomId)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    var choosing by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
+    var caption by remember { mutableStateOf("") }
+    var preview by remember { mutableStateOf<OpenMedia?>(null) }
+    var confirmation by remember { mutableStateOf<MediaRead?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var progress by remember { mutableStateOf<String?>(null) }
+    var runningJob by remember { mutableStateOf<Job?>(null) }
+    fun clearDraft() { draft?.bytes?.fill(0); draft = null; caption = "" }
+    fun clearPreview() { preview?.bytes?.fill(0); preview = null }
+    fun clearUi() {
+        runningJob?.cancel(); runningJob = null; progress = null
+        choosing = false; recording = false; notice = null; confirmation = null
+        clearDraft(); clearPreview()
+    }
+    DisposableEffect(Unit) { onDispose { clearUi() } }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearUi() }
+    LaunchedEffect(state.selectedRoom.allowsMediaRead()) {
+        if (!state.selectedRoom.allowsMediaRead()) clearUi()
+    }
+    fun task(label: String, operation: suspend () -> Unit) {
+        if (runningJob?.isActive == true) return
+        runningJob = scope.launch {
+            progress = label
+            try { operation() }
+            catch (e: CancellationException) { throw e }
+            catch (e: MessengerFailure) { notice = e.message ?: "The attachment could not be opened." }
+            catch (_: Exception) { notice = "The attachment operation could not finish. Check your connection or choose the file again." }
+            finally { progress = null }
+        }
+    }
+    fun read(request: MediaRead, approvedMobile: Boolean = false) {
+        val attachment = request.event.attachment ?: return
+        if (!isMediaWifi(context)) when (mediaPolicy(context)) {
+            MobileMediaPolicy.WifiOnly -> { notice = "Connect to Wi-Fi to download this attachment, or change Media and storage in your profile."; return }
+            MobileMediaPolicy.Ask -> if (!approvedMobile) { confirmation = request; return }
+            MobileMediaPolicy.Allow -> Unit
+        }
+        val destination = request.export
+        task(if (destination == null) "Downloading attachment…" else "Saving attachment…") {
+            val bytes = repo.readAttachment(room, request.event.id) ?: throw MessengerFailure("Couldn’t download this attachment. Check your connection and try again.")
+            var retained = false
+            try {
+                if (bytes.size !in 1..MAX_ATTACHMENT_BYTES) throw MessengerFailure("This attachment exceeds the download limit.")
+                val current = repo.state.value
+                if (current.userId != owner || current.selectedRoomId != room || !current.selectedRoom.allowsMediaRead() ||
+                    !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
+                if (destination == null) {
+                    clearPreview(); preview = OpenMedia(request.event, bytes); retained = true
+                } else {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(destination, "wt")?.use { it.write(bytes) }
+                            ?: throw MessengerFailure("Android could not save this copy. Check the selected destination.")
+                    }
+                    notice = "Saved ${safeMediaName(attachment.name)} to the location you chose."
+                }
+            } finally { if (!retained) bytes.fill(0) }
+        }
+    }
+    fun chooseSave(message: MessengerMessage) {
+        val attachment = message.attachment ?: return
+        if (!isMediaWifi(context) && mediaPolicy(context) == MobileMediaPolicy.WifiOnly) {
+            notice = "Connect to Wi-Fi to save this attachment, or change Media and storage in your profile."
+            return
+        }
+        try { pickers.export(owner, room, message.id, attachment) }
+        catch (e: MessengerFailure) { notice = e.message }
+    }
+    val inbound = routing.result
+    LaunchedEffect(inbound, lifecycleState) {
+        if (inbound == null || lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        routing.result = null
+        if (inbound.request.owner != owner || inbound.request.room != room) return@LaunchedEffect
+        if (!inbound.request.isCurrent()) {
+            notice = "Choose the attachment or destination again."
+            return@LaunchedEffect
+        }
+        val pick = inbound.request.pick
+        if (pick != null && state.canSend) {
+            task("Reading attachment…") {
+                val selected = withContext(Dispatchers.IO) { readPickedMedia(context, inbound.uri, pick) }
+                clearDraft(); draft = selected
+            }
+        } else if (inbound.request.event != null) {
+            val event = state.messages.firstOrNull { it.id == inbound.request.event && it.attachment != null }
+            if (event != null) read(MediaRead(event, inbound.uri)) else notice = "Reopen this attachment before saving a copy."
+        }
+    }
+    if (choosing) AlertDialog(onDismissRequest = { choosing = false }, title = { Text("Attach") },
+        text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Up to 5 MiB per attachment. Videos can be up to 60 seconds.", style = MaterialTheme.typography.bodySmall)
+            for (pick in MessengerPick.entries) OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                choosing = false
+                try { pickers.open(owner, room, pick) } catch (e: MessengerFailure) { notice = e.message }
+            }) { Text(pick.label) }
+            OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { choosing = false; recording = true }) { Text("Record voice note") }
+        } }, confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancel") } })
+    if (recording) MessengerVoiceRecorder(onDraft = { recording = false; clearDraft(); draft = it }, close = { recording = false })
+    draft?.let { pending ->
+        val info = attachmentMetadata(pending.name, pending.mime, pending.bytes.size.toLong(), pending.voice, pending.durationMillis)
+        AlertDialog(onDismissRequest = { if (progress == null) clearDraft() }, title = { Text("Review attachment") },
+            text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
+                MessengerMediaPreview(info, pending.bytes)
+                OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
+                    modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
+                progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            } }, confirmButton = { TextButton(enabled = state.canSend && progress == null && !state.busy, onClick = {
+                val text = caption.trim()
+                task("Sending attachment…") {
+                    val payload = pending.bytes.copyOf()
+                    try {
+                        if (repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text)) clearDraft()
+                        else notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
+                    } finally { payload.fill(0) }
+                }
+            }) { Text("Send attachment") } }, dismissButton = { TextButton(onClick = { clearDraft() }, enabled = progress == null) { Text("Discard") } })
+    }
+    preview?.let { opened -> opened.event.attachment?.let { attachment ->
+        AlertDialog(onDismissRequest = ::clearPreview, title = { Text(safeMediaName(attachment.name)) },
+            text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(mediaDetails(attachment), style = MaterialTheme.typography.bodySmall)
+                MessengerMediaPreview(attachment, opened.bytes)
+                if (opened.event.text.isNotBlank()) Text(opened.event.text)
+                Text("A saved copy is stored outside Messenger.", style = MaterialTheme.typography.bodySmall)
+            } }, confirmButton = { TextButton(onClick = ::clearPreview) { Text("Close") } },
+            dismissButton = { TextButton(onClick = { chooseSave(opened.event) }) { Text("Save a copy…") } })
+    } }
+    confirmation?.let { requested -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text("Download using mobile data?") },
+        text = { Text("Wi-Fi is unavailable. Download ${safeMediaName(requested.event.attachment?.name.orEmpty())} now?") },
+        confirmButton = { TextButton(onClick = { confirmation = null; read(requested, approvedMobile = true) }) { Text("Download") } },
+        dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } }) }
+    if (progress != null && draft == null) AlertDialog(onDismissRequest = {}, title = { Text(progress.orEmpty()) },
+        text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = { runningJob?.cancel(); progress = null }) { Text("Cancel") } })
+    notice?.let { AlertDialog(onDismissRequest = { notice = null }, title = { Text("Attachment") }, text = { Text(it) },
+        confirmButton = { TextButton(onClick = { notice = null }) { Text("OK") } }) }
+    return ChatMediaActions(attach = { choosing = true }, preview = { read(MediaRead(it)) }, save = ::chooseSave)
+}
+
+@Composable
+internal fun MessengerMediaSettings(close: () -> Unit) {
+    val context = LocalContext.current
+    var policy by remember { mutableStateOf(mediaPolicy(context)) }
+    var cleanup by remember { mutableStateOf<String?>(null) }
+    AlertDialog(onDismissRequest = close, title = { Text("Media and storage") }, text = {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Attachments download when you open or save them. Choose when downloads may start without Wi-Fi.")
+            for (value in MobileMediaPolicy.entries) Row(Modifier.fillMaxWidth().selectable(selected = policy == value,
+                role = Role.RadioButton, onClick = { policy = value; setMediaPolicy(context, value) }).padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                RadioButton(selected = policy == value, onClick = null); Text(value.label)
+            }
+            Text("Messenger releases private previews when closed. Copies you save with Android remain at the location you choose.", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = { cleanup = if (clearMessengerVoiceDrafts(context)) "Temporary recording files cleared." else "Could not clear every temporary file. Try again." }) { Text("Clear temporary recording files") }
+            cleanup?.let { Text(it) }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Done") } })
+}

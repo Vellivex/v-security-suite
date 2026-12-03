@@ -1,0 +1,107 @@
+// Two separate Chromium processes run the same camera/microphone client shipped in the Android APK.
+// Run with the repository's pinned Playwright and CHROME_EXECUTABLE or an installed Playwright Chromium.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createSocket } from 'node:dgram';
+import { chromium } from 'playwright';
+
+const assets = new URL('../apps/messenger/android/app/src/main/assets/messenger-call/', import.meta.url);
+const index = await readFile(new URL('index.html', assets));
+const script = await readFile(new URL('client.js', assets));
+const server = createServer((request, response) => {
+  if (request.url === '/client.js') { response.setHeader('Content-Type','application/javascript'); response.end(script); }
+  else if (request.url === '/') { response.setHeader('Content-Type','text/html'); response.end(index); }
+  else { response.writeHead(404); response.end(); }
+});
+await new Promise((resolve,reject) => server.once('error',reject).listen(0,'127.0.0.1',resolve));
+// A local UDP binding responder stands in for the consented STUN hostname; these tests never use it live.
+const stun = createSocket('udp4');
+let stunRequests = 0;
+stun.on('message',(msg,peer) => {
+  if (msg.length < 20 || msg.readUInt16BE(0) !== 1 || msg.readUInt32BE(4) !== 0x2112a442) return;
+  stunRequests++;
+  const reply = Buffer.alloc(32);
+  reply.writeUInt16BE(0x101,0); reply.writeUInt16BE(12,2); msg.copy(reply,4,4,20);
+  reply.writeUInt16BE(0x20,20); reply.writeUInt16BE(8,22); reply[25] = 1;
+  reply.writeUInt16BE(peer.port ^ 0x2112,26);
+  const octets = peer.address.split('.').map(Number);
+  for (let i=0; i<4; i++) reply[28+i] = octets[i] ^ reply[4+i];
+  stun.send(reply, peer.port, peer.address);
+});
+await new Promise((resolve,reject) => stun.once('error',reject).bind(0,'127.0.0.1',resolve));
+const browsers = [];
+const origin = 'http://127.0.0.1:' + server.address().port;
+try {
+  for (let i = 0; i < 2; i++) browsers.push(await chromium.launch({
+    executablePath: process.env.CHROME_EXECUTABLE || undefined, headless: true,
+    args: ['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required'],
+  }));
+  for (const [video, consent] of [[false,[false,false]],[true,[true,false]],[false,[false,true]]]) {
+    const previousRequests = stunRequests;
+    const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
+    try {
+      const pages = await Promise.all(contexts.map(context => context.newPage()));
+      const failures = [];
+      for (const [i,page] of pages.entries()) {
+        await page.exposeFunction('testSend', async message => {
+          await pages[1-i].evaluate(data => window.callReceive(JSON.parse(data)),message);
+        });
+        await page.exposeFunction('testFailure', reason => failures.push(reason));
+        await page.addInitScript(({stunPort}) => {
+          window.testTracks = [];
+          const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+          navigator.mediaDevices.getUserMedia = async (...args) => {
+            const stream = await get(...args);
+            window.testTracks.push(...stream.getTracks());
+            return stream;
+          };
+          const Peer = window.RTCPeerConnection;
+          window.RTCPeerConnection = class extends Peer {
+            constructor(config) {
+              window.requestedIceServers = config.iceServers;
+              if (config.iceServers.length) {
+                if (JSON.stringify(config.iceServers) !== JSON.stringify([{urls:'stun:stun.cloudflare.com:3478'}])) {
+                  throw Error('Unexpected ICE service');
+                }
+                config = {...config,iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]};
+              }
+              super(config);
+              window.testPeer = this;
+            }
+          };
+          window.MessengerCall = {ready:()=>{},send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
+        }, {stunPort:stun.address().port});
+        await page.goto(origin);
+      }
+      await pages[0].evaluate(([v,stun]) => window.callStart(true,v,stun),[video,consent[0]]);
+      assert.equal(await pages[0].evaluate(()=>window.testTracks.length),0,'no capture before answer');
+      assert.equal(stunRequests,previousRequests,'no STUN before acceptance');
+      await pages[1].evaluate(([v,stun]) => window.callStart(false,v,stun),[video,consent[1]]);
+      for (const page of pages) {
+        await page.waitForFunction(async expectVideo => {
+          if (window.testStatus !== 'connected') return false;
+          const stats = [...(await window.testPeer.getStats()).values()];
+          return (expectVideo ? ['audio','video'] : ['audio']).every(kind => stats.some(report =>
+            report.type === 'inbound-rtp' && report.kind === kind && report.bytesReceived > 0 && report.packetsReceived > 0));
+        },video,{timeout:45000});
+      }
+      assert.deepEqual(failures,[]);
+      for (const [i,page] of pages.entries()) {
+        assert.deepEqual(await page.evaluate(()=>window.requestedIceServers),consent[i]?[{urls:'stun:stun.cloudflare.com:3478'}]:[]);
+      }
+      if (consent.some(Boolean)) assert.ok(stunRequests > previousRequests, 'consented local STUN contact');
+      else assert.equal(stunRequests,previousRequests,'STUN off by default');
+      for (const page of pages) {
+        assert.equal(await page.evaluate(()=>{window.callMute(true);return window.testTracks.find(t=>t.kind==='audio').enabled;}),false);
+        if (video) assert.equal(await page.evaluate(()=>{window.callCamera(false);return window.testTracks.find(t=>t.kind==='video').enabled;}),false);
+        assert.equal(await page.evaluate(()=>{window.callStop();return window.testTracks.every(t=>t.readyState==='ended');}),true);
+      }
+      console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.');
+    } finally { await Promise.all(contexts.map(context=>context.close())); }
+  }
+} finally {
+  await Promise.all(browsers.map(browser => browser.close()));
+  await new Promise(resolve => server.close(resolve));
+  await new Promise(resolve => stun.close(resolve));
+}

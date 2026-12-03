@@ -82,9 +82,12 @@ import uniffi.matrix_sdk_crypto.TrustRequirement
 import uniffi.matrix_sdk_crypto.UtdCause
 import uniffi.ruma_events.MessageLikeEventType
 
-internal data class VerifiedMessageEvent(val id: String, val roomId: String)
+internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null)
 
 class MatrixRepository(context: Context, sessionNamespace: String = "default") {
+    private val appContext = context.applicationContext
+    private val primarySession = sessionNamespace == "default"
+    private val mediaTransfers = Mutex()
     private val auth = MessengerEmailAuth(context.applicationContext)
     private val sessionStore = MessengerSessionStore(context.applicationContext, sessionNamespace)
     private val erasure = MessengerErasure(context.applicationContext, sessionNamespace)
@@ -385,7 +388,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         operation(false, "Could not queue that message. Check the conversation and connection.") {
             val c = requireConnection()
             val selected = opened ?: fail("Open a conversation first.")
-            if (text.isBlank() || text.encodeToByteArray().size > MAX_TEXT_BYTES) {
+            if (text.isBlank() || !fitsTextOrCipherPackage(text)) {
                 fail("Enter a message of at most 4,096 UTF-8 bytes.")
             }
             // Re-check the SDK's authoritative room and identity state at the send boundary.
@@ -405,12 +408,183 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
             true
         }
 
+    suspend fun sendReply(roomId: String, messageId: String, text: String): Boolean =
+        operation(false, "Could not send this reply.") {
+            if (text.isBlank() || !fitsTextOrCipherPackage(text)) fail("Choose a short reply or valid V Cipher package.")
+            val relation = JSONObject().put("m.in_reply_to", JSONObject().put("event_id", messageId))
+            sendRelatedContent(roomId, messageId, JSONObject().put("msgtype", "m.text").put("body", text)
+                .put("m.relates_to", relation))
+            true
+        }
+
+    suspend fun setReaction(roomId: String, messageId: String, emoji: String, active: Boolean): Boolean =
+        operation(false, "Could not update that reaction.") {
+            if (emoji !in MESSENGER_REACTIONS) fail("Choose a supported reaction.")
+            // The pinned SDK intentionally sends standard m.reaction in clear. Keep the emoji, target
+            // and removal inside an ordinary Megolm-encrypted event, with an interoperable text fallback.
+            val reaction = JSONObject().put("event_id", messageId).put("key", emoji).put("active", active)
+            sendRelatedContent(roomId, messageId, JSONObject().put("msgtype", "m.text").put("body", REACTION_FALLBACK)
+                .put(REACTION_FIELD, reaction))
+            true
+        }
+
+    private suspend fun sendRelatedContent(roomId: String, messageId: String, content: JSONObject) {
+        val c = requireConnection()
+        val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
+        if (!messageId.startsWith('$') || state.value.messages.none { it.id == messageId && it.delivery in
+                setOf(MessengerDelivery.Received, MessengerDelivery.Sent) }) fail("Choose a delivered message in this conversation.")
+        requireMediaSend(c, slot)
+        requireRoom(c, roomId).use { room ->
+            room.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+        }
+    }
+
+    suspend fun checkCallPeer(roomId: String, peerId: String): Boolean =
+        operation(false, "Verify this contact and reconnect before calling.") {
+            requireCallRoom(requireConnection(), roomId, peerId)
+            true
+        }
+
+    private suspend fun requireCallRoom(c: Connection, roomId: String, peerId: String) {
+        if (state.value.connection != MessengerConnection.Synced || !isOtherLocalUser(c, peerId)) {
+            fail("Connect to a verified contact before calling.")
+        }
+        requireRoom(c, roomId).use { room ->
+            val info = roomSnapshot(c, room)
+            if (info == null || info.isGroup || info.peerId != peerId || !info.peerVerified ||
+                info.membership != MessengerMembership.Joined || !info.encrypted || !hasJoinedPair(room) ||
+                room.latestEncryptionState() != EncryptionState.ENCRYPTED) fail("Verify this contact before calling.")
+        }
+    }
+
+    suspend fun sendCallInvite(roomId: String, invite: MessengerCallInvite): Boolean =
+        operation(false, "Could not send the call invitation.") {
+            val c = requireConnection()
+            requireCallRoom(c, roomId, invite.callee)
+            if (!invite.isCurrent(roomId, c.client.userId(), invite.callee)) fail("This call invitation has expired.")
+            requireRoom(c, roomId).use { room ->
+                room.sendRaw("m.room.message", invite.toCallContent(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+            }
+            true
+        }
+
+    /** Upload only ciphertext outside the repository lock. The decryption key leaves this device
+     * in the encrypted room event after a second check of the exact room, roster and session. */
+    suspend fun sendAttachment(
+        roomId: String, name: String, mimeType: String, bytes: ByteArray,
+        voiceNote: Boolean = false, durationMillis: Long? = null, caption: String = "",
+    ): Boolean = mediaTransfer(false, "Could not send the attachment. Check its size and your connection.") {
+        val meta = attachmentMetadata(name, mimeType, bytes.size.toLong(), voiceNote, durationMillis)
+        require(caption.encodeToByteArray().size <= 1024)
+        val target = operation<Pair<Connection, OpenTimeline>?>(null, "Verify the conversation before attaching a file.") {
+            val c = requireConnection()
+            val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
+            requireMediaSend(c, slot)
+            c to slot
+        } ?: return@mediaTransfer false
+        val (c, slot) = target
+        val upload = MatrixMediaUpload.seal(bytes)
+        val url = try {
+            withTimeoutOrNull(60_000) { c.client.uploadMedia("application/octet-stream", upload.bytes, null) }
+                ?: fail("The attachment upload timed out. Try again.")
+        } finally {
+            upload.bytes.fill(0)
+        }
+        operation(false, "Could not send the attachment. Verify the conversation and try again.") {
+            if (connection !== c || opened !== slot) fail("The conversation changed during upload.")
+            requireMediaSend(c, slot)
+            val file = upload.fileAt(url)
+            check(MatrixMediaFile.parse(file, c.client.userIdServerName()) != null)
+            val content = mediaContent(meta, caption, file)
+            requireRoom(c, roomId).use {
+                it.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+            }
+            true
+        }
+    }
+
+    private suspend fun requireMediaSend(c: Connection, slot: OpenTimeline) {
+        if (state.value.connection != MessengerConnection.Synced) fail("Connect before sending an attachment.")
+        checkCanSend(c, slot, requireJoinedPeer = true)
+    }
+
+    private suspend fun hasJoinedPair(room: Room): Boolean {
+        val info = room.roomInfo()
+        return try {
+            info.joinedMembersCount == 2uL && info.invitedMembersCount == 0uL && info.activeServiceMembersCount == 0uL
+        } finally {
+            info.destroy()
+        }
+    }
+
+    suspend fun readAttachment(roomId: String, messageId: String): ByteArray? =
+        mediaTransfer(null, "Could not verify or download this attachment.") {
+            val request = operation<MediaRead?>(null, "Reopen the verified conversation to download this attachment.") {
+                val c = requireConnection()
+                val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
+                val message = checkedMediaMessage(c, slot, messageId)
+                val session = c.client.session()
+                MediaRead(c, slot, checkNotNull(message.file), checkNotNull(message.message.attachment).size,
+                    session, auth.checkedBaseUrl(session.homeserverUrl))
+            } ?: return@mediaTransfer null
+            val bytes = downloadMedia(request.session, request.origin, request.file, request.size)
+            var released = false
+            try {
+                val allowed = operation(false, "The conversation changed during download.") {
+                    if (connection !== request.connection || opened !== request.slot) return@operation false
+                    val message = checkedMediaMessage(request.connection, request.slot, messageId)
+                    message.file?.sameAs(request.file) == true
+                }
+                if (!allowed) return@mediaTransfer null
+                released = true
+                bytes
+            } finally {
+                if (!released) bytes.fill(0)
+            }
+        }
+
+    private suspend fun checkedMediaMessage(c: Connection, slot: OpenTimeline, messageId: String): TimelineEntry {
+        requireRoom(c, slot.room.id).use { room ->
+            val current = roomSnapshot(c, room)
+            if (current == null || !slot.matches(current) || room.latestEncryptionState() != EncryptionState.ENCRYPTED ||
+                (if (current.isGroup) !current.canReadHistory else !current.peerVerified)
+            ) fail("Verify the conversation before downloading attachments.")
+        }
+        return synchronized(slot) { slot.items.lastOrNull { it?.message?.id == messageId && it.file != null } }
+            ?: fail("This attachment is no longer available.")
+    }
+
+    private suspend fun <T> mediaTransfer(failure: T, error: String, action: suspend () -> T): T =
+        withContext(Dispatchers.IO) {
+            if (!mediaTransfers.tryLock()) {
+                mutableState.update { it.withOperationError("Another attachment is transferring.") }
+                return@withContext failure
+            }
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (erasure.permitsSessionAccess()) mutableState.update { it.withOperationError((e as? MessengerFailure)?.message ?: error) }
+                failure
+            } finally {
+                mediaTransfers.unlock()
+            }
+        }
+
+    private class MediaRead(val connection: Connection, val slot: OpenTimeline, val file: MatrixMediaFile,
+        val size: Long, val session: org.matrix.rustcomponents.sdk.Session, val origin: String)
+
+    private fun fitsTextOrCipherPackage(text: String): Boolean =
+        text.length <= MessengerCipherRelay.LIMIT &&
+            (text.encodeToByteArray().size <= MAX_TEXT_BYTES || MessengerCipherRelay.isPackage(text))
+
     suspend fun retryMessage(id: String): Boolean = operation(false, "Could not retry that message.") {
         val c = requireConnection()
         val selected = opened ?: fail("Open the conversation first.")
         if (selected.room.isGroup) fail("Check the group and send your message again.")
         val failed = synchronized(selected) {
-            selected.items.any { it?.id == id && it.own && it.delivery == MessengerDelivery.Failed }
+            selected.items.any { it?.message?.let { m -> m.id == id && m.own && m.delivery == MessengerDelivery.Failed } == true }
         }
         if (!failed) fail("This message is no longer waiting to retry.")
         checkCanSend(c, selected)
@@ -563,6 +737,10 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         }
         if (!revoked) fail("Could not confirm sign-out. Your session and keys are still on this phone. Connect and try again.")
         disconnect()
+        if (primarySession) {
+            check(clearMessengerMediaData(appContext))
+            check((appContext as MessengerApplication).alertPreferences.clearForSignOut())
+        }
         sessionStore.clear()
         challenge = null
         mutableState.value = MessengerState()
@@ -808,9 +986,9 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         } catch (_: JSONException) {
             return
         }
-        if (content.optString("msgtype") != "m.text" || content.opt("body") !is String ||
-            content.optJSONObject("m.relates_to")?.optString("rel_type") == "m.replace"
-        ) return
+        if (content.has(REACTION_FIELD) || content.opt("body") !is String || content.optJSONObject("m.relates_to")?.optString("rel_type") == "m.replace") return
+        val textMessage = content.optString("msgtype") == "m.text"
+        if (!textMessage && content.optString("msgtype") !in setOf("m.image", "m.video", "m.audio", "m.file")) return
 
         val eventId = event.eventId
         scope.launch {
@@ -826,7 +1004,13 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                 if (room == null || !isNotificationRoom(room) || sender == c.client.userId() || !room.acceptsSender(sender)) return@withLock
                 c.notifiedEvents += eventId
                 if (c.notifiedEvents.size > MAX_NOTIFIED_EVENTS) c.notifiedEvents.remove(c.notifiedEvents.first())
-                mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId))
+                if (!textMessage && MatrixMediaFile.parse(content.optJSONObject("file"), c.client.userIdServerName()) == null) return@withLock
+                val app = appContext as MessengerApplication
+                val text = content.optString("body")
+                val preview = if (textMessage && primarySession && !content.has("com.vellivex.call") &&
+                    !MessengerCipherRelay.isPackage(text)) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
+                else null
+                mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview))
             }
         }
     }
@@ -967,11 +1151,11 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         }
     }
 
-    private suspend fun checkCanSend(c: Connection, selected: OpenTimeline) {
+    private suspend fun checkCanSend(c: Connection, selected: OpenTimeline, requireJoinedPeer: Boolean = false) {
         requireRoom(c, selected.room.id).use {
             val info = roomSnapshot(c, it)
             if (info?.membership != MessengerMembership.Joined || !info.encrypted ||
-                !info.peerVerified || !selected.matches(info) ||
+                !info.peerVerified || !selected.matches(info) || (requireJoinedPeer && !info.isGroup && !hasJoinedPair(it)) ||
                 it.latestEncryptionState() != EncryptionState.ENCRYPTED
             ) fail("The conversation changed. Verify its members before sending.")
         }
@@ -1012,7 +1196,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                         slot.items.addAll(diff.values.map { readMessage(slot, it) })
                     }
                 }
-                val rendered = slot.items.filterNotNull().takeLast(MAX_VISIBLE_MESSAGES)
+                val rendered = visibleMessages(slot)
                 mutableState.update {
                     if (it.selectedRoomId == slot.room.id) it.copy(messages = rendered) else it
                 }
@@ -1053,7 +1237,28 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         }
     }
 
-    private fun readMessage(slot: OpenTimeline, item: TimelineItem): MessengerMessage? {
+    private fun visibleMessages(slot: OpenTimeline): List<MessengerMessage> {
+        val entries = slot.items.filterNotNull()
+        val messages = entries.asSequence().filter { it.reaction == null }.map { it.message }.toList().takeLast(MAX_VISIBLE_MESSAGES)
+        val visibleIds = messages.mapTo(hashSetOf()) { it.id }
+        val reactions = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
+        for (entry in entries) {
+            val reaction = entry.reaction ?: continue
+            if (reaction.target !in visibleIds) continue
+            val senders = reactions.getOrPut(reaction.target) { mutableMapOf() }.getOrPut(reaction.emoji) { mutableSetOf() }
+            if (reaction.active) senders.add(entry.message.sender) else senders.remove(entry.message.sender)
+        }
+        return messages.map { msg ->
+            val byEmoji = reactions[msg.id] ?: return@map msg
+            val grouped = MESSENGER_REACTIONS.mapNotNull { emoji ->
+                val senders = byEmoji[emoji]?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                MessengerReaction(emoji, senders.size, slot.ownUserId in senders)
+            }
+            msg.copy(reactions = grouped)
+        }
+    }
+
+    private fun readMessage(slot: OpenTimeline, item: TimelineItem): TimelineEntry? {
         val event = item.asEvent() ?: return null
         try {
             if (event.sender != slot.ownUserId) {
@@ -1073,7 +1278,8 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                 ) slot.pendingDecryptionSessions.add(encrypted.sessionId)
             }
             val kind = eventKind as? MsgLikeKind.Message ?: return null
-            val content = (kind.content.msgType as? MessageType.Text)?.content ?: return null
+            val type = kind.content.msgType
+            val replyToId = (event.content as? TimelineItemContent.MsgLike)?.content?.inReplyTo?.eventId()
             // The pinned SDK's strict shield reports SentInClear for plaintext in encrypted rooms.
             val shield = if (event.isRemote) event.lazyProvider.getShields(true) else null
             if (!canRenderStrictTimelineText(event.isRemote, shield)) return null
@@ -1087,10 +1293,43 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
                 is EventOrTransactionId.EventId -> value.eventId
                 is EventOrTransactionId.TransactionId -> value.transactionId
             }
-            return MessengerMessage(id, event.sender, content.body.take(MAX_TEXT_BYTES), event.timestamp.toLong(), event.isOwn, delivery)
+            if (type is MessageType.Text) {
+                val raw = type.content.body
+                val text = if (fitsTextOrCipherPackage(raw)) raw else raw.take(MAX_TEXT_BYTES)
+                if (raw == REACTION_FALLBACK && event.isRemote) {
+                    val payload = originalContent(event)?.optJSONObject(REACTION_FIELD)
+                    if (payload != null) {
+                        val target = payload.optString("event_id")
+                        val emoji = payload.optString("key")
+                        val active = payload.opt("active") as? Boolean ?: return null
+                        if (!target.startsWith('$') || target.length > 256 || emoji !in MESSENGER_REACTIONS) return null
+                        val message = MessengerMessage(id, event.sender, "", event.timestamp.toLong(), event.isOwn, delivery)
+                        return TimelineEntry(message, reaction = PrivateReaction(target, emoji, active))
+                    }
+                }
+                val invite = if (!event.isOwn && event.isRemote && !slot.room.isGroup && slot.room.peerVerified &&
+                    event.sender == slot.room.peerId && raw in setOf("Voice call invitation", "Video call invitation")) {
+                    originalContent(event)?.let(::parseMessengerCallInvite)?.takeIf {
+                        it.isCurrent(slot.room.id, event.sender, slot.ownUserId)
+                    }
+                } else null
+                return TimelineEntry(MessengerMessage(id, event.sender, text, event.timestamp.toLong(), event.isOwn, delivery, callInvite = invite, replyToId = replyToId))
+            }
+            val media = incomingMedia(type, slot.ownUserId.substringAfter(':')) ?: return null
+            return TimelineEntry(MessengerMessage(id, event.sender, media.caption, event.timestamp.toLong(), event.isOwn,
+                delivery, media.meta, replyToId = replyToId), media.file)
         } finally {
             event.destroy()
         }
+    }
+
+    private fun originalContent(event: org.matrix.rustcomponents.sdk.EventTimelineItem): JSONObject? {
+        // The SDK retains decrypted original JSON for remote events. Never trust an edit for a control message.
+        val debug = event.lazyProvider.debugInfo()
+        if (debug.latestEditJson != null) return null
+        return try {
+            debug.originalJson?.let { JSONObject(it).optJSONObject("content") }
+        } catch (_: JSONException) { null }
     }
 
     private fun verificationDelegate(c: Connection) = object : SessionVerificationControllerDelegate {
@@ -1263,6 +1502,10 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         var incoming: IncomingVerification? = null
     }
 
+    // Keep the file key in the selected timeline. UI state contains only displayable metadata.
+    private class TimelineEntry(val message: MessengerMessage, val file: MatrixMediaFile? = null, val reaction: PrivateReaction? = null)
+    private class PrivateReaction(val target: String, val emoji: String, val active: Boolean)
+
     private class OpenTimeline(val room: MessengerRoom, val ownUserId: String, val timeline: Timeline) {
         fun matches(current: MessengerRoom): Boolean = current.id == room.id &&
             current.membership == MessengerMembership.Joined && current.encrypted && current.isGroup == room.isGroup &&
@@ -1270,7 +1513,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
 
         var listener: TaskHandle? = null
         var closed = false
-        val items = mutableListOf<MessengerMessage?>()
+        val items = mutableListOf<TimelineEntry?>()
         val pendingDecryptionSessions = linkedSetOf<String>()
         val retriedDecryptionSessions = mutableSetOf<String>()
     }
@@ -1279,6 +1522,8 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         const val E2EE_SETUP_TIMEOUT_MS = 20_000L
         const val RECOVERY_TIMEOUT_MS = 30_000L
         const val MAX_NOTIFIED_EVENTS = 256
+        const val REACTION_FIELD = "com.vellivex.reaction"
+        const val REACTION_FALLBACK = "Reacted to a message"
         const val MAX_TEXT_BYTES = 4_096
         const val MAX_VISIBLE_MESSAGES = 200
     }

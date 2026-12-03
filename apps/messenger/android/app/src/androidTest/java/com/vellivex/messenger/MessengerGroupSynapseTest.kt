@@ -22,6 +22,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.matrix.rustcomponents.sdk.ClientBuilder
+import org.matrix.rustcomponents.sdk.MediaSource
 
 /** Three independent Matrix accounts and device stores on a fresh loopback-only Synapse. */
 @RunWith(AndroidJUnit4::class)
@@ -47,7 +51,28 @@ class MessengerGroupSynapseTest {
             val aliceBob = directRoom(alice, bob)
             val aliceCarol = directRoom(alice, carol)
             val bobCarol = directRoom(bob, carol)
+            assertTrue(alice.openRoom(aliceBob))
+            assertFalse("Unverified direct room accepted a file", alice.sendAttachment(aliceBob, "sample.txt", "text/plain", byteArrayOf(1)))
+            assertFalse(alice.checkCallPeer(aliceBob, bob.userId))
             verifyPair(alice, bob, aliceBob)
+            assertTrue(alice.checkCallPeer(aliceBob, bob.userId))
+            val invite = newMessengerCallInvite(aliceBob, alice.userId, bob.userId, video = true)
+            assertFalse(alice.sendCallInvite(aliceBob, invite.copy(expiresAt = 1L)))
+            assertTrue(alice.sendCallInvite(aliceBob, invite))
+            val incomingCall = bob.await("verified direct call invitation") { state ->
+                state.messages.any { it.callInvite?.callId == invite.callId }
+            }.messages.single { it.callInvite?.callId == invite.callId }
+            assertEquals(alice.userId, incomingCall.sender)
+            assertTrue(bob.checkCallPeer(aliceBob, alice.userId))
+            val binary = ByteArray(2203) { index -> (index * 71).toByte() }
+            val caption = "Synthetic attachment $run"
+            assertTrue("Verified direct file did not send", alice.sendAttachment(aliceBob, "report.txt", "text/plain", binary, caption = caption))
+            val file = bob.await("verified file") { state ->
+                state.messages.any { it.attachment?.name == "report.txt" && it.text == caption }
+            }.messages.single { it.text == caption }
+            assertEquals(MessengerAttachmentKind.File, file.attachment?.kind)
+            assertArrayEquals(binary, bob.readAttachment(aliceBob, file.id))
+            assertNull("Wrong room could fetch media", bob.readAttachment(aliceCarol, file.id))
             val directSample = "Synthetic direct message $run"
             assertTrue("Verified direct conversation stopped sending", alice.sendMessage(directSample))
             val direct = bob.await("verified direct message") { it.messages.any { item -> item.text == directSample } }
@@ -75,6 +100,7 @@ class MessengerGroupSynapseTest {
             }
             assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
             assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
+            assertFalse(bob.sendAttachment(group, "private.mp4", "video/mp4", binary))
             verifyPair(bob, carol, bobCarol)
             for (member in clients) {
                 assertTrue("Could not open joined group", member.openRoom(group))
@@ -89,6 +115,46 @@ class MessengerGroupSynapseTest {
             val tokenRecord = checkNotNull(MessengerSessionStore(context, namespaces.first()).read())
             val auditToken = tokenRecord.session.accessToken
             tokenRecord.storeKey.fill(0)
+            val callEvent = fixture.readEvent(auditToken, aliceBob, incomingCall.id)
+            assertEquals("m.room.encrypted", callEvent.getString("type"))
+            assertFalse("The room exposed the call secret", callEvent.toString().contains(invite.secret))
+            assertFalse(alice.checkCallPeer(group, bob.userId))
+            assertFalse(alice.sendCallInvite(group, newMessengerCallInvite(group, alice.userId, bob.userId, false)))
+            val roomFileEvent = fixture.readEvent(auditToken, aliceBob, file.id)
+            assertEquals("m.room.encrypted", roomFileEvent.getString("type"))
+            assertFalse(roomFileEvent.toString().contains("report.txt"))
+            assertFalse(roomFileEvent.toString().contains(caption))
+            exerciseMediaInterop(context, fixture, run)
+            val media = listOf(
+                "image/png" to MessengerAttachmentKind.Image, "image/gif" to MessengerAttachmentKind.Gif,
+                "video/mp4" to MessengerAttachmentKind.Video, "audio/ogg" to MessengerAttachmentKind.Audio,
+                "audio/mp4" to MessengerAttachmentKind.Voice,
+            )
+            for ((mime, kind) in media) {
+                val name = "fixture-${kind.name}"
+                assertTrue("Group attachment send failed", alice.sendAttachment(group, name, mime, binary,
+                    voiceNote = kind == MessengerAttachmentKind.Voice, durationMillis = 320))
+                val item = carol.await("group attachment") { state -> state.messages.any { it.attachment?.name == name } }
+                    .messages.single { it.attachment?.name == name }
+                assertEquals(kind, item.attachment?.kind)
+                assertArrayEquals(binary, carol.readAttachment(group, item.id))
+                assertEquals("m.room.encrypted", fixture.readEvent(auditToken, group, item.id).getString("type"))
+            }
+            assertFalse(alice.sendAttachment(group, "empty", "application/octet-stream", byteArrayOf()))
+            assertFalse(alice.sendAttachment(group, "oversize", "audio/ogg", ByteArray(MAX_ATTACHMENT_BYTES + 1)))
+            val replyTarget = carol.state.value.messages.last { it.attachment != null }.id
+            bob.await("reply target") { state -> state.messages.any { it.id == replyTarget } }
+            assertTrue(bob.sendReply(group, replyTarget, "Reply $run"))
+            val reply = alice.await("group reply") { state -> state.messages.any { it.text == "Reply $run" && it.replyToId != null } }
+                .messages.single { it.text == "Reply $run" }
+            carol.await("reaction target") { state -> state.messages.any { it.id == reply.id } }
+            assertEquals(replyTarget, reply.replyToId)
+            assertTrue(alice.setReaction(group, reply.id, "👍", true))
+            assertTrue(carol.setReaction(group, reply.id, "👍", true))
+            bob.await("two private reactions") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 2 }
+            assertTrue(alice.setReaction(group, reply.id, "👍", false))
+            bob.await("reaction removal") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 1 }
+            assertFalse(bob.setReaction(group, reply.id, "not an emoji", true))
             for ((index, sender) in clients.withIndex()) {
                 val sample = "Synthetic group message $run $index"
                 if (sender === alice) {
@@ -169,6 +235,54 @@ class MessengerGroupSynapseTest {
                 client.close()
                 MessengerSessionStore(context, namespaces[index]).clear()
             }
+        }
+    }
+
+    /** The unmodified SDK decrypts the wire envelope independently; this client never starts sync. */
+    private suspend fun exerciseMediaInterop(context: Context, fixture: LocalSynapseFixture, run: String) {
+        val auth = MessengerEmailAuth(context)
+        val previous = fixture.challengeIds()
+        val email = "media-interop-$run@example.test"
+        val challenge = auth.requestCode(fixture.matrix, email)
+        val session = auth.verifyCode(fixture.matrix, challenge, fixture.nextCode(previous))
+        try {
+            ClientBuilder().use { root ->
+                root.homeserverUrl(fixture.matrix).use { builder ->
+                    builder.inMemoryStore().use { memory ->
+                        memory.disableWellKnownLookup(true).use { configured ->
+                            configured.build().use { client ->
+                                client.restoreSession(session)
+                                val plain = "independent synthetic media".encodeToByteArray()
+                                val sealed = MatrixMediaUpload.seal(plain)
+                                val mxc = client.uploadMedia("application/octet-stream", sealed.bytes, null)
+                                val envelope = sealed.fileAt(mxc)
+                                val descriptor = checkNotNull(MatrixMediaFile.parse(envelope, client.userIdServerName()))
+                                val id = mxc.substringAfterLast('/')
+                                val url = java.net.URL("${fixture.matrix}/_matrix/client/v1/media/download/${android.net.Uri.encode(descriptor.server)}/$id")
+                                val http = url.openConnection() as java.net.HttpURLConnection
+                                try {
+                                    http.instanceFollowRedirects = false
+                                    http.setRequestProperty("Authorization", "Bearer ${session.accessToken}")
+                                    assertEquals(200, http.responseCode)
+                                    val raw = http.inputStream.use { it.readBytes() }
+                                    assertArrayEquals(sealed.bytes, raw)
+                                    assertFalse("Server stored the plaintext", raw.contentEquals(plain))
+                                    raw[0] = (raw[0].toInt() xor 1).toByte()
+                                    assertTrue("Corrupt ciphertext decrypted", runCatching { descriptor.decrypt(raw) }.isFailure)
+                                } finally {
+                                    http.disconnect()
+                                }
+                                MediaSource.fromJson(JSONObject().put("file", envelope).toString()).use { encrypted ->
+                                    assertArrayEquals(plain, client.getMediaContent(encrypted))
+                                }
+                                assertNull(MatrixMediaFile.parse(envelope, "unrelated.example.test"))
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            fixture.revokeDevice(session.accessToken)
         }
     }
 

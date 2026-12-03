@@ -8,10 +8,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -24,6 +28,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,30 +37,26 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-internal class MessengerAlertPreferences(context: Context) {
-    private val store = context.getSharedPreferences("message_alert_settings", Context.MODE_PRIVATE)
-    private val requested = MutableStateFlow(store.getBoolean("enabled", false))
-    val enabled: StateFlow<Boolean> = requested.asStateFlow()
-
-    fun clearForEmergency(): Boolean {
-        requested.value = false
-        return store.edit().clear().commit()
-    }
-
-    fun setEnabled(value: Boolean) {
-        if (requested.value != value) {
-            store.edit().putBoolean("enabled", value).apply()
-            requested.value = value
-        }
-    }
-}
-
 class MessengerBackgroundSyncService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val messenger get() = application as MessengerApplication
     private val repository get() = messenger.repository
     private val notifications get() = requireNotNull(getSystemService(NotificationManager::class.java))
     private var foreground = false
+    private var lastAccount: String? = null
+    private var lastRoom: String? = null
+    private var listensForScreenOff = false
+    private var listensForNetwork = false
+    private val connectivity get() = getSystemService(ConnectivityManager::class.java)
+    private val reconnect = Channel<Unit>(Channel.CONFLATED)
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { reconnect.trySend(Unit) }
+    }
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) redactPostedPreview()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -86,39 +88,81 @@ class MessengerBackgroundSyncService : Service() {
             return START_NOT_STICKY
         }
         foreground = true
+        // An earlier process may have stopped before replacing its unlocked preview.
+        redactPostedPreview()
+        ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+        listensForScreenOff = true
 
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             repository.backgroundMessageEvents.collect { event ->
                 val readingThisChat = appVisible && repository.state.value.selectedRoomId == event.roomId &&
                     getSystemService(PowerManager::class.java)?.isInteractive == true &&
                     getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
-                if (!readingThisChat) publishIncomingMessage()
-            }
-        }
-        var displayedPhase = connection
-        scope.launch {
-            repository.state.map { it.hasSavedSession to it.connection }.distinctUntilChanged().collect { (saved, phase) ->
-                if (!saved) {
-                    messenger.alertPreferences.setEnabled(false)
-                    stopSelf()
-                } else if (!notificationsAllowed(this@MessengerBackgroundSyncService)) {
-                    stopSelf()
-                } else if (phase != displayedPhase) {
-                    postNotification(SYNC_STATUS_NOTIFICATION_ID, statusNotification(phase))
-                    displayedPhase = phase
+                val account = repository.state.value.userId
+                if (!readingThisChat && account != null && !messenger.alertPreferences.isMuted(account, event.roomId)) {
+                    publishIncomingMessage(account, event.roomId, event.preview)
                 }
             }
         }
-        active.value = true
-        if (state.userId == null) {
-            // A sticky service restart has no Activity or ViewModel to restore the saved session.
-            scope.launch { if (!repository.restore()) stopSelf() }
+        scope.launch {
+            messenger.alertPreferences.revision.collect {
+                val account = lastAccount
+                val room = lastRoom
+                if (account != null && room != null && messenger.alertPreferences.isMuted(account, room)) {
+                    notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
+                    clearLastMessage()
+                } else if (account != null && (!messenger.alertPreferences.previews || messenger.emergency.lock.enabled)) {
+                    redactPostedPreview()
+                }
+            }
         }
+        scope.launch {
+            repository.state.map { Triple(it.hasSavedSession, it.connection, it.needsSessionRestore) }
+                .distinctUntilChanged().collect { (saved, phase, needsRestore) ->
+                    if (!saved || !notificationsAllowed(this@MessengerBackgroundSyncService)) {
+                        stopSelf()
+                    } else {
+                        postNotification(SYNC_STATUS_NOTIFICATION_ID, statusNotification(phase, needsRestore))
+                    }
+                }
+        }
+        active.value = true
+        if (state.userId == null) restoreWhenConnected()
         return START_STICKY
     }
 
+    private fun restoreWhenConnected() {
+        scope.launch {
+            for (signal in reconnect) {
+                for (pause in listOf(0L, 5_000L, 20_000L)) {
+                    if (pause > 0) delay(pause)
+                    val state = repository.state.value
+                    if (state.userId != null) return@launch
+                    if (!state.hasSavedSession || !messenger.alertPreferences.enabled.value ||
+                        messenger.emergency.phase().blocksMessenger || !notificationsAllowed(this@MessengerBackgroundSyncService)) {
+                        stopSelf()
+                        return@launch
+                    }
+                    if (repository.restore()) return@launch
+                }
+                // Another network transition retries restoration without polling throughout an outage.
+            }
+        }
+        try {
+            connectivity?.registerDefaultNetworkCallback(networkCallback)
+            listensForNetwork = connectivity != null
+        } catch (_: RuntimeException) {
+            // One restore attempt series is still possible when network callbacks are unavailable.
+        }
+        reconnect.trySend(Unit)
+    }
+
     override fun onDestroy() {
+        if (listensForScreenOff) unregisterReceiver(screenOff)
+        if (listensForNetwork) connectivity?.unregisterNetworkCallback(networkCallback)
+        reconnect.close()
         scope.cancel()
+        clearLastMessage()
         if (foreground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
@@ -127,8 +171,8 @@ class MessengerBackgroundSyncService : Service() {
         super.onDestroy()
     }
 
-    private fun statusNotification(phase: MessengerConnection): Notification {
-        val status = when (phase) {
+    private fun statusNotification(phase: MessengerConnection, restoreNeeded: Boolean = false): Notification {
+        val status = if (restoreNeeded) "Waiting to reconnect" else when (phase) {
             MessengerConnection.Synced -> "Connected"
             MessengerConnection.Offline -> "Waiting for a connection"
             else -> "Connecting"
@@ -143,7 +187,7 @@ class MessengerBackgroundSyncService : Service() {
             .setSmallIcon(R.drawable.ic_messenger_notification)
             .setContentTitle("Vellivex background alerts")
             .setContentText(status)
-            .setContentIntent(openAppIntent(SYNC_STATUS_NOTIFICATION_ID))
+            .setContentIntent(openAppIntent(this, SYNC_STATUS_NOTIFICATION_ID))
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -155,18 +199,26 @@ class MessengerBackgroundSyncService : Service() {
             .build()
     }
 
-    private fun publishIncomingMessage() {
-        if (repository.state.value.userId == null) return
-        val generic = NotificationCompat.Builder(this, INCOMING_MESSAGES_CHANNEL)
-            .setSmallIcon(R.drawable.ic_messenger_notification)
-            .setContentTitle("New Vellivex message")
-            .setContentText("Open Vellivex to view it.")
-            .setContentIntent(openAppIntent(INCOMING_MESSAGE_NOTIFICATION_ID))
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setAutoCancel(true)
-        val lockScreen = generic.setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build()
-        val notification = generic.setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(lockScreen).build()
-        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, notification)
+    private fun clearLastMessage() {
+        lastAccount = null
+        lastRoom = null
+    }
+
+    private fun publishIncomingMessage(account: String, room: String, candidate: String?) {
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        val canPreview = keyguard?.isDeviceSecure == true && !keyguard.isKeyguardLocked &&
+            getSystemService(PowerManager::class.java)?.isInteractive == true
+        val preview = if (canPreview && candidate != null)
+            messenger.alertPreferences.previewForVerifiedText(candidate, messenger.emergency.lock.enabled) else null
+        lastAccount = account
+        lastRoom = room
+        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, preview))
+    }
+
+    private fun redactPostedPreview() {
+        val previous = notifications.activeNotifications.firstOrNull { it.id == INCOMING_MESSAGE_NOTIFICATION_ID }
+        if (previous?.notification?.visibility != Notification.VISIBILITY_SECRET) return
+        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, null, quietUpdate = true))
     }
 
     @SuppressLint("MissingPermission") // Checked below, including channel and app-level settings.
@@ -182,13 +234,6 @@ class MessengerBackgroundSyncService : Service() {
             stopSelf()
         }
     }
-
-    private fun openAppIntent(requestCode: Int): PendingIntent = PendingIntent.getActivity(
-        this,
-        requestCode,
-        Intent(this, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-    )
 
     companion object {
         const val SYNC_STATUS_CHANNEL = "vellivex_sync_status"
@@ -211,7 +256,7 @@ class MessengerBackgroundSyncService : Service() {
             // Preserve both the old Alpha10 channel and any system/user adjustments.
             val missing = listOf(
                 NotificationChannel(SYNC_STATUS_CHANNEL, "Background connection", NotificationManager.IMPORTANCE_LOW),
-                NotificationChannel(INCOMING_MESSAGES_CHANNEL, "Incoming messages", NotificationManager.IMPORTANCE_HIGH),
+                NotificationChannel(INCOMING_MESSAGES_CHANNEL, "Incoming messages", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) },
             ).filter { manager.getNotificationChannel(it.id) == null }
             if (missing.isNotEmpty()) manager.createNotificationChannels(missing)
             return notificationsAllowed(context)
@@ -221,8 +266,14 @@ class MessengerBackgroundSyncService : Service() {
         fun start(context: Context): Boolean {
             val app = context.applicationContext as MessengerApplication
             if (app.emergency.phase().blocksMessenger || !canShowNotifications(context)) return false
-            val settings = app.alertPreferences
-            settings.setEnabled(true)
+            app.alertPreferences.setEnabled(true)
+            return resumeIfEnabled(context)
+        }
+
+        internal fun resumeIfEnabled(context: Context): Boolean {
+            val app = context.applicationContext as MessengerApplication
+            if (!app.alertPreferences.enabled.value || !MessengerSessionStore(app, "default").exists() ||
+                app.emergency.phase().blocksMessenger || !canShowNotifications(context)) return false
             return try {
                 val intent = Intent(context, MessengerBackgroundSyncService::class.java).setAction(ACTION_START)
                 ContextCompat.startForegroundService(context, intent)
@@ -238,6 +289,32 @@ class MessengerBackgroundSyncService : Service() {
             (context.applicationContext as MessengerApplication).alertPreferences.setEnabled(false)
             context.stopService(Intent(context, MessengerBackgroundSyncService::class.java))
         }
+
+        internal fun incomingNotification(context: Context, preview: String?, quietUpdate: Boolean = false): Notification {
+            fun builder(text: String) = NotificationCompat.Builder(context, INCOMING_MESSAGES_CHANNEL)
+                .setSmallIcon(R.drawable.ic_messenger_notification)
+                .setContentTitle("New Vellivex message")
+                .setContentText(text)
+                .setContentIntent(openAppIntent(context, INCOMING_MESSAGE_NOTIFICATION_ID))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setOnlyAlertOnce(quietUpdate)
+                .setAutoCancel(true)
+            val generic = "Open Vellivex to view it."
+            val publicVersion = builder(generic).setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build()
+            // SECRET keeps an already-posted snippet off a secure keyguard even before the screen-off
+            // broadcast arrives. Replace it with a normal generic alert once the device is locked.
+            return builder(preview ?: generic)
+                .setVisibility(if (preview == null) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_SECRET)
+                .setLocalOnly(preview != null)
+                .setPublicVersion(publicVersion).build()
+        }
+
+        private fun openAppIntent(context: Context, requestCode: Int): PendingIntent = PendingIntent.getActivity(
+            context,
+            requestCode,
+            Intent(context, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
 
         fun settingsIntent(context: Context): Intent {
             val manager = context.getSystemService(NotificationManager::class.java)

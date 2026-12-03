@@ -86,6 +86,8 @@ Stop the local runner with Ctrl+C. Remove the fixture state after the test run a
 
 ## Checks and release limits
 
+To check Alpha15 on stock Android and GrapheneOS, follow the [two-phone field test](docs/two-phone-field-test.md). It covers locked-screen alerts, Wi-Fi Direct range and reconnection, calls and attachments.
+
 See the [architecture and trust boundaries](docs/architecture.md), [release acceptance checks](docs/release-acceptance.md) and [local server instructions](server/README.md). The release checklist tracks what was actually run. Passing a local smoke test cannot establish locked-device delivery, independent security assurance or stock Android and GrapheneOS behavior.
 
 Original source is GPL-3.0-or-later. See the repository [LICENSE](../../LICENSE) and [NOTICE](../../NOTICE) for license and attribution information.

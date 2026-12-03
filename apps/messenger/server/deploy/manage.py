@@ -2,7 +2,7 @@
 """Manage an isolated Vellivex Messenger private beta on its owner’s Linux host."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -12,6 +12,7 @@ import pwd
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from vellivex_email_state import EmailState, InvalidEmail, normalize_email, sign
 OWNER_EMAIL = "v@vellivex.com"
 STABLE_FILES = ("identity-secret", "synapse-signing.key", "macaroon-secret", "invited-emails")
 HOSTNAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
+PILOT_DATABASES = ("hardened.sqlite", "media-budget.sqlite")
 FORMAT = 1
 STOPPED_STATES = {"created", "dead", "exited"}
 ACTIVE_STATES = {"paused", "restarting", "running"}
@@ -165,7 +167,9 @@ def proxy_config(domain: str, mode: str) -> str:
         address + " {",
         '    header Strict-Transport-Security "max-age=31536000"',
         "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify "
-        "/_synapse/client/vellivex/erasure/request /_synapse/client/vellivex/erasure/confirm /_synapse/client/vellivex/erasure/status /_synapse/client/vellivex/erasure/execute",
+        "/_synapse/client/vellivex/erasure/request /_synapse/client/vellivex/erasure/confirm /_synapse/client/vellivex/erasure/status /_synapse/client/vellivex/erasure/execute "
+        "/_synapse/client/vellivex/hardened/status /_synapse/client/vellivex/hardened/checkout /_synapse/client/vellivex/hardened/portal "
+        "/_synapse/client/vellivex/call/create /_synapse/client/vellivex/call/send /_synapse/client/vellivex/call/poll /_synapse/client/vellivex/call/end",
         "    handle @matrix {",
         *guard,
         "        reverse_proxy synapse:8008 {",
@@ -377,6 +381,9 @@ def pack(source: Path, path: Path) -> None:
         archive.add(source / "messenger.dump", arcname="messenger.dump")
         if (source / "erasure-closures.json").is_file():
             archive.add(source / "erasure-closures.json", arcname="erasure-closures.json")
+        for name in PILOT_DATABASES:
+            if (source / name).is_file():
+                archive.add(source / name, arcname=name)
         for name in STABLE_FILES + ("media",):
             archive.add(source / "synapse" / name, arcname="synapse/" + name)
 
@@ -386,7 +393,7 @@ def unpack(path: Path, target: Path) -> None:
         files = set()
         for member in archive:
             p = PurePosixPath(member.name)
-            allowed = member.isfile() and member.name in {"metadata.json", "messenger.dump", "erasure-closures.json"}
+            allowed = member.isfile() and member.name in {"metadata.json", "messenger.dump", "erasure-closures.json", *PILOT_DATABASES}
             if p.parts[0:2] == ("synapse", "media"):
                 allowed = True
             if len(p.parts) == 2 and p.parts[0] == "synapse" and p.parts[1] in STABLE_FILES:
@@ -420,8 +427,17 @@ def backup(stack: Stack, output: Path, recipient: str) -> None:
             raise ValueError("Could not confirm that Synapse stopped before the backup")
         with TemporaryDirectory(dir=stack.state) as work:
             temporary = Path(work)
-            write_config(temporary / "metadata.json", {"format": FORMAT, "domain": stack.meta["domain"], "erasure_closures": 1})
             source_data = stack.state / "synapse"
+            databases = [name for name in PILOT_DATABASES if (source_data / name).is_file()]
+            for name in databases:
+                with closing(sqlite3.connect((source_data / name).as_uri() + "?mode=ro", uri=True)) as src, \
+                        closing(sqlite3.connect(temporary / name)) as dst:
+                    src.backup(dst)
+                    if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                        raise ValueError("Could not verify private database snapshot")
+                (temporary / name).chmod(0o600)
+            write_config(temporary / "metadata.json", {"format": FORMAT, "domain": stack.meta["domain"],
+                         "erasure_closures": 1, "pilot_databases": databases})
             closures = email_state(source_data).export_closures() if (source_data / "email.sqlite").exists() else []
             atomic_write(temporary / "erasure-closures.json", json.dumps(closures))
             (temporary / "synapse").symlink_to(stack.state / "synapse", target_is_directory=True)
@@ -463,12 +479,23 @@ def restore(stack: Stack, source: Path, identity: Path) -> None:
         payload = temporary / "archive"
         source_meta = json.loads((payload / "metadata.json").read_text(encoding="utf-8"))
         has_closures = source_meta.pop("erasure_closures", None)
+        databases = source_meta.pop("pilot_databases", [])
+        if databases != [name for name in PILOT_DATABASES if (payload / name).is_file()]:
+            raise ValueError("Missing or unexpected private database snapshot")
         ledger = payload / "erasure-closures.json"
         if (has_closures not in (None, 1) or (has_closures == 1) != ledger.is_file()
                 or source_meta != {"format": FORMAT, "domain": stack.meta["domain"]}):
             raise ValueError("Backup format or Matrix server name does not match this deployment")
         restored_data = temporary / "replacement"
         shutil.copytree(prior_data, restored_data)
+        for name in databases:
+            with closing(sqlite3.connect((payload / name).as_uri() + "?mode=ro", uri=True)) as src:
+                if src.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise ValueError("Damaged private database snapshot")
+            shutil.copyfile(payload / name, restored_data / name)
+            (restored_data / name).chmod(0o600)
+        atomic_write(restored_data / "hardened-restore-review",
+                     "Reconcile subscriptions created after this snapshot with the billing provider before reopening checkout.\n")
         for name in STABLE_FILES:
             atomic_write(restored_data / name, (payload / "synapse" / name).read_text(encoding="utf-8"))
         if has_closures:

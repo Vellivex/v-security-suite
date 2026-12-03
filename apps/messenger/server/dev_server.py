@@ -36,7 +36,7 @@ def configure(state: Path, port: int) -> Path:
         "signing_key_path": str(state / "homeserver.signing.key"),
         "macaroon_secret_key": private_file(state / "synapse-macaroon-secret"),
         "media_store_path": str(state / "media"),
-        "max_upload_size": "2M",
+        "max_upload_size": "5M",
         "database": {"name": "sqlite3", "args": {"database": str(state / "homeserver.sqlite")}},
         "listeners": [{
             "port": port,
