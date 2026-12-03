@@ -131,6 +131,9 @@ class MessengerGroupSynapseTest {
                 "audio/mp4" to MessengerAttachmentKind.Voice,
             )
             for ((mime, kind) in media) {
+                // Keep synthetic sends within Synapse's default 0.2 messages/second token refill.
+                // The same account also sends invitations, controls and a group alert in this test.
+                delay(5_200)
                 val name = "fixture-${kind.name}"
                 assertTrue("Group attachment send failed", alice.sendAttachment(group, name, mime, binary,
                     voiceNote = kind == MessengerAttachmentKind.Voice, durationMillis = 320))
@@ -161,12 +164,13 @@ class MessengerGroupSynapseTest {
                     // A notification for the group must not reveal its name or switch Bob out of his DM.
                     assertTrue(bob.openRoom(aliceBob))
                     startBackgroundAlerts(context)
-                    assertTrue("Group send failed", sender.sendMessage(sample))
+                }
+                val accepted = sender.sendMessage(sample)
+                assertTrue("Group send failed (${sender.state.value.connection}): ${sender.state.value.error}", accepted)
+                if (sender === alice) {
                     checkPrivateGroupAlert(context)
                     assertEquals(aliceBob, bob.state.value.selectedRoomId)
                     assertTrue(bob.openRoom(group))
-                } else {
-                    assertTrue("Group send failed", sender.sendMessage(sample))
                 }
                 val sent = sender.await("server-acknowledged group send") { state ->
                     state.messages.any { it.text == sample && it.delivery == MessengerDelivery.Sent }
