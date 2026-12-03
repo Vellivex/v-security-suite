@@ -2,6 +2,8 @@ package com.vellivex.messenger
 
 import android.app.Application
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -14,7 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,7 +26,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.annotation.MainThread
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -219,7 +220,38 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
     fun send(text: String, accepted: () -> Unit) { viewModelScope.launch { if (repository.sendMessage(text)) accepted() } }
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    private val appLock by lazy { MessengerAppLockStore(this) }
+    private lateinit var biometric: MessengerBiometricUnlock
+    private var locked by mutableStateOf(true)
+    private var biometricMessage by mutableStateOf<String?>(null)
+    private var gateGeneration by mutableLongStateOf(0L)
+    private var resumed = false
+    private var recheckOnReturn = false
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF) lockWhenAway()
+        }
+    }
+
+    private fun lockWhenAway() {
+        recheckOnReturn = true
+        gateGeneration++
+        biometric.cancel()
+        biometricMessage = null
+        locked = appLock.enabled
+        MessengerBackgroundSyncService.setAppVisible(false)
+    }
+
+    private fun unlock(generation: Long) {
+        if (generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed) return
+        if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
+            getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) return
+        biometricMessage = null
+        locked = false
+        MessengerBackgroundSyncService.setAppVisible(true)
+    }
+
     private val model: MessengerViewModel by viewModels()
     private var invitedContact by mutableStateOf<String?>(null)
 
@@ -240,14 +272,42 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        MessengerBackgroundSyncService.setAppVisible(true)
+        if (recheckOnReturn) {
+            locked = appLock.enabled
+            recheckOnReturn = false
+        }
+        resumed = true
+        MessengerBackgroundSyncService.setAppVisible(!locked)
     }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        lockWhenAway()
+    }
+
+    override fun onStop() {
+        lockWhenAway()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(screenOff)
+        biometric.cancel()
+        super.onDestroy()
+    }
+
     override fun onPause() {
+        resumed = false
         MessengerBackgroundSyncService.setAppVisible(false)
         super.onPause()
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        biometric = MessengerBiometricUnlock(this)
+        locked = appLock.enabled
+        ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         if (savedInstanceState == null) receiveInvitation(intent)
         else invitedContact = savedInstanceState.getString("invitedContact")
         enableEdgeToEdge(
@@ -260,13 +320,53 @@ class MainActivity : ComponentActivity() {
                 primary = Accent, onPrimary = Ink, background = Ink, surface = Surface,
                 onBackground = Color(0xFFF0F6F9), onSurface = Color(0xFFF0F6F9),
                 surfaceVariant = Color(0xFF20323F), outline = Color(0xFF435866),
-            )) { MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null }) }
+            )) {
+                RestoreBackgroundAlerts(model)
+                if (locked) {
+                    val generation = gateGeneration
+                    key(generation) {
+                        MessengerLockedScreen(
+                            store = appLock,
+                            canUseBiometrics = appLock.biometricEnabled && biometric.available(),
+                            onBiometricUnlock = {
+                                biometric.unlock(
+                                    onSuccess = { if (appLock.biometricEnabled) unlock(generation) },
+                                    onError = { if (generation == gateGeneration) biometricMessage = it },
+                                )
+                            },
+                            onPinUnlocked = { unlock(generation) },
+                            biometricMessage = biometricMessage,
+                        )
+                    }
+                } else {
+                    MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
+                        appLock = appLock, biometric = biometric,
+                        onAppLockChanged = { if (!resumed || recheckOnReturn) lockWhenAway() })
+                }
+            }
         }
     }
 }
 
+// Receiving generic alerts uses the existing opt-in even when the inbox is locked.
 @Composable
-private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, clearInvitation: () -> Unit) {
+private fun RestoreBackgroundAlerts(model: MessengerViewModel) {
+    val context = LocalContext.current
+    val state by model.repository.state.collectAsStateWithLifecycle()
+    val settings = (context.applicationContext as MessengerApplication).alertPreferences
+    val requested by settings.enabled.collectAsStateWithLifecycle()
+    val ready = state.recovery == MessengerRecovery.Ready
+    LifecycleResumeEffect(requested, ready) {
+        if (requested && ready && !MessengerBackgroundSyncService.running.value) {
+            MessengerBackgroundSyncService.start(context)
+        }
+        onPauseOrDispose {}
+    }
+}
+
+@Composable
+private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, clearInvitation: () -> Unit,
+    appLock: MessengerAppLockStore, biometric: MessengerBiometricUnlock, onAppLockChanged: () -> Unit) {
     val state by model.repository.state.collectAsStateWithLifecycle()
     val alertsRunning by MessengerBackgroundSyncService.running.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -275,6 +375,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var alertsAllowed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var showProfile by remember { mutableStateOf(false) }
+    var showAppLock by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
     var signOut by remember { mutableStateOf(false) }
     val canUseMessages = state.recovery == MessengerRecovery.Ready
@@ -291,9 +392,6 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     }
     LifecycleResumeEffect(alertsRequested, canUseMessages) {
         alertsAllowed = MessengerBackgroundSyncService.canShowNotifications(context)
-        if (alertsRequested && canUseMessages && alertsAllowed && !MessengerBackgroundSyncService.running.value) {
-            MessengerBackgroundSyncService.start(context)
-        }
         onPauseOrDispose {}
     }
     LaunchedEffect(state.userId, state.recovery, state.hasSavedSession) {
@@ -330,6 +428,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     }
     if (showProfile && state.userId != null && (canUseMessages || state.recovery == MessengerRecovery.SetupRequired)) ProfileDialog(state.userId!!,
         recoveryReady = canUseMessages,
+        openAppLock = { showProfile = false; showAppLock = true },
         setupRecovery = { showProfile = false; model.createRecoveryKey() },
         alertsRunning = alertsRunning, alertsRequested = alertsRequested, alertsAllowed = alertsAllowed,
         toggleAlerts = {
@@ -344,8 +443,12 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
             }
         },
         close = { showProfile = false }, signOut = { showProfile = false; signOut = true })
+    if (showAppLock) MessengerAppLockSettings(
+        store = appLock, biometric = biometric, canUseBiometrics = biometric.available(),
+        onSettingsChanged = onAppLockChanged, onClose = { showAppLock = false; showProfile = true },
+    )
     if ((showNewChat || invitedContact != null) && canUseMessages && state.userId != null &&
-        !showProfile && !signOut && state.verification == null) {
+        !showProfile && !showAppLock && !signOut && state.verification == null) {
         val close = { showNewChat = false; clearInvitation() }
         NewChatDialog(initialContact = invitedContact, close = close, create = {
             close()
@@ -751,7 +854,7 @@ private fun NewChatDialog(initialContact: String?, close: () -> Unit, create: (S
 }
 
 @Composable
-private fun ProfileDialog(userId: String, recoveryReady: Boolean, setupRecovery: () -> Unit,
+private fun ProfileDialog(userId: String, recoveryReady: Boolean, setupRecovery: () -> Unit, openAppLock: () -> Unit,
     alertsRunning: Boolean, alertsRequested: Boolean, alertsAllowed: Boolean, toggleAlerts: () -> Unit,
     close: () -> Unit, signOut: () -> Unit) {
     val context = LocalContext.current
@@ -772,6 +875,7 @@ private fun ProfileDialog(userId: String, recoveryReady: Boolean, setupRecovery:
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, invitation) }, "Share your Vellivex ID"))
             }) { Icon(Icons.Outlined.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Share invitation") }
             HorizontalDivider()
+            OutlinedButton(onClick = openAppLock) { Text("App Lock") }
             if (recoveryReady) {
                 Text("Recovery is set up", fontWeight = FontWeight.SemiBold)
                 Text("Keep your saved key somewhere private. $RECOVERED_HISTORY_NOTE",
