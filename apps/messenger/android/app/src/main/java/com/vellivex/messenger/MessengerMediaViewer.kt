@@ -19,13 +19,17 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.ImageView
 import androidx.annotation.RequiresApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -39,8 +43,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -150,7 +156,7 @@ private sealed interface PreviewContent {
 }
 
 @Composable
-internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray) {
+internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray, revealInChat: Boolean = false) {
     val resources = LocalContext.current.resources
     val preview by produceState<PreviewContent>(PreviewContent.Loading, attachment, bytes) {
         value = withContext(Dispatchers.IO) {
@@ -166,20 +172,44 @@ internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteA
             } ?: PreviewContent.Unavailable
         }
     }
-    when (val p = preview) {
+    if (revealInChat) {
+        val requester = remember(bytes) { BringIntoViewRequester() }
+        Box(Modifier.fillMaxWidth().bringIntoViewRequester(requester)) {
+            MediaPreviewContent(preview, attachment.name, bytes)
+        }
+        LaunchedEffect(requester, preview) {
+            if (preview != PreviewContent.Loading) {
+                // The message grows after decoding, including when it was the bottom row in the chat.
+                withFrameNanos { }
+                requester.bringIntoView()
+            }
+        }
+    } else {
+        MediaPreviewContent(preview, attachment.name, bytes)
+    }
+}
+
+@Composable
+private fun MediaPreviewContent(p: PreviewContent, name: String, bytes: ByteArray) {
+    when (p) {
         PreviewContent.Loading -> CircularProgressIndicator()
         PreviewContent.Unavailable -> Text("A private preview is unavailable for this file.")
         is PreviewContent.Picture -> key(p.drawable) {
             val drawable = p.drawable
-            AndroidView(factory = { context -> ImageView(context).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                adjustViewBounds = true
-                contentDescription = attachment.name
-                setImageDrawable(drawable)
-            } }, modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp, max = 300.dp))
-            LifecycleResumeEffect(drawable) {
-                (drawable as? Animatable)?.start()
-                onPauseOrDispose { (drawable as? Animatable)?.stop() }
+            val bounds = Modifier.fillMaxWidth().heightIn(min = 60.dp, max = 300.dp)
+            if (drawable is BitmapDrawable) {
+                Image(bitmap = drawable.bitmap.asImageBitmap(), contentDescription = name, modifier = bounds)
+            } else {
+                AndroidView(factory = { context -> ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    adjustViewBounds = true
+                    contentDescription = name
+                    setImageDrawable(drawable)
+                } }, modifier = bounds)
+                LifecycleResumeEffect(drawable) {
+                    (drawable as? Animatable)?.start()
+                    onPauseOrDispose { (drawable as? Animatable)?.stop() }
+                }
             }
         }
         is PreviewContent.PlainText -> Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {

@@ -235,7 +235,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             val request = confirmation
             val detail = notice
             val operation = progress
-            if (bytes != null && event.attachment != null) MessengerMediaPreview(event.attachment, bytes)
+            if (bytes != null && event.attachment != null) MessengerMediaPreview(event.attachment, bytes, revealInChat = true)
             if (request != null) {
                 Text("Download using mobile data?")
                 TextButton(onClick = { confirmation = null; read(request, approvedMobile = true) }) { Text("Download") }
