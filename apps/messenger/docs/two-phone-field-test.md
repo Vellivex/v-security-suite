@@ -25,4 +25,26 @@ This optional test needs Android 10 or later on both phones and a disposable V C
 
 ## Calls and attachments
 
-On the same Wi-Fi with internet access, open the verified direct chat on both phones. Try a voice call and a video call. Verify the consent prompt, permission denial, answer and decline paths. Confirm intelligible two-way audio, remote video and that pressing Home or ending the call releases camera and microphone. Send a fictional photo and a short voice note, open both on the receiving phone and check that each shows the correct sender. Record the outcome of each check as passed, failed or untested.
+1. Start on the same Wi-Fi network with internet access. From a verified direct chat, start a voice call while the other phone is locked. Tap **Answer**, unlock if prompted and speak in both directions. Once connected, lock the calling phone, wait 30 seconds and speak again. Use the ongoing notification to end the call and check that the other phone disconnects. Reverse the roles and try **Decline**.
+2. Repeat with a video call. Check that each phone can see and hear the other. Lock one phone. The camera should stop sharing while audio continues. Unlock, return to Messenger and tap **Camera on**. Verify remote video resumes. End the call and check that the microphone and camera indicators turn off.
+3. Leave one phone on Wi-Fi and switch the other to mobile data. Repeat the voice test with **Help connect across networks** enabled on both phones. Record whether a connection was established and survived locking. An unconfigured media relay can prevent calls on some networks.
+4. Send a fictional photo, a voice note and a built-in GIF. Open each on the receiving phone. The normal attachment path should keep the chat unlocked. Record each observed pass, failure or untested step.
+
+## Everyday chat
+
+1. Start a one-hour timer from **Timer for next text** and send a distinctive test phrase. Do this first so the timer runs during the other checks. At expiry, reopen the conversation on both updated phones and search for the phrase. It should disappear from both timelines and search results. Recipients can still have copies they saved.
+2. Send a second message without a timer. Open its message menu, choose **Edit**, correct a word and save. Check the correction on the other phone. Choose **Search conversation** and search for the corrected word. Use **Search earlier messages** to check older history.
+3. Send a test file between 5 and 10 MiB and open it on the other phone. Use the GIF picker to search for and send an animation. If you have a second verified conversation, use **Forward** on the attachment and open the forwarded copy there.
+
+## Hardened tools
+
+1. On each existing complimentary account, open **Hardened tools** and tap **Refresh Hardened access**. Check for **Hardened is included free with this account.** No payment details are needed.
+2. Open each entry and use the tool's Back control to return to Messenger. Check V Cipher, VVault, VRelay, VGuard, VMail, VNumber, Vellivex Call, VPhone, VDecoy, VKey and VPhone Private. Check that online tools open inside Messenger. A tool can request approval to use your verified Vellivex account, or an email code on first sign-in.
+3. Encrypt fictional text in VVault and pass the encrypted package to VRelay. For V Cipher, use the separate offline Vault and the sealed-package test above. Keep real recovery material and account verification codes out of the test.
+
+## Three-person calls
+
+This part takes three signed-in participants. Two phones cover the direct voice, video, off-grid and attachment checks above.
+
+1. Open a group with exactly three verified members. Start a **Group voice call** while one participant is in another chat and the other has locked their phone. Both should receive an invitation. Decline the first call, then start another and choose **Join** on both receiving phones. Speak in turn and check each of the other two participants can hear you.
+2. Repeat with **Group video call** and check each participant can see both others. Keep the group call open throughout. Mute and unmute one phone, then end the call and confirm the camera and microphone indicators clear.

@@ -22,7 +22,7 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
         "MessengerGroupCall",{captureAllowed},{failed()})
 
     @Keep
-    private inner class Bridge {
+    internal inner class Bridge {
         private fun whenOpen(block:()->Unit){main.post { if(!closed) block() }}
         @JavascriptInterface fun ready()=whenOpen { ready.complete(Unit) }
         @JavascriptInterface fun contribution(raw:String)=whenOpen {

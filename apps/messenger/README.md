@@ -4,6 +4,14 @@ Messenger is an Android source alpha for one-to-one and private group text conve
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
 
+## Everyday messages and media
+
+The message menu includes **Reply**, **React**, **Edit** for your own delivered text, and **Forward** to another verified conversation. Forwarded attachments are re-encrypted for the destination. Open **Conversation options → Search conversation** to find a sender, filename or text. Choose **Search earlier messages** to load more of the conversation.
+
+Use **Conversation options → Timer for next text** to hide one outgoing text after one hour, one day or seven days. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
+
+Open **Attach → Search built-in GIFs** for ten searchable animations that work without an external GIF service. **GIF** still lets you pick a file from the phone. With an updated homeserver, Messenger accepts attachments up to 12 MiB and videos up to five minutes within that size. Previous pilot servers retain their existing 5 MiB limit.
+
 ## Private group chats
 
 Everyone in a group needs Alpha13 or later. Start a new conversation, choose **New group**, enter a name and select at least two verified contacts. A group can have up to 32 people including its creator. Each person can accept or decline the invitation. Open the member list to see who has joined, check verification, or leave. The creator can invite more verified contacts from the same service.
@@ -16,7 +24,11 @@ Open a verified direct chat and tap **Voice call** or **Video call**. On Alpha20
 
 To receive a call while Messenger is in the background, enable **Your profile → Enable background alerts** and allow Android notifications. With App Lock on, tapping **Answer** takes you through your usual unlock before Messenger connects. You can decline from the call notification.
 
-For a first test, connect both phones to the same Wi-Fi network. On different networks, each person can opt in to **Help connect across networks**. Calls use a direct media connection. Some mobile networks require a media relay and cannot connect in this pilot.
+For a first test, connect both phones to the same Wi-Fi network. On different networks, each person can opt in to **Help connect across networks**. This allows Cloudflare STUN discovery and, when the Messenger homeserver supplies short-lived credentials, a Vellivex TURN relay for encrypted media. Each participant controls their own setting. Networks that block direct connections need a working relay.
+
+An established one-to-one call can continue carrying audio when you press Home or lock the phone. The ongoing call notification can end the call. For video, Messenger releases the camera when you leave the call screen. Return to Messenger, unlock if prompted and tap **Camera on** to start sharing video again.
+
+Three-person voice and video calls are available on a server with group calls enabled. Create a private group containing exactly three joined and verified accounts. Open that conversation on all three devices, start a group voice or video call, and have each participant accept. Keep that conversation open during the call. Each phone can independently choose whether to use network discovery.
 
 ## App Lock
 
@@ -64,7 +76,7 @@ To move phones, save the key and complete **Sign out** on the old phone while it
 
 After signing in, open **Your profile → Enable background alerts** and allow Android notifications. A quiet, ongoing notification shows the connection status and has a **Stop** action. Incoming alerts contain only a generic prompt to open Vellivex. They include neither messages nor contact names. Denying notification permission leaves ordinary in-app messaging available.
 
-The user-enabled foreground service uses the same SDK connection as the app and works without Google Play services. It does not restart after force stop, process eviction or a device restart. Android sleep and battery policy can delay delivery; reopen the app and re-enable alerts after a restart. Events that cannot be decrypted when sync receives them may appear in the conversation later without an alert. This sideload alpha declares the specific foreground activity as `specialUse`; store distribution and physical-device delivery require further review.
+The user-enabled foreground service uses the same SDK connection as the app and works without Google Play services. When alerts are enabled, Messenger asks Android to restore its connection after a restart or an in-place update. Android sleep and battery policies can delay delivery. If you force-stop Messenger, open it again. Check the connection notification before relying on background alerts. Events that cannot be decrypted when sync receives them may appear in the conversation later without an alert. This sideload alpha declares the specific foreground activity as `specialUse`; store distribution and physical-device delivery require further review.
 
 ## Run the isolated test server
 
@@ -94,7 +106,7 @@ Stop the local runner with Ctrl+C. Remove the fixture state after the test run a
 
 ## Checks and release limits
 
-To check Alpha15 on stock Android and GrapheneOS, follow the [two-phone field test](docs/two-phone-field-test.md). It covers locked-screen alerts, Wi-Fi Direct range and reconnection, calls and attachments.
+To check the current build on stock Android and GrapheneOS, follow the [two-phone field test](docs/two-phone-field-test.md). It covers locked-screen alerts, Wi-Fi Direct range and reconnection, calls and attachments.
 
 See the [architecture and trust boundaries](docs/architecture.md), [release acceptance checks](docs/release-acceptance.md) and [local server instructions](server/README.md). The release checklist tracks what was actually run. Passing a local smoke test cannot establish locked-device delivery, independent security assurance or stock Android and GrapheneOS behavior.
 

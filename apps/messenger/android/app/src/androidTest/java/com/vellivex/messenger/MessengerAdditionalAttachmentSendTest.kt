@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -122,6 +123,25 @@ class MessengerAdditionalAttachmentSendTest {
                     compose.onNodeWithContentDescription("Attach media or file").performClick()
                     tap(action)
                 }
+                val gifQueries = listOf("wave", "grateful", "heart", "agree great", "negative",
+                    "joke", "toast", "amazed", "congratulations", "moon")
+                check(gifQueries.size == reactionGifs.size)
+                for (query in gifQueries) {
+                    val entry = matchingChatGifs(query).single()
+                    attach("Search built-in GIFs")
+                    expectUnlocked("Search built-in GIFs")
+                    compose.onNode(hasSetTextAction()).performTextReplacement(query)
+                    expectUnlocked(entry.label)
+                    if (query != "wave") assertTrue(compose.onAllNodes(hasText("Hello")).fetchSemanticsNodes().isEmpty())
+                    tap(entry.label)
+                    val name = "${entry.file}.gif"
+                    val original = context.assets.open("reaction-gifs/$name").use { it.readBytes() }
+                    try { sendAndCheckPeer(name, MessengerAttachmentKind.Gif, original) }
+                    finally { original.fill(0) }
+                }
+                assertEquals("Built-in GIF search should not need gallery access", PackageManager.PERMISSION_DENIED,
+                    context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES))
+
                 attach("Photo")
                 tap("Allow access to photos")
                 allowInAndroid("gallery", "Allow all", "Allow full access", "Allow")

@@ -77,10 +77,30 @@ def probe(enabled, groups):
             raise ValueError("Unexpected ingress for " + route)
 
 
-def wait_probe(enabled, groups):
+class Alpha21Profile:
+    names = FILES
+    saved_name = PREVIOUS_NAME
+
+    def configuration(self, original, groups):
+        return settings(original, groups)
+
+    def proxy(self, original, groups):
+        return ingress(original, groups)
+
+    def health(self, enabled, groups):
+        return probe(enabled, groups)
+
+    def home_matches(self, original, current, groups):
+        return self.configuration(original, groups) == current
+
+
+DEFAULT = Alpha21Profile()
+
+
+def wait_probe(enabled, groups, profile=DEFAULT):
     for attempt in range(8):
         try:
-            return probe(enabled, groups)
+            return profile.health(enabled, groups)
         except (OSError, ValueError, RuntimeError):
             if attempt == 7:
                 raise
@@ -100,8 +120,18 @@ def cohort_counts(data, issuer):
         return {"original": record[0], "remaining": count}
 
 
-def inspect(bundle, manifest):
-    if set(manifest["files"]) != set(FILES):
+def verify_issuer(stack, expected):
+    # The container returns only the public key after verifying local file permissions and type.
+    script = ("from pathlib import Path; from vellivex_hardened_pilot import pin, signing_key; "
+              "print(pin(signing_key(Path('/data'))))")
+    checked = stack.compose("exec", "-T", "synapse", "python", "-c", script,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if checked.stdout.decode("ascii").strip() != expected.strip():
+        raise ValueError("Current pilot issuer differs from the Android release")
+
+
+def inspect(bundle, manifest, profile=DEFAULT):
+    if set(manifest["files"]) != set(profile.names):
         raise ValueError("Unexpected release inventory")
     before = {}
     for name, entry in manifest["files"].items():
@@ -145,9 +175,9 @@ def validate_proxy(stack, content):
                   input=content, stdout=subprocess.DEVNULL)
 
 
-def rollback(stack, saved, manifest):
+def rollback(stack, saved, manifest, profile=DEFAULT):
     rec = json.loads((saved / "manifest.json").read_text())
-    if (rec["revision"] != manifest["revision"] or set(rec["files"]) != set(FILES)
+    if (rec["revision"] != manifest["revision"] or set(rec["files"]) != set(profile.names)
             or any(p["after"] != manifest["files"][n]["after"] or p["before"] not in manifest["files"][n]["before"]
                    for n, p in rec["files"].items())):
         raise ValueError("Rollback snapshot does not match release")
@@ -155,48 +185,50 @@ def rollback(stack, saved, manifest):
     home, proxy = (saved/"homeserver.before").read_bytes(), (saved/"Caddyfile").read_bytes()
     current = stack.state/"synapse/homeserver.yaml"
     if (broker.digest(home) != rec["homeserver"] or broker.digest(proxy) != rec["proxy"]
-            or current.read_bytes() not in (home, settings(home, groups))
-            or broker.PROXY.read_bytes() not in (proxy, ingress(proxy, groups))):
+            or current.read_bytes() not in (home, profile.configuration(home, groups))
+            or broker.PROXY.read_bytes() not in (proxy, profile.proxy(proxy, groups))):
         raise ValueError("Deployment configuration drifted since the snapshot")
     for name, entry in rec["files"].items():
         if (broker.source_hash(broker.SOURCE / name) not in entry.values()
                 or broker.source_hash(saved / name) != entry["before"]):
             raise ValueError("Rollback bytes changed: " + name)
-    # A failed proxy reload can leave its active bind mount different from the on-disk file.
-    broker.proxy_replace(stack, proxy)
+    # The original file was serving before installation. A failed reload can leave
+    # the proxy stopped, so recovery must not depend on executing Caddy inside it.
+    broker.write_private(broker.PROXY, proxy)
+    stack.compose("up", "-d", "--no-deps", "--force-recreate", "--wait", "proxy")
     broker.stop_broker(stack)
     broker.PREVIOUS = saved
     broker.restore_original_files(rec)
     broker.write_private(current, home)
     broker.start_broker(stack)
-    wait_probe(False, groups)
+    wait_probe(False, groups, profile)
     broker.write_private(saved / "phase", b"rolled-back\n")
 
 
-def install(stack, bundle, manifest, groups, archive):
-    saved = stack.state / PREVIOUS_NAME
+def install(stack, bundle, manifest, groups, archive, profile=DEFAULT):
+    saved = stack.state / profile.saved_name
     if saved.exists():
         phase = (saved / "phase").read_text().strip()
-        if phase == "open" and json.loads((saved / "manifest.json").read_text())["revision"] == manifest["revision"]:
-            rec = json.loads((saved / "manifest.json").read_text())
+        rec = json.loads((saved / "manifest.json").read_text())
+        if phase == "open" and rec["revision"] == manifest["revision"]:
             if groups != rec["groups"]:
                 raise ValueError("Installed group option differs")
-            verify_active(stack, saved, rec)
-            wait_probe(True, groups)
+            verify_active(stack, saved, rec, profile)
+            wait_probe(True, groups, profile)
             return
-        if phase != "rolled-back" or json.loads((saved / "manifest.json").read_text())["revision"] != manifest["revision"]:
+        if phase != "rolled-back" or rec["revision"] != manifest["revision"]:
             raise ValueError("Recover the existing rollout before retrying")
-    files = inspect(bundle, manifest)
+    files = inspect(bundle, manifest, profile)
     current = stack.state / "synapse/homeserver.yaml"
     home, proxy = current.read_bytes(), broker.PROXY.read_bytes()
-    new_home, new_proxy = settings(home, groups), ingress(proxy, groups)
+    new_home, new_proxy = profile.configuration(home, groups), profile.proxy(proxy, groups)
     broker.require_archive(archive)
     with archive.open("rb") as handle:
         if handle.readline(90).rstrip() != b"age-encryption.org/v1" or not 0 <= time.time()-archive.stat().st_mtime <= 86400:
             raise ValueError("Use the fresh encrypted backup from this rollout")
     cohort_counts(current.parent, (bundle / "issuer.spki.b64").read_text())
     validate_proxy(stack, new_proxy)
-    probe(False, groups)
+    profile.health(False, groups)
     if saved.exists():
         saved.rename(saved.with_name(saved.name + "-prior-" + str(time.time_ns())))
     make_snapshot(saved, files, home, proxy, groups, manifest["revision"])
@@ -212,21 +244,22 @@ def install(stack, bundle, manifest, groups, archive):
         broker.start_broker(stack)
         broker.write_private(saved / "phase", b"opening\n")
         broker.proxy_replace(stack, new_proxy)
-        verify_active(stack, saved, json.loads((saved / "manifest.json").read_text()))
-        wait_probe(True, groups)
+        verify_active(stack, saved, json.loads((saved / "manifest.json").read_text()), profile)
+        wait_probe(True, groups, profile)
     except BaseException:
-        rollback(stack, saved, manifest)
+        rollback(stack, saved, manifest, profile)
         raise
     broker.write_private(saved / "phase", b"open\n")
 
 
-def verify_active(stack, saved, record):
+def verify_active(stack, saved, record, profile=DEFAULT):
     group = record["groups"]
-    if (stack.state / "synapse/homeserver.yaml").read_bytes() != settings((saved / "homeserver.before").read_bytes(), group):
+    if not profile.home_matches((saved / "homeserver.before").read_bytes(),
+                                (stack.state / "synapse/homeserver.yaml").read_bytes(), group):
         raise ValueError("Installed homeserver settings differ")
-    if broker.PROXY.read_bytes() != ingress((saved / "Caddyfile").read_bytes(), group):
+    if broker.PROXY.read_bytes() != profile.proxy((saved / "Caddyfile").read_bytes(), group):
         raise ValueError("Installed ingress differs")
-    if any(broker.source_hash(broker.SOURCE / name) != entry["after"] for name,entry in record["files"].items()):
+    if any(broker.source_hash(broker.SOURCE / name) != entry["after"] for name, entry in record["files"].items()):
         raise ValueError("Installed server sources differ")
 
 
@@ -241,6 +274,10 @@ def main():
         raise ValueError("Use the existing Messenger service owner")
     bundle = Path(__file__).resolve().parent
     manifest = json.loads((bundle / "manifest.json").read_text())
+    profile = DEFAULT
+    if manifest.get("profile") == "billing":
+        from release_stripe_followup import BillingProfile
+        profile = BillingProfile()
     manager = manifest["files"]["deploy/manage.py"]
     if broker.source_hash(broker.SOURCE / "deploy/manage.py") not in (*manager["before"], manager["after"]):
         raise ValueError("Installed deployment manager differs")
@@ -249,31 +286,33 @@ def main():
     if stack.meta["domain"] != broker.DOMAIN or stack.meta["mode"] != "tunnel":
         raise ValueError("Deployment identity mismatch")
     with operator.locked(stack.state):
-        saved = stack.state / PREVIOUS_NAME
+        saved = stack.state / profile.saved_name
         pin = (bundle / "issuer.spki.b64").read_text()
         if broker.digest(pin.encode()) != manifest["issuer_sha256"]:
             raise ValueError("Android issuer pin differs")
         counts = cohort_counts(stack.state / "synapse", pin)
+        if args.action in ("preflight", "install"):
+            verify_issuer(stack, pin)
         if args.action == "install":
-            install(stack, bundle, manifest, args.group_calls, args.verified_archive)
+            install(stack, bundle, manifest, args.group_calls, args.verified_archive, profile)
         elif args.action == "rollback":
-            rollback(stack, saved, manifest)
+            rollback(stack, saved, manifest, profile)
         elif args.action == "preflight":
-            inspect(bundle, manifest)
-            settings((stack.state / "synapse/homeserver.yaml").read_bytes(), args.group_calls)
-            validate_proxy(stack, ingress(broker.PROXY.read_bytes(), args.group_calls))
+            inspect(bundle, manifest, profile)
+            profile.configuration((stack.state / "synapse/homeserver.yaml").read_bytes(), args.group_calls)
+            validate_proxy(stack, profile.proxy(broker.PROXY.read_bytes(), args.group_calls))
             stack.compose("config", "--quiet")
             stack.compose("exec", "-T", "synapse", "python", "-c", "import synapse; assert synapse.__version__=='1.165.0'")
-            probe(False, args.group_calls)
+            profile.health(False, args.group_calls)
         else:
             phase = (saved / "phase").read_text().strip() if saved.is_dir() else "original"
             if phase == "open":
                 rec = json.loads((saved / "manifest.json").read_text())
-                verify_active(stack, saved, rec)
-                probe(True, rec["groups"])
+                verify_active(stack, saved, rec, profile)
+                profile.health(True, rec["groups"])
             elif phase in ("original", "rolled-back"):
-                inspect(bundle, manifest)
-                probe(False, False)
+                inspect(bundle, manifest, profile)
+                profile.health(False, args.group_calls)
             else:
                 raise ValueError("Interrupted deployment; use the recorded snapshot to roll back")
             print("phase:", phase)

@@ -2,13 +2,16 @@ package com.vellivex.messenger
 
 import android.Manifest
 import android.content.ContentValues
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.MotionEvent
 import android.webkit.PermissionRequest
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
@@ -69,16 +72,39 @@ class MessengerHostedToolsTest {
                 onError = { failed.set(true); finished.countDown() }, blocked = { blocked.set(true) },
                 media = { media(page, it) }, cancelMedia = {}, pick = { pick(page, it) },
                 export = { _, _ -> fail("Unexpected export") })
-            web.settings.blockNetworkLoads = true
             frame.addView(web)
             page.resume()
             val document = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
                 <style>body{margin:0}button,input{height:68px;width:100%}</style>$content"""
-            web.loadDataWithBaseURL(tool.entryUrl, document, "text/html", "UTF-8", tool.entryUrl)
+            // loadDataWithBaseURL can leave WebView's document with an opaque origin. Use the
+            // production HTTPS navigation and client callbacks. Only the network response is local.
+            val production = web.webViewClient
+            web.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                    production.shouldOverrideUrlLoading(view, request)
+
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                    production.shouldInterceptRequest(view, request)?.let { return it }
+                    if (request.isForMainFrame && request.method == "GET" && request.url.toString() == tool.entryUrl) {
+                        return WebResourceResponse("text/html", "UTF-8", document.byteInputStream())
+                    }
+                    return WebResourceResponse("text/plain", "UTF-8", 404, "Fixture unavailable",
+                        emptyMap(), ByteArray(0).inputStream())
+                }
+
+                override fun onPageStarted(view: WebView, url: String, icon: android.graphics.Bitmap?) =
+                    production.onPageStarted(view, url, icon)
+                override fun onPageFinished(view: WebView, url: String) = production.onPageFinished(view, url)
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) =
+                    production.onReceivedError(view, request, error)
+            }
+            web.loadUrl(tool.entryUrl)
         }
         assertTrue("Timed out loading ${tool.name}", finished.await(15, TimeUnit.SECONDS))
         assertFalse("Could not open ${tool.name} fixture", failed.get())
-        assertEquals("true", js(web, "isSecureContext && document.readyState === 'complete'"))
+        assertEquals("Loaded the tool's HTTPS document", JSONObject.quote(tool.entryUrl), js(web, "location.href"))
+        assertEquals("Browser granted the tool a secure context", "true", js(web, "window.isSecureContext"))
+        assertEquals("Document finished loading", JSONObject.quote("complete"), js(web, "document.readyState"))
         compose.runOnUiThread { assertTrue(page.activeDocument()); assertEquals(tool.entryUrl, page.url()) }
         return Opened(page, web, blocked)
     }
@@ -144,6 +170,91 @@ class MessengerHostedToolsTest {
                 js(current.web, "localStorage.removeItem($field)")
             } finally { close(current) }
         }
+    }
+
+    // Omit the decorative site menu import. All application handlers run from the shipped source.
+    private fun client(name: String): String {
+        val source = instrumentation.context.assets.open("$name-ui.js").bufferedReader().use { it.readText() }
+        check("import '/site.js';" in source && "</script" !in source.lowercase())
+        return "<script>" + source.replace("import '/site.js';", "") + "</script>"
+    }
+
+    private fun waitJs(open: Opened, condition: String) =
+        compose.waitUntil(12_000) { js(open.web, "Boolean($condition)") == "true" }
+
+    @Test fun realInboxClientsReadAndDeleteSyntheticMailAndSwitchPublicNumberFeeds() {
+        prepare()
+        val mailHtml = """
+            <div id="mail-app" data-turnstile-sitekey="local-test"></div>
+            <input id="mail-address"><div id="mail-bot-check"></div>
+            <button id="mail-create">Create</button><button id="mail-refresh">Refresh</button>
+            <button id="mail-copy">Copy</button><button id="mail-delete">Delete</button>
+            <button id="mail-bot-retry">Retry</button><div id="mail-count"></div><div id="mail-empty"></div>
+            <div id="mail-from"></div><div id="mail-expiry"></div><div id="mail-body"></div>
+            <div id="mail-message-heading"></div><div id="mail-messages"></div><div id="mail-status"></div>
+            <script>
+              window.turnstile={render:(_,options)=>{setTimeout(()=>options.callback('local-fixture'),0);return 1;},remove(){}};
+              const boxId='a'.repeat(32), boxToken='b'.repeat(64), createdAt=Date.now();
+              const box={id:boxId,address:'v'+boxId+'@fixture.invalid',createdAt,expiresAt:createdAt+600000};
+              window.requestLog=[];
+              window.fetch=async(url,opts)=>{
+                const {pathname,origin}=new URL(url,location.href), method=opts.method||'GET';
+                if(origin!==location.origin)throw Error('Remote request');
+                let body,status=200;
+                if(pathname==='/api/mail/status')body={receivingEnabled:true,publicSignupEnabled:true};
+                else if(pathname==='/api/mail/inbox' && method==='POST' && JSON.parse(opts.body).turnstileToken==='local-fixture'){
+                    body={...box,token:boxToken};status=201;
+                }else if(pathname==='/api/mail/inbox/'+boxId && opts.headers.Authorization==='Bearer '+boxToken){
+                    if(method==='DELETE')status=204;
+                    else body={...box,messages:[{id:'c'.repeat(32),from:'test@fixture.invalid',subject:'Local message',text:'Inbox acceptance body'}]};
+                }else throw Error('Unknown local request');
+                window.requestLog.push(method+' '+pathname);
+                return new Response(status===204?null:JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+              };
+            </script>
+        """.trimIndent()
+        val mail = open(HardenedTool.Mail, mailHtml + client("mail"))
+        try {
+            waitJs(mail, "!document.querySelector('#mail-create').disabled")
+            js(mail.web, "document.querySelector('#mail-create').click()")
+            waitJs(mail, "document.querySelector('#mail-address').value.endsWith('@fixture.invalid')")
+            js(mail.web, "document.querySelector('#mail-refresh').click()")
+            waitJs(mail, "document.querySelector('#mail-messages button')")
+            js(mail.web, "document.querySelector('#mail-messages button').click()")
+            assertEquals(JSONObject.quote("Inbox acceptance body"), js(mail.web, "document.querySelector('#mail-body').textContent"))
+            js(mail.web, "document.querySelector('#mail-delete').click()")
+            waitJs(mail, "document.querySelector('#mail-address').value==='No active inbox'")
+            assertEquals("true", js(mail.web, "document.querySelector('#mail-messages').childElementCount===0 && requestLog.at(-1).startsWith('DELETE ')"))
+        } finally { close(mail) }
+
+        val smsHtml = """
+            <div id="sms-app" data-api-path="/api/public-sms"></div>
+            <select id="sms-provider"><option value="onlinesim">A</option><option value="gvpn">B</option></select>
+            <select id="sms-country"></select><select id="sms-number"></select><input id="sms-address">
+            <button id="sms-copy">Copy</button><button id="sms-refresh">Refresh</button>
+            <div id="sms-empty"></div><div id="sms-coverage"></div><div id="sms-updated"></div>
+            <div id="sms-inventory"></div><div id="sms-restrictions"></div><div id="sms-status"></div><div id="sms-messages"></div>
+            <script>
+              window.fetch=async(url)=>{
+                const {origin,pathname}=new URL(url,location.href);
+                if(origin!==location.origin || !['/api/public-sms','/api/public-sms-extra'].includes(pathname))throw Error('Unknown local request');
+                const first=pathname==='/api/public-sms', provider=first?'OnlineSim':'GetVirtualPhoneNumber';
+                const country=first?'44':'gb', national='7700900123';
+                const payload={provider,checkedAt:Date.now(),restrictions:'Synthetic feed',omittedMessages:0,
+                  countries:[{code:country,name:'United Kingdom',dialCode:'44'}],country,
+                  numbers:[{national,e164:'+44'+national,lastActivity:''}],number:national,
+                  messages:[{id:'synthetic',sender:'Fixture',text:'Sample from '+provider,receivedAt:''}]};
+                return new Response(JSON.stringify(payload),{status:200,headers:{'Content-Type':'application/json'}});
+              };
+            </script>
+        """.trimIndent()
+        val sms = open(HardenedTool.Number, smsHtml + client("sms"))
+        try {
+            waitJs(sms, "document.querySelector('.sms-body')?.textContent==='Sample from OnlineSim'")
+            js(sms.web, "const control=document.querySelector('#sms-provider');control.value='gvpn';control.dispatchEvent(new Event('change'))")
+            waitJs(sms, "document.querySelector('.sms-body')?.textContent==='Sample from GetVirtualPhoneNumber'")
+            assertEquals(JSONObject.quote("+447700900123"), js(sms.web, "document.querySelector('#sms-address').value"))
+        } finally { close(sms) }
     }
 
     @Test fun approvedVirtualMicrophoneAndCameraAcquireAndReleaseRealTracksOnlyForPermittedTools() {

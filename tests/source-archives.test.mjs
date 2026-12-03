@@ -125,6 +125,27 @@ test('source archive refuses extra SDK patches and native artifacts even if list
  });
 });
 
+test('source archive admits only the reviewed reaction GIF bytes at their original paths', async () => {
+ const directory = `${android}/app/src/main/assets/reaction-gifs`;
+ const path = `${directory}/hello.gif`;
+ const original = await readFile(new URL(`../${path}`, import.meta.url));
+ await checked(async t => {
+  await addReviewedFile(t.root, path, original);
+  const accepted = t.run();
+  assert.equal(accepted.status, 0, accepted.stderr);
+  await writeFile(join(t.root, path), Buffer.concat([original, Buffer.from('changed')]));
+  const changed = t.run();
+  assert.notEqual(changed.status, 0);
+  assert.match(changed.stderr, /Reaction GIF SHA-256 mismatch/);
+ });
+ await checked(async t => {
+  await addReviewedFile(t.root, `${directory}/extra.gif`, original);
+  const rejected = t.run();
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /Unapproved source file type/);
+ });
+});
+
 test('source archive refuses local properties and binary files disguised as Messenger source', async () => {
  for (const [path, contents, error] of [
   [`${android}/app/LOCAL.PROPERTIES`, 'sdk.dir=/private/path', /Private\/runtime input is forbidden/],

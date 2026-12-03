@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 import hardened_pilot as operator
 from hardened_billing import issuer, private_pem
 from manage import PILOT_DATABASES, atomic_write, write_config
-from test_hardened import FixtureProvider
+from test_hardened import FixtureProvider, dedicated_settings
 from vellivex_hardened import HardenedBilling
 from vellivex_hardened_pilot import FREE_PERIOD, LEDGER, SKU, binding, signing_key
 
@@ -105,7 +105,7 @@ class GrandfatherTests(TestCase):
         self.change()
         provider = FixtureProvider()
         flow = HardenedBilling(self.module, {"issuer_key_file":str(self.data/"hardened-issuer.pem"),
-                              "price_id":"price_fixture"}, provider, lambda:self.now)
+                              "price_id":"price_fixture", **dedicated_settings(self.data)}, provider, lambda:self.now)
         self.assertEqual(flow.act(A,"checkout",100)["state"], "active")
         self.assertEqual(flow.act(A,"portal",100), {"state":"unavailable"})
         self.assertEqual(provider.sessions,{})

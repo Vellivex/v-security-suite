@@ -16,6 +16,10 @@ internal class MessengerGroupCallTransport(context:Context,private val self:Stri
         val result=http.post("capabilities",JSONObject())
         result.getInt("version")==1 && result.getInt("maxMembers")==3
     }.getOrDefault(false)
+    private val incoming = GroupInvitationProbe(http::post)
+    fun invitationOpen(call: MessengerGroupCall) = incoming.isOpen(call)
+    fun decline(call: MessengerGroupCall) = incoming.decline(call)
+
     fun deviceId():String=http.deviceId()
     fun mediaRelay(): JSONObject? = http.mediaRelay()
     fun create(roomId:String,users:List<String>,callId:String):MessengerGroupCallBinding {
@@ -67,4 +71,33 @@ internal class MessengerGroupCallTransport(context:Context,private val self:Stri
         return seq to box
     }
     fun end(id:String) { http.post("end",JSONObject().put("id",id)) }
+}
+
+internal class GroupInvitationProbe(private val post: (String, JSONObject) -> JSONObject) {
+    private var inviteChecks: Boolean? = null
+
+    // The previous group relay advertised only version and room size. Its original
+    // invitation can still be answered after local Matrix verification.
+    fun isOpen(call: MessengerGroupCall): Boolean {
+        return try {
+            if (inviteChecks == null) {
+                val capabilities = post("capabilities", JSONObject())
+                if (capabilities.optInt("version") != 1 || capabilities.optInt("maxMembers") != 3) return false
+                inviteChecks = capabilities.optBoolean("inviteStatus", false)
+            }
+            if (inviteChecks == false) return true
+            val request = JSONObject().put("id", call.id).put("status", true)
+                .put("binding", call.binding.json()).put("caller", call.caller)
+            post("lease", request).getBoolean("ringing")
+        } catch (error: MessengerCallRelay.RelayError) {
+            if (error.status in setOf(400, 401, 403, 404, 409)) false else throw error
+        }
+    }
+
+    fun decline(call: MessengerGroupCall) {
+        if (!isOpen(call)) return
+        val request = JSONObject().put("id", call.id)
+        if (inviteChecks == true) request.put("epoch", call.epoch)
+        post("end", request)
+    }
 }

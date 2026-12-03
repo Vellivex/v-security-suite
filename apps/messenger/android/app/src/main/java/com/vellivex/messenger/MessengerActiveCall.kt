@@ -80,6 +80,8 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         private set
     var camera by mutableStateOf(invite.video)
         private set
+    var cameraMessage by mutableStateOf<String?>(null)
+        private set
     private var established = false
     private var completed = false
     private var begun = false
@@ -93,9 +95,12 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             else -> "Connecting…"
         }
     }, { reason ->
-        finish(if (reason == "route") "Couldn’t connect the phones directly. Try the same Wi-Fi network."
+        finish(if (reason == "route") "Couldn’t connect this call. Try putting both phones on the same Wi-Fi."
             else "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
-    }, onCameraUnavailable = { camera = false })
+    }, onCameraUnavailable = {
+        camera = false
+        cameraMessage = "Camera unavailable. Tap Camera on to try again."
+    })
 
     @MainThread fun serviceStarted() {
         if (completed || begun) return
@@ -111,6 +116,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 if (incoming != null && incoming.callId != invite.callId) repository.declineIncomingCall(incoming.callId)
             }
         }
+        scope.launch {
+            repository.incomingGroupCall.collect { incoming ->
+                if (incoming != null) repository.declineGroupCall(incoming.call.id)
+            }
+        }
         scope.launch { signal() }
     }
 
@@ -124,6 +134,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
 
     fun toggleCamera() {
         if (!connected || !invite.video || completed) return
+        cameraMessage = null
         camera = !camera
         browser.camera(camera)
     }
@@ -219,7 +230,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     after = seq
                 }
                 if (!connected && answered && now - started >= CALL_INVITE_LIFETIME + 40_000) {
-                    finish("Couldn’t connect the phones directly. Try the same Wi-Fi network.")
+                    finish("Couldn’t connect this call. Try putting both phones on the same Wi-Fi.")
                     break
                 }
                 delay(if (connected) 3000 else 700)

@@ -44,6 +44,8 @@ function rpc(op,id,slot,fields={}) {
   });
 }
 const browsers=[];
+const relayFixture=process.env.MESSENGER_LOCAL_TURN_FIXTURE
+  ? JSON.parse(await readFile(process.env.MESSENGER_LOCAL_TURN_FIXTURE,'utf8')) : null;
 try {
   for(let i=0;i<3;i++)browsers.push(await chromium.launch({executablePath:process.env.CHROME_EXECUTABLE||undefined,
     args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']}));
@@ -68,24 +70,31 @@ try {
           assert.equal('sdp' in box,false);assert.ok(box.data.length<94_000);await rpc('send',id,i,{box});
         });
         await page.goto(origin);
-        const content=await page.evaluate(async ({announcement,room,user,device,video})=>{
+        const content=await page.evaluate(async ({announcement,room,user,device,video,relay})=>{
           const {GroupCallSeat}=await import('/protocol.mjs');
           const {GroupCallMesh}=await import('/mesh.mjs');
           const connections=[],tracks=[],watchers=new Set();
           const Native=window.RTCPeerConnection;
           window.RTCPeerConnection=class extends Native {
-            constructor(opts){if(opts.iceServers.length)throw Error('Unexpected external ICE');super(opts);connections.push(this);}
+            constructor(opts){
+              if(relay){
+                if(opts.iceServers.length!==2 || JSON.stringify(opts.iceServers[1])!==JSON.stringify(relay))
+                  throw Error('Missing local relay configuration');
+                opts={...opts,iceServers:[relay],iceTransportPolicy:'relay'};
+              }else if(opts.iceServers.length)throw Error('Unexpected external ICE');
+              super(opts);connections.push(this);
+            }
           };
           const get=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
           navigator.mediaDevices.getUserMedia=async options=>{
             window.fixture.captureCount++;
             const stream=await get(options);tracks.push(...stream.getTracks());return stream;
           };
-          const seat=await GroupCallSeat.accept(announcement,room,user,device,{microphone:true,camera:video,stun:false});
+          const seat=await GroupCallSeat.accept(announcement,room,user,device,{microphone:true,camera:video,stun:Boolean(relay)});
           window.fixture={seat,connections,tracks,watchers,room,captureCount:0,remote:new Map(),ended:false,
             init(){
               const f=window.fixture;
-              f.mesh=new GroupCallMesh(seat,{authority:{read:async()=>{
+              f.mesh=new GroupCallMesh(seat,{mediaRelay:relay,authority:{read:async()=>{
                   const lease=await window.fixtureLease();
                   if(lease.binding[1]!==f.room.epoch||lease.devices.length!==3)throw Error('Incomplete group authority');
                   return f.room;
@@ -96,7 +105,7 @@ try {
                 }});
             }};
           return seat.contribution;
-        },{announcement,room,user:users[i],device:'PHONE'+i,video});
+        },{announcement,room,user:users[i],device:'PHONE'+i,video,relay:relayFixture?.[i]});
         await rpc('accept',id,i,{publicKey:content.seat[2]});
         events.push(envelope(users[i],room,content));
       }
@@ -124,8 +133,12 @@ try {
         endpoints=await Promise.all(fixture.map(({page})=>page.evaluate(async()=>{
           const links=[];
           for(const pc of fixture.connections){
-            const inbound=[...(await pc.getStats()).values()].filter(r=>r.type==='inbound-rtp'&&r.bytesReceived>0&&r.packetsReceived>0);
+            const stats=await pc.getStats();
+            const inbound=[...stats.values()].filter(r=>r.type==='inbound-rtp'&&r.bytesReceived>0&&r.packetsReceived>0);
+            const transport=[...stats.values()].find(r=>r.type==='transport'&&r.selectedCandidatePairId);
+            const pair=stats.get(transport?.selectedCandidatePairId);
             links.push({ice:pc.iceConnectionState,
+              relayed:stats.get(pair?.localCandidateId)?.candidateType==='relay' && stats.get(pair?.remoteCandidateId)?.candidateType==='relay',
               audio:inbound.some(r=>r.kind==='audio'&&r.totalSamplesReceived>0),
               video:inbound.some(r=>r.kind==='video'&&r.framesDecoded>0)});
           }
@@ -133,7 +146,7 @@ try {
         })));
         if(endpoints.some(p=>p.ended))break;
         connected=endpoints.every(p=>p.captures===1&&p.streams===2&&p.links.length===2&&
-          p.links.every(link=>link.audio&&(!video||link.video)));
+          p.links.every(link=>link.audio&&(!video||link.video)&&(!relayFixture||link.relayed)));
         if(connected)break;
         await new Promise(resolve=>setTimeout(resolve,100));
       }

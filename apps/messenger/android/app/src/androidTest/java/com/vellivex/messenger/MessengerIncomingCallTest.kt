@@ -227,6 +227,7 @@ class MessengerIncomingCallTest {
                         awaitText("Connected")
                         awaitText("Mute")
                         if (video) awaitText("Camera off")
+                        scenario.onActivity { assertFalse("A direct call already owns the media devices", app.calls.claimGroupCall()) }
                         verifyBackgroundMedia(scenario, peerWeb, receivingWeb, video)
                         if (video) compose.onNodeWithText("End call").performClick()
                         awaitCallClosed()
@@ -242,6 +243,19 @@ class MessengerIncomingCallTest {
                             throw AssertionError("Both endpoints received media and the recipient closed its window, but the caller did not receive hangup", timeout)
                         }
                         mark("callee hangup confirmed at caller")
+                        if (!video) {
+                            scenario.onActivity { assertTrue(app.calls.claimGroupCall()) }
+                            try {
+                                val busy = pair.ring(false)
+                                withTimeout(20_000) {
+                                    while (!withContext(Dispatchers.IO) { pair.relay.poll(busy.callId, 0).getBoolean("ended") }) {
+                                        compose.mainClock.advanceTimeBy(700)
+                                        delay(700)
+                                    }
+                                }
+                                compose.onNodeWithTag("incoming_call_answer").assertDoesNotExist()
+                            } finally { scenario.onActivity { app.calls.releaseGroupCall() } }
+                        }
                     } finally {
                         cipher.close()
                         runCatching { withContext(Dispatchers.IO) { pair.relay.end(invite.callId) } }

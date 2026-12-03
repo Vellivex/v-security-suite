@@ -137,6 +137,7 @@ class MessengerGroupSynapseTest {
             assertFalse(alice.checkCallPeer(group, bob.userId))
             assertFalse(alice.sendCallInvite(group, newMessengerCallInvite(group, alice.userId, bob.userId, false)))
             assertNull("A direct room was treated as a group call", alice.checkedGroupCallRoom(aliceBob))
+            exerciseGroupCallAdmission(context, carol, namespaces.last(), group, aliceBob)
             val originalBinding = exerciseGroupCall(context, fixture, clients, listOf(namespaces.first(), "default", namespaces.last()), group, auditToken)
             delay(5_200)
             exerciseVerifiedGroupVoiceMedia(context, clients, listOf(namespaces.first(), "default", namespaces.last()), group)
@@ -186,6 +187,19 @@ class MessengerGroupSynapseTest {
             assertTrue(alice.forwardMessage(group, reply.id, aliceBob))
             assertTrue("Open receiving DM", bob.openRoom(aliceBob))
             bob.await("independently encrypted forward") { it.messages.any { item -> item.forwarded && item.text == revised } }
+            assertTrue(bob.openRoom(group))
+            val large = ByteArray(5 * 1024 * 1024 + 137) { (it % 251).toByte() }
+            assertTrue(alice.sendAttachment(group, "larger.bin", "application/octet-stream", large))
+            val shared = alice.await("larger than previous attachment maximum") { state ->
+                state.messages.any { it.attachment?.name == "larger.bin" && it.id.startsWith('$') }
+            }.messages.single { it.attachment?.name == "larger.bin" }
+            assertTrue(alice.forwardMessage(group, shared.id, aliceBob))
+            assertTrue(bob.openRoom(aliceBob))
+            val forwardedFile = bob.await("re-encrypted forwarded attachment") { state ->
+                state.messages.any { it.forwarded && it.attachment?.name == "larger.bin" }
+            }.messages.single { it.forwarded && it.attachment?.name == "larger.bin" }
+            assertArrayEquals(large, bob.readAttachment(aliceBob, forwardedFile.id))
+            large.fill(0)
             assertTrue(bob.openRoom(group))
             val ephemeral = "Expiring $run"
             assertTrue(bob.sendTimedText(group, ephemeral, ChatExpiry.Hour))

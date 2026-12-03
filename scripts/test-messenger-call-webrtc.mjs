@@ -32,12 +32,15 @@ stun.on('message',(msg,peer) => {
 await new Promise((resolve,reject) => stun.once('error',reject).bind(0,'127.0.0.1',resolve));
 const browsers = [];
 const origin = 'http://127.0.0.1:' + server.address().port;
+const turnFixture=process.env.MESSENGER_LOCAL_TURN_FIXTURE
+  ? JSON.parse(await readFile(process.env.MESSENGER_LOCAL_TURN_FIXTURE,'utf8')) : null;
 try {
   for (let i = 0; i < 2; i++) browsers.push(await chromium.launch({
     executablePath: process.env.CHROME_EXECUTABLE || undefined, headless: true,
     args: ['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required'],
   }));
-  for (const [video, consent] of [[false,[false,false]],[true,[true,false]],[false,[false,true]]]) {
+  const cases=turnFixture?[[false,[true,true]],[true,[true,true]]]:[[false,[false,false]],[true,[true,false]],[false,[false,true]]];
+  for (const [video, consent] of cases) {
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
     try {
@@ -48,7 +51,7 @@ try {
           await pages[1-i].evaluate(data => window.callReceive(JSON.parse(data)),message);
         });
         await page.exposeFunction('testFailure', reason => failures.push(reason));
-        await page.addInitScript(({stunPort}) => {
+        await page.addInitScript(({stunPort,turn}) => {
           window.testTracks = [];
           const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
           navigator.mediaDevices.getUserMedia = async (...args) => {
@@ -61,23 +64,26 @@ try {
             constructor(config) {
               window.requestedIceServers = config.iceServers;
               if (config.iceServers.length) {
-                if (JSON.stringify(config.iceServers) !== JSON.stringify([{urls:'stun:stun.cloudflare.com:3478'}])) {
+                const expected=[{urls:'stun:stun.cloudflare.com:3478'}];
+                if(turn)expected.push(turn);
+                if (JSON.stringify(config.iceServers) !== JSON.stringify(expected)) {
                   throw Error('Unexpected ICE service');
                 }
-                config = {...config,iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]};
+                config = turn ? {...config,iceServers:[turn],iceTransportPolicy:'relay'}
+                  : {...config,iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]};
               }
               super(config);
               window.testPeer = this;
             }
           };
           window.MessengerCall = {ready:()=>{},send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
-        }, {stunPort:stun.address().port});
+        }, {stunPort:stun.address().port,turn:turnFixture?.[i]});
         await page.goto(origin);
       }
-      await pages[0].evaluate(([v,stun]) => window.callStart(true,v,stun),[video,consent[0]]);
+      await pages[0].evaluate(([v,stun,turn]) => window.callStart(true,v,stun,turn),[video,consent[0],turnFixture?.[0]]);
       assert.equal(await pages[0].evaluate(()=>window.testTracks.length),0,'no capture before answer');
       assert.equal(stunRequests,previousRequests,'no STUN before acceptance');
-      await pages[1].evaluate(([v,stun]) => window.callStart(false,v,stun),[video,consent[1]]);
+      await pages[1].evaluate(([v,stun,turn]) => window.callStart(false,v,stun,turn),[video,consent[1],turnFixture?.[1]]);
       const deadline = Date.now() + 45_000;
       let endpoints;
       do {
@@ -95,9 +101,20 @@ try {
       } while (true);
       assert.deepEqual(failures,[]);
       for (const [i,page] of pages.entries()) {
-        assert.deepEqual(await page.evaluate(()=>window.requestedIceServers),consent[i]?[{urls:'stun:stun.cloudflare.com:3478'}]:[]);
+        if(turnFixture) {
+          const types=await page.evaluate(async()=>{
+            const stats=await window.testPeer.getStats();
+            const transport=[...stats.values()].find(s=>s.type==='transport' && s.selectedCandidatePairId);
+            const pair=stats.get(transport?.selectedCandidatePairId);
+            return [stats.get(pair?.localCandidateId)?.candidateType, stats.get(pair?.remoteCandidateId)?.candidateType];
+          });
+          assert.deepEqual(types,['relay','relay'],'selected ICE pair must use the media relay at both ends');
+        } else {
+          assert.deepEqual(await page.evaluate(()=>window.requestedIceServers),consent[i]?[{urls:'stun:stun.cloudflare.com:3478'}]:[]);
+        }
       }
-      if (consent.some(Boolean)) assert.ok(stunRequests > previousRequests, 'consented local STUN contact');
+      if (turnFixture) assert.equal(stunRequests,previousRequests,'relay-only fixture does not need STUN');
+      else if (consent.some(Boolean)) assert.ok(stunRequests > previousRequests, 'consented local STUN contact');
       else assert.equal(stunRequests,previousRequests,'STUN off by default');
       for (const page of pages) {
         assert.equal(await page.evaluate(()=>{window.callMute(true);return window.testTracks.find(t=>t.kind==='audio').enabled;}),false);
@@ -112,7 +129,8 @@ try {
         }
         assert.equal(await page.evaluate(()=>{window.callStop();return window.testTracks.every(t=>t.readyState==='ended');}),true);
       }
-      console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.');
+      console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.'+
+        (turnFixture?' Both selected ICE candidates were authenticated TURN allocations.':''));
     } finally { await Promise.all(contexts.map(context=>context.close())); }
   }
 } finally {

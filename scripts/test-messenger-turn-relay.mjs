@@ -1,0 +1,56 @@
+// A local coturn fixture for the two-browser media test. Only loopback interfaces accept traffic.
+import {spawn} from 'node:child_process';
+import {randomBytes, createHmac, randomInt} from 'node:crypto';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import net from 'node:net';
+import {setTimeout as sleep} from 'node:timers/promises';
+
+const work=await mkdtemp(join(tmpdir(),'vellivex-turn-'));
+const group=process.argv.includes('--group');
+const secret=randomBytes(32).toString('hex');
+const probe=net.createServer();
+await new Promise((resolve,reject)=>probe.once('error',reject).listen(0,'127.0.0.1',resolve));
+const port=probe.address().port;
+await new Promise(resolve=>probe.close(resolve));
+const minPort=randomInt(49152,64000);
+const config=join(work,'turn.conf');
+await writeFile(config,[
+  'listening-ip=127.0.0.1','relay-ip=127.0.0.1','listening-port='+port,'min-port='+minPort,'max-port='+(minPort+24),
+  'realm=messenger.test','use-auth-secret','static-auth-secret='+secret,'no-tls','no-dtls','no-cli','no-tcp-relay',
+  'no-multicast-peers','allow-loopback-peers','total-quota=12','user-quota=4','relay-threads=1',
+  'pidfile='+join(work,'turn.pid'),'log-file='+join(work,'turn.log'),'simple-log',
+].join('\n')+'\n',{mode:0o600});
+const child=spawn(process.env.TURN_EXECUTABLE||'turnserver',['-c',config],{stdio:'ignore'});
+const closed=new Promise(resolve=>{child.once('error',resolve);child.once('exit',resolve);});
+try {
+  let ready=false;
+  for(let attempt=0;attempt<60&&!ready;attempt++){
+    ready=await new Promise(resolve=>{
+      const socket=net.connect(port,'127.0.0.1');
+      socket.once('connect',()=>{socket.destroy();resolve(true);});
+      socket.once('error',()=>resolve(false));
+    });
+    if(!ready)await sleep(100);
+    if(child.exitCode!==null)break;
+  }
+  if(!ready)throw Error('Local coturn could not start.');
+  const accounts=Array.from({length:group?3:2},()=>{
+    const username=Math.floor(Date.now()/1000)+600+':'+randomBytes(8).toString('hex');
+    return {urls:['turn:127.0.0.1:'+port+'?transport=udp'],username,
+      credential:createHmac('sha1',secret).update(username).digest('base64')};
+  });
+  const file=join(work,'local-credentials.json');
+  await writeFile(file,JSON.stringify(accounts),{mode:0o600});
+  const script=group?'test-messenger-group-call.mjs':'test-messenger-call-webrtc.mjs';
+  const test=spawn(process.execPath,[new URL(script,import.meta.url).pathname],{
+    env:{...process.env,MESSENGER_LOCAL_TURN_FIXTURE:file},stdio:'inherit',
+  });
+  const code=await new Promise((resolve,reject)=>{test.once('error',reject);test.once('exit',resolve);});
+  if(code!==0)throw Error('Relay-only browser media check failed.');
+} finally {
+  if(child.pid && child.exitCode===null)child.kill();
+  await closed;
+  await rm(work,{recursive:true,force:true});
+}

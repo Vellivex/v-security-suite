@@ -30,6 +30,11 @@ internal fun timedTextContent(text: String, expiry: ChatExpiry) = JSONObject().p
     .put("body", TIMED_FALLBACK).put(EXPIRY_FIELD, JSONObject().put("version", 1)
         .put("text", text).put("duration_ms", expiry.millis))
 
+internal fun MessengerState.withoutExpiredTexts(now: Long = System.currentTimeMillis()): MessengerState {
+    if (messages.none { it.expiresAt != null && it.expiresAt <= now }) return this
+    return copy(messages = messages.filter { it.expiresAt == null || it.expiresAt > now })
+}
+
 internal fun MessengerMessage.canForward() = expiresAt == null && !callRecord &&
     delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent) && messengerTransferName(text) == null
 
@@ -42,6 +47,7 @@ internal fun searchChatMessages(messages: List<MessengerMessage>, query: String)
     val needle = query.trim()
     if (needle.isEmpty()) return emptyList()
     return messages.asReversed().filter {
+        if (it.expiresAt != null) return@filter false
         (it.attachment?.name?.contains(needle, ignoreCase = true) == true) ||
             (messengerTransferName(it.text) == null && it.text.contains(needle, ignoreCase = true)) ||
             it.sender.contains(needle, ignoreCase = true)

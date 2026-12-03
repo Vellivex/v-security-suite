@@ -60,6 +60,25 @@ class GroupCallControls(unittest.IsolatedAsyncioTestCase):
         await self.result(409,self.send("accept",self.people[1],key="different"))
         await self.result(403,self.send("send",to=self.people[1].user,data="not yet"))
 
+    async def test_invitation_probe_is_exact_private_and_grants_no_seat(self):
+        binding = (await self.create())["binding"]
+        alice, bob, _ = self.people
+        probe = {"status": True, "binding": binding, "caller": alice.user}
+        before = dict(self.relay.sessions[self.id].touched)
+        self.assertEqual(await self.send("lease", bob, **probe), {"ringing": True})
+        self.assertEqual(await self.send("lease", bob, **{**probe, "caller": bob.user}), {"ringing": False})
+        self.assertEqual(await self.send("lease", bob, **{**probe, "binding": [self.room, "other", binding[2]]}), {"ringing": False})
+        self.assertEqual(self.relay.sessions[self.id].touched, before)
+        self.assertEqual(self.relay.sessions[self.id].seats, {})
+        await self.result(403, self.send("lease", self.person(9), **probe))
+        await self.result(403, self.send("lease", bob))
+        await self.result(404, self.send("end", bob, epoch=secrets.token_urlsafe(18)))
+        self.assertEqual(await self.send("lease", bob, **probe), {"ringing": True})
+        await self.send("accept", bob, key="fixture")
+        self.assertEqual(await self.send("lease", bob, **probe), {"ringing": False})
+        await self.send("end", bob, epoch=binding[1])
+        await self.result(404, self.send("lease", bob, **probe))
+
     async def test_immutable_separate_queues_and_bounded_single_event_response(self):
         await self.create()
         await self.accept_all()

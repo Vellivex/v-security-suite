@@ -15,6 +15,13 @@ val universalApk = providers.gradleProperty("messengerUniversalApk")
     .map { it.toBooleanStrict() }
     .orElse(false)
 
+// Exercise the actual web clients with local provider fixtures only in the Android test APK.
+val hostedInboxAssetsDir = layout.buildDirectory.dir("generated/assets/hostedInboxAndroidTest")
+val hostedInboxTestAssets = tasks.register<Sync>("prepareHostedInboxTestAssets") {
+    from(rootProject.file("../../../web")) { include("mail-ui.js", "sms-ui.js") }
+    into(hostedInboxAssetsDir)
+}
+
 android {
     namespace = "com.vellivex.messenger"
     compileSdk = 36
@@ -58,8 +65,11 @@ android {
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1") }
     // The device interoperability test loads the browser implementation from its original source.
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("../../vault"))
+    sourceSets.getByName("androidTest").assets.srcDir(hostedInboxAssetsDir)
     testOptions { unitTests.isReturnDefaultValues = true }
 }
+
+tasks.matching { it.name == "mergeDebugAndroidTestAssets" }.configureEach { dependsOn(hostedInboxTestAssets) }
 
 val releaseServerUrl = providers.gradleProperty("messengerProductionServerUrl").orElse("").map { value ->
     val message = "Set -PmessengerProductionServerUrl to the HTTPS origin of the Vellivex messaging service for release builds."

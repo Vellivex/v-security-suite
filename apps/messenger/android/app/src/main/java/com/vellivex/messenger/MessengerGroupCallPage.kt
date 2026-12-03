@@ -30,13 +30,13 @@ internal class MessengerGroupCallPage(private val video:Boolean, private val ass
     private var view:WebView?=null
     private var rendererGone=false
     @Volatile private var closed = false
-    fun create(context: Context, bridge: Any): FrameLayout = FrameLayout(context).also { frame ->
+    fun create(context: Context, bridge: MessengerGroupCallWebView.Bridge): FrameLayout = FrameLayout(context).also { frame ->
         try { frame.addView(createWebView(context,bridge)) }
         catch (_: RuntimeException) { handler.post { if (!closed) onFailure() } }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebView(context: Context, bridge: Any): WebView = WebView(context).apply {
+    private fun createWebView(context: Context, bridge: MessengerGroupCallWebView.Bridge): WebView = WebView(context).apply {
         view = this
         settings.javaScriptEnabled = true
         settings.allowFileAccess = false

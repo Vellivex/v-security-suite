@@ -69,6 +69,12 @@ class MessengerBackgroundSyncService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == MessengerGroupCallNotifications.DECLINE) {
+            val id = MessengerGroupCallNotifications.takeDecline(intent)
+            if (foreground && id != null) scope.launch { repository.declineGroupCall(id) }
+            if (!foreground) stopSelf()
+            return if (foreground) START_STICKY else START_NOT_STICKY
+        }
         if (intent?.action == MessengerCallNotifications.ACTION_DECLINE) {
             val callId = MessengerCallNotifications.declineRequest(intent)
             if (foreground && callId != null) scope.launch { repository.declineIncomingCall(callId) }
@@ -130,6 +136,20 @@ class MessengerBackgroundSyncService : Service() {
                     postNotification(MessengerCallNotifications.ID, MessengerCallNotifications.notification(this@MessengerBackgroundSyncService, call))
                     postedCall = call.callId
                 }
+            }
+        }
+        scope.launch {
+            combine(repository.incomingGroupCall, repository.incomingCall, appVisible, messenger.alertPreferences.revision) { event, direct, visible, _ ->
+                event?.takeIf { !visible && direct == null && messenger.calls.current == null && !messenger.calls.groupCallActive &&
+                    messenger.alertPreferences.enabled.value && !messenger.emergency.phase().blocksMessenger && it.call.current() &&
+                    repository.state.value.userId?.let { self -> !messenger.alertPreferences.isMuted(self, it.call.roomId) } == true &&
+                    channelEnabled(notifications, MessengerCallNotifications.CHANNEL) }
+            }.distinctUntilChanged().collect { event ->
+                if (event == null) {
+                    notifications.cancel(MessengerGroupCallNotifications.ID)
+                    if (repository.incomingGroupCall.value == null) MessengerGroupCallNotifications.invalidate()
+                } else postNotification(MessengerGroupCallNotifications.ID,
+                    MessengerGroupCallNotifications.notification(this@MessengerBackgroundSyncService, event.call))
             }
         }
         scope.launch {
@@ -195,6 +215,8 @@ class MessengerBackgroundSyncService : Service() {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
             notifications.cancel(MessengerCallNotifications.ID)
+            notifications.cancel(MessengerGroupCallNotifications.ID)
+            MessengerGroupCallNotifications.invalidate()
             MessengerCallNotifications.invalidate()
         }
         active.value = false

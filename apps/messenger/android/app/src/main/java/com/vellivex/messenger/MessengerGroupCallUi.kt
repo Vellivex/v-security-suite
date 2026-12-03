@@ -1,6 +1,8 @@
 package com.vellivex.messenger
 
 import android.Manifest
+import android.app.KeyguardManager
+import android.os.PowerManager
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,11 +13,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +36,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
@@ -42,108 +49,125 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-private data class GroupCallRequest(val video: Boolean, val invitation: MessengerGroupCallEvent? = null)
+private data class GroupCallRequest(val room: MessengerRoom, val video: Boolean, val invitation: MessengerGroupCallEvent? = null)
 private data class GroupCallConsent(val request: GroupCallRequest, val allowStun: Boolean)
 
 @Composable
-internal fun MessengerGroupCallControls(state: MessengerState, repository: MatrixRepository) {
+internal fun MessengerGroupCallControls(state: MessengerState, start: (Boolean) -> Unit) {
     val room = state.selectedRoom ?: return
     val self = state.userId ?: return
     if (!state.canSend || !room.isGroup || room.members.size != 3 ||
         room.members.any { !it.verified || it.membership != MessengerMembership.Joined || it.membershipEvent == null }) return
     val context = LocalContext.current
-    val calls = (context.applicationContext as MessengerApplication).calls
     val relay = remember(self) { MessengerGroupCallTransport(context.applicationContext, self) }
     var available by remember(room.id, self) { mutableStateOf(false) }
     LaunchedEffect(room.id, relay) { available = withContext(Dispatchers.IO) { relay.available() } }
-    if (!available) return
+    if (available) Row {
+        TextButton(onClick = { start(false) }) { Text("Group voice call") }
+        TextButton(onClick = { start(true) }) { Text("Group video call") }
+    }
+}
 
-    var proposed by remember(room.id, self) { mutableStateOf<GroupCallRequest?>(null) }
-    var pending by remember(room.id, self) { mutableStateOf<GroupCallConsent?>(null) }
-    var active by remember(room.id, self) { mutableStateOf<GroupCallConsent?>(null) }
-    var status by remember(room.id, self) { mutableStateOf<String?>(null) }
-    var dismissed by remember(room.id, self) { mutableStateOf<List<String>>(emptyList()) }
-    fun dismiss(id: String) { dismissed = (dismissed + id).takeLast(16) }
-    val incoming = state.messages.asReversed().firstNotNullOfOrNull { message ->
-        message.groupCallEvent?.takeIf { event -> !message.own && event.isInvitation && event.sender != self &&
-            event.call.id !in dismissed && event.call.current() && event.call.binding.matches(room) }
-    }
-    LaunchedEffect(incoming?.call?.id) {
-        if (incoming != null) {
-            delay((incoming.call.expiresAt - System.currentTimeMillis()).coerceAtLeast(0))
-            dismiss(incoming.call.id)
-        }
-    }
+@Composable
+internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRepository, foreground: Boolean,
+    outgoing: Pair<String, Boolean>?, clearOutgoing: () -> Unit, onStatus: (String) -> Unit) {
+    val self = state.userId ?: return
+    val context = LocalContext.current
+    val app = context.applicationContext as MessengerApplication
+    val calls = app.calls
+    val scope = rememberCoroutineScope()
+    val relay = remember(self) { MessengerGroupCallTransport(app, self) }
+    val incoming by repository.incomingGroupCall.collectAsStateWithLifecycle()
+    val direct by repository.incomingCall.collectAsStateWithLifecycle()
+    val preferencesRevision by app.alertPreferences.revision.collectAsStateWithLifecycle()
+    var pending by remember(self) { mutableStateOf<GroupCallConsent?>(null) }
+    var confirmed by remember(self) { mutableStateOf<GroupCallConsent?>(null) }
+    var active by remember(self) { mutableStateOf<GroupCallConsent?>(null) }
+    fun unlocked() = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false &&
+        context.getSystemService(PowerManager::class.java)?.isInteractive == true
     fun permissions(video: Boolean) = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
         else arrayOf(Manifest.permission.RECORD_AUDIO)
     fun granted(request: GroupCallRequest) = permissions(request.video).all {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
-    fun activate(consent: GroupCallConsent) {
-        val invite = consent.request.invitation
-        if (invite != null && (!invite.call.current() || !invite.call.binding.matches(room))) {
-            status = "This group call invitation expired."
-        } else if (!calls.claimGroupCall()) {
-            status = "End your current call before joining another."
-        } else {
-            if (invite != null) dismiss(invite.call.id)
-            active = consent
-        }
-    }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val consent = pending
         pending = null
-        if (consent != null && granted(consent.request)) activate(consent)
-        else status = "Allow microphone access to join. Video calls also need camera access."
+        if (consent != null && granted(consent.request)) confirmed = consent
+        else onStatus("Allow microphone access to join. Video calls also need camera access.")
     }
-    Column {
-        if (incoming != null && active == null) {
-            Text("${incoming.sender} invited you to a group ${if (incoming.call.video) "video" else "voice"} call.")
-            Row {
-                TextButton(onClick = { status = null; proposed = GroupCallRequest(incoming.call.video, incoming) }) { Text("Answer") }
-                TextButton(onClick = {
-                    dismiss(incoming.call.id)
-                    CoroutineScope(Dispatchers.IO).launch { runCatching { relay.end(incoming.call.id) } }
-                }) { Text("Decline") }
-            }
-        } else if (active == null) {
-            Row {
-                TextButton(onClick = { status = null; proposed = GroupCallRequest(false) }) { Text("Group voice call") }
-                TextButton(onClick = { status = null; proposed = GroupCallRequest(true) }) { Text("Group video call") }
-            }
+    LaunchedEffect(confirmed, foreground) {
+        val consent = confirmed ?: return@LaunchedEffect
+        if (!foreground || !unlocked()) return@LaunchedEffect
+        val request = consent.request
+        val invitation = request.invitation
+        if (!calls.claimGroupCall()) {
+            confirmed = null
+            onStatus("End your current call before joining another.")
+            return@LaunchedEffect
         }
-        status?.let { Text(it) }
+        var admitted = false
+        try {
+            val verified = if (invitation != null) repository.openGroupCallInvitation(invitation)
+                else repository.checkedGroupCallRoom(request.room.id)?.takeIf { state.selectedRoomId == it.id }
+            if (verified == null || !unlocked()) onStatus("This verified group call is no longer available.")
+            else {
+                active = consent.copy(request = request.copy(room = verified))
+                admitted = true
+            }
+        } finally {
+            if (!admitted) calls.releaseGroupCall()
+            confirmed = null
+        }
     }
-    proposed?.let { request ->
-        var allowStun by remember(request) { mutableStateOf(false) }
+
+    LaunchedEffect(calls.current, active, incoming?.call?.id) {
+        val invite = incoming ?: return@LaunchedEffect
+        if (calls.current != null || active != null) repository.declineGroupCall(invite.call.id)
+    }
+
+    val event = incoming?.takeIf { direct == null && calls.current == null && active == null &&
+        confirmed == null && pending == null && it.sender != self }
+    val incomingRoom = event?.let { invite -> state.rooms.firstOrNull(invite.call.binding::matches) }
+    val request = if (event != null && incomingRoom != null) GroupCallRequest(incomingRoom, event.call.video, event)
+        else outgoing?.let { (roomId, video) -> state.selectedRoom?.takeIf { it.id == roomId }?.let { GroupCallRequest(it, video) } }
+    val muted = remember(incomingRoom?.id, preferencesRevision) { incomingRoom?.let { app.alertPreferences.isMuted(self, it.id) } ?: true }
+    MessengerIncomingRingtone(event?.call?.id?.takeIf { foreground && !muted })
+    if (request != null && foreground && active == null && confirmed == null && pending == null && !calls.groupCallActive && calls.current == null) {
+        val invite = request.invitation
         val mode = if (request.video) "video" else "voice"
-        val verb = if (request.invitation == null) "Start" else "Answer"
-        AlertDialog(onDismissRequest = { proposed = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            title = { Text("$verb group $mode call?") },
+        var discover by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
+        fun dismiss() {
+            if (invite != null) scope.launch { repository.declineGroupCall(invite.call.id) }
+            clearOutgoing()
+        }
+        AlertDialog(onDismissRequest = ::dismiss, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text(if (invite != null) "Incoming group $mode call" else "Start group $mode call?") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
+                Text(request.room.title, style = MaterialTheme.typography.titleLarge)
+                if (invite != null) Text("Calling from ${invite.sender}")
+                Text(request.room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
                 Text("${if (request.video) "Your microphone and camera turn on" else "Your microphone turns on"} once all three people accept. Keep the group chat open. Each phone can see the other phones’ network addresses.")
-                Row(Modifier.fillMaxWidth().toggleable(allowStun, role = Role.Checkbox) { allowStun = it },
+                Row(Modifier.fillMaxWidth().toggleable(discover, role = Role.Checkbox) { discover = it },
                     verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = allowStun, onCheckedChange = null)
+                    Checkbox(checked = discover, onCheckedChange = null)
                     Text("Help connect across networks")
                 }
-                Text("If enabled, Cloudflare sees your IP address for connection discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.")
-            } }, confirmButton = { TextButton(onClick = {
-                proposed = null
-                val consent = GroupCallConsent(request, allowStun)
-                if (granted(request)) activate(consent) else {
-                    pending = consent
-                    launcher.launch(permissions(request.video))
+                if (discover) Text("Cloudflare sees your IP address for discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.")
+            } }, confirmButton = { Button(onClick = {
+                if (foreground && unlocked()) {
+                    clearOutgoing()
+                    val consent = GroupCallConsent(request, discover)
+                    if (granted(request)) confirmed = consent else { pending = consent; launcher.launch(permissions(request.video)) }
                 }
-            }) { Text("$verb call") } },
-            dismissButton = { TextButton(onClick = { proposed = null }) { Text("Cancel") } })
+            }) { Text(if (invite != null) "Join" else "Start call") } },
+            dismissButton = { OutlinedButton(onClick = ::dismiss) { Text(if (invite != null) "Decline" else "Cancel") } })
     }
     active?.let { consent ->
         DisposableEffect(consent) { onDispose { calls.releaseGroupCall() } }
-        GroupCallDialog(room, self, consent, repository, relay) { result ->
+        GroupCallDialog(consent.request.room, self, consent, repository, relay) { result ->
             active = null
-            status = result
+            onStatus(result)
         }
     }
 }

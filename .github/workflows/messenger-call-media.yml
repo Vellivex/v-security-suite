@@ -7,6 +7,7 @@ on:
       - 'apps/messenger/android/app/src/main/assets/messenger-call/**'
       - 'apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerCall*.kt'
       - 'scripts/test-messenger-call-webrtc.mjs'
+      - 'scripts/test-messenger-turn-relay.mjs'
       - 'tests/messenger-call-consent.test.mjs'
       - '.github/workflows/messenger-call-media.yml'
   push:
@@ -15,6 +16,7 @@ on:
       - 'apps/messenger/android/app/src/main/assets/messenger-call/**'
       - 'apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerCall*.kt'
       - 'scripts/test-messenger-call-webrtc.mjs'
+      - 'scripts/test-messenger-turn-relay.mjs'
       - 'tests/messenger-call-consent.test.mjs'
       - '.github/workflows/messenger-call-media.yml'
 
@@ -52,3 +54,9 @@ jobs:
           fi
       - name: Exchange voice and video RTP across independent browsers on a local fixture
         run: node scripts/test-messenger-call-webrtc.mjs
+      - name: Verify two-way audio and video using relay-only ICE candidates
+        run: |
+          sudo systemctl mask --runtime coturn.service
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends coturn
+          node scripts/test-messenger-turn-relay.mjs

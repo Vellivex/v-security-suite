@@ -103,6 +103,44 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
     /** In-process routing only. Neither identifier is included in an Android notification. */
     internal val backgroundMessageEvents: SharedFlow<VerifiedMessageEvent> = mutableBackgroundMessageEvents.asSharedFlow()
 
+    private val groupInvitations = MessengerIncomingGroupCalls(scope) { event ->
+        val self = state.value.userId
+        if (self != null && self != event.sender && event.call.members.any { it.userId == self })
+            MessengerGroupCallTransport(appContext, self, sessionNamespace) else null
+    }
+    internal val incomingGroupCall = groupInvitations.incoming
+
+    internal suspend fun declineGroupCall(id: String) {
+        val self = state.value.userId ?: return
+        val event = groupInvitations.take(id) ?: return
+        if (self == event.sender || event.call.members.none { it.userId == self }) return
+        withContext(Dispatchers.IO) {
+            try { MessengerGroupCallTransport(appContext, self, sessionNamespace).decline(event.call) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* Dismissal stays local if the call already ended or the server is offline. */ }
+        }
+    }
+
+    internal suspend fun openGroupCallInvitation(event: MessengerGroupCallEvent): MessengerRoom? =
+        operation(null, "Could not open the verified group call.") {
+            val c = requireConnection()
+            val self = c.client.userId()
+            if (groupInvitations.incoming.value != event || self == event.sender || event.call.members.none { it.userId == self }) return@operation null
+            c.client.getRoom(event.call.roomId)?.use { room ->
+                val fresh = currentGroupCallRoom(c, room) ?: return@use null
+                if (!event.call.current() || !event.call.binding.matches(fresh) ||
+                    !MessengerGroupCallTransport(appContext, self, sessionNamespace).invitationOpen(event.call) ||
+                    groupInvitations.take(event.call.id) != event) return@use null
+                if (opened?.room?.id != fresh.id || opened?.matches(fresh) != true) {
+                    updateSdkRoomSubscriptions(c, state.value.rooms, fresh.id)
+                    closeTimeline(fresh.id)
+                    attachTimeline(c, room, fresh)
+                }
+                mutableState.update { it.copy(selectedRoomId = fresh.id) }
+                fresh
+            }
+        }
+
     private val incomingCalls = MessengerIncomingCalls(scope, { invite ->
         MessengerCallRelay(appContext, invite.callee, sessionNamespace).isRinging(invite.callId)
     })
@@ -1119,6 +1157,7 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
 
     private suspend fun updateBackgroundSubscriptions(c: Connection, rooms: List<MessengerRoom>) {
         incomingCalls.retainOnly(rooms)
+        groupInvitations.retainOnly(rooms)
         val eligible = rooms.filter(::isNotificationRoom).associateBy { it.id }
         for (roomId in c.backgroundSubscriptions.keys - eligible.keys) {
             c.backgroundSubscriptions.remove(roomId)?.apply { cancel(); close() }
@@ -1136,7 +1175,7 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
                 // The live subscription starts with the next sync. A cold restore can already
                 // have received the ringing event before recovery made this room eligible.
                 val info = eligible.getValue(roomId)
-                if (!info.isGroup) catchUpLatestCall(c, it, info)
+                if (!info.isGroup || info.members.size == 3) catchUpLatestCall(c, it, info)
             }
         }
     }
@@ -1145,24 +1184,67 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
         try {
             val latest = room.latestEvent()
             try {
-                if (latest !is LatestEventValue.Remote || latest.isOwn || latest.sender != info.peerId ||
+                if (latest !is LatestEventValue.Remote || latest.isOwn || !info.acceptsSender(latest.sender) ||
                     latest.timestamp.toLong() < System.currentTimeMillis() - CALL_INVITE_LIFETIME) return
                 val kind = (latest.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message
                 val text = kind?.content?.msgType as? MessageType.Text ?: return
-                if (text.content.body !in CALL_INVITE_BODIES) return
+                if (text.content.body !in (if (info.isGroup) GROUP_CALL_FALLBACKS else CALL_INVITE_BODIES)) return
             } finally { latest.destroy() }
             room.timeline().use { timeline ->
                 val id = timeline.latestEventId() ?: return
                 val event = timeline.getEventTimelineItemByEventId(id)
                 try {
-                    if (!event.isRemote || event.isOwn || event.sender != info.peerId ||
+                    if (!event.isRemote || event.isOwn || !info.acceptsSender(event.sender) ||
                         !canRenderStrictTimelineText(true, event.lazyProvider.getShields(true))) return
-                    val invite = originalContent(event)?.let(::parseMessengerCallInvite) ?: return
+                    val original = originalContent(event) ?: return
+                    if (info.isGroup) {
+                        val groupEvent = parseMessengerGroupCallEvent(original, info, event.sender) ?: return
+                        // The caller posts its own acceptance shortly after the invitation. A
+                        // restored client may see that acceptance as the latest room message.
+                        val invite = if (groupEvent.isInvitation) groupEvent
+                            else cachedGroupInvitation(timeline, info, groupEvent.call, c.client.userId())
+                        invite?.let(groupInvitations::offer)
+                        return
+                    }
+                    val invite = parseMessengerCallInvite(original) ?: return
                     if (invite.isCurrent(info.id, event.sender, c.client.userId())) incomingCalls.offer(invite)
                 } finally { event.destroy() }
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: ClientException) { /* Live sync remains subscribed even if the cache is unavailable. */ }
+    }
+
+    private suspend fun cachedGroupInvitation(timeline: Timeline, room: MessengerRoom, call: MessengerGroupCall,
+        self: String): MessengerGroupCallEvent? {
+        val found = kotlinx.coroutines.CompletableDeferred<MessengerGroupCallEvent>()
+        val handle = timeline.addListener(object : TimelineListener {
+            override fun onUpdate(diff: List<TimelineDiff>) {
+                try {
+                    for (change in diff) {
+                        val items = when (change) {
+                            is TimelineDiff.Reset -> change.values.takeLast(32)
+                            is TimelineDiff.Append -> change.values.takeLast(32)
+                            is TimelineDiff.PushBack -> listOf(change.value)
+                            else -> emptyList()
+                        }
+                        for (item in items.asReversed()) {
+                            val event = item.asEvent() ?: continue
+                            try {
+                                if (!event.isRemote || event.isOwn || event.sender == self || event.sender != call.caller ||
+                                    !canRenderStrictTimelineText(true, event.lazyProvider.getShields(true))) continue
+                                val invitation = originalContent(event)?.let { parseMessengerGroupCallEvent(it, room, event.sender) }
+                                if (invitation?.isInvitation == true && invitation.call == call) {
+                                    found.complete(invitation)
+                                    return
+                                }
+                            } finally { event.destroy() }
+                        }
+                    }
+                } finally { diff.forEach(TimelineDiff::destroy) }
+            }
+        })
+        return try { withTimeoutOrNull(750) { found.await() } }
+        finally { handle.cancel(); handle.close() }
     }
 
     // The timeline exposes the remote event shield but omits its sending device. Only the
@@ -1223,7 +1305,11 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
                     return@withLock
                 }
                 if (room == null || !isNotificationRoom(room) || sender == c.client.userId() || !room.acceptsSender(sender)) return@withLock
-                if (groupControl && parseMessengerGroupCallEvent(content, room, sender)?.isInvitation != true) return@withLock
+                if (groupControl) {
+                    if (encryption.senderDeviceId.isNullOrBlank() || encryption.senderCurve25519Key.isNullOrBlank() || encryption.sessionId.isNullOrBlank()) return@withLock
+                    parseMessengerGroupCallEvent(content, room, sender)?.let(groupInvitations::offer)
+                    return@withLock
+                }
                 c.notifiedEvents += eventId
                 if (c.notifiedEvents.size > MAX_NOTIFIED_EVENTS) c.notifiedEvents.remove(c.notifiedEvents.first())
                 if (!textMessage && MatrixMediaFile.parse(content.optJSONObject("file"), c.client.userIdServerName()) == null) return@withLock
@@ -1457,6 +1543,16 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
                 }
                 val rendered = visibleMessages(slot)
                 // Timeline decryption can complete after the sync-only background callback.
+                rendered.asReversed().firstNotNullOfOrNull { message ->
+                    message.groupCallEvent?.takeIf { !message.own && it.isInvitation && it.call.current() }
+                }?.let { event ->
+                    scope.launch {
+                        gate.withLock {
+                            if (connection === c && opened === slot && state.value.recovery == MessengerRecovery.Ready)
+                                groupInvitations.offer(event)
+                        }
+                    }
+                }
                 rendered.asReversed().firstNotNullOfOrNull { it.callInvite }?.let { invite ->
                     scope.launch {
                         gate.withLock {
@@ -1743,6 +1839,7 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
         val old = connection
         connection = null
         incomingCalls.reset()
+        groupInvitations.reset()
         closeTimeline()
         if (old != null) {
             old.pendingRecoveryKey?.close()

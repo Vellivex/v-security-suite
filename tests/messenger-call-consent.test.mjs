@@ -45,6 +45,20 @@ for (const stun of [undefined,false,true]) {
     assert.equal(tracks[0].stopped,true);
   });
 }
+test('TURN is local opt-in and temporary credentials never enter signaling',async()=>{
+  const relay={urls:['turn:turn.vellivex.com'],username:'temporary-local-user',credential:'synthetic-private-credential'};
+  for(const help of [false,true]){
+    const {window,networks,sent}=endpoint();
+    window.callStart(true,false,help,relay);
+    window.callReceive({type:'accept',mediaRelay:{urls:'turn:unexpected.test'},allowStun:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(networks,[help?[{urls:'stun:stun.cloudflare.com:3478'},relay]:[]]);
+    assert.deepEqual(Object.keys(sent[0]).sort(),['sdp','type']);
+    assert.equal(JSON.stringify(sent).includes(relay.credential),false);
+    window.callStop();
+  }
+});
+
 test('callee only acknowledges after explicitly starting and waits for caller offer before capture',()=>{
   const {window,captures,networks,sent}=endpoint();
   assert.deepEqual(sent,[]);

@@ -226,7 +226,12 @@ class AppAccess {
       AND (browser_hash IS NULL OR browser_hash=?) RETURNING *`, browserHash, flowHash, now, browserHash).first();
     if (!flow) fail(401, 'flow_expired');
     const prior = await this.sso(request, false);
-    const grant = await this.takeMessengerClaim(flow, prior);
+    let grant = null;
+    try { grant = await this.takeMessengerClaim(flow, prior); }
+    catch (error) {
+      if (error instanceof AccessError) throw error;
+      // A disabled or unavailable optional bridge must leave ordinary email sign-in available.
+    }
     const session = grant?.row ?? prior;
     return json({ flowId, appName: 'Vellivex apps', csrf: await this.crypto.mac('csrf', `${flowHash}\0${browserHash}`),
       signedIn: Boolean(session), ...(session ? { email: await this.crypto.open(session.email_index, session.email_cipher) } : {}), expiresAt: flow.expires_at

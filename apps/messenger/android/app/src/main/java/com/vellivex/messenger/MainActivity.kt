@@ -568,6 +568,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var signOut by remember { mutableStateOf(false) }
     val canUseMessages = state.recovery == MessengerRecovery.Ready
     val snackbars = remember { SnackbarHostState() }
+    var outgoingGroupCall by remember(state.userId) { mutableStateOf<Pair<String, Boolean>?>(null) }
     var outgoingCall by remember(state.userId) { mutableStateOf<MessengerCallInvite?>(null) }
     val startAlerts = {
         alertsAllowed = MessengerBackgroundSyncService.canShowNotifications(context)
@@ -644,10 +645,12 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                         earlier = { done -> model.run { done(loadEarlierMessages(roomId)) } },
                     )
                 }
-                Chat(state, back = { model.run { closeRoom() } },
+                Chat(state.withoutExpiredTexts(), back = { model.run { closeRoom() } },
                     send = { text, accepted -> model.send(text, accepted) }, media = media,
                     callControls = {
-                        if (state.selectedRoom?.isGroup == true) MessengerGroupCallControls(state, model.repository)
+                        if (state.selectedRoom?.isGroup == true) MessengerGroupCallControls(state) { video ->
+                            state.selectedRoomId?.let { outgoingGroupCall = it to video }
+                        }
                         else MessengerCallControls(state) { outgoingCall = it }
                     }, actions = actions,
                     openPackage = { packet -> toolsInput = packet; showTools = true },
@@ -743,6 +746,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     }
     val account = state.userId
     if (canUseMessages && account != null) key(account) {
+        MessengerGroupCallHost(state, model.repository, callForeground, outgoingGroupCall, clearOutgoing = { outgoingGroupCall = null },
+            onStatus = { message -> scope.launch { snackbars.showSnackbar(message) } })
         MessengerCallHost(account, state.rooms, model.repository, callForeground, outgoingCall, clearOutgoing = { outgoingCall = null },
             answerCallId = answerCallId, clearAnswer = clearAnswer,
             onStatus = { message -> scope.launch { snackbars.showSnackbar(message) } })

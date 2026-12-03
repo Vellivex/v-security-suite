@@ -159,7 +159,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(if (outgoing.video) "Start video call?" else "Start voice call?") },
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Call ${outgoing.callee} directly. Each phone may see the other’s network address.")
+                Text("Call ${outgoing.callee}? Each phone may see the other’s network address.")
                 CallNetworkDiscovery(discover) { discover = it }
             } },
             confirmButton = { TextButton(onClick = {
@@ -216,6 +216,7 @@ private fun MessengerCallDialog(call: MessengerActiveCall) {
         text = { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(call.peer)
             Text(call.stage)
+            call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },
                 modifier = Modifier.fillMaxWidth().height(if (call.invite.video) 210.dp else 1.dp))
             if (call.connected) Row {
