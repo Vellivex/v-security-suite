@@ -52,6 +52,14 @@ class MessengerOnboardingSmokeTest {
     }
 
     @Test
+    fun nearbyOpensFromSignedOutScreenAndReturnsWithoutSigningIn() {
+        compose.onNodeWithText("Nearby text without internet").performScrollTo().performClick()
+        compose.onNodeWithText("Nearby messages stay in this session. They do not appear in your account’s chats.").assertIsDisplayed()
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.onNodeWithText("Continue with email").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun freshInstallHasDefaultHttpsAndCanContinueWithTheKeyboardOpen() {
         field("Email address").assertExists()
         captureBlankOnboarding()

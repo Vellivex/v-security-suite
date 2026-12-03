@@ -1,0 +1,115 @@
+package com.vellivex.messenger
+
+import android.app.NotificationManager
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.security.KeyStore
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+
+internal class MessengerAlertPreferences(context: Context, namespace: String = "primary") {
+    init { require(namespace.matches(Regex("[A-Za-z0-9_-]{1,48}"))) }
+    private val app = context.applicationContext
+    private val store = app.getSharedPreferences(if (namespace == "primary") "message_alert_settings"
+        else "message_alert_settings_$namespace", Context.MODE_PRIVATE)
+    private val alias = "com.vellivex.messenger.muted.$namespace"
+    private val primary = namespace == "primary"
+    private val requested = MutableStateFlow(store.getBoolean("enabled", false))
+    private val changes = MutableStateFlow(0L)
+    val enabled = requested.asStateFlow()
+    val revision = changes.asStateFlow()
+    val previews: Boolean get() = store.getBoolean("preview_unlocked", false)
+    private val muted: Set<String> get() = store.getStringSet("muted", emptySet()).orEmpty()
+
+    @Synchronized fun setEnabled(value: Boolean) {
+        if (requested.value != value && store.edit().putBoolean("enabled", value).commit()) requested.value = value
+    }
+
+    @Synchronized fun setPreviews(value: Boolean): Boolean {
+        if (!store.edit().putBoolean("preview_unlocked", value).commit()) return false
+        if (!value) hideShownPreviewForAppLock()
+        changes.value++
+        return true
+    }
+
+    fun previewForVerifiedText(text: String, appLocked: Boolean): String? {
+        if (!previews || appLocked) return null
+        val clean = StringBuilder()
+        for (character in text) {
+            if (clean.length >= 140) break
+            if (character.isISOControl() || character.isWhitespace() || Character.getType(character) == Character.FORMAT.toInt()) {
+                if (clean.isNotEmpty() && clean.last() != ' ') clean.append(' ')
+            } else clean.append(character)
+        }
+        if (clean.isNotEmpty() && clean.last().isHighSurrogate()) clean.setLength(clean.length - 1)
+        return clean.toString().trim().takeIf { it.isNotEmpty() }
+    }
+
+    @Synchronized fun isMuted(account: String, room: String): Boolean {
+        if (account.isBlank() || room.isBlank()) return true
+        if (muted.isEmpty()) return false
+        // If the device keystore is temporarily unavailable, retain the user's silence preference.
+        val key = try { token(account, room, false) } catch (_: Exception) { null } ?: return true
+        return key in muted
+    }
+
+    @Synchronized fun setMuted(account: String, room: String, value: Boolean): Boolean {
+        if (account.isBlank() || room.isBlank()) return false
+        return try {
+            val current = muted
+            if (!value && current.isEmpty()) return true
+            val id = token(account, room, current.isEmpty() && value) ?: return false
+            val next = if (value) current + id else current - id
+            if (!store.edit().putStringSet("muted", next).commit()) return false
+            changes.value++
+            true
+        } catch (_: Exception) { false }
+    }
+
+    // Only account-scoped opaque tags are stored. Neither room IDs nor message text enter preferences.
+    private fun token(account: String, room: String, create: Boolean): String? {
+        val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = keys.getKey(alias, null) as? SecretKey
+        val key = existing ?: if (create) KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN).setDigests(KeyProperties.DIGEST_SHA256).build())
+        }.generateKey() else return null
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(key)
+        mac.update(account.encodeToByteArray())
+        mac.update(0.toByte())
+        return Base64.encodeToString(mac.doFinal(room.encodeToByteArray()), Base64.NO_WRAP or Base64.URL_SAFE)
+    }
+
+    fun clearForEmergency(): Boolean = clear()
+    fun clearForSignOut(): Boolean = clear()
+
+    fun hideShownPreviewForAppLock() {
+        if (!primary) return
+        val manager = app.getSystemService(NotificationManager::class.java) ?: return
+        val id = MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID
+        if (manager.activeNotifications.any { it.id == id && it.notification.visibility == android.app.Notification.VISIBILITY_SECRET }) {
+            manager.cancel(id)
+        }
+    }
+
+    private fun clearPosted() {
+        if (primary) app.getSystemService(NotificationManager::class.java)?.cancel(
+            MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID)
+    }
+
+    @Synchronized private fun clear(): Boolean {
+        clearPosted()
+        requested.value = false
+        changes.value++
+        if (!store.edit().clear().commit()) return false
+        return try {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
+            true
+        } catch (_: Exception) { false }
+    }
+}

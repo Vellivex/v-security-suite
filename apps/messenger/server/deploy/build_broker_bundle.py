@@ -20,6 +20,18 @@ BASELINE = {
 }
 
 
+ALPHA15_BASELINE = {
+    'vellivex_email_auth.py': "cc84d367b9a819c4929747a06c90d6d66d0afdd72f66da79d30b822a6e0236ee",
+    'vellivex_email_state.py': "30329d340f9eb4cab78c2ffc5c3efa3e6da31042bc6ad73746ff06a0be4c7d79",
+    'vellivex_erasure.py': "ae91d31755436c32740997a9dc8a2c6cb460f8517bbbc62cabd7044290fda665",
+    'deploy/manage.py': "c3a6970a98e5a83ac42c8ee7d92b4ae0f759cb76325f099bc38ecb423d3790fe",
+    "vellivex_calls.py": None,
+    "vellivex_hardened.py": None,
+    "vellivex_media_budget.py": None,
+    "deploy/hardened_billing.py": None,
+}
+
+
 def git(*args):
     return subprocess.check_output(["git", *args])
 
@@ -34,7 +46,9 @@ def build(revision, output):
     commit = git("rev-parse", "--verify", revision + "^{commit}").decode().strip()
     payload = {}
     pins = {}
-    for name, old in BASELINE.items():
+    alpha = 15 if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/vellivex_hardened.py"],
+                                 stderr=subprocess.DEVNULL).returncode == 0 else 14
+    for name, old in (ALPHA15_BASELINE if alpha == 15 else BASELINE).items():
         source = git("show", commit + ":" + ROOT + "/" + name)
         compile(source, name, "exec")
         payload["payload/" + name] = source
@@ -44,9 +58,11 @@ def build(revision, output):
     ).encode()
     for source, target in [
         ("release_broker.py", "release_broker.py"),
-        ("ALPHA14-BROKER-ROLLOUT.md", "README.md"),
+        (f"ALPHA{alpha}-BROKER-ROLLOUT.md", "README.md"),
     ]:
         payload[target] = git("show", commit + ":" + ROOT + "/deploy/" + source)
+    if alpha == 15:
+        payload["HARDENED-BILLING.md"] = git("show", commit + ":" + ROOT + "/deploy/HARDENED-BILLING.md")
     payload["SHA256SUMS"] = "".join(
         sha(v) + "  " + k + "\n" for k, v in sorted(payload.items())
     ).encode()
@@ -56,7 +72,7 @@ def build(revision, output):
             fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
         ) as tar:
             for path, data in sorted(payload.items()):
-                info = tarfile.TarInfo("alpha14-broker/" + path)
+                info = tarfile.TarInfo(f"alpha{alpha}-broker/" + path)
                 info.size = len(data)
                 info.mode = 0o644
                 info.uid = info.gid = info.mtime = 0

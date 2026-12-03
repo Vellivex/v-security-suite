@@ -3,5 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
     <application
         android:networkSecurityConfig="@xml/debug_network_security"
-        tools:replace="android:networkSecurityConfig" />
+        tools:replace="android:networkSecurityConfig">
+        <activity android:name="androidx.fragment.app.FragmentActivity" android:exported="false" />
+    </application>
 </manifest>

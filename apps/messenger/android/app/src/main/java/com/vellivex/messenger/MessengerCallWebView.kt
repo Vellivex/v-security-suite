@@ -1,0 +1,143 @@
+package com.vellivex.messenger
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.annotation.Keep
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+
+private const val CALL_ORIGIN = "https://appassets.androidplatform.net"
+private const val CALL_DOCUMENT = "$CALL_ORIGIN/call.html"
+
+/** Only the two shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
+internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
+    val onFailure: (String) -> Unit) {
+    val ready = CompletableDeferred<Unit>()
+    val outgoing = Channel<String>(4)
+    private val handler = Handler(Looper.getMainLooper())
+    private var view: WebView? = null
+    private var started = false
+    private var rendererGone = false
+    @Volatile private var closed = false
+
+    @Keep
+    private inner class Bridge {
+        @JavascriptInterface fun ready() { handler.post { if (!closed) ready.complete(Unit) } }
+        @JavascriptInterface fun send(data: String) {
+            if (data.length in 1..68_000) handler.post {
+                if (!closed && started && !outgoing.trySend(data).isSuccess) onFailure("media")
+            }
+        }
+        @JavascriptInterface fun status(value: String) { handler.post {
+            if (!closed && value in setOf("connected", "connecting", "reconnecting")) onStatus(value)
+        } }
+        @JavascriptInterface fun failure(reason: String) { handler.post {
+            if (!closed) onFailure(if (reason == "route") "route" else "media")
+        } }
+    }
+
+    fun create(context: Context): FrameLayout = FrameLayout(context).also { frame ->
+        try { frame.addView(createWebView(context)) }
+        catch (_: RuntimeException) { handler.post { if (!closed) onFailure("media") } }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(context: Context): WebView = WebView(context).apply {
+        view = this
+        settings.javaScriptEnabled = true
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        settings.domStorageEnabled = false
+        settings.javaScriptCanOpenWindowsAutomatically = false
+        settings.setSupportMultipleWindows(false)
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        settings.mediaPlaybackRequiresUserGesture = false
+        setDownloadListener { _, _, _, _, _ -> }
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                val resource = if (request.method != "GET") null else when (request.url.toString()) {
+                    CALL_DOCUMENT -> "text/html" to "index.html"
+                    "$CALL_ORIGIN/client.js" -> "application/javascript" to "client.js"
+                    else -> null
+                }
+                if (resource == null) return WebResourceResponse("text/plain", "utf-8", 404, "Not found",
+                    emptyMap(), ByteArrayInputStream(byteArrayOf()))
+                return WebResourceResponse(resource.first, "utf-8", 200, "OK", mapOf(
+                    "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
+                    "Permissions-Policy" to "camera=(self), microphone=(self), geolocation=()",
+                ), context.assets.open("messenger-call/${resource.second}"))
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                rendererGone = true
+                if (!closed) onFailure("media")
+                return true
+            }
+        }
+        webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest) {
+                val origin = request.origin
+                val trusted = origin.scheme == "https" && origin.host == Uri.parse(CALL_ORIGIN).host &&
+                    origin.port in listOf(-1, 443) && origin.userInfo == null && url == CALL_DOCUMENT
+                val allowed = buildSet {
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                        add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                    if (video && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                        add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                }
+                if (!closed && started && trusted && request.resources.isNotEmpty() && request.resources.all { it in allowed })
+                    request.grant(request.resources)
+                else request.deny()
+            }
+        }
+        addJavascriptInterface(Bridge(), "MessengerCall")
+        loadUrl(CALL_DOCUMENT)
+    }
+
+    fun start(caller: Boolean, allowStun: Boolean) {
+        check(!closed && !started)
+        started = true
+        run("window.callStart($caller,$video,$allowStun)")
+    }
+    fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))")
+    fun mute(value: Boolean) = run("window.callMute($value)")
+    fun camera(value: Boolean) = run("window.callCamera($value)")
+    private fun run(js: String) { if (!closed) view?.evaluateJavascript(js, null) }
+    fun close() {
+        if (closed) return
+        closed = true
+        ready.cancel()
+        outgoing.close()
+        view?.apply {
+            if (!rendererGone) {
+                removeJavascriptInterface("MessengerCall")
+                evaluateJavascript("if (window.callStop) window.callStop()", null)
+                onPause()
+                stopLoading()
+            }
+            (parent as? ViewGroup)?.removeView(this)
+            destroy()
+        }
+        view = null
+    }
+}

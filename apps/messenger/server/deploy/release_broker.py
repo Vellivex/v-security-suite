@@ -22,16 +22,24 @@ SOURCE = Path("/opt/vellivex/v-security-suite/apps/messenger/server")
 STATE = Path("/srv/vellivex-messenger")
 BACKUPS = Path("/srv/vellivex-messenger-backups")
 DOMAIN = "messenger.vellivex.com"
-PREVIOUS = STATE / "alpha14-broker-rollback"
+PREVIOUS = STATE / "alpha15-broker-rollback"
 PROXY = STATE / "Caddyfile"
 NAMES = {
     "vellivex_email_auth.py",
     "vellivex_email_state.py",
     "vellivex_erasure.py",
     "deploy/manage.py",
+    "vellivex_hardened.py",
+    "vellivex_calls.py",
+    "vellivex_media_budget.py",
+    "deploy/hardened_billing.py",
 }
-AUTH_PATH = "/_synapse/client/vellivex/erasure/"
-OLD_END = "/_synapse/client/vellivex/email/verify"
+PREFIX = "/_synapse/client/vellivex/"
+OLD_ROUTES = ["/_matrix/client/*", "/_matrix/media/*"] + [
+    PREFIX + name for name in ("email/request", "email/verify", "erasure/request", "erasure/confirm",
+                               "erasure/status", "erasure/execute")]
+NEW_ROUTES = [PREFIX + name for name in ("hardened/status", "hardened/checkout", "hardened/portal",
+                                          "call/create", "call/send", "call/poll", "call/end")]
 
 
 def fail(message):
@@ -94,23 +102,18 @@ def updated_proxy(old):
     hits = [
         i
         for i, row in enumerate(rows)
-        if row.lstrip().startswith("@matrix path ") and row.rstrip().endswith(OLD_END)
+        if row.lstrip().startswith("@matrix path ") and row.rstrip().endswith(OLD_ROUTES[-1])
     ]
-    if len(hits) != 1 or AUTH_PATH in old.decode():
+    if len(hits) != 1 or any(path in old.decode() for path in NEW_ROUTES):
         fail("Live route block needs review")
     i = hits[0]
-    if rows[i].split()[2:] != [
-        "/_matrix/client/*",
-        "/_matrix/media/*",
-        "/_synapse/client/vellivex/email/request",
-        OLD_END,
-    ]:
+    if rows[i].split()[2:] != OLD_ROUTES:
         fail("The existing permitted paths differ from the reviewed deployment")
     ending = "\r\n" if rows[i].endswith("\r\n") else "\n"
     rows[i] = (
         rows[i].rstrip("\r\n")
         + " "
-        + " ".join(AUTH_PATH + n for n in ("request", "confirm", "status", "execute"))
+        + " ".join(NEW_ROUTES)
         + ending
     )
     return "".join(rows).encode()
@@ -139,7 +142,7 @@ def require_archive(path):
     print("Verified encrypted backup receipt and local bytes:", path.name)
 
 
-def probe(expect_erasure):
+def probe(expect_pilot):
     origin = "https://" + DOMAIN
     headers = {
         "User-Agent": "VellivexMessenger-Operator/1.0",
@@ -149,24 +152,22 @@ def probe(expect_erasure):
     with urlopen(versions, timeout=15) as response:
         if response.status != 200 or not json.load(response).get("versions"):
             fail("Public Matrix versions response differs")
-    req = Request(
-        origin + AUTH_PATH + "status",
-        data=b"{}",
-        headers={**headers, "Content-Type": "application/json"},
-    )
-    try:
-        with urlopen(req, timeout=15) as res:
-            status = res.status
-            body = res.read(2048)
-    except HTTPError as exc:
-        status = exc.code
-        body = exc.read(2048)
-    if expect_erasure:
-        if status != 401 or json.loads(body).get("errcode") != "M_MISSING_TOKEN":
-            fail("Owner-status protocol response differs")
-    elif status != 404:
-        fail("Existing ingress differs; expected missing route")
-    print("Public Matrix protocol and expected owner-status response passed")
+    for endpoint, required in (("erasure/status", True), ("hardened/status", expect_pilot),
+                               ("call/poll", expect_pilot)):
+        req = Request(origin + PREFIX + endpoint, data=b'{"id":"AAAAAAAAAAAAAAAAAAAAAA","after":0}'
+                      if endpoint == "call/poll" else b"{}",
+                      headers={**headers, "Content-Type": "application/json"})
+        try:
+            with urlopen(req, timeout=15) as res:
+                status, body = res.status, res.read(2048)
+        except HTTPError as exc:
+            status, body = exc.code, exc.read(2048)
+        if required:
+            if status != 401 or json.loads(body).get("errcode") != "M_MISSING_TOKEN":
+                fail("Unexpected unauthenticated response for " + endpoint)
+        elif status != 404:
+            fail("Unexpected existing ingress for " + endpoint)
+    print("Public Matrix protocol and expected access controls passed")
 
 
 def wait_probe(expect):
@@ -292,7 +293,7 @@ def install(stack, manifest, backup):
         start_broker(stack)
         write_private(phase, b"rolled-back-before-opening\n")
         raise
-    # After this boundary a real user might enroll. Revert ingress only after exposure.
+    # Retain new ledger state after the routes have been exposed.
     write_private(phase, b"opening\n")
     try:
         proxy_replace(stack, new)
@@ -327,7 +328,7 @@ def rollback(stack, manifest):
     elif phase != "rolled-back-before-opening":
         fail("Invalid release phase")
     wait_probe(False)
-    print("Earlier ingress restored; persisted account decisions retained")
+    print("Earlier ingress restored; persisted user and budget records retained")
 
 
 def main():

@@ -319,6 +319,10 @@ jobs:
             sudo chown "$(id -u):$(id -g)" /dev/kvm
             sudo chmod u+rw /dev/kvm
           fi
+      - name: Install the local virtual audio backend
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
       - name: Run native production HTTPS and local Synapse instrumentation
         id: instrumentation
         shell: bash
@@ -344,6 +348,11 @@ jobs:
             ${{ runner.temp }}/messenger-evidence/MessengerAppLockFlowTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerAppLockSettingsFlowTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerNotificationPreferencesTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerCallWebViewTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerMediaUiTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerNearbyTextTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log

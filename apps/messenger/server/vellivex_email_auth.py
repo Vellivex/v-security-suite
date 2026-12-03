@@ -261,6 +261,7 @@ class EmailCodeModule:
         return {
             "dev": mode == "dev",
             "mailer": mailer,
+            "hardened_billing": config.get("hardened_billing"),
             "invited_emails": invited,
             "state": EmailState(database, otp_secret, identity_secret, **limits),
         }
@@ -280,4 +281,10 @@ class EmailCodeModule:
         api.register_web_resource(VERIFY_PATH, VerifyCode(self))
         from vellivex_erasure import AccountErasure
         self.erasure = AccountErasure(self)
+        from vellivex_calls import CallRelay
+        self.calls = CallRelay(api)
+        from vellivex_hardened import HardenedBilling
+        self.billing = HardenedBilling(self, config.get("hardened_billing"))
+        from vellivex_media_budget import register_media_budget
+        register_media_budget(self)
         api.looping_background_call(api.defer_to_thread, 60_000, self.state.prune, desc="vellivex_email_expiry")

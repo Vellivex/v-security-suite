@@ -3,8 +3,10 @@ package com.vellivex.messenger
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
@@ -24,6 +26,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -191,6 +194,8 @@ class MessengerLocalSynapseTest {
         )
         assertFalse("Android allowed notifications before permission was granted", notifications.areNotificationsEnabled())
 
+        assertEquals(Settings.ACTION_APP_NOTIFICATION_SETTINGS, MessengerBackgroundSyncService.settingsIntent(context).action)
+
         val runId = UUID.randomUUID().toString().take(16)
         val sender = MatrixRepository(context, sessionNamespace = "notification-$runId-sender")
         val receiver = (context.applicationContext as MessengerApplication).repository
@@ -266,6 +271,15 @@ class MessengerLocalSynapseTest {
                 checkNotNull(withTimeoutOrNull(15_000) { MessengerBackgroundSyncService.running.first { it } }) {
                     "The background service never entered its running state"
                 }
+                val settings = MessengerBackgroundSyncService.settingsIntent(context)
+                assertEquals(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, settings.action)
+                assertEquals(INCOMING_MESSAGES_CHANNEL, settings.getStringExtra(Settings.EXTRA_CHANNEL_ID))
+                // Terminate only the connection to exercise the same opt-in restart path as boot or upgrade.
+                assertTrue(context.stopService(Intent(context, MessengerBackgroundSyncService::class.java)))
+                checkNotNull(withTimeoutOrNull(15_000) { MessengerBackgroundSyncService.running.first { !it } })
+                scenario.onActivity { activity -> assertTrue(MessengerBackgroundSyncService.resumeIfEnabled(activity)) }
+                checkNotNull(withTimeoutOrNull(15_000) { MessengerBackgroundSyncService.running.first { it } })
+
             }
 
             assertTrue("Opting in should survive a fresh preferences instance", MessengerAlertPreferences(context).enabled.value)
@@ -283,6 +297,21 @@ class MessengerLocalSynapseTest {
             )
             assertEquals("The sender should still have the original room selected", roomId, sender.state.value.selectedRoomId)
 
+            val prefs = (context.applicationContext as MessengerApplication).alertPreferences
+            assertTrue("Could not mute the verified room", prefs.setMuted(receiverId, roomId, true))
+            coroutineScope {
+                val muted = async(start = CoroutineStart.UNDISPATCHED) {
+                    withTimeoutOrNull(60_000) { receiver.backgroundMessageEvents.first { it.roomId == roomId } }
+                }
+                assertTrue(sender.sendMessage("$runId fictional muted message"))
+                checkNotNull(muted.await()) { "Muted messages must still reach the verified background receiver" }
+            }
+            instrumentation.waitForIdleSync()
+            assertNull("The service posted a notification for a muted chat", withTimeoutOrNull(1_000) {
+                awaitNotification(notifications, INCOMING_MESSAGES_CHANNEL)
+            })
+            assertTrue("Could not unmute the verified room", prefs.setMuted(receiverId, roomId, false))
+
             val event = coroutineScope {
                 val incoming = async(start = CoroutineStart.UNDISPATCHED) {
                     checkNotNull(withTimeoutOrNull(60_000) { receiver.backgroundMessageEvents.first() }) {
@@ -293,6 +322,7 @@ class MessengerLocalSynapseTest {
                 incoming.await()
             }
             assertEquals(roomId, event.roomId)
+            assertNull("A verified text preview was carried without consent", event.preview)
             val alert = awaitNotification(notifications, INCOMING_MESSAGES_CHANNEL)
             assertEquals("Android should apply lock-screen privacy settings", Notification.VISIBILITY_PRIVATE, alert.visibility)
             val redacted = checkNotNull(alert.publicVersion)

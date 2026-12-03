@@ -1,0 +1,54 @@
+name: Messenger two-peer call media
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'apps/messenger/android/app/src/main/assets/messenger-call/**'
+      - 'apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerCall*.kt'
+      - 'scripts/test-messenger-call-webrtc.mjs'
+      - 'tests/messenger-call-consent.test.mjs'
+      - '.github/workflows/messenger-call-media.yml'
+  push:
+    branches: [main, feat/vellivex-messenger-alpha]
+    paths:
+      - 'apps/messenger/android/app/src/main/assets/messenger-call/**'
+      - 'apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerCall*.kt'
+      - 'scripts/test-messenger-call-webrtc.mjs'
+      - 'tests/messenger-call-consent.test.mjs'
+      - '.github/workflows/messenger-call-media.yml'
+
+permissions: {}
+
+jobs:
+  call-media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Fetch exact public source without repository credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$CHECK_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Test call consent and capture lifetime
+        run: node --test tests/messenger-call-consent.test.mjs
+      - name: Install pinned browser test library
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.65.0
+          if command -v google-chrome >/dev/null 2>&1; then
+            echo "CHROME_EXECUTABLE=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          elif command -v chromium >/dev/null 2>&1; then
+            echo "CHROME_EXECUTABLE=$(command -v chromium)" >> "$GITHUB_ENV"
+          else
+            npx playwright install --with-deps chromium
+          fi
+      - name: Exchange voice and video RTP across independent browsers on a local fixture
+        run: node scripts/test-messenger-call-webrtc.mjs

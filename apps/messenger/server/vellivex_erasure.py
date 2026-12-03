@@ -124,9 +124,12 @@ class AccountErasure:
             # consented record; no login token or administrator credential is retained.
             # Complete the whole handler on retries: the deactivated flag alone precedes
             # backup purge and room departure processing in Synapse.
+            billing = getattr(self.module, "billing", None)
             await self.lifecycle.deactivate_account(user_id, True, create_requester(user_id), by_admin=False)
             info = await self.api.get_userinfo_by_id(user_id)
             if self.regular_account(info) and info.is_deactivated:
+                if billing is not None:
+                    await run(billing.close_account, user_id)
                 await run(self.state.finish_erasure, localpart)
         except Exception as error:
             # No credential, code, request body, email, or exception text in our logs.

@@ -81,7 +81,7 @@ internal class MessengerEmergencyCoordinator(private val app: MessengerApplicati
         MessengerBackgroundSyncService.stop(app)
         app.getSystemService(NotificationManager::class.java)?.cancelAll()
         clearRecoveryClipboard()
-        if (!app.repository.purgeForEmergency()) return false
+        if (!app.repository.purgeForEmergency() || !clearMessengerMediaData(app)) return false
         if (!app.alertPreferences.clearForEmergency() || !lock.clearAfterEmergencyHandoff()) return false
         ticket.localPurgeCompleted()
         return true

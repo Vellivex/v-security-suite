@@ -1,17 +1,15 @@
 package com.vellivex.messenger
 
 import android.util.AtomicFile
-import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
-import androidx.test.core.app.ActivityScenario
+import androidx.fragment.app.FragmentActivity
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -24,10 +22,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
-@OptIn(ExperimentalTestApi::class)
 @RunWith(AndroidJUnit4::class)
 class MessengerAppLockSettingsFlowTest {
-    @get:Rule val compose = createEmptyComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<FragmentActivity>()
 
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val namespace = "settings-${UUID.randomUUID()}"
@@ -44,51 +41,47 @@ class MessengerAppLockSettingsFlowTest {
     @Test
     fun enrollingChangingAndRemovingPinRequireMatchingCredentials() {
         val store = MessengerAppLockStore(context, namespace)
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { activity ->
-                val biometric = MessengerBiometricUnlock(activity, namespace)
-                activity.setContent {
-                    MaterialTheme {
-                        MessengerAppLockSettings(store, biometric, canUseBiometrics = false,
-                            onSettingsChanged = {}, onClose = {})
-                    }
-                }
+        assertFalse("The isolated fixture must start without an App Lock record", store.enabled)
+        val biometric = compose.runOnUiThread { MessengerBiometricUnlock(compose.activity, namespace) }
+        compose.setContent {
+            MaterialTheme {
+                MessengerAppLockSettings(store, biometric, canUseBiometrics = false,
+                    onSettingsChanged = {}, onClose = {})
             }
-
-            waitFor("App Lock is off")
-            choose("Set up PIN")
-            setField("New PIN", FIRST)
-            setField("Confirm new PIN", SECOND)
-            submit("Save PIN")
-            waitFor("The PINs didn’t match. Confirm your new PIN again.")
-            assertFalse(store.enabled)
-            setField("Confirm new PIN", FIRST)
-            submit("Save PIN")
-            waitFor("App Lock is on")
-
-            choose("Change PIN")
-            setField("Current PIN", WRONG)
-            setField("New PIN", SECOND)
-            setField("Confirm new PIN", SECOND)
-            submit("Save PIN")
-            waitFor(FAILED_CHANGE)
-            assertTrue(store.verify(FIRST))
-            setField("Current PIN", FIRST)
-            submit("Save PIN")
-            waitFor("App Lock is on")
-            assertFalse(store.verify(FIRST))
-            assertTrue(store.verify(SECOND))
-
-            choose("Turn off App Lock")
-            setField("Current PIN", FIRST)
-            submit("Confirm")
-            waitFor(FAILED_CHANGE)
-            assertTrue(store.enabled)
-            setField("Current PIN", SECOND)
-            submit("Confirm")
-            waitFor("App Lock is off")
-            assertFalse(MessengerAppLockStore(context, namespace).enabled)
         }
+        waitFor("App Lock is off")
+        choose("Set up PIN")
+        setField("New PIN", FIRST)
+        setField("Confirm new PIN", SECOND)
+        submit("Save PIN")
+        waitFor("The PINs didn’t match. Confirm your new PIN again.")
+        assertFalse(store.enabled)
+        setField("Confirm new PIN", FIRST)
+        submit("Save PIN")
+        waitFor("App Lock is on")
+
+        choose("Change PIN")
+        setField("Current PIN", WRONG)
+        setField("New PIN", SECOND)
+        setField("Confirm new PIN", SECOND)
+        submit("Save PIN")
+        waitFor(FAILED_CHANGE)
+        assertTrue(store.verify(FIRST))
+        setField("Current PIN", FIRST)
+        submit("Save PIN")
+        waitFor("App Lock is on")
+        assertFalse(store.verify(FIRST))
+        assertTrue(store.verify(SECOND))
+
+        choose("Turn off App Lock")
+        setField("Current PIN", FIRST)
+        submit("Confirm")
+        waitFor(FAILED_CHANGE)
+        assertTrue(store.enabled)
+        setField("Current PIN", SECOND)
+        submit("Confirm")
+        waitFor("App Lock is off")
+        assertFalse(MessengerAppLockStore(context, namespace).enabled)
     }
 
     private fun choose(label: String) {

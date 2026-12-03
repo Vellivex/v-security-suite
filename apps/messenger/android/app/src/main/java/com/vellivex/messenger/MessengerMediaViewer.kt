@@ -1,0 +1,345 @@
+package com.vellivex.messenger
+
+import android.content.Context
+import android.content.res.Resources
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaDataSource
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaPlayer
+import android.os.Build
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.widget.ImageView
+import androidx.annotation.RequiresApi
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.Locale
+import kotlin.math.max
+
+private const val PREVIEW_EDGE = 1280
+private const val MAX_SOURCE_PIXELS = 64_000_000L
+private const val MAX_TEXT_PREVIEW = 8192
+private const val MAX_VIDEO_MILLIS = 60_000L
+private const val MAX_VOICE_MILLIS = 120_000L
+private const val MAX_AUDIO_MILLIS = 600_000L
+
+/** The caller owns the authenticated bytes. Native codecs never receive a file path or remote URL. */
+private class AttachmentDataSource(private var bytes: ByteArray?) : MediaDataSource() {
+    @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+        val data = bytes ?: return -1
+        if (position < 0 || offset < 0 || size < 0 || offset > buffer.size - size) throw IOException("Invalid media read")
+        if (size == 0) return 0
+        if (position >= data.size) return -1
+        val start = position.toInt()
+        val count = minOf(size, data.size - start)
+        data.copyInto(buffer, offset, start, start + count)
+        return count
+    }
+    @Synchronized override fun getSize(): Long = bytes?.size?.toLong() ?: -1L
+    @Synchronized override fun close() { bytes = null }
+}
+
+private data class MediaTracks(val width: Int, val height: Int, val durationMillis: Long)
+
+/** Call on IO; the sender and viewer use the same inspection of the actual track headers. */
+internal fun inspectMessengerMediaDuration(bytes: ByteArray, mimeType: String): Long? {
+    if (!mimeType.startsWith("audio/") && !mimeType.startsWith("video/")) return null
+    return inspectTracks(bytes, video = mimeType.startsWith("video/"))?.durationMillis
+}
+
+private fun inspectTracks(bytes: ByteArray, video: Boolean): MediaTracks? {
+    if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES || !recognizableMediaContainer(bytes)) return null
+    val extractor = MediaExtractor()
+    val source = AttachmentDataSource(bytes)
+    try {
+        extractor.setDataSource(source)
+        if (extractor.trackCount !in 1..8) return null
+        var width = 0
+        var height = 0
+        var lengthUs = 0L
+        var hasAudio = false
+        for (index in 0 until extractor.trackCount) {
+            val track = extractor.getTrackFormat(index)
+            val mime = track.getString(MediaFormat.KEY_MIME) ?: return null
+            when {
+                mime.startsWith("video/") -> {
+                    if (!video || width != 0) return null
+                    width = track.getInteger(MediaFormat.KEY_WIDTH)
+                    height = track.getInteger(MediaFormat.KEY_HEIGHT)
+                    if (width !in 1..4096 || height !in 1..4096 || width.toLong() * height > 8_900_000L) return null
+                    if (track.containsKey(MediaFormat.KEY_ROTATION) && track.getInteger(MediaFormat.KEY_ROTATION) % 180 != 0) {
+                        val oldWidth = width; width = height; height = oldWidth
+                    }
+                }
+                mime.startsWith("audio/") -> {
+                    if (track.getInteger(MediaFormat.KEY_CHANNEL_COUNT) !in 1..8 || track.getInteger(MediaFormat.KEY_SAMPLE_RATE) !in 1..192000) return null
+                    hasAudio = true
+                }
+                else -> continue
+            }
+            val trackDuration = track.getLong(MediaFormat.KEY_DURATION)
+            if (trackDuration <= 0) return null
+            lengthUs = max(lengthUs, trackDuration)
+        }
+        if ((video && width == 0) || (!video && !hasAudio)) return null
+        val limit = if (video) MAX_VIDEO_MILLIS else MAX_AUDIO_MILLIS
+        if (lengthUs !in 1..(limit * 1000)) return null
+        return MediaTracks(width, height, (lengthUs + 999) / 1000)
+    } catch (_: IOException) { return null }
+    catch (_: RuntimeException) { return null }
+    finally { extractor.release(); source.close() }
+}
+
+private fun recognizableMediaContainer(data: ByteArray): Boolean {
+    fun prefix(offset: Int, ascii: String) = data.size >= offset + ascii.length &&
+        ascii.indices.all { data[offset + it].toInt() == ascii[it].code }
+    if (data.size < 8) return false
+    // MP4/3GPP, Ogg, WebM, WAV, FLAC, MPEG audio/AAC and AMR. Never hand a playlist to MediaPlayer.
+    return prefix(4, "ftyp") || prefix(0, "OggS") || prefix(0, "fLaC") || prefix(0, "ID3") || prefix(0, "#!AMR") ||
+        (prefix(0, "RIFF") && prefix(8, "WAVE")) || (data[0] == 0x1a.toByte() && data[1] == 0x45.toByte() &&
+            data[2] == 0xdf.toByte() && data[3] == 0xa3.toByte()) || (data[0] == 0xff.toByte() && data[1].toInt() and 0xe0 == 0xe0)
+}
+
+private sealed interface PreviewContent {
+    data object Loading : PreviewContent
+    data object Unavailable : PreviewContent
+    data class Picture(val drawable: Drawable) : PreviewContent
+    data class Playback(val tracks: MediaTracks) : PreviewContent
+    data class PlainText(val text: String, val truncated: Boolean) : PreviewContent
+}
+
+@Composable
+internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray) {
+    val resources = LocalContext.current.resources
+    val preview by produceState<PreviewContent>(PreviewContent.Loading, attachment, bytes) {
+        value = withContext(Dispatchers.IO) {
+            if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES) return@withContext PreviewContent.Unavailable
+            when (attachment.kind) {
+                MessengerAttachmentKind.Image, MessengerAttachmentKind.Gif ->
+                    previewDrawable(bytes, resources)?.let { PreviewContent.Picture(it) }
+                MessengerAttachmentKind.Video, MessengerAttachmentKind.Audio, MessengerAttachmentKind.Voice ->
+                    inspectTracks(bytes, attachment.kind == MessengerAttachmentKind.Video)
+                        ?.takeIf { attachment.kind != MessengerAttachmentKind.Voice || it.durationMillis <= MAX_VOICE_MILLIS }
+                        ?.let { PreviewContent.Playback(it) }
+                MessengerAttachmentKind.File -> previewText(bytes, attachment.mimeType)
+            } ?: PreviewContent.Unavailable
+        }
+    }
+    when (val p = preview) {
+        PreviewContent.Loading -> CircularProgressIndicator()
+        PreviewContent.Unavailable -> Text("A private preview is unavailable for this file.")
+        is PreviewContent.Picture -> key(p.drawable) {
+            val drawable = p.drawable
+            AndroidView(factory = { context -> ImageView(context).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                adjustViewBounds = true
+                contentDescription = attachment.name
+                setImageDrawable(drawable)
+            } }, modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp, max = 300.dp))
+            LifecycleResumeEffect(drawable) {
+                (drawable as? Animatable)?.start()
+                onPauseOrDispose { (drawable as? Animatable)?.stop() }
+            }
+        }
+        is PreviewContent.PlainText -> Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+            Text(p.text)
+            if (p.truncated) Text("Preview limited to the first 8 KiB.")
+        }
+        is PreviewContent.Playback -> key(bytes) { AttachmentPlayback(bytes, p.tracks) }
+    }
+}
+
+private fun previewText(bytes: ByteArray, mime: String): PreviewContent.PlainText? {
+    if (mime.substringBefore(';') !in setOf("text/plain", "text/markdown", "text/csv")) return null
+    val length = minOf(bytes.size, MAX_TEXT_PREVIEW)
+    val text = String(bytes, 0, length, Charsets.UTF_8)
+    if (text.any { it == '\u0000' }) return null
+    val safe = text.filterNot { (it.isISOControl() && it !in "\t\r\n") || Character.getType(it) == Character.FORMAT.toInt() }
+    return PreviewContent.PlainText(safe, length < bytes.size)
+}
+
+private fun previewDrawable(bytes: ByteArray, resources: Resources): Drawable? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w !in 1..16384 || h !in 1..16384 || w.toLong() * h > MAX_SOURCE_PIXELS) return null
+    if (bounds.outMimeType !in setOf("image/jpeg", "image/png", "image/webp", "image/gif", "image/heif", "image/heic", "image/avif")) return null
+    var sample = 1
+    while ((max(w, h) + sample - 1) / sample > PREVIEW_EDGE) sample *= 2
+    return try {
+        if (Build.VERSION.SDK_INT >= 28) {
+            val animate = bounds.outMimeType == "image/gif" && boundedGif(bytes, w, h)
+            decodePicture(bytes, sample, animate, resources)
+        } else BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?.let { BitmapDrawable(resources, it) }
+    } catch (_: IOException) { null } catch (_: RuntimeException) { null }
+}
+
+@RequiresApi(28)
+private fun decodePicture(bytes: ByteArray, sample: Int, animate: Boolean, resources: Resources): Drawable {
+    val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+    val options = ImageDecoder.OnHeaderDecodedListener { decoder, _, _ ->
+        decoder.setTargetSampleSize(sample)
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+    }
+    return if (animate) ImageDecoder.decodeDrawable(source, options)
+        else BitmapDrawable(resources, ImageDecoder.decodeBitmap(source, options))
+}
+
+// Only animate small, structurally valid GIFs. Larger animations still have a bounded first-frame preview.
+private fun boundedGif(bytes: ByteArray, width: Int, height: Int): Boolean {
+    if (width > 1280 || height > 1280 || bytes.size < 14) return false
+    fun octet(i: Int) = bytes[i].toInt() and 255
+    fun palette(packed: Int) = if (packed and 128 != 0) 3 * (2 shl (packed and 7)) else 0
+    var pos = 13 + palette(octet(10))
+    var frames = 0
+    while (pos < bytes.size) {
+        when (octet(pos++)) {
+            0x3b -> return frames > 0
+            0x21 -> pos++ // Extension label, followed by data sub-blocks.
+            0x2c -> {
+                if (pos + 9 > bytes.size) return false
+                val fw = octet(pos + 4) or (octet(pos + 5) shl 8)
+                val fh = octet(pos + 6) or (octet(pos + 7) shl 8)
+                if (fw !in 1..width || fh !in 1..height) return false
+                frames++
+                if (frames > 180 || frames.toLong() * width * height > 48_000_000L) return false
+                pos += 10 + palette(octet(pos + 8)) // Descriptor, optional local palette, LZW code size.
+            }
+            else -> return false
+        }
+        do {
+            if (pos >= bytes.size) return false
+            val count = octet(pos++)
+            pos += count
+        } while (count != 0)
+    }
+    return false
+}
+
+private class AttachmentPlayer(context: Context, bytes: ByteArray, private val tracks: MediaTracks) {
+    private val media = MediaPlayer()
+    private val data = AttachmentDataSource(bytes)
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()
+    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).setAudioAttributes(attributes)
+        .setOnAudioFocusChangeListener { if (it < 0) pause() }.build()
+    var ready by mutableStateOf(false); private set
+    var playing by mutableStateOf(false); private set
+    var failed by mutableStateOf(false); private set
+    private var closed = false
+
+    fun prepare() {
+        try {
+            media.setAudioAttributes(attributes)
+            media.setOnErrorListener { _, _, _ -> if (!closed) fail(); true }
+            media.setOnCompletionListener {
+                if (!closed) { playing = false; manager?.abandonAudioFocusRequest(focus) }
+            }
+            media.setOnPreparedListener {
+                if (!closed) {
+                    val maxDuration = if (tracks.width == 0) MAX_AUDIO_MILLIS else MAX_VIDEO_MILLIS
+                    if (it.duration.toLong() !in 1..maxDuration) fail() else ready = true
+                }
+            }
+            media.setDataSource(data)
+            media.prepareAsync()
+        } catch (_: IOException) { fail() } catch (_: RuntimeException) { fail() }
+    }
+    private fun fail() { ready = false; failed = true; close() }
+    fun display(holder: SurfaceHolder?) {
+        if (!closed) try { media.setDisplay(holder) } catch (_: RuntimeException) { fail() }
+    }
+    fun toggle() {
+        if (!ready || closed) return
+        if (playing) { pause(); return }
+        try {
+            if (manager?.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return
+            media.start(); playing = true
+        } catch (_: RuntimeException) { fail() }
+    }
+    fun pause() {
+        if (closed || !playing) return
+        try { media.pause() } catch (_: RuntimeException) { fail() }
+        playing = false
+        manager?.abandonAudioFocusRequest(focus)
+    }
+    fun position(): Int = if (ready && !closed) try { media.currentPosition } catch (_: IllegalStateException) { 0 } else 0
+    fun close() {
+        if (closed) return
+        closed = true; playing = false; ready = false
+        manager?.abandonAudioFocusRequest(focus)
+        media.release(); data.close()
+    }
+}
+
+@Composable
+private fun AttachmentPlayback(bytes: ByteArray, tracks: MediaTracks) {
+    val context = LocalContext.current
+    val player = remember(bytes) { AttachmentPlayer(context, bytes, tracks) }
+    DisposableEffect(player) {
+        player.prepare()
+        onDispose { player.close() }
+    }
+    LifecycleResumeEffect(player) { onPauseOrDispose { player.pause() } }
+    if (player.failed) { Text("Playback is unavailable on this phone."); return }
+    var elapsed by remember(player) { mutableStateOf(0) }
+    LaunchedEffect(player.playing) {
+        elapsed = player.position()
+        while (player.playing) { delay(350); elapsed = player.position() }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (tracks.width > 0) AndroidView(factory = { c -> SurfaceView(c).apply {
+            setSecure(true)
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) = player.display(holder)
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                override fun surfaceDestroyed(holder: SurfaceHolder) { player.pause(); player.display(null) }
+            })
+        } }, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).aspectRatio(tracks.width.toFloat() / tracks.height))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            TextButton(onClick = player::toggle, enabled = player.ready) { Text(if (player.playing) "Pause" else "Play") }
+            Text("${playbackTime(elapsed.toLong())} / ${playbackTime(tracks.durationMillis)}")
+        }
+    }
+}
+
+private fun playbackTime(millis: Long): String = String.format(Locale.ROOT, "%d:%02d", millis / 60000, (millis / 1000) % 60)

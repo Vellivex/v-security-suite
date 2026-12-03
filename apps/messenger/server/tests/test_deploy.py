@@ -154,6 +154,11 @@ class DeploymentTests(unittest.TestCase):
         def dump(*args, **kwargs):
             kwargs["stdout"].write(b"synthetic-pg")
         source_data = source_state / "synapse"
+        import sqlite3
+        for name in ("hardened.sqlite", "media-budget.sqlite"):
+            with sqlite3.connect(source_data / name) as fixture:
+                fixture.execute("CREATE TABLE evidence(sample INTEGER)")
+                fixture.execute("INSERT INTO evidence VALUES (47)")
         (source_data / "synapse-signing.key").write_text("synthetic signing identity")
         (source_data / "synapse-signing.key").chmod(0o600)
         with patch.object(source, "running", return_value=True), patch.object(source, "service_states", return_value=set()), \
@@ -169,6 +174,12 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(target, "database"), patch.object(target, "service_states", return_value=set()), \
                 patch.object(target, "compose", side_effect=load), patch("manage.subprocess.run", side_effect=age):
             restore(target, archive, self.root / "unused-identity")
+        for name in ("hardened.sqlite", "media-budget.sqlite"):
+            snapshot = dest / "synapse" / name
+            with sqlite3.connect(snapshot) as fixture:
+                self.assertEqual(fixture.execute("SELECT sample FROM evidence").fetchone(), (47,))
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((dest / "synapse" / "hardened-restore-review").is_file())
         recovered = email_state(dest / "synapse")
         self.assertEqual(sorted(recovered.export_closures()), sorted(rows))
         self.assertIsNone(recovered.lookup_credential(credential))
