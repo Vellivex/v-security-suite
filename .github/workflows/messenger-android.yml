@@ -173,7 +173,7 @@ jobs:
             sudo chmod u+rw /dev/kvm
           fi
           case "$CASE_NAME" in
-            call-*|everyday-groups|attachments-extra)
+            call-*|everyday-groups|attachments-extra|hardened)
               sudo apt-get update -qq
               packages=(pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
@@ -239,6 +239,19 @@ jobs:
           fi
       - name: Require real inbound audio and video RTP on every mesh link
         run: node scripts/test-messenger-group-call.mjs
+      - name: Verify all six audio and video links through the local encrypted-call relay
+        run: |
+          sudo systemctl mask --runtime coturn.service
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends coturn
+          node scripts/test-messenger-turn-relay.mjs --group
+      - name: Check the TURN byte budget inside isolated network namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends iproute2 nftables iptables
+          python3 -m unittest discover -s apps/messenger/server/tests -p test_turn_budget.py -v
+          sudo python3 apps/messenger/server/tests/test_turn_budget_netns.py
       - name: Exercise the group relay with a real isolated Synapse instance
         shell: bash
         run: |
@@ -275,6 +288,7 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           python3 apps/messenger/android/vguard/test/run.py
+          node --test tests/app-access-core.test.mjs
   package:
     if: github.event.repository.private == false && contains(github.event.head_commit.message, 'Package=universal')
     runs-on: ubuntu-24.04
