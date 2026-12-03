@@ -26,6 +26,8 @@ gradle_wrapper_sha256 = '7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da6
 messenger_text_files = {
     messenger_root + 'NOTICE',
     messenger_android + '.gitattributes',
+    messenger_android + 'app/src/main/assets/messenger-call/index.html',
+    messenger_android + 'app/src/main/assets/messenger-hardened-issuer.spki.b64',
     messenger_android + 'gradle.properties',
     messenger_ui_driver + 'gradle.properties',
     messenger_android + 'gradle/wrapper/gradle-wrapper.properties',
