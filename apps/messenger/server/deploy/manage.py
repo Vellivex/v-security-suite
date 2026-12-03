@@ -394,11 +394,16 @@ def unpack(path: Path, target: Path) -> None:
         archive.extractall(target, filter="data")
 
 
-def backup(stack: Stack, output: Path, recipient: str) -> None:
+def backup(stack: Stack, output: Path, recipient: str, *, require_post_quantum: bool = False) -> None:
     if output.exists() or output.is_symlink():
         raise ValueError("Choose a new backup output path")
     if not recipient.startswith("age1"):
         raise ValueError("Provide an age public recipient")
+    if require_post_quantum:
+        if not recipient.startswith("age1pq1"):
+            raise ValueError("This backup requires a native hybrid age recipient (age1pq1...)")
+        # Validate the complete recipient and installed age version before pausing any service.
+        subprocess.run(["age", "-r", recipient], input=b"", stdout=subprocess.DEVNULL, check=True, timeout=30)
     if not stack.running("database"):
         raise ValueError("Start the database before making a backup")
     states = stack.service_states("synapse")
@@ -524,6 +529,8 @@ def main() -> int:
     save = commands.add_parser("backup")
     save.add_argument("output", type=Path)
     save.add_argument("--recipient", required=True)
+    save.add_argument("--require-post-quantum", action="store_true",
+                      help="Require a native hybrid age recipient before starting the backup")
     load = commands.add_parser("restore")
     load.add_argument("source", type=Path)
     load.add_argument("--identity", required=True, type=Path)
@@ -552,7 +559,8 @@ def main() -> int:
                     stack.signup(options.mode, day_limit=options.day_limit, month_limit=options.month_limit,
                                  ip_hour_limit=options.ip_hour_limit, email_hour_limit=options.email_hour_limit)
                 case "backup":
-                    backup(stack, options.output.absolute(), options.recipient)
+                    backup(stack, options.output.absolute(), options.recipient,
+                           require_post_quantum=options.require_post_quantum)
                 case "restore":
                     restore(stack, options.source.absolute(), options.identity.absolute())
     except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
