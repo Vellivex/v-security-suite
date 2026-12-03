@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  EXPECTED_TREE: 5fa63ad27afb95eb6a41ffdbe37bd9c9832a0053
+  EXPECTED_TREE: 21c2364875be37fccc7297a120cc6fa7e8ce4d00
   BASE_SHA: 1b82654255f7b3b12628e68e82ad946e1b45b844
   SDK_SOURCE: d8a3f31df3e1962af221d6133914cdbb4df1f1d2
 
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [candidate, baseline]
+        test: [photo, folder, lifecycle, baseline]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -95,8 +95,8 @@ jobs:
           export ORG_GRADLE_PROJECT_matrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar"
           runner=apps/messenger/scripts/run-android-integration.sh
           evidence="$RUNNER_TEMP/messenger-evidence"
-          if [[ "$CHECK_MODE" == candidate ]]; then
-            MESSENGER_INTEGRATION_SUITE=attachments bash "$runner" "$evidence"
+          if [[ "$CHECK_MODE" != baseline ]]; then
+            MESSENGER_INTEGRATION_SUITE="attachment-$CHECK_MODE" bash "$runner" "$evidence"
           else
             # Run the new assertion on the published Alpha17 app. The only overlays are test sources.
             git fetch --depth=1 origin "$BASE_SHA"
