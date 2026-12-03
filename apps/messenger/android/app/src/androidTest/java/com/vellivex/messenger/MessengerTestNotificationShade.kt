@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.io.File
 
@@ -16,6 +18,32 @@ internal class MessengerTestNotificationShade(private val since: Long) {
     private var scrolls = 0
     var summary = ""
         private set
+
+    /** Android's RemoteViews text index omits CallStyle's icon/bidirectional action spans.
+     * Walk actual row children, then make a physical tap at the visible button's bounds. */
+    fun tapCallAction(roots: List<AccessibilityNodeInfo>, label: String, automation: UiAutomation): Boolean {
+        fun words(value: CharSequence?): String = value?.toString()?.filter { it.isLetter() }?.lowercase().orEmpty()
+        for (root in roots) {
+            for (row in root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/expandableNotificationRow")) {
+                val nodes = descendants(row).filter { it.isVisibleToUser }
+                if (nodes.none { words(it.text) == "vellivexcaller" || words(it.contentDescription) == "vellivexcaller" }) continue
+                val action = nodes.firstOrNull { words(it.text) == words(label) || words(it.contentDescription) == words(label) } ?: continue
+                val bounds = Rect().also(action::getBoundsInScreen)
+                if (bounds.isEmpty) continue
+                val time = SystemClock.uptimeMillis()
+                fun touch(type: Int): Boolean {
+                    val event = MotionEvent.obtain(time, SystemClock.uptimeMillis(), type, bounds.exactCenterX(),
+                        bounds.exactCenterY(), 0)
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    return try { automation.injectInputEvent(event, true) } finally { event.recycle() }
+                }
+                if (!touch(MotionEvent.ACTION_DOWN)) continue
+                SystemClock.sleep(70)
+                if (touch(MotionEvent.ACTION_UP)) return true
+            }
+        }
+        return false
+    }
 
     fun reveal(roots: List<AccessibilityNodeInfo>) {
         val now = SystemClock.elapsedRealtime()

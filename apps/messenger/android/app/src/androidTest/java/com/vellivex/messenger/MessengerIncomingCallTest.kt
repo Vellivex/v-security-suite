@@ -473,6 +473,10 @@ class MessengerIncomingCallTest {
                     }
                     ids
                 }.toSet()
+                if (shade.tapCallAction(shadeRoots, label, automation)) {
+                    android.util.Log.i("MessengerCallTest", "Tapped the visible $label button on the Android call notification.")
+                    return
+                }
                 for (root in shadeRoots) {
                     if (findLabel(root, actionLabel)?.let(::click) == true) {
                         android.util.Log.i("MessengerCallTest", "Pressed $label in Android notification shade.")
