@@ -1,14 +1,10 @@
 package com.vellivex.messenger
 
 import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
-import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -26,14 +22,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Selected by method on a disposable emulator; the host disconnects loopback between stages. */
 @RunWith(AndroidJUnit4::class)
 class MessengerEmergencyDeviceTest {
-    @get:Rule val compose = createComposeRule()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val application get() = context.applicationContext as MessengerApplication
@@ -86,42 +80,40 @@ class MessengerEmergencyDeviceTest {
         }
     }
 
-    @Test fun enterEmergencyPinWithoutServiceAndReopen() {
-        val erasure = MessengerErasure(context)
-        check(erasure.phase() == ErasurePhase.Armed)
+    @Test fun offlineEmergencyDataCannotBeRestored() {
         check(runCatching { Socket().use { it.connect(InetSocketAddress("127.0.0.1", 8008), 500) } }.isFailure)
+        assertEquals(ErasurePhase.PendingServer, MessengerErasure(context).phase())
         val sessions = MessengerSessionStore(context, "default")
-        check(sessions.exists())
-        ActivityScenario.launch(MainActivity::class.java).use {
-            waitForText("Messenger is locked")
-            compose.onNodeWithTag("app_lock_pin").performTextReplacement(EMERGENCY_PIN)
-            compose.onNodeWithTag("app_lock_submit").performClick()
-            waitForText("Account deletion pending")
-            assertEquals(ErasurePhase.PendingServer, erasure.phase())
-            compose.onNodeWithText("Uninstall Messenger").assertDoesNotExist()
-            compose.onNodeWithTag("app_lock_pin").assertDoesNotExist()
-            assertFalse(sessions.exists())
-            assertFalse(File(context.noBackupFilesDir, "messenger/default").exists())
-            assertFalse(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                .containsAlias("com.vellivex.messenger.session.default"))
-            val freshLock = MessengerAppLockStore(context)
-            assertFalse(freshLock.enabled)
-            assertFalse(freshLock.verify(NORMAL_PIN))
-            assertFalse(MessengerAlertPreferences(context).enabled.value)
-            assertTrue(context.getSystemService(NotificationManager::class.java).activeNotifications.none {
-                it.id == MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID ||
-                    it.id == MessengerBackgroundSyncService.SYNC_STATUS_NOTIFICATION_ID
-            })
-            assertNull(application.repository.state.value.userId)
-            assertTrue(application.repository.state.value.messages.isEmpty())
-            val fresh = MatrixRepository(context, "default")
-            runBlocking { try { assertFalse(fresh.restore()) } finally { fresh.close() } }
-            compose.onNodeWithText("Messages").assertDoesNotExist()
+        assertFalse(sessions.exists())
+        assertFalse(File(context.noBackupFilesDir, "messenger/default").exists())
+        assertFalse(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            .containsAlias("com.vellivex.messenger.session.default"))
+        val freshLock = MessengerAppLockStore(context)
+        assertFalse(freshLock.enabled)
+        assertFalse(freshLock.verify(NORMAL_PIN))
+        assertFalse(MessengerAlertPreferences(context).enabled.value)
+        assertTrue(context.getSystemService(NotificationManager::class.java).activeNotifications.none {
+            it.id == MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID ||
+                it.id == MessengerBackgroundSyncService.SYNC_STATUS_NOTIFICATION_ID
+        })
+        assertNull(application.repository.state.value.userId)
+        assertTrue(application.repository.state.value.messages.isEmpty())
+        val fresh = MatrixRepository(context, "default")
+        runBlocking { try { assertFalse(fresh.restore()) } finally { fresh.close() } }
+        val launcher = Intent.makeMainActivity(ComponentName(context, MainActivity::class.java))
+            .putExtra("fixture_private_content", "synthetic")
+        ActivityScenario.launch<MainActivity>(launcher).use { scenario ->
+            scenario.onActivity { activity ->
+                assertEquals(Intent.ACTION_MAIN, activity.intent.action)
+                assertTrue(activity.intent.hasCategory(Intent.CATEGORY_LAUNCHER))
+                assertFalse(activity.intent.hasExtra("fixture_private_content"))
+            }
+            scenario.recreate()
+            scenario.onActivity { activity ->
+                assertEquals(Intent.ACTION_MAIN, activity.intent.action)
+                assertEquals(ErasurePhase.PendingServer, MessengerErasure(activity).phase())
+            }
         }
-    }
-
-    private fun waitForText(text: String) {
-        compose.waitUntil(30_000) { compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty() }
     }
 
     private companion object {

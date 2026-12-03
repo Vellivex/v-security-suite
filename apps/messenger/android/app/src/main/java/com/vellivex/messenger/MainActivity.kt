@@ -323,7 +323,9 @@ class MainActivity : FragmentActivity() {
                 clearedForErasure = true
                 gateGeneration++
                 biometric.cancel()
-                setIntent(Intent(this, MainActivity::class.java))
+                // Keep launcher identity for Android lifecycle tracking. Drop all payloads,
+                // including an invitation URI, extras, ClipData and nested selector intents.
+                setIntent(intent.cloneFilter().apply { setDataAndType(null, type) })
                 viewModelStore.clear()
             }
             locked = true

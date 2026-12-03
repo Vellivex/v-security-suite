@@ -36,16 +36,61 @@ def main():
         except (ElementTree.ParseError, subprocess.SubprocessError):
             return []
 
-    if database == "--pending-offline":
-        def pending_after_restart():
-            labels = {node.get("text") for node in nodes() if node.get("package") == package}
-            if "Account deletion pending" not in labels:
-                return False
-            assert labels.isdisjoint({"Messages", "Uninstall Messenger", "Messenger is locked",
-                                      "Continue with email", "Account deletion confirmed"})
-            return True
+    def tap(node):
+        left, top, right, bottom = map(int, re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds")).groups())
+        shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
-        wait_for(pending_after_restart, "pending deletion after an offline cold start", 60)
+    def app_nodes():
+        return [node for node in nodes() if node.get("package") == package]
+
+    def pending():
+        labels = {node.get("text") for node in app_nodes()}
+        if "Account deletion pending" not in labels:
+            return False
+        assert labels.isdisjoint({"Messages", "Uninstall Messenger", "Messenger is locked",
+                                  "Continue with email", "Account deletion confirmed"})
+        return True
+
+    def open_app():
+        assert "Status: ok" in shell("am", "start", "-W", "-n", f"{package}/com.vellivex.messenger.MainActivity")
+
+    if database == "--trigger-offline":
+        assert "DEBUGGABLE" in shell("dumpsys", "package", package)
+        mappings = subprocess.check_output([adb, "-s", "emulator-5554", "reverse", "--list"], text=True)
+        assert "tcp:8008" not in mappings
+        shell("logcat", "-b", "crash", "-b", "events", "-c")
+        open_app()
+        wait_for(lambda: any(n.get("text") == "Messenger is locked" for n in app_nodes()), "ordinary App Lock", 60)
+        process = shell("pidof", package)
+        assert re.fullmatch(r"[0-9]+", process)
+        fields = wait_for(lambda: [n for n in app_nodes() if n.get("class") == "android.widget.EditText"],
+                          "synthetic fixture PIN field", 30)
+        assert len(fields) == 1
+        tap(fields[0])
+        # The companion instrumentation enrolls this code only on its new loopback account.
+        shell("input", "text", "635271")
+        unlock = wait_for(lambda: [n for n in app_nodes() if n.get("text") == "Unlock"],
+                          "ordinary unlock action", 30)
+        tap(unlock[0])
+        wait_for(pending, "actual offline emergency trigger", 60)
+        shell("input", "keyevent", "KEYCODE_HOME")
+
+        def home_visible():
+            view = nodes()
+            return bool(view) and all(n.get("package") != package for n in view)
+
+        wait_for(home_visible, "returning to Android Home", 40)
+        open_app()
+        wait_for(pending, "returning to the foreground while offline", 60)
+        assert shell("pidof", package) == process, "Messenger process changed during offline foreground/background transitions"
+        assert "FATAL EXCEPTION" not in shell("logcat", "--pid=" + process, "-b", "crash", "-d")
+        events = shell("logcat", "-b", "events", "-d", "-s", "am_anr:I", "am_crash:I")
+        assert package not in events, "Android recorded a Messenger crash or ANR during emergency deletion"
+        print("PASS actual App Lock PIN triggered offline deletion and survived Android Home and reopen without crash or ANR", flush=True)
+        return
+
+    if database == "--pending-offline":
+        wait_for(pending, "pending deletion after an offline cold start", 60)
         print("PASS offline cold start preserves pending deletion with no chat, App Lock or uninstall action", flush=True)
         return
 
@@ -58,10 +103,6 @@ def main():
 
         wait_for(receiver_closed, "background closure after reconnect", 240)
     print("PASS server observed exactly one deactivated synthetic account after reconnect with Messenger closed", flush=True)
-
-    def tap(node):
-        left, top, right, bottom = map(int, re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds")).groups())
-        shell("input", "tap", str((left + right) // 2), str((top + bottom) // 2))
 
     def open_prompt():
         for node in nodes():
