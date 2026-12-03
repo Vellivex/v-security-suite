@@ -217,6 +217,24 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun run(action: suspend MatrixRepository.() -> Unit) { viewModelScope.launch { repository.action() } }
+    var creatingGroup by mutableStateOf(false)
+        private set
+
+    fun createGroup(name: String, invitees: List<String>, created: () -> Unit) {
+        if (creatingGroup) return
+        creatingGroup = true
+        viewModelScope.launch {
+            try {
+                repository.createGroup(name, invitees)?.let { id ->
+                    created()
+                    repository.openRoom(id)
+                }
+            } finally {
+                creatingGroup = false
+            }
+        }
+    }
+
     fun send(text: String, accepted: () -> Unit) { viewModelScope.launch { if (repository.sendMessage(text)) accepted() } }
 }
 
@@ -377,6 +395,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var showProfile by remember { mutableStateOf(false) }
     var showAppLock by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
+    var showNewGroup by remember { mutableStateOf(false) }
     var signOut by remember { mutableStateOf(false) }
     val canUseMessages = state.recovery == MessengerRecovery.Ready
     val snackbars = remember { SnackbarHostState() }
@@ -399,7 +418,10 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         if (state.recovery != MessengerRecovery.SetupRequired) model.forgetRecoveryKeyDisplay()
     }
     LaunchedEffect(invitedContact) {
-        if (invitedContact != null) showProfile = false
+        if (invitedContact != null) {
+            showProfile = false
+            showNewGroup = false
+        }
     }
     LaunchedEffect(state.error) {
         state.error?.let { snackbars.showSnackbar(it); model.run { clearError() } }
@@ -416,7 +438,16 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     send = { text, accepted -> model.send(text, accepted) },
                     retry = { model.run { retryMessage(it) } },
                     verify = { model.run { beginVerification() } },
-                    join = { state.selectedRoomId?.let { id -> model.run { joinRoom(id) } } })
+                    join = { state.selectedRoomId?.let { id -> model.run { joinRoom(id) } } },
+                    leaveGroup = { id -> model.run { leaveGroup(id) } },
+                    inviteMember = { roomId, userId, complete -> model.run { complete(inviteGroupMember(roomId, userId)) } },
+                    openDirect = { userId ->
+                        val existing = state.rooms.firstOrNull { !it.isGroup && it.encrypted && it.peerId == userId }
+                        model.run {
+                            val id = existing?.id ?: createDirectMessage(userId)
+                            if (id != null) openRoom(id)
+                        }
+                    })
             } else {
                 Inbox(state, profile = { showProfile = true }, newChat = { showNewChat = true },
                     open = { model.run { openRoom(it) } }, refresh = { model.run { refreshRooms() } })
@@ -450,9 +481,16 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     if ((showNewChat || invitedContact != null) && canUseMessages && state.userId != null &&
         !showProfile && !showAppLock && !signOut && state.verification == null) {
         val close = { showNewChat = false; clearInvitation() }
-        NewChatDialog(initialContact = invitedContact, close = close, create = {
+        NewChatDialog(initialContact = invitedContact, close = close,
+            newGroup = { close(); showNewGroup = true }, create = {
             close()
             model.run { createDirectMessage(it) }
+        })
+    }
+    if (showNewGroup && canUseMessages && state.userId != null && invitedContact == null && !showProfile && !showAppLock &&
+        !signOut && state.verification == null) {
+        NewGroupDialog(state, model.creatingGroup, close = { showNewGroup = false }, create = { name, invitees ->
+            model.createGroup(name, invitees) { showNewGroup = false }
         })
     }
     if (signOut) AlertDialog(onDismissRequest = { signOut = false },
@@ -747,14 +785,17 @@ private fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Uni
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(room.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                             Text(when {
+                                room.isGroup && room.membership == MessengerMembership.Invited -> "Group invitation"
                                 room.membership == MessengerMembership.Invited -> "Conversation invitation"
                                 !room.encrypted -> "Messaging blocked · room is not encrypted"
+                                room.isGroup -> groupSummary(room)
                                 room.peerVerified -> "Verified conversation"
                                 else -> "Verify your contact to start chatting"
                             }, color = Muted, fontSize = 13.sp, maxLines = 2)
                         }
-                        Icon(if (room.peerVerified) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
-                            if (room.peerVerified) "Contact verified" else "Contact not verified", tint = Accent, modifier = Modifier.size(19.dp))
+                        Icon(if (room.encrypted && room.peerVerified) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
+                            if (room.isGroup) null else if (room.peerVerified) "Contact verified" else "Contact not verified",
+                            tint = Accent, modifier = Modifier.size(19.dp))
                     }
                 }
             }
@@ -765,7 +806,11 @@ private fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Uni
 }
 
 @Composable
-internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> Unit) -> Unit, retry: (String) -> Unit, verify: () -> Unit, join: () -> Unit) {
+internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> Unit) -> Unit, retry: (String) -> Unit,
+    verify: () -> Unit, join: () -> Unit, leaveGroup: (String) -> Unit = {}, openDirect: (String) -> Unit = {},
+    inviteMember: (String, String, (Boolean) -> Unit) -> Unit = { _, _, complete -> complete(false) }) {
+    var showMembers by remember(state.selectedRoomId) { mutableStateOf(false) }
+    var confirmLeave by remember(state.selectedRoomId) { mutableStateOf(false) }
     var draft by remember(state.selectedRoomId) { mutableStateOf("") }
     val list = rememberLazyListState()
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -781,9 +826,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             Avatar(room?.title.orEmpty(), small = true)
             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(room?.title ?: "Conversation", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (room?.peerVerified == true) "Contact verified" else "Contact not verified", color = Muted, fontSize = 12.sp)
+                Text(when {
+                    room?.isGroup == true -> if (room.membership == MessengerMembership.Invited) "Group invitation" else groupSummary(room)
+                    room?.peerVerified == true -> "Contact verified"
+                    else -> "Contact not verified"
+                }, color = Muted, fontSize = 12.sp)
             }
-            if (room?.encrypted == true && room.membership == MessengerMembership.Joined)
+            if (room?.isGroup == true) TextButton(onClick = { showMembers = true }) { Text("Members") }
+            else if (room?.encrypted == true && room.membership == MessengerMembership.Joined)
                 IconButton(onClick = verify) { Icon(Icons.Outlined.CheckCircle, "Verify contact", tint = Accent) }
         }
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth().testTag("conversation_messages")
@@ -805,6 +855,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = if (msg.own) Alignment.End else Alignment.Start) {
                     Surface(color = if (msg.own) Color(0xFF254B55) else Surface, shape = RoundedCornerShape(19.dp), modifier = Modifier.widthIn(max = 310.dp)) {
                         Column(Modifier.padding(14.dp, 11.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            if (room?.isGroup == true) Text(if (msg.own) "You" else msg.sender,
+                                color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             Text(msg.text, fontSize = 16.sp, lineHeight = 23.sp)
                             Text(messageCaption(msg), fontSize = 10.sp, color = Muted, modifier = Modifier.align(Alignment.End))
                             if (msg.own && msg.delivery == MessengerDelivery.Failed) {
@@ -817,11 +869,24 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             }
         }
         if (room?.membership == MessengerMembership.Invited) {
-            Button(onClick = join, enabled = !state.busy, modifier = Modifier.fillMaxWidth().padding(20.dp)) { Text("Accept invitation") }
+            Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                val inviterVerified = !room.isGroup || room.members.any { it.membership == MessengerMembership.Joined && it.verified }
+                if (!inviterVerified) Text("Open Members and verify the person who invited you in a direct conversation.",
+                    modifier = Modifier.padding(bottom = 8.dp), color = Muted, fontSize = 14.sp)
+                Button(onClick = join, enabled = !state.busy && room.encrypted && inviterVerified, modifier = Modifier.fillMaxWidth()) { Text("Accept invitation") }
+                if (room.isGroup) TextButton(onClick = { confirmLeave = true }, enabled = !state.busy) { Text("Decline invitation") }
+            }
         } else if (!state.canSend) {
             Column(Modifier.fillMaxWidth().background(Surface).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(if (room?.encrypted == true) "Compare a short code with your contact before your first message." else "Sending is blocked in this conversation.", fontSize = 14.sp, color = Muted)
-                if (room?.encrypted == true && room.peerId != null) Button(onClick = verify, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) { Text("Verify contact") }
+                Text(when {
+                    room?.encrypted != true -> "Sending is blocked in this conversation."
+                    room.isGroup && state.connection != MessengerConnection.Synced -> "Group messaging is available when this phone is connected and synced."
+                    room.isGroup && room.members.none { it.userId != state.userId && it.membership == MessengerMembership.Joined } -> "You can send when another member joins and everyone is verified."
+                    room.isGroup -> "Open the member list and verify each contact in a direct conversation before sending."
+                    else -> "Compare a short code with your contact before your first message."
+                }, fontSize = 14.sp, color = Muted)
+                if (room?.isGroup == true) TextButton(onClick = { showMembers = true }) { Text("View members") }
+                else if (room?.encrypted == true && room.peerId != null) Button(onClick = verify, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) { Text("Verify contact") }
             }
         } else {
             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -832,6 +897,25 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             }
         }
     }
+    if (room?.isGroup == true && showMembers) GroupMembersDialog(room, state,
+        close = { showMembers = false }, direct = { id -> showMembers = false; openDirect(id) },
+        leave = { showMembers = false; confirmLeave = true },
+        invite = { id, complete -> inviteMember(room.id, id, complete) })
+    if (room?.isGroup == true && confirmLeave) {
+        val invited = room.membership == MessengerMembership.Invited
+        AlertDialog(onDismissRequest = { confirmLeave = false },
+            title = { Text(if (invited) "Decline invitation?" else "Leave group?") },
+            text = { Text(if (invited) "Decline the invitation to ${room.title}?" else "You’ll need another invitation to rejoin ${room.title}.") },
+            confirmButton = { TextButton(onClick = { confirmLeave = false; leaveGroup(room.id) }, enabled = !state.busy) {
+                Text(if (invited) "Decline" else "Leave")
+            } }, dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("Cancel") } })
+    }
+}
+
+private fun groupSummary(room: MessengerRoom): String {
+    val joined = room.members.count { it.membership == MessengerMembership.Joined }
+    val invited = room.members.count { it.membership == MessengerMembership.Invited }
+    return if (invited > 0) "Group · $joined joined · $invited invited" else "Group · $joined joined"
 }
 
 @Composable
@@ -842,10 +926,11 @@ private fun Avatar(title: String, small: Boolean = false) {
 }
 
 @Composable
-private fun NewChatDialog(initialContact: String?, close: () -> Unit, create: (String) -> Unit) {
+private fun NewChatDialog(initialContact: String?, close: () -> Unit, newGroup: () -> Unit, create: (String) -> Unit) {
     var contact by remember(initialContact) { mutableStateOf(initialContact.orEmpty()) }
     AlertDialog(onDismissRequest = close, title = { Text("Start a conversation") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (initialContact == null) OutlinedButton(onClick = newGroup, modifier = Modifier.fillMaxWidth()) { Text("New group") }
             Text(if (initialContact == null) "Ask your contact for their ID or paste their invitation link."
                 else "Check the contact ID from this invitation, then tap Continue.", color = Muted)
             OutlinedTextField(contact, { contact = it.take(512) }, label = { Text("Contact ID or link") }, singleLine = true)

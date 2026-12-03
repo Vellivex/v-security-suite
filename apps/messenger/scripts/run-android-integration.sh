@@ -206,6 +206,7 @@ fi
 run_instrumentation MessengerChatLayoutTest || overall_status=1
 run_instrumentation MessengerOnboardingSmokeTest || overall_status=1
 if [[ $# == 1 ]]; then
+  run_instrumentation MessengerGroupUiTest || overall_status=1
   run_instrumentation MessengerSavedSessionTest || overall_status=1
   run_instrumentation MessengerAppLockStoreTest || overall_status=1
   run_instrumentation MessengerAppLockFlowTest || overall_status=1
@@ -215,6 +216,11 @@ start_synapse core
 run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
+if [[ $# == 1 ]]; then
+  start_synapse groups
+  run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
+  stop_synapse
+fi
 start_synapse onboarding
 if ! run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key"; then
   overall_status=1

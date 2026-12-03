@@ -1,0 +1,257 @@
+package com.vellivex.messenger
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
+import android.content.Context
+import android.os.Build
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.util.UUID
+
+/** Three independent Matrix accounts and device stores on a fresh loopback-only Synapse. */
+@RunWith(AndroidJUnit4::class)
+class MessengerGroupSynapseTest {
+    @Test
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.TIRAMISU)
+    fun threeMembersExchangeAttributedCiphertextAfterVerifyingTheirContacts() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val run = UUID.randomUUID().toString().take(16)
+        val namespaces = listOf("alice", "bob", "carol").map { "group-$run-$it" }
+        check(!MessengerSessionStore(context, "default").exists()) { "Group fixture requires a fresh synthetic receiver" }
+        val receiver = (context.applicationContext as MessengerApplication).repository
+        val clients = listOf(MatrixRepository(context, namespaces.first()), receiver, MatrixRepository(context, namespaces.last()))
+        val (alice, bob, carol) = clients
+
+        try {
+            for ((index, client) in clients.withIndex()) {
+                fixture.signIn(client, "${namespaces[index]}@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+                client.await("recovery readiness") { it.recovery == MessengerRecovery.Ready }
+            }
+            val aliceBob = directRoom(alice, bob)
+            val aliceCarol = directRoom(alice, carol)
+            val bobCarol = directRoom(bob, carol)
+            verifyPair(alice, bob, aliceBob)
+            val directSample = "Synthetic direct message $run"
+            assertTrue("Verified direct conversation stopped sending", alice.sendMessage(directSample))
+            val direct = bob.await("verified direct message") { it.messages.any { item -> item.text == directSample } }
+            assertEquals(alice.userId, direct.messages.single { it.text == directSample }.sender)
+            val invitees = listOf(bob.userId, carol.userId)
+            val groupName = "Test group $run"
+            assertNull("Creator cannot include an unverified contact", alice.createGroup(groupName, invitees))
+            verifyPair(alice, carol, aliceCarol)
+            val group = checkNotNull(alice.createGroup(groupName, invitees)) { "Group creation failed" }
+
+            for (member in listOf(bob, carol)) {
+                member.await("group invitation") { state ->
+                    state.rooms.any { it.id == group && it.isGroup && it.encrypted && it.membership == MessengerMembership.Invited }
+                }
+                assertTrue("Could not preview group invitation", member.openRoom(group))
+                assertFalse("Invite preview enables sending", member.state.value.canSend)
+                assertFalse("A pending invite could send", member.sendMessage("pending $run"))
+                assertTrue("Could not accept the group invitation", member.joinRoom(group))
+            }
+            assertTrue(bob.openRoom(group))
+            bob.await("joined group roster") { state ->
+                state.selectedRoom?.let { room ->
+                    room.id == group && room.members.any { it.userId == carol.userId && it.membership == MessengerMembership.Joined }
+                } == true
+            }
+            assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
+            assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
+            verifyPair(bob, carol, bobCarol)
+            for (member in clients) {
+                assertTrue("Could not open joined group", member.openRoom(group))
+                member.await("verified encrypted group") {
+                    it.selectedRoom?.let { room ->
+                        room.id == group && room.isGroup && room.peerId == null && room.encrypted &&
+                            room.title == groupName && room.peerVerified
+                    } == true && it.canSend
+                }
+            }
+
+            val tokenRecord = checkNotNull(MessengerSessionStore(context, namespaces.first()).read())
+            val auditToken = tokenRecord.session.accessToken
+            tokenRecord.storeKey.fill(0)
+            for ((index, sender) in clients.withIndex()) {
+                val sample = "Synthetic group message $run $index"
+                if (sender === alice) {
+                    // A notification for the group must not reveal its name or switch Bob out of his DM.
+                    assertTrue(bob.openRoom(aliceBob))
+                    startBackgroundAlerts(context)
+                    assertTrue("Group send failed", sender.sendMessage(sample))
+                    checkPrivateGroupAlert(context)
+                    assertEquals(aliceBob, bob.state.value.selectedRoomId)
+                    assertTrue(bob.openRoom(group))
+                } else {
+                    assertTrue("Group send failed", sender.sendMessage(sample))
+                }
+                val sent = sender.await("server-acknowledged group send") { state ->
+                    state.messages.any { it.text == sample && it.delivery == MessengerDelivery.Sent }
+                }.messages.single { it.text == sample }
+                assertEquals(sender.userId, sent.sender)
+                for (recipient in clients.filter { it !== sender }) {
+                    val visible = recipient.await("decrypted group message") { state ->
+                        state.messages.any { it.id == sent.id && it.delivery == MessengerDelivery.Received }
+                    }
+                    val received = visible.messages.single { it.id == sent.id }
+                    assertEquals(sample, received.text)
+                    assertEquals(sender.userId, received.sender)
+                    assertFalse(received.own)
+                    assertFalse("Rejected text appeared in the group", visible.messages.any {
+                        it.text == "pending $run" || it.text == "unverified $run" || it.text == directSample
+                    })
+                }
+                val raw = fixture.readEvent(auditToken, group, sent.id)
+                assertEquals("m.room.encrypted", raw.getString("type"))
+                assertEquals(sender.userId, raw.getString("sender"))
+                assertTrue(raw.getJSONObject("content").getString("ciphertext").isNotBlank())
+                assertFalse("Plaintext appeared in the server event", raw.toString().contains(sample))
+            }
+
+            val carolHistory = alice.state.value.messages.single { it.sender == carol.userId && it.text == "Synthetic group message $run 2" }
+            assertTrue("Could not leave the group", carol.leaveGroup(group))
+            carol.await("group removed after leaving") { it.rooms.none { room -> room.id == group } }
+            assertFalse("Could reopen a group after leaving", carol.openRoom(group))
+            assertFalse("Could send to the group after leaving", carol.sendMessage("left $run"))
+            for (remaining in listOf(alice, bob)) {
+                remaining.await("remaining members after leave") { state ->
+                    state.rooms.any { it.id == group && it.members.map { member -> member.userId }.toSet() == setOf(alice.userId, bob.userId) }
+                }
+                remaining.closeRoom()
+                assertTrue(remaining.openRoom(group))
+                val history = remaining.await("history of a departed verified sender") { state ->
+                    state.messages.any { it.id == carolHistory.id && it.sender == carol.userId && it.text == carolHistory.text }
+                }
+                assertEquals(MessengerDelivery.Received, history.messages.single { it.id == carolHistory.id }.delivery)
+            }
+            assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
+            assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
+            carol.await("new group invitation") { it.rooms.any { room ->
+                room.id == group && room.isGroup && room.membership == MessengerMembership.Invited
+            } }
+            assertTrue(carol.joinRoom(group))
+            carol.await("rejoined group") { it.selectedRoomId == group && it.canSend }
+
+            assertTrue(bob.leaveGroup(group))
+            assertTrue(carol.leaveGroup(group))
+            alice.await("one member remains") { state ->
+                state.rooms.any { it.id == group && it.members.singleOrNull()?.userId == alice.userId }
+            }
+            alice.closeRoom()
+            assertTrue(alice.openRoom(group))
+            alice.await("remaining member can read history") { state ->
+                state.messages.any { it.id == carolHistory.id && it.text == carolHistory.text }
+            }
+            assertFalse("A sole remaining member can still send", alice.state.value.canSend)
+            assertFalse(alice.sendMessage("alone $run"))
+        } finally {
+            MessengerBackgroundSyncService.stop(context)
+            receiver.signOut()
+            for ((index, client) in clients.withIndex()) {
+                if (client === receiver) continue
+                client.close()
+                MessengerSessionStore(context, namespaces[index]).clear()
+            }
+        }
+    }
+
+    private suspend fun startBackgroundAlerts(context: Context) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { assertTrue(MessengerBackgroundSyncService.start(it)) }
+            checkNotNull(withTimeoutOrNull(15_000) { MessengerBackgroundSyncService.running.first { it } })
+        }
+        val manager = checkNotNull(context.getSystemService(NotificationManager::class.java))
+        assertTrue(manager.activeNotifications.none {
+            it.notification.channelId == MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL
+        })
+    }
+
+    private suspend fun checkPrivateGroupAlert(context: Context) {
+        val manager = checkNotNull(context.getSystemService(NotificationManager::class.java))
+        val posted = checkNotNull(withTimeoutOrNull(30_000) {
+            var result: Notification? = null
+            while (result == null) {
+                result = manager.activeNotifications.firstOrNull {
+                    it.notification.channelId == MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL
+                }?.notification
+                if (result == null) delay(100)
+            }
+            result
+        }) { "Missing notification for a verified group message" }
+        assertEquals(Notification.VISIBILITY_PRIVATE, posted.visibility)
+        val locked = checkNotNull(posted.publicVersion)
+        assertEquals(Notification.VISIBILITY_PUBLIC, locked.visibility)
+        for (alert in listOf(posted, locked)) {
+            assertEquals("New Vellivex message", alert.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+            assertEquals("Open Vellivex to view it.", alert.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+            assertFalse(alert.extras.containsKey(Notification.EXTRA_MESSAGES))
+        }
+    }
+
+    private val MatrixRepository.userId: String get() = checkNotNull(state.value.userId)
+
+    private suspend fun directRoom(sender: MatrixRepository, recipient: MatrixRepository): String {
+        val room = checkNotNull(sender.createDirectMessage(recipient.userId))
+        recipient.await("one-to-one invitation") { state ->
+            state.rooms.any { it.id == room && it.encrypted && !it.isGroup && it.membership == MessengerMembership.Invited }
+        }
+        assertTrue(recipient.joinRoom(room))
+        sender.await("joined one-to-one room") { state ->
+            state.rooms.any { it.id == room && it.peerId == recipient.userId && it.membership == MessengerMembership.Joined }
+        }
+        return room
+    }
+
+    private suspend fun verifyPair(first: MatrixRepository, second: MatrixRepository, room: String) {
+        assertTrue(first.openRoom(room))
+        assertTrue(second.openRoom(room))
+        first.beginVerification()
+        second.await("verification request from the selected peer") {
+            it.verification?.let { request ->
+                request.stage == MessengerVerificationStage.Incoming && request.userId == first.userId
+            } == true
+        }
+        second.acceptVerification()
+        val firstSas = checkNotNull(first.await("first comparison") {
+            it.verification?.stage == MessengerVerificationStage.Compare
+        }.verification)
+        val secondSas = checkNotNull(second.await("second comparison") {
+            it.verification?.stage == MessengerVerificationStage.Compare
+        }.verification)
+        assertEquals(second.userId, firstSas.userId)
+        assertEquals(first.userId, secondSas.userId)
+        assertTrue(firstSas.symbols.isNotEmpty() || firstSas.numbers.isNotEmpty())
+        assertTrue("Verification symbols differ", firstSas.symbols == secondSas.symbols)
+        assertTrue("Verification numbers differ", firstSas.numbers == secondSas.numbers)
+        coroutineScope {
+            val confirmation = async { first.confirmVerification() }
+            second.confirmVerification()
+            confirmation.await()
+        }
+        for (member in listOf(first, second)) {
+            member.await("verified direct contact") { it.selectedRoom?.id == room && it.canSend }
+        }
+    }
+
+    private suspend fun MatrixRepository.await(label: String, matches: (MessengerState) -> Boolean): MessengerState =
+        checkNotNull(withTimeoutOrNull(60_000) { state.first(matches) }) { "Timed out waiting for $label" }
+}
