@@ -216,8 +216,13 @@ internal suspend fun directRoom(sender: MatrixRepository, recipient: MatrixRepos
         state.rooms.any { it.id == room && it.encrypted && !it.isGroup && it.membership == MessengerMembership.Invited }
     }
     assertTrue(recipient.joinRoom(room))
-    sender.await("joined one-to-one room") { state ->
-        state.rooms.any { it.id == room && it.peerId == recipient.userId && it.membership == MessengerMembership.Joined }
+    for ((client, peer) in listOf(sender to recipient, recipient to sender)) {
+        client.await("joined encrypted conversation with the expected participant") { state ->
+            state.rooms.any {
+                it.id == room && it.peerId == peer.userId && it.encrypted && !it.isGroup &&
+                    it.membership == MessengerMembership.Joined
+            }
+        }
     }
     return room
 }
@@ -226,6 +231,10 @@ internal suspend fun verifyPair(first: MatrixRepository, second: MatrixRepositor
     assertTrue(first.openRoom(room))
     assertTrue(second.openRoom(room))
     first.beginVerification()
+    val started = first.state.value
+    assertTrue("Could not start peer verification: ${started.error}",
+        started.verification?.stage == MessengerVerificationStage.Waiting &&
+            started.verification.userId == second.userId)
     second.await("verification request from the selected peer") {
         it.verification?.let { request ->
             request.stage == MessengerVerificationStage.Incoming && request.userId == first.userId
