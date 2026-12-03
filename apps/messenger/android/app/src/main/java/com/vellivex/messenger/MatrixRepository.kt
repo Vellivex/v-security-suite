@@ -937,9 +937,12 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         }
         val current = opened
         val selectedRoom = visible.firstOrNull { it.id == state.value.selectedRoomId }
-        if (current != null && (selectedRoom == null || !current.matches(selectedRoom))) {
-            closeTimeline()
-            if (selectedRoom?.isGroup == true) mutableState.update { it.copy(selectedRoomId = selectedRoom.id) }
+        if (current != null && (selectedRoom == null || !current.matches(selectedRoom) ||
+                current.room.peerVerified != selectedRoom.peerVerified)) {
+            // A verification change must re-evaluate the open timeline's authenticated controls
+            // in both directions, including a comparison just completed in this conversation.
+            val keepSelection = selectedRoom?.takeIf { it.isGroup || current.matches(it) }
+            closeTimeline(keepSelection?.id)
         }
         val joinedSelection = selectedRoom?.takeIf {
             it.id == state.value.selectedRoomId && it.encrypted && it.membership == MessengerMembership.Joined
@@ -1404,7 +1407,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
         mutableState.update { it.copy(verification = MessengerVerification(peer, stage)) }
     }
 
-    private fun closeTimeline() {
+    private fun closeTimeline(keepSelectedRoomId: String? = null) {
         val old = opened
         opened = null
         if (old != null) {
@@ -1415,7 +1418,7 @@ class MatrixRepository(context: Context, sessionNamespace: String = "default") {
             old.listener?.apply { cancel(); close() }
             old.timeline.close()
         }
-        mutableState.update { it.copy(selectedRoomId = null, messages = emptyList()) }
+        mutableState.update { it.copy(selectedRoomId = keepSelectedRoomId, messages = emptyList()) }
     }
 
     private suspend fun disconnect() = withContext(NonCancellable) {

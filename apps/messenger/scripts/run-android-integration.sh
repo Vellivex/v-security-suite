@@ -47,6 +47,7 @@ emulator="$sdk/emulator/emulator"
 
 work_dir=$(mktemp -d)
 emulator_pid=''
+audio_pid=''
 synapse_pid=''
 adb=("$sdk/platform-tools/adb" -s emulator-5554)
 stop_synapse() {
@@ -61,6 +62,10 @@ cleanup() {
   if [[ -n "$emulator_pid" ]]; then
     kill "$emulator_pid" 2>/dev/null || true
     wait "$emulator_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$audio_pid" ]]; then
+    kill "$audio_pid" 2>/dev/null || true
+    wait "$audio_pid" 2>/dev/null || true
   fi
   rm -rf -- "$work_dir"
 }
@@ -85,9 +90,35 @@ fi
 export ANDROID_AVD_HOME="$work_dir/avd"
 mkdir -- "$ANDROID_AVD_HOME"
 printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --package "$system_image"
+# Only the current debug suite exercises microphone capture. Use an isolated virtual input tone and
+# a separate silent output so the virtual guest can never open the operator's physical microphone.
+emulator_audio=(-no-audio)
+if [[ $# == 1 ]]; then
+  avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
+  sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
+  printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
+  export PULSE_RUNTIME_PATH="$work_dir/pulse-runtime" PULSE_STATE_PATH="$work_dir/pulse-state"
+  mkdir -m 700 "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
+  export PULSE_SERVER="unix:$work_dir/audio.socket" PULSE_SINK=fixture_output PULSE_SOURCE=fixture_input.monitor QEMU_AUDIO_DRV=pa
+  pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 \
+    --load="module-native-protocol-unix socket=$work_dir/audio.socket auth-anonymous=1" \
+    --load="module-null-sink sink_name=fixture_output" --load="module-null-sink sink_name=fixture_input" \
+    --load="module-sine sink=fixture_input frequency=660" >"$work_dir/audio.log" 2>&1 &
+  audio_pid=$!
+  for _ in {1..50}; do
+    if pactl info >/dev/null 2>&1; then break; fi
+    sleep 0.1
+  done
+  if ! pactl list short sources | awk '$2 == "fixture_input.monitor" {found=1} END {exit !found}'; then
+    tail -20 "$work_dir/audio.log" >&2
+    printf '%s\n' 'The private virtual microphone did not start.' >&2
+    exit 1
+  fi
+  emulator_audio=()
+fi
 "${adb[0]}" start-server
 "$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader \
-  -no-window -no-audio -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
+  -no-window "${emulator_audio[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
 emulator_pid=$!
 
 boot_complete=''

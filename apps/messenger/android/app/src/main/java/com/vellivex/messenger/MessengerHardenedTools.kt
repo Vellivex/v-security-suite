@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,14 +40,26 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private const val TOOLS_ORIGIN = "https://www.vellivex.com"
-private data class CompanionTool(val name: String, val path: String)
+private data class CompanionTool(val name: String, val url: String)
 private val companionTools = listOf(
-    CompanionTool("V Cipher two-phone guide", "/apps/cipher"),
-    CompanionTool("V Cipher browser Relay and camera scanner", "/apps/cipher/relay"),
-    CompanionTool("VVault · passphrase text encryption", "/apps/vault"),
-    CompanionTool("VRelay · share VVault ciphertext", "/apps/relay"),
-    CompanionTool("VGuard · Android app network controls", "/apps/guard"),
+    CompanionTool("V Cipher · two-phone guide", "$TOOLS_ORIGIN/apps/cipher"),
+    CompanionTool("V Cipher · browser relay and camera scanner", "$TOOLS_ORIGIN/apps/cipher/relay"),
+    CompanionTool("VVault · passphrase text encryption", "$TOOLS_ORIGIN/apps/vault"),
+    CompanionTool("VRelay · share VVault ciphertext", "$TOOLS_ORIGIN/apps/relay"),
+    CompanionTool("VGuard · Android app network controls", "$TOOLS_ORIGIN/apps/guard"),
+    CompanionTool("VMail · disposable inbox", "$TOOLS_ORIGIN/apps/mail"),
+    CompanionTool("VNumber · public SMS inboxes", "$TOOLS_ORIGIN/apps/sms"),
+    CompanionTool("Vellivex Call", "https://call.vellivex.com/call.html"),
+    CompanionTool("VPhone", "https://vphone.vellivex.com/"),
+    CompanionTool("VDecoy", "https://vdecoy.vellivex.com/"),
+    CompanionTool("VKey", "https://vkey.vellivex.com/"),
+    CompanionTool("VPhone Private", "https://private.vellivex.com/"),
 )
+
+private fun openCompanion(context: Context, tool: CompanionTool): Boolean = try {
+    CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(tool.url))
+    true
+} catch (_: android.content.ActivityNotFoundException) { false }
 
 @Composable
 internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
@@ -100,6 +113,9 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
         }
     }
 
+    LaunchedEffect(userId) {
+        if (access.issuerConfigured) checkAccess()
+    }
     LifecycleResumeEffect(userId) {
         if (returningFromBilling && !busy) {
             returningFromBilling = false
@@ -125,7 +141,7 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
                 val expiry = until
                 if (expiry == null) {
                     Text("Hardened adds a V Cipher relay for an offline companion phone. Everyday Messenger stays free.")
-                    Text("£4.99 per month")
+                    if (subscription?.state == "available") Text("£4.99 per month")
                     if (initialPackage != null) {
                         Text("Show this received package to your separate V Cipher Vault to open it with the recipient’s keys.")
                         val received = remember(initialPackage) {
@@ -147,9 +163,12 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
                         TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
                     }
                 } else {
-                    Text("Offline access through " + DateTimeFormatter.ofPattern("d MMM yyyy")
+                    if (subscription?.complimentary == true) Text("Hardened is included free with this account.")
+                    Text("Offline access verified through " + DateTimeFormatter.ofPattern("d MMM yyyy")
                         .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(expiry)))
-                    TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
+                    if (subscription?.canManage == true) {
+                        TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
+                    }
                     CipherRelayPanel(initialPackage, onUsePackage,
                         canUse = { until?.let { System.currentTimeMillis() / 1000 < it } == true })
                     HorizontalDivider()
@@ -157,11 +176,11 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
                     Text("Set up the offline Vault on the separate phone using the V Cipher guide. These browser tools use Vellivex email sign-in.")
                     VaultSetupLink()
                     for (tool in companionTools) TextButton(onClick = {
-                        if (!openBrowser(context, TOOLS_ORIGIN + tool.path)) status = "No browser is available."
+                        if (!openCompanion(context, tool)) status = "No browser is available."
                     }) { Text(tool.name) }
                 }
                 if (access.issuerConfigured) OutlinedButton(onClick = ::checkAccess, enabled = !busy) {
-                    Text(if (busy) "Checking…" else "Check subscription access")
+                    Text(if (busy) "Checking…" else "Refresh Hardened access")
                 }
                 if (status.isNotEmpty()) Text(status)
             }

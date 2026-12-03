@@ -20,16 +20,23 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 
+internal fun nearbyPermissions(sdk: Int): Array<String> =
+    if (sdk >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+    else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+
 @Composable
 internal fun MessengerNearbyScreen(onClose: () -> Unit) {
     val app = LocalContext.current.applicationContext
     val controller = remember(app) { MessengerNearbyDirect(app) }
     var draft by remember { mutableStateOf("") }
     var permissionDenied by remember { mutableStateOf(false) }
-    val required = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        permissionDenied = !granted
-        if (granted) controller.start()
+    val required = remember { nearbyPermissions(Build.VERSION.SDK_INT) }
+    fun hasRadioPermission() = required.all {
+        ContextCompat.checkSelfPermission(app, it) == PackageManager.PERMISSION_GRANTED
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        permissionDenied = !hasRadioPermission()
+        if (!permissionDenied) controller.start()
     }
     val leave = { draft = ""; controller.stop(); onClose() }
     BackHandler { leave() }
@@ -44,9 +51,9 @@ internal fun MessengerNearbyScreen(onClose: () -> Unit) {
         Text("Nearby messages stay in this session. They do not appear in your account’s chats.")
         Text(controller.status)
         if (!controller.started) {
-            if (permissionDenied) Text("Allow nearby access in Android settings or try again. On Android 12 and earlier, Wi-Fi Direct discovery requires location access.")
+            if (permissionDenied) Text("Allow nearby access in Android settings or try again. On Android 12 and earlier, choose precise location for Wi-Fi Direct discovery.")
             Button(onClick = {
-                if (ContextCompat.checkSelfPermission(app, required) == PackageManager.PERMISSION_GRANTED) controller.start()
+                if (hasRadioPermission()) controller.start()
                 else permission.launch(required)
             }) { Text("Start nearby text") }
         } else {

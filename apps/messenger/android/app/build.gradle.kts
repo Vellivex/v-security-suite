@@ -172,6 +172,7 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     // FragmentActivity must forward ActivityResultRegistry request codes and permission results.
     implementation("androidx.fragment:fragment:1.8.9")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))

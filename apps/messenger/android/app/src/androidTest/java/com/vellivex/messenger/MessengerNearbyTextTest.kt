@@ -18,6 +18,12 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class MessengerNearbyTextTest {
+    @Test fun wifiDirectUsesThePermissionsForTheInstalledAndroidVersion() {
+        val location = setOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION)
+        for (sdk in listOf(26, 31, 32)) assertEquals(location, nearbyPermissions(sdk).toSet())
+        for (sdk in listOf(33, 36)) assertEquals(setOf(android.Manifest.permission.NEARBY_WIFI_DEVICES), nearbyPermissions(sdk).toSet())
+    }
+
     @Test fun queuedMessagesOnlyReachTheSameVerifiedPhoneAndDuplicateDeliveryGetsOneRow() {
         val local = NearbyConversation()
         val peer = NearbyConversation()
@@ -100,20 +106,32 @@ class MessengerNearbyTextTest {
                                 receiver.messages().single().text
                             }
                         }
-                        (guest.context.socketFactory.createSocket() as SSLSocket).use { outbound ->
-                            outbound.connect(InetSocketAddress(loopback, listen.localPort), 10_000)
-                            secureNearbySocket(outbound, false)
-                            val seen = nearbyFingerprint(outbound.session.peerCertificates.single() as X509Certificate)
-                            assertEquals(host.fingerprint, seen)
-                            val sender = NearbyConversation()
-                            sender.connected(seen)
-                            val input = DataInputStream(outbound.inputStream)
-                            val output = DataOutputStream(outbound.outputStream)
-                            writeNearbyFrame(output, sender.approve(host.fingerprint).single())
-                            sender.receive(readNearbyFrame(input))
-                            writeNearbyFrame(output, sender.queue("verified device test").single())
-                            sender.receive(readNearbyFrame(input))
-                            assertTrue(sender.messages().single().received)
+                        try {
+                            (guest.context.socketFactory.createSocket() as SSLSocket).use { outbound ->
+                                outbound.connect(InetSocketAddress(loopback, listen.localPort), 10_000)
+                                secureNearbySocket(outbound, false)
+                                val seen = nearbyFingerprint(outbound.session.peerCertificates.single() as X509Certificate)
+                                assertEquals(host.fingerprint, seen)
+                                val sender = NearbyConversation()
+                                sender.connected(seen)
+                                val input = DataInputStream(outbound.inputStream)
+                                val output = DataOutputStream(outbound.outputStream)
+                                writeNearbyFrame(output, sender.approve(host.fingerprint).single())
+                                sender.receive(readNearbyFrame(input))
+                                writeNearbyFrame(output, sender.queue("verified device test").single())
+                                sender.receive(readNearbyFrame(input))
+                                assertTrue(sender.messages().single().received)
+                            }
+                        } catch (clientFailure: Exception) {
+                            // Conscrypt can close the peer socket before sending a TLS alert.
+                            try {
+                                received.get(15, TimeUnit.SECONDS)
+                            } catch (serverFailure: java.util.concurrent.ExecutionException) {
+                                val cause = serverFailure.cause ?: serverFailure
+                                throw AssertionError("Nearby TLS server failed: ${cause.message}", cause)
+                                    .also { it.addSuppressed(clientFailure) }
+                            }
+                            throw clientFailure
                         }
                         assertEquals("verified device test", received.get(10, TimeUnit.SECONDS))
                     }

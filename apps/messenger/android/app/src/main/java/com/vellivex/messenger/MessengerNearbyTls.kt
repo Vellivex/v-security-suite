@@ -45,7 +45,9 @@ internal class NearbyIdentity private constructor(
                 val now = System.currentTimeMillis()
                 val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
                     .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-                    .setDigests(KeyProperties.DIGEST_SHA256, KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
+                    // Conscrypt hashes the TLS transcript before asking the non-exportable key to sign it.
+                    .setDigests(KeyProperties.DIGEST_NONE, KeyProperties.DIGEST_SHA256,
+                        KeyProperties.DIGEST_SHA384, KeyProperties.DIGEST_SHA512)
                     .setCertificateSubject(X500Principal("CN=Vellivex Nearby"))
                     .setCertificateSerialNumber(BigInteger(128, SecureRandom()).add(BigInteger.ONE))
                     .setCertificateNotBefore(Date(now - 86_400_000L))

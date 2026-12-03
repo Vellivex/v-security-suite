@@ -61,7 +61,7 @@ private fun readHardenedIssuer(context: Context): ByteArray? = try {
     }
 } catch (_: Exception) { null }
 
-internal data class HardenedSubscriptionStatus(val state: String, val canManage: Boolean, val checkoutOpen: Boolean)
+internal data class HardenedSubscriptionStatus(val state: String, val canManage: Boolean, val checkoutOpen: Boolean, val complimentary: Boolean)
 
 internal class MessengerHardenedAccess(context: Context, namespace: String = "default",
     issuer: (Context) -> ByteArray? = ::readHardenedIssuer) {
@@ -108,7 +108,8 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
             "unavailable", "pending" -> Unit
             else -> error("Unrecognised Hardened access status")
         }
-        return HardenedSubscriptionStatus(state, response.optBoolean("can_manage"), response.optBoolean("checkout_open"))
+        return HardenedSubscriptionStatus(state, response.optBoolean("can_manage"), response.optBoolean("checkout_open"),
+            state == "active" && response.optBoolean("complimentary"))
     }
 
     fun checkout(userId: String): String = providerLink(userId, "checkout", "checkout.stripe.com", "/c/pay/")
