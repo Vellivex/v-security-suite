@@ -4,6 +4,7 @@ import android.webkit.WebView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -63,29 +64,50 @@ class MessengerToolProfileTest {
         val uuid = java.util.UUID.randomUUID().toString()
         val owners = listOf("@first-$uuid:local.test", "@second-$uuid:local.test")
         val profiles = mutableListOf<String>()
+        val cookieSet = java.util.concurrent.CountDownLatch(owners.size)
+        val origin = "https://tool.local.test/"
         instrumentation.runOnMainSync {
             assertTrue("This device must support account-isolated WebView profiles", supportsHardenedWebProfiles())
             val store = ProfileStore.getInstance()
-            for (owner in owners) {
+            for ((index, owner) in owners.withIndex()) {
                 val before = store.allProfileNames.toSet()
                 val view = WebView(context)
                 try {
                     attachHardenedWebProfile(view, owner)
                     profiles += (store.allProfileNames.toSet() - before).single()
+                    val cookies = WebViewCompat.getProfile(view).cookieManager
+                    assertNull(cookies.getCookie(origin))
+                    cookies.setCookie(origin, "owner=test$index; Secure; HttpOnly; Path=/") { cookieSet.countDown() }
                 } finally { view.destroy() }
             }
             assertNotEquals(profiles[0], profiles[1])
             assertFalse(profiles.any { uuid in it })
         }
+        assertTrue(cookieSet.await(8, java.util.concurrent.TimeUnit.SECONDS))
+        instrumentation.runOnMainSync {
+            for ((index, name) in profiles.withIndex()) {
+                assertEquals("owner=test$index", ProfileStore.getInstance().getProfile(name)!!.cookieManager.getCookie(origin))
+            }
+        }
         assertTrue(runBlocking { clearHardenedWebProfiles(context) })
         instrumentation.runOnMainSync {
             val store = ProfileStore.getInstance()
-            assertTrue(store.allProfileNames.none { it in profiles })
+            for (name in profiles.filter { it in store.allProfileNames }) {
+                assertNull("Authentication must clear immediately, including in provider-retained shells",
+                    store.getProfile(name)?.cookieManager?.getCookie(origin))
+            }
             val before = store.allProfileNames.toSet()
             val view = WebView(context)
             try {
-                attachHardenedWebProfile(view, owners.first())
-                assertFalse((store.allProfileNames.toSet() - before).single() in profiles)
+                val journal = HardenedProfileJournal(context.noBackupFilesDir)
+                if (journal.pending) {
+                    // Older providers can finish their full wipe only after releasing loaded profiles.
+                    assertTrue(runCatching { attachHardenedWebProfile(view, owners.first()) }.isFailure)
+                } else {
+                    attachHardenedWebProfile(view, owners.first())
+                    assertFalse((store.allProfileNames.toSet() - before).single() in profiles)
+                    assertNull(WebViewCompat.getProfile(view).cookieManager.getCookie(origin))
+                }
             } finally { view.destroy() }
         }
         assertTrue(runBlocking { clearHardenedWebProfiles(context) })

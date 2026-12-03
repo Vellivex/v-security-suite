@@ -46,6 +46,16 @@ internal fun authorizeMessengerTool(proof: String) {
         val body = JSONObject().put("proof", proof).toString().toByteArray(Charsets.US_ASCII)
         connection.setFixedLengthStreamingMode(body.size)
         connection.outputStream.use { it.write(body) }
-        check(connection.responseCode == 200)
+        check(connection.responseCode == 200 && connection.contentType?.substringBefore(';') == "application/json")
+        connection.inputStream.use { stream ->
+            val reply = ByteArray(257)
+            var used = 0
+            while (used < reply.size) {
+                val read = stream.read(reply, used, reply.size - used)
+                if (read < 0) break
+                used += read
+            }
+            check(used in 1..256 && JSONObject(reply.decodeToString(endIndex = used)).optBoolean("authorized"))
+        }
     } finally { connection.disconnect() }
 }

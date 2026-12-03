@@ -111,10 +111,10 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
 emulator_camera=()
-if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups ) ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups || $suite == hardened ) ]]; then
   emulator_camera=(-camera-front emulated -camera-back emulated)
 fi
-if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* || $suite == everyday-groups ) ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* || $suite == everyday-groups || $suite == hardened ) ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -316,15 +316,23 @@ run_incoming_call() {
   return "$result"
 }
 
+run_hardened_tests() {
+  run_instrumentation MessengerVaultUiTest || return 1
+  run_instrumentation MessengerVaultInteropTest || return 1
+  run_instrumentation MessengerToolProfileTest || return 1
+  run_instrumentation 'MessengerToolProfileRestartTest#retireRealProfile' || return 1
+  "${adb[@]}" shell am force-stop "$test_app" || return 1
+  run_instrumentation 'MessengerToolProfileRestartTest#verifyColdPhysicalCleanup' || return 1
+  run_instrumentation MessengerHostedToolsTest
+}
+
 case "$suite" in
   everyday-groups)
     start_synapse groups --group-call-pilot
     run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key"
     exit ;;
   hardened)
-    run_instrumentation MessengerVaultUiTest
-    run_instrumentation MessengerVaultInteropTest
-    run_instrumentation MessengerToolProfileTest
+    run_hardened_tests
     exit ;;
   nearby)
     run_instrumentation MessengerNearbyTextTest
@@ -406,6 +414,7 @@ if [[ $# == 1 ]]; then
   node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}" || overall_status=1
   run_instrumentation MessengerCipherRelayTest || overall_status=1
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1
+  run_hardened_tests || overall_status=1
   run_instrumentation MessengerCallWebViewTest || overall_status=1
   run_instrumentation MessengerGroupUiTest || overall_status=1
   run_instrumentation MessengerSavedSessionTest || overall_status=1

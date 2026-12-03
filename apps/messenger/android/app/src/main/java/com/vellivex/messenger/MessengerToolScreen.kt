@@ -111,7 +111,10 @@ internal fun MessengerToolScreen(userId: String, tool: HardenedTool, onBack: () 
         if (!supported) {
             Text("Update Android System WebView to use this tool in your private Messenger profile.", Modifier.padding(16.dp))
         } else if (failed) {
-            Text("Couldn’t open this tool. Check your connection and Android System WebView.", Modifier.padding(16.dp))
+            val message = if (HardenedProfileJournal(context.noBackupFilesDir).pending)
+                "Restart your phone to finish clearing the previous tool session, then open this tool again."
+            else "Couldn’t open this tool. Check your connection and Android System WebView."
+            Text(message, Modifier.padding(16.dp))
             TextButton(onClick = { attempt++ }) { Text("Try again") }
         } else {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -120,7 +123,7 @@ internal fun MessengerToolScreen(userId: String, tool: HardenedTool, onBack: () 
                 AndroidView(modifier = Modifier.fillMaxSize(), factory = { ctx ->
                     android.widget.FrameLayout(ctx).apply {
                         try {
-                            addView(page.create(ctx,
+                            val web = page.create(ctx,
                                 onLoading = { busy ->
                                     loading = busy
                                     if (busy) status = ""
@@ -144,7 +147,9 @@ internal fun MessengerToolScreen(userId: String, tool: HardenedTool, onBack: () 
                                         status = ""
                                     } else pickers.pick(userId, tool, mime)
                                 },
-                                export = { name, bytes -> checkNotNull(files).export(userId, tool, name, bytes) }))
+                                export = { name, bytes -> checkNotNull(files).export(userId, tool, name, bytes) })
+                            addView(web)
+                            web.loadUrl(tool.entryUrl)
                         } catch (_: Exception) { failed = true; page.close() }
                     }
                 })
@@ -240,6 +245,7 @@ internal class HardenedToolPage(private val userId: String, private val tool: Ha
         view = this
         onRequestCanceled = cancelMedia
         attachHardenedWebProfile(this, userId)
+        registerHardenedPage(this@HardenedToolPage)
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -321,7 +327,6 @@ internal class HardenedToolPage(private val userId: String, private val tool: Ha
             if (activeDocument()) exports.prepare(this, tool, href,
                 stillCurrent = { activeDocument() }, ready = export, failed = blocked)
         }
-        loadUrl(tool.entryUrl)
     }
 
     fun fileChosen(context: Context, uri: Uri?) {
@@ -338,6 +343,7 @@ internal class HardenedToolPage(private val userId: String, private val tool: Ha
     }
     private fun clearChooser() { val pending = chooser; chooser = null; pending?.onReceiveValue(null) }
     fun close() {
+        unregisterHardenedPage(this)
         val old = view
         view = null
         abandonRequest()
