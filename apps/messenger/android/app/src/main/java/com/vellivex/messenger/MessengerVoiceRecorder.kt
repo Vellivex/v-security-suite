@@ -6,9 +6,14 @@ import android.content.pm.PackageManager
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.AlertDialog
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -19,7 +24,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -87,16 +95,13 @@ private class VoiceCapture(private val context: Context) {
 }
 
 @Composable
-internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, close: () -> Unit) {
+internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, close: () -> Unit,
+    requestPermission: () -> Unit, permissionDenied: Boolean) {
     val context = LocalContext.current
     var recording by remember { mutableStateOf<VoiceCapture?>(null) }
     var seconds by remember { mutableLongStateOf(0L) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var allowed by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        allowed = granted
-        if (!granted) error = "Allow microphone access in Android to record a voice note."
-    }
+    val allowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    var error by remember { mutableStateOf<String?>(if (permissionDenied && !allowed) "Allow microphone access in Android to record a voice note." else null) }
     fun cancel() { recording?.close(); recording = null; close() }
     fun finish() {
         val capture = recording ?: return
@@ -113,15 +118,19 @@ internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, clos
             delay(200)
         }
     }
-    AlertDialog(onDismissRequest = ::cancel, title = { Text("Voice note") },
-        text = { Text(error ?: if (recording == null) "Record up to two minutes. You can review your note before sending."
-            else "Recording · ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}") },
-        confirmButton = { TextButton(onClick = {
+    BackHandler(onBack = ::cancel)
+    Column(Modifier.fillMaxSize().testTag("attachment_recording").verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Voice note", style = MaterialTheme.typography.titleLarge)
+        Text(error ?: if (recording == null) "Record up to two minutes. You can review your note before sending."
+            else "Recording · ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}")
+        TextButton(onClick = {
             error = null
             if (recording != null) finish()
-            else if (!allowed) permission.launch(Manifest.permission.RECORD_AUDIO)
+            else if (!allowed) requestPermission()
             else try { recording = VoiceCapture(context).also { it.start() }; seconds = 0L }
             catch (_: Exception) { error = "The microphone is unavailable. Check microphone access and try again." }
-        }) { Text(if (recording != null) "Stop and review" else if (allowed) "Record" else "Allow microphone") } },
-        dismissButton = { TextButton(onClick = ::cancel) { Text("Cancel") } })
+        }) { Text(if (recording != null) "Stop and review" else if (allowed) "Record" else "Allow microphone") }
+        TextButton(onClick = ::cancel) { Text("Cancel") }
+    }
 }

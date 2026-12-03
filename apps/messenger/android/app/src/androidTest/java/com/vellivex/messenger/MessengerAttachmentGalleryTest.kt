@@ -44,7 +44,9 @@ class MessengerAttachmentGalleryTest {
             requireNotNull(resolver.openOutputStream(entry)).use { it.write(gif) }
             resolver.update(entry, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
             val selected = AtomicReference<Uri?>()
-            compose.setContent { MaterialTheme { Column { MessengerAttachmentGallery(MessengerPick.Gif, selected::set) } } }
+            compose.setContent { MaterialTheme { Column {
+                MessengerAttachmentGallery(MessengerPick.Gif, selected::set, requestPermission = { error("Photo access already granted") })
+            } } }
             compose.waitUntil(12_000) { compose.onAllNodes(hasText(name)).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText(name).performClick()
             val picked = requireNotNull(selected.get())

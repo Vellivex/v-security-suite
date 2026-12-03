@@ -95,6 +95,7 @@ internal fun MessengerLockedScreen(
     checkPin: suspend (String) -> MessengerUnlockResult,
     onEmergencyTriggered: () -> Unit,
     biometricMessage: String? = null,
+    lockNote: String? = null,
 ) {
     val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
@@ -108,6 +109,7 @@ internal fun MessengerLockedScreen(
             Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("Messenger is locked", style = MaterialTheme.typography.headlineMedium)
+                if (lockNote != null) Text(lockNote, style = MaterialTheme.typography.bodySmall)
                 PinField("Messenger PIN", pin, { pin = it; error = null }, !busy && seconds == 0L,
                     Modifier.testTag("app_lock_pin"))
                 val message = if (seconds > 0) "Too many attempts. Try again in ${seconds}s." else error ?: biometricMessage

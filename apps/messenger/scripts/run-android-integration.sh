@@ -8,6 +8,16 @@ if [[ $# != 1 && $# != 3 && $# != 5 ]]; then
 fi
 
 messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+suite=${MESSENGER_INTEGRATION_SUITE:-all}
+case "$suite" in
+  all) ;;
+  attachments|leave-hint)
+    if [[ $# != 1 ]]; then
+      echo 'Focused suites require a source-built debug app and instrumentation.' >&2
+      exit 2
+    fi ;;
+  *) echo 'Unknown Messenger integration suite.' >&2; exit 2 ;;
+esac
 acceptance_alpha=${MESSENGER_ACCEPTANCE_ALPHA:-alpha06}
 case "$acceptance_alpha" in
   alpha05) target_app_version=5 ;;
@@ -93,7 +103,7 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # Only the current debug suite exercises microphone capture. Use an isolated virtual input tone and
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
-if [[ $# == 1 ]]; then
+if [[ $# == 1 && $suite == all ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -229,6 +239,23 @@ run_instrumentation() {
     return 1
   fi
 }
+
+case "$suite" in
+  leave-hint)
+    run_instrumentation 'MessengerAppLockFlowTest#userLeaveHintAndPartialPauseKeepUnlockedContent'
+    exit ;;
+  attachments)
+    run_instrumentation MessengerAppLockFlowTest
+    run_instrumentation MessengerAttachmentGalleryTest
+    start_synapse gallery-send
+    run_instrumentation 'MessengerLockedMediaOpenTest#grantedGalleryPhotoReachesSecondAccountWithOnePinUnlock' \
+      -e messengerMailboxKey "$mailbox_key"
+    stop_synapse
+    start_synapse folder-send
+    run_instrumentation 'MessengerLockedMediaOpenTest#selectedFolderStaysInTheUnlockedChatAndHomeRelocks' \
+      -e messengerMailboxKey "$mailbox_key"
+    exit ;;
+esac
 
 if [[ $# == 5 ]]; then
   start_synapse upgrade

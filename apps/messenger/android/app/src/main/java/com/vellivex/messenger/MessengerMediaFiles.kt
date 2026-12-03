@@ -1,5 +1,7 @@
 package com.vellivex.messenger
 
+import android.Manifest
+
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -27,10 +29,50 @@ internal data class MediaPickRequest(val owner: String, val room: String, val pi
     val event: String? = null, val folder: Boolean = false, val at: Long = SystemClock.elapsedRealtime())
 internal fun MediaPickRequest.isCurrent(now: Long = SystemClock.elapsedRealtime()) = now - at in 0L..(15 * 60_000L)
 internal data class MediaPickResult(val request: MediaPickRequest, val uri: Uri)
+
+internal data class MediaPermissionRequest(val owner: String, val room: String, val pick: MessengerPick?,
+    val at: Long = SystemClock.elapsedRealtime()) {
+    init { require(pick != MessengerPick.File) }
+    fun permissions() = if (pick == null) arrayOf(Manifest.permission.RECORD_AUDIO) else galleryPermissions(pick == MessengerPick.Video)
+    fun isCurrent(now: Long) = now - at in 0L..(5 * 60_000L)
+}
+internal data class MediaPermissionReturn(val request: MediaPermissionRequest, val granted: Boolean) {
+    val pick get() = request.pick
+}
 internal class MessengerPickerState : ViewModel() {
     var pending: MediaPickRequest? = null
     var result by mutableStateOf<MediaPickResult?>(null)
-    fun clear() { pending = null; result = null }
+    private var permissionRequest: MediaPermissionRequest? = null
+    private var permissionInFlight = false
+    var permissionResult by mutableStateOf<MediaPermissionReturn?>(null)
+        private set
+
+    fun beginPermission(request: MediaPermissionRequest) {
+        if (permissionInFlight) throw MessengerFailure("Finish the Android permission request first.")
+        permissionInFlight = true
+        permissionRequest = request
+        permissionResult = null
+    }
+    fun finishPermission(reply: Map<String, Boolean>, now: Long = SystemClock.elapsedRealtime()) {
+        permissionInFlight = false
+        val request = permissionRequest ?: return
+        permissionRequest = null
+        if (!request.isCurrent(now)) return
+        val answered = request.permissions().mapNotNull { reply[it] }
+        if (answered.isNotEmpty()) permissionResult = MediaPermissionReturn(request, answered.any { it })
+    }
+    fun takePermissionReturn(owner: String, room: String, now: Long = SystemClock.elapsedRealtime()): MediaPermissionReturn? {
+        val returned = permissionResult ?: return null
+        permissionResult = null
+        return returned.takeIf { it.request.owner == owner && it.request.room == room && it.request.isCurrent(now) }
+    }
+    fun clear() {
+        pending = null
+        result = null
+        permissionRequest = null
+        permissionResult = null
+        // Drain an outstanding OS reply before another account can use this launcher.
+    }
 }
 
 // The system picker leaves the Activity. Keep only its routing data across App Lock;
@@ -43,6 +85,21 @@ internal class MessengerMediaPickers(activity: ComponentActivity, private val st
         val uri = reply.data?.data
         if (reply.resultCode == android.app.Activity.RESULT_OK && uri?.scheme == ContentResolver.SCHEME_CONTENT &&
             request.isCurrent()) state.result = MediaPickResult(request, uri)
+    }
+    private val permissionLauncher = activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { reply ->
+        stateForAccount()?.finishPermission(reply)
+    }
+    fun requestGalleryPermission(owner: String, room: String, pick: MessengerPick) =
+        requestPermission(MediaPermissionRequest(owner, room, pick))
+    fun requestMicrophonePermission(owner: String, room: String) =
+        requestPermission(MediaPermissionRequest(owner, room, null))
+    private fun requestPermission(request: MediaPermissionRequest) {
+        val state = stateForAccount() ?: throw MessengerFailure("Unlock Messenger and open the conversation first.")
+        state.beginPermission(request)
+        try { permissionLauncher.launch(request.permissions()) } catch (_: RuntimeException) {
+            state.finishPermission(emptyMap())
+            throw MessengerFailure("Android could not open the permission request.")
+        }
     }
     fun open(owner: String, room: String, pick: MessengerPick) = start(MediaPickRequest(owner, room, pick = pick),
         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(pick.mime))

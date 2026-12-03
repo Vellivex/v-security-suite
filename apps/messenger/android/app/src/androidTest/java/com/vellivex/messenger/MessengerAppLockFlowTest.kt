@@ -1,9 +1,13 @@
 package com.vellivex.messenger
 
+import android.accessibilityservice.AccessibilityService
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.view.WindowManager
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
@@ -18,6 +22,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
 import org.junit.Before
@@ -30,7 +36,8 @@ import org.junit.runner.RunWith
 class MessengerAppLockFlowTest {
     @get:Rule val compose = createEmptyComposeRule()
 
-    private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context: Context get() = instrumentation.targetContext
     private lateinit var store: MessengerAppLockStore
     private var enrolledForTest = false
 
@@ -81,12 +88,55 @@ class MessengerAppLockFlowTest {
             waitForText("Email address")
             compose.onNodeWithText("Messenger is locked").assertDoesNotExist()
 
-            scenario.moveToState(Lifecycle.State.CREATED)
+            assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+            compose.waitUntil(10_000) { scenario.state == Lifecycle.State.CREATED }
             scenario.moveToState(Lifecycle.State.RESUMED)
             assertLocked()
             unlockToOnboarding()
 
             scenario.recreate()
+            assertLocked()
+        }
+    }
+
+    @Test
+    fun userLeaveHintAndPartialPauseKeepUnlockedContent() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertLocked()
+            unlockToOnboarding()
+
+            scenario.onActivity(instrumentation::callActivityOnUserLeaving)
+            assertEquals(Lifecycle.State.RESUMED, scenario.state)
+            compose.waitForIdle()
+            assertFalse("A leave hint locked the visible Messenger activity",
+                compose.onAllNodes(hasText("Messenger is locked")).fetchSemanticsNodes().isNotEmpty())
+            assertOnboardingVisible()
+
+            scenario.onActivity(instrumentation::callActivityOnUserLeaving)
+            scenario.moveToState(Lifecycle.State.STARTED)
+            assertEquals(Lifecycle.State.STARTED, scenario.state)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            assertOnboardingVisible()
+        }
+    }
+
+    @Test
+    fun turningScreenOffRequiresPinAfterWake() {
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        assumeFalse("This test must be able to dismiss the device lock after waking", keyguard.isDeviceSecure)
+        val power = context.getSystemService(PowerManager::class.java)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertLocked()
+            unlockToOnboarding()
+            try {
+                runShell("input keyevent KEYCODE_SLEEP")
+                compose.waitUntil(10_000) { !power.isInteractive }
+            } finally {
+                runShell("input keyevent KEYCODE_WAKEUP")
+                runShell("wm dismiss-keyguard")
+            }
+            compose.waitUntil(10_000) { power.isInteractive && !keyguard.isKeyguardLocked }
+            scenario.moveToState(Lifecycle.State.RESUMED)
             assertLocked()
         }
     }
@@ -127,8 +177,18 @@ class MessengerAppLockFlowTest {
 
     private fun unlockToOnboarding() {
         enterPin(TEST_PIN)
+        assertOnboardingVisible()
+    }
+
+    private fun assertOnboardingVisible() {
         waitForText("Email address")
+        compose.onNodeWithText("Email address").assertIsDisplayed()
         compose.onNodeWithText("Messenger is locked").assertDoesNotExist()
+    }
+
+    private fun runShell(command: String) {
+        val output = instrumentation.uiAutomation.executeShellCommand(command)
+        ParcelFileDescriptor.AutoCloseInputStream(output).use { it.readBytes() }
     }
 
     private fun waitForText(value: String) {
