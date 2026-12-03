@@ -60,8 +60,9 @@ private const val MAX_VIDEO_MILLIS = 60_000L
 private const val MAX_VOICE_MILLIS = 120_000L
 private const val MAX_AUDIO_MILLIS = 600_000L
 
-/** The caller owns the authenticated bytes. Native codecs never receive a file path or remote URL. */
-private class AttachmentDataSource(private var bytes: ByteArray?) : MediaDataSource() {
+/** Keep the native reader's buffer valid even when the chat discards its preview during playback. */
+private class AttachmentDataSource(input: ByteArray) : MediaDataSource() {
+    private var bytes: ByteArray? = input.copyOf()
     @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         val data = bytes ?: return -1
         if (position < 0 || offset < 0 || size < 0 || offset > buffer.size - size) throw IOException("Invalid media read")
@@ -73,7 +74,7 @@ private class AttachmentDataSource(private var bytes: ByteArray?) : MediaDataSou
         return count
     }
     @Synchronized override fun getSize(): Long = bytes?.size?.toLong() ?: -1L
-    @Synchronized override fun close() { bytes = null }
+    @Synchronized override fun close() { bytes?.fill(0); bytes = null }
 }
 
 private data class MediaTracks(val width: Int, val height: Int, val durationMillis: Long)
@@ -86,7 +87,7 @@ internal fun inspectMessengerMediaDuration(bytes: ByteArray, mimeType: String): 
 
 private fun inspectTracks(bytes: ByteArray, video: Boolean): MediaTracks? {
     if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES || !recognizableMediaContainer(bytes)) return null
-    val extractor = MediaExtractor()
+    val extractor = try { MediaExtractor() } catch (_: RuntimeException) { return null }
     val source = AttachmentDataSource(bytes)
     try {
         extractor.setDataSource(source)
@@ -124,7 +125,10 @@ private fun inspectTracks(bytes: ByteArray, video: Boolean): MediaTracks? {
         return MediaTracks(width, height, (lengthUs + 999) / 1000)
     } catch (_: IOException) { return null }
     catch (_: RuntimeException) { return null }
-    finally { extractor.release(); source.close() }
+    finally {
+        try { extractor.release() } catch (_: RuntimeException) { }
+        source.close()
+    }
 }
 
 private fun recognizableMediaContainer(data: ByteArray): Boolean {
@@ -272,7 +276,7 @@ private class AttachmentPlayer(context: Context, bytes: ByteArray, private val t
             media.setAudioAttributes(attributes)
             media.setOnErrorListener { _, _, _ -> if (!closed) fail(); true }
             media.setOnCompletionListener {
-                if (!closed) { playing = false; manager?.abandonAudioFocusRequest(focus) }
+                if (!closed) { playing = false; releaseFocus() }
             }
             media.setOnPreparedListener {
                 if (!closed) {
@@ -300,21 +304,28 @@ private class AttachmentPlayer(context: Context, bytes: ByteArray, private val t
         if (closed || !playing) return
         try { media.pause() } catch (_: RuntimeException) { fail() }
         playing = false
-        manager?.abandonAudioFocusRequest(focus)
+        releaseFocus()
+    }
+    private fun releaseFocus() {
+        try { manager?.abandonAudioFocusRequest(focus) } catch (_: RuntimeException) { }
     }
     fun position(): Int = if (ready && !closed) try { media.currentPosition } catch (_: IllegalStateException) { 0 } else 0
     fun close() {
         if (closed) return
         closed = true; playing = false; ready = false
-        manager?.abandonAudioFocusRequest(focus)
-        media.release(); data.close()
+        releaseFocus()
+        try { media.release() } catch (_: RuntimeException) { }
+        data.close()
     }
 }
 
 @Composable
 private fun AttachmentPlayback(bytes: ByteArray, tracks: MediaTracks) {
     val context = LocalContext.current
-    val player = remember(bytes) { AttachmentPlayer(context, bytes, tracks) }
+    val player = remember(bytes) {
+        try { AttachmentPlayer(context, bytes, tracks) } catch (_: RuntimeException) { null }
+    }
+    if (player == null) { Text("Playback is unavailable on this phone."); return }
     DisposableEffect(player) {
         player.prepare()
         onDispose { player.close() }

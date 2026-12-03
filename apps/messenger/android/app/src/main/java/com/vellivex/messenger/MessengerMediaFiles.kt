@@ -118,7 +118,12 @@ internal fun setMediaPolicy(context: Context, value: MobileMediaPolicy) {
 }
 internal fun isMediaWifi(context: Context): Boolean {
     val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
-    return manager.getNetworkCapabilities(manager.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    return try {
+        manager.getNetworkCapabilities(manager.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    } catch (_: SecurityException) {
+        // Treat an inaccessible network type like any other unconfirmed Wi-Fi connection.
+        false
+    }
 }
 internal fun clearMessengerVoiceDrafts(context: Context): Boolean {
     val directory = File(context.cacheDir, "messenger-voice-drafts")

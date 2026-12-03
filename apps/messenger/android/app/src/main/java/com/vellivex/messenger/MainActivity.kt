@@ -1051,9 +1051,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 Text(safeMediaName(attachment.name), fontWeight = FontWeight.SemiBold)
                                 Text(mediaDetails(attachment), color = Muted, fontSize = 12.sp)
                                 if (msg.text.isNotBlank()) Text(msg.text, fontSize = 16.sp, lineHeight = 23.sp)
-                                if (media != null && room.allowsMediaRead() && msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)) Row {
-                                    TextButton(onClick = { media.preview(msg) }) { Text("Open") }
-                                    TextButton(onClick = { media.save(msg) }) { Text("Save a copy…") }
+                                if (media != null && room.allowsMediaRead() && msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)) {
+                                    if (media.openedId == msg.id) {
+                                        media.reader(msg)
+                                    } else Row {
+                                        TextButton(onClick = { media.preview(msg) }, enabled = !media.transferring,
+                                            modifier = Modifier.testTag("media_open_" + msg.id)) { Text("Open") }
+                                        TextButton(onClick = { media.save(msg) }, enabled = !media.transferring) { Text("Save a copy…") }
+                                    }
                                 }
                             } else if (cipher) {
                                 Text("V Cipher package", fontWeight = FontWeight.SemiBold)
@@ -1105,7 +1110,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 }
             }
             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (media != null) IconButton(onClick = media.attach, enabled = !state.busy && replyTo == null) { Icon(Icons.Outlined.Add, "Attach media or file") }
+                if (media != null) IconButton(onClick = media.attach, enabled = !state.busy && !media.transferring && replyTo == null) { Icon(Icons.Outlined.Add, "Attach media or file") }
                 if (remember(draft) { MessengerCipherRelay.isPackage(draft) }) Column(Modifier.weight(1f)) {
                     Text("V Cipher package", fontWeight = FontWeight.SemiBold)
                     Text("To ${room?.peerId ?: room?.title.orEmpty()}", color = Muted, fontSize = 12.sp)
