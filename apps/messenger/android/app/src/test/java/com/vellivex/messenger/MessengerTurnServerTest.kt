@@ -1,0 +1,43 @@
+package com.vellivex.messenger
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.net.URI
+
+class MessengerTurnServerTest {
+    private val origin = URI("https://messenger.vellivex.com")
+    private val now = 1_800_000_000L
+    private fun response(vararg urls: String) = JSONObject().put("uris", JSONArray(urls.toList()))
+        .put("username", "${now + 900}:synthetic").put("password", "synthetic-credential").put("ttl", 900)
+    private fun parse(input: JSONObject) = callTurnServer(input, origin, false, now)
+
+    @Test fun acceptsOnlyBoundedFirstPartyTurnCredentials() {
+        val urls = arrayOf("turn:turn.vellivex.com:3478?transport=udp", "turns:messenger.vellivex.com:443?transport=tcp")
+        val result = requireNotNull(parse(response(*urls)))
+        assertEquals(2, result.getJSONArray("urls").length())
+        assertEquals(response(*urls).getString("username"), result.getString("username"))
+        assertEquals(setOf("credential", "urls", "username"), result.keys().asSequence().toSet())
+        for (name in listOf("permanent", "${now-10}:expired", "${now+10_000}:too-long")) {
+            assertNull(parse(response(*urls).put("username",name)))
+        }
+        assertNull(parse(response(*urls).put("ttl",86_400)))
+        assertNull(parse(response(*urls).put("ttl",90.5)))
+        assertNull(parse(response(*urls).put("password","short")))
+        assertNull(parse(JSONObject()))
+    }
+
+    @Test fun rejectsAddressesOutsideConfiguredRelayOriginsAndMalformedUris() {
+        for (url in listOf("stun:turn.vellivex.com", "turn:turn.vellivex.com.evil.example", "turn:turn.vellivex.com@evil.example",
+                "turn:evil.example/turn.vellivex.com", "turn:10.0.0.1", "turn:turn.vellivex.com:0",
+                "turn:turn.vellivex.com:65536", "turn:turn.vellivex.com?transport=tcp&another=1")) {
+            assertNull(parse(response(url)))
+        }
+        val local = response("turn:127.0.0.1:3478?transport=udp")
+        assertNull(parse(local))
+        val fixture = URI("http://127.0.0.1:8008")
+        assertNull(callTurnServer(local,fixture,false,now))
+        assertNotNull(callTurnServer(local,fixture,true,now))
+    }
+}

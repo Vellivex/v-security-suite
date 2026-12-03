@@ -31,12 +31,13 @@ private const val CALL_DOCUMENT = "$CALL_ORIGIN/call.html"
 
 /** Only the two shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
-    val onFailure: (String) -> Unit) {
+    val onFailure: (String) -> Unit, private val onCameraUnavailable: () -> Unit = {}) {
     val ready = CompletableDeferred<Unit>()
     val outgoing = Channel<String>(4)
     private val handler = Handler(Looper.getMainLooper())
     private var view: WebView? = null
     @Volatile private var started = false
+    @Volatile private var cameraAllowed = video
     private var rendererGone = false
     @Volatile private var closed = false
 
@@ -51,6 +52,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         @JavascriptInterface fun status(value: String) { handler.post {
             if (!closed && value in setOf("connected", "connecting", "reconnecting")) onStatus(value)
         } }
+        @JavascriptInterface fun cameraUnavailable() { handler.post { if (!closed) onCameraUnavailable() } }
         @JavascriptInterface fun failure(reason: String) { handler.post {
             if (!closed) onFailure(if (reason == "route") "route" else "media")
         } }
@@ -63,9 +65,22 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         catch (_: RuntimeException) { handler.post { if (!closed) onFailure("media") } }
     }
 
+    @MainThread
+    fun attach(context: Context): FrameLayout = FrameLayout(context).also { frame ->
+        check(Looper.myLooper() === handler.looper)
+        if (!closed) {
+            try {
+                val web = view ?: createWebView(context.applicationContext)
+                (web.parent as? ViewGroup)?.removeView(web)
+                frame.addView(web)
+            } catch (_: RuntimeException) { handler.post { if (!closed) onFailure("media") } }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(context: Context): WebView = WebView(context).apply {
         view = this
+        setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         settings.javaScriptEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
@@ -105,7 +120,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 val allowed = buildSet {
                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                         add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                    if (video && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                    if (cameraAllowed && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                         add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
                 }
                 if (!closed && started && trusted && request.resources.isNotEmpty() && request.resources.all { it in allowed })
@@ -117,14 +132,18 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         loadUrl(CALL_DOCUMENT)
     }
 
-    @Synchronized fun start(caller: Boolean, allowStun: Boolean) {
+    @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null) {
         check(!closed && !started)
         started = true
-        run("window.callStart($caller,$video,$allowStun)")
+        val relay = if (allowStun) mediaRelay?.toString() ?: "null" else "null"
+        run("window.callStart($caller,$video,$allowStun,$relay)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))")
     fun mute(value: Boolean) = run("window.callMute($value)")
-    fun camera(value: Boolean) = run("window.callCamera($value)")
+    fun camera(value: Boolean) {
+        cameraAllowed = video && value
+        run("window.callCamera($cameraAllowed)")
+    }
     private fun run(js: String) {
         // Network and permission continuations can resume off the View thread. Post every
         // command to the same queue to preserve start/offer/answer order across callers.

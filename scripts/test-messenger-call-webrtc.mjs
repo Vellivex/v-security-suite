@@ -101,7 +101,15 @@ try {
       else assert.equal(stunRequests,previousRequests,'STUN off by default');
       for (const page of pages) {
         assert.equal(await page.evaluate(()=>{window.callMute(true);return window.testTracks.find(t=>t.kind==='audio').enabled;}),false);
-        if (video) assert.equal(await page.evaluate(()=>{window.callCamera(false);return window.testTracks.find(t=>t.kind==='video').enabled;}),false);
+        if (video) {
+          assert.equal(await page.evaluate(() => {
+            window.callCamera(false);
+            return window.testTracks.find(t => t.kind === 'video').readyState;
+          }), 'ended', 'camera device released while audio remains active');
+          await page.evaluate(() => window.callCamera(true));
+          await page.waitForFunction(() => window.testPeer.getSenders().some(s => s.track?.kind === 'video' &&
+            s.track.readyState === 'live' && s.track !== window.testTracks.find(t => t.kind === 'video')));
+        }
         assert.equal(await page.evaluate(()=>{window.callStop();return window.testTracks.every(t=>t.readyState==='ended');}),true);
       }
       console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.');

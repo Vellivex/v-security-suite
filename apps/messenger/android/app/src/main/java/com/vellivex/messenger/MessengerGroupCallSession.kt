@@ -1,0 +1,111 @@
+package com.vellivex.messenger
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+
+/** A running call owns one native authenticated device seat and two independently encrypted media links. */
+internal suspend fun runMessengerGroupCall(
+    self: String,
+    roomId: String,
+    incoming: MessengerGroupCallEvent?,
+    video: Boolean,
+    allowStun: Boolean,
+    repository: MatrixRepository,
+    relay: MessengerGroupCallTransport,
+    browser: MessengerGroupCallWebView,
+    onAccepted: (Int) -> Unit,
+) {
+    withTimeout(10_000) { browser.ready.await() }
+    val room = requireNotNull(repository.checkedGroupCallRoom(roomId))
+    val device = withContext(Dispatchers.IO) { relay.deviceId() }
+    val id = incoming?.call?.id ?: MessengerGroupCall.newId()
+    if (incoming != null) {
+        require(incoming.isInvitation && incoming.call.binding.matches(room) && incoming.call.current() &&
+            incoming.call.video == video && incoming.sender == incoming.call.caller && incoming.sender != self)
+    }
+    try {
+        val invitation = incoming ?: run {
+            val binding = withContext(Dispatchers.IO) { relay.create(roomId, room.members.map { it.userId }, id) }
+            require(binding.matches(room))
+            MessengerGroupCallEvent(MessengerGroupCall.new(id, binding, self, video), self).also {
+                check(repository.sendGroupCallEvent(it))
+            }
+        }
+        val call = invitation.call
+        val consent = JSONObject().put("microphone", true).put("camera", video).put("stun", allowStun)
+        val mediaRelay = if (allowStun) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
+        browser.command("accept", JSONObject().put("invite", invitation.verifiedEnvelope())
+            .put("room", call.binding.snapshot(room)).put("self", self).put("device", device).put("consent", consent)
+            .put("mediaRelay", mediaRelay))
+        val contribution = withTimeout(10_000) { browser.contribution.await() }
+        val own = checkedGroupCallContribution(call, self, device, contribution)
+        withContext(Dispatchers.IO) { relay.accept(own) }
+        check(repository.sendGroupCallEvent(own))
+
+        val accepted = mutableMapOf<String, GroupCallDevice>()
+        val received = mutableSetOf<String>()
+        var started = false
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val freshRoom = requireNotNull(repository.checkedGroupCallRoom(roomId))
+            require(repository.state.value.selectedRoomId == roomId && call.binding.matches(freshRoom))
+            val snapshot = call.binding.snapshot(freshRoom)
+            val lease = withContext(Dispatchers.IO) { relay.lease(call) }
+            require(lease.devices[self] == GroupCallDevice(self, device, requireNotNull(own.publicKey)))
+            require(accepted.all { (user, seat) -> lease.devices[user] == seat })
+            browser.command("lease", JSONObject().put("room", snapshot))
+            if (!started) {
+                check(call.current())
+                for (message in repository.state.value.messages) {
+                    val event = message.groupCallEvent ?: continue
+                    if (event.isInvitation || event.call != call) continue
+                    val bound = lease.devices[event.sender] ?: continue
+                    require(event.deviceId == bound.device && event.publicKey == bound.publicKey)
+                    if (accepted.put(event.sender, bound) == null) {
+                        browser.command("event", JSONObject().put("event", event.verifiedEnvelope())
+                            .put("device", bound.json(id)).put("room", snapshot))
+                        onAccepted(accepted.size)
+                    }
+                }
+                if (accepted.size == 3 && browser.verified.isCompleted) {
+                    browser.allowCapture()
+                    started = true
+                }
+            }
+            if (started) {
+                while (true) {
+                    val box = browser.outgoing.tryReceive().getOrNull() ?: break
+                    withContext(Dispatchers.IO) { relay.send(call, box) }
+                }
+                if (browser.linksReady.isCompleted) {
+                    for (member in call.members) {
+                        if (member.userId == self || member.userId in received) continue
+                        // The non-trickle pilot exchanges exactly one complete SDP per direction on each link.
+                        val signal = withContext(Dispatchers.IO) { relay.poll(call, member.userId, 0) } ?: continue
+                        received.add(member.userId)
+                        browser.command("receive", JSONObject().put("box", signal.second))
+                    }
+                }
+            }
+            delay(if (started && received.size < 2) 850L else 1400L)
+        }
+    } finally {
+        browser.close()
+        withContext(NonCancellable + Dispatchers.IO) { runCatching { relay.end(id) } }
+    }
+}
+
+internal fun checkedGroupCallContribution(call: MessengerGroupCall, self: String, device: String,
+    contribution: JSONObject): MessengerGroupCallEvent {
+    require(contribution.length() == 2 && MessengerGroupCall.fromContext(contribution.getJSONArray("context")) == call)
+    val seat = contribution.getJSONArray("seat")
+    val key = seat.getString(2)
+    require(seat.length() == 3 && seat.getString(0) == self && seat.getString(1) == device && validGroupBase64(key, 65))
+    return MessengerGroupCallEvent(call, self, device, key)
+}

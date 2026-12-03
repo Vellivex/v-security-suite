@@ -22,8 +22,8 @@ android {
         applicationId = "com.vellivex.messenger"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.1.0-alpha20"
+        versionCode = 21
+        versionName = "0.1.0-alpha21"
         if (universalApk.get()) {
             ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         }
@@ -56,6 +56,8 @@ android {
         }
     }
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1") }
+    // The device interoperability test loads the browser implementation from its original source.
+    sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("../../vault"))
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 
@@ -131,6 +133,27 @@ val verifyAndroidPlatformSupport = tasks.register("verifyAndroidPlatformSupport"
 }
 tasks.named("preBuild").configure { dependsOn(verifyAndroidPlatformSupport) }
 
+// Keep the standalone release snapshot intact and build its routing engine with
+// Messenger-specific receipt checks, notification target and packet-history policy.
+abstract class PrepareMessengerGuard : Exec() {
+    @get:OutputDirectory
+    abstract val javaOutput: DirectoryProperty
+}
+
+val prepareMessengerGuard = tasks.register<PrepareMessengerGuard>("prepareMessengerGuard") {
+    val source = rootProject.file("../../vguard/app/src/main/java/app/vguard/firewall")
+    val adapter = rootProject.file("vguard/prepare.py")
+    inputs.files(adapter, rootProject.file("vguard/messenger-guard.patch"),
+        source.resolve("GuardService.java"), source.resolve("RuleStore.java"))
+    javaOutput.set(layout.buildDirectory.dir("generated/source/vguard"))
+    doFirst { commandLine("python3", adapter, source, javaOutput.get().asFile) }
+}
+androidComponents {
+    onVariants { variant ->
+        variant.sources.java?.addGeneratedSourceDirectory(prepareMessengerGuard, PrepareMessengerGuard::javaOutput)
+    }
+}
+
 abstract class GenerateDebugNetworkSecurity : Exec() {
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
@@ -172,7 +195,7 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     // FragmentActivity must forward ActivityResultRegistry request codes and permission results.
     implementation("androidx.fragment:fragment:1.8.9")
-    implementation("androidx.browser:browser:1.8.0")
+    implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))

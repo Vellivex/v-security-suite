@@ -31,6 +31,7 @@ data class MessengerGroupMember(
     val userId: String,
     val membership: MessengerMembership,
     val verified: Boolean,
+    val membershipEvent: String? = null,
 )
 
 data class MessengerRoom(
@@ -46,7 +47,7 @@ data class MessengerRoom(
     val canReadHistory: Boolean = false,
 )
 
-internal const val MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
 
 enum class MessengerAttachmentKind { Image, Gif, Video, File, Audio, Voice }
 
@@ -73,6 +74,11 @@ data class MessengerMessage(
     val callInvite: MessengerCallInvite? = null,
     val replyToId: String? = null,
     val reactions: List<MessengerReaction> = emptyList(),
+    val edited: Boolean = false,
+    val forwarded: Boolean = false,
+    val expiresAt: Long? = null,
+    val callRecord: Boolean = false,
+    val groupCallEvent: MessengerGroupCallEvent? = null,
 )
 
 enum class MessengerVerificationStage { Incoming, Waiting, Compare, Done, Failed }

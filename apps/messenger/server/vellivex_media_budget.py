@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class MediaLimits:
-    upload: int = 5 * MIB
+    upload: int = 12 * MIB
     owner_day: int = 20 * MIB
     global_day: int = 100 * MIB
     lifetime: int = 512 * MIB

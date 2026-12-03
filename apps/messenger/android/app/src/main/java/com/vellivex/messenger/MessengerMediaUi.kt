@@ -92,6 +92,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var showFoldersAfterGrant by remember { mutableStateOf(false) }
     var browsing by remember { mutableStateOf<MessengerPick?>(null) }
     var choosing by remember { mutableStateOf(false) }
+    var gifCatalog by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
     var caption by remember { mutableStateOf("") }
@@ -105,7 +106,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null }
     fun clearUi() {
         runningJob?.cancel(); runningJob = null; progress = null
-        choosing = false; browsing = null; recording = false; notice = null; confirmation = null
+        choosing = false; gifCatalog = false; browsing = null; recording = false; notice = null; confirmation = null
         permissionDenied = false
         clearDraft(); clearPreview()
     }
@@ -238,7 +239,10 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             Column(Modifier.fillMaxSize().testTag("attachment_choices").verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Attach", style = MaterialTheme.typography.titleLarge)
-                Text("Up to 5 MiB per attachment. Videos can be up to 60 seconds.", style = MaterialTheme.typography.bodySmall)
+                Text("Up to 12 MiB per attachment. Videos can be up to 5 minutes.", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { choosing = false; gifCatalog = true }) {
+                    Text("Search built-in GIFs")
+                }
                 for (pick in MessengerPick.entries) {
                     OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                         choosing = false
@@ -252,6 +256,14 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 }) { Text("Record voice note") }
                 TextButton(onClick = { choosing = false }) { Text("Cancel") }
             }
+        } }
+        gifCatalog -> { {
+            MessengerGifPicker(selected = { gif ->
+                val bytes = context.assets.open("reaction-gifs/${gif.file}.gif").use(::readBoundedMedia)
+                clearDraft()
+                draft = MessengerMediaDraft("${gif.file}.gif", "image/gif", bytes)
+                gifCatalog = false
+            }, close = { gifCatalog = false; choosing = true })
         } }
         recording -> { {
             key(permissionRevision) {

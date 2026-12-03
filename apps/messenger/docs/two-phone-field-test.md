@@ -1,6 +1,6 @@
-# Alpha15 two-phone field test
+# Messenger two-phone field test
 
-Use two consenting testers, a stock Android phone and a GrapheneOS Pixel, with the same Alpha15 candidate and separate test accounts. Record each phone model, OS build, app version code, APK SHA-256 and test time. Use fictional text and media. Keep account IDs, contact details, PINs, recovery keys and screenshots of verification codes out of the report.
+Use the same candidate on both phones, a stock Android phone and a GrapheneOS Pixel if available. Separate test accounts are needed for internet calls and messages. Nearby text can be tested from the sign-in screen. Record each phone model, OS build, app version code and test time. Use fictional text and media. Keep account IDs, contact details, PINs, recovery keys and screenshots of verification codes out of the report.
 
 ## Locked-screen messages
 
@@ -14,6 +14,14 @@ Use two consenting testers, a stock Android phone and a GrapheneOS Pixel, with t
 1. Leave Wi-Fi on, disconnect both phones from internet access and open **Nearby text** from the inbox menu on each. Keep both screens open. Choose **Start nearby text**, grant the requested nearby permission and use **Search for phones**. Connect to the other phone. Both testers must compare all eight fingerprint groups in both directions and confirm before sending.
 2. Exchange numbered texts and check for **Received on other phone**. Slowly increase separation along a safe route. Record approximate distance, indoor walls or outdoor conditions, and the last acknowledged message. When the link drops, queue another marker and check it has no receipt.
 3. Return together without leaving the Nearby screens. Search and reconnect to the same phones, complete any fingerprint confirmation and check the queued text arrives exactly once. End the session and reopen it. The nearby history and queue should be empty. Record the observed range and reconnect time for this pair of phones.
+
+### Carry a sealed package offline
+
+This optional test needs Android 10 or later on both phones and a disposable V Cipher message package already sealed for a test Vault. Keep Wi-Fi on and internet access off throughout the handoff.
+
+1. On both phones, open **Nearby text → Offline package relay**. Enable encrypted relay storage with the phone's existing Messenger App Lock. On the sending phone, import the sealed test package and note its remaining hops.
+2. Start Nearby, connect the phones and compare both fingerprints as above. Enable package exchange on both screens. On the sender tap **Offer to this phone**. On the receiver decline the first offer and confirm the queue stays empty. Repeat the offer, then choose **Accept and store**. Check that the sender reports storage at the next phone. The receiving copy should have one fewer hop.
+3. Close and reopen Nearby on the receiver. Open **Offline package relay** and check that the sealed copy is still there. For a destination test, use **Show Vault QR** and open the test message in the matching offline Vault. Record next-phone storage and successful Vault opening as separate results. The testers can remove the disposable stored copy when finished.
 
 ## Calls and attachments
 

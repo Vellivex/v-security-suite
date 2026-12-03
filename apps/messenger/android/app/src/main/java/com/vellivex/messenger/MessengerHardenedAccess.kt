@@ -125,7 +125,15 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
         }
     }
 
-    private fun post(userId: String, route: String): JSONObject {
+    fun authorizeTool(userId: String, email: String, flow: MessengerToolFlow) {
+        check(validUntil(userId) != null)
+        val body = JSONObject().put("email", email).put("flow", flow.id).put("browser", flow.browser)
+            .put("audience", "https://${requireNotNull(flow.tool.host)}").put("path", flow.tool.path)
+        val proof = post(userId, "web-access", body).getString("proof")
+        authorizeMessengerTool(proof)
+    }
+
+    private fun post(userId: String, route: String, body: JSONObject = JSONObject()): JSONObject {
         val session = checkNotNull(sessions.read())
         try {
             require(userId == session.session.userId)
@@ -141,7 +149,7 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.setRequestProperty("Accept", "application/json")
                 conn.setRequestProperty("Authorization", "Bearer ${session.session.accessToken}")
-                conn.outputStream.use { it.write("{}".toByteArray(Charsets.US_ASCII)) }
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 check(conn.responseCode == 200)
                 return conn.inputStream.use { input ->
                     val buffer = ByteArray(4097)

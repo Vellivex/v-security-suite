@@ -143,6 +143,7 @@ class AppAccess {
     this.db = env.ACCOUNTS_DB; this.crypto = new AccessCrypto(env.VELLIVEX_ACCOUNT_KEY);
     this.now = now; this.mail = sendMail ?? createVerificationMailer(env.VELLIVEX_RESEND_KEY, { transport: mailTransport });
     this.budgets = budgets;
+    this.toolsIssuer = env.MESSENGER_TOOLS_PUBLIC_SPKI || null;
   }
   stmt(sql, ...args) { return this.db.prepare(sql).bind(...args); }
   async clean() {
@@ -156,6 +157,7 @@ class AppAccess {
       await this.db.batch([
         this.stmt('DELETE FROM va_app_sessions WHERE expires_at<=? OR sso_hash IN (SELECT token_hash FROM va_sso_sessions WHERE expires_at<=?)', now, now),
         this.stmt('DELETE FROM va_handoffs WHERE expires_at<=? OR sso_hash IN (SELECT token_hash FROM va_sso_sessions WHERE expires_at<=?)', now, now),
+        ...(this.toolsIssuer ? [this.stmt('DELETE FROM va_messenger_tool_claims WHERE expires_at<=?', now)] : []),
         ...['va_sso_sessions', 'va_email_challenges', 'va_email_state', 'va_flows', 'va_logout_flows', 'va_mail_budget'].map(table => this.stmt(`DELETE FROM ${table} WHERE expires_at<=?`, now)),
         // Retain the maintenance lease so delayed requests cannot recreate an old claim.
         this.stmt('DELETE FROM va_limits WHERE expires_at<=? AND key<>?', now, key)
@@ -223,10 +225,12 @@ class AppAccess {
     const flow = await this.stmt(`UPDATE va_flows SET browser_hash=? WHERE id=? AND expires_at>? AND used=0
       AND (browser_hash IS NULL OR browser_hash=?) RETURNING *`, browserHash, flowHash, now, browserHash).first();
     if (!flow) fail(401, 'flow_expired');
-    const session = await this.sso(request, false);
+    const prior = await this.sso(request, false);
+    const grant = await this.takeMessengerClaim(flow, prior);
+    const session = grant?.row ?? prior;
     return json({ flowId, appName: 'Vellivex apps', csrf: await this.crypto.mac('csrf', `${flowHash}\0${browserHash}`),
       signedIn: Boolean(session), ...(session ? { email: await this.crypto.open(session.email_index, session.email_cipher) } : {}), expiresAt: flow.expires_at
-    }, 200, [cookie(BROWSER_COOKIE, browser, 600)]);
+    }, 200, [cookie(BROWSER_COOKIE, browser, 600), ...(grant ? [grant.cookie] : [])]);
   }
   async browserMutation(body, request) {
     if (!validToken(body?.flowId) || !validToken(body?.csrf)) fail();
@@ -234,6 +238,69 @@ class AppAccess {
     const flowHash = await digest(body.flowId);
     if (!await this.crypto.check('csrf', `${flowHash}\0${browserHash}`, body.csrf)) fail();
     return { browserHash, flow: await this.flow(body.flowId, browserHash) };
+  }
+  async authorizeMessenger(body, request) {
+    if (!this.toolsIssuer) fail(503, 'unavailable');
+    exactKeys(body, ['proof']);
+    if (typeof body.proof !== 'string' || body.proof.length > 2400) fail();
+    await this.limit('messenger-authorize-ip', trustedIP(request), 30, MINUTE);
+    await this.limit('messenger-authorize-global', 'all', 300, MINUTE);
+    const parts = body.proof.split('.');
+    if (parts.length !== 3 || parts[0] !== 'VXTOOLS1' || !/^[\w-]{1,2000}$/.test(parts[1]) ||
+        !/^[\w-]{86}$/.test(parts[2])) fail();
+    const key = await crypto.subtle.importKey('spki', Uint8Array.from(atob(this.toolsIssuer), c => c.charCodeAt(0)),
+      {name: 'ECDSA', namedCurve: 'P-256'}, false, ['verify']);
+    const signature = decode(parts[2]);
+    if (signature.length !== 64 || encode(signature) !== parts[2] ||
+        !await crypto.subtle.verify({name: 'ECDSA', hash: 'SHA-256'}, key, signature, encoder.encode('VXTOOLS1.' + parts[1]))) fail();
+    let claims;
+    try { claims = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(decode(parts[1]))); } catch { fail(); }
+    exactKeys(claims, ['aud', 'iat', 'exp', 'email', 'sub', 'flow', 'browser', 'audience', 'path']);
+    const now = this.now(), seconds = Math.floor(now / 1000);
+    if (claims.aud !== CENTRAL_ORIGIN || !Number.isSafeInteger(claims.iat) ||
+        !Number.isSafeInteger(claims.exp) || claims.iat > seconds + 3 || claims.exp <= seconds ||
+        claims.exp - claims.iat !== 60 || !validToken(claims.browser) || !validToken(claims.flow) ||
+        typeof claims.sub !== 'string' || !/^@vx_[0-9a-f]{32}:[a-z0-9.-]{1,253}$/.test(claims.sub)) fail();
+    const flow = await this.flow(claims.flow, claims.browser);
+    if (flow.audience !== claims.audience || flow.return_path !== claims.path) fail();
+    const index = await this.crypto.mac('email-lookup', emailAddress(claims.email));
+    const subject = await this.crypto.mac('messenger-tools-subject-v1', claims.sub);
+    const user = await this.stmt('SELECT id,epoch FROM va_users WHERE email_index=? AND verified_at>0 AND disabled=0', index).first();
+    if (!user) fail();
+    const [_, claimed] = await this.db.batch([
+      this.stmt('INSERT OR IGNORE INTO va_messenger_tool_links(subject_hash,user_id) VALUES(?,?)', subject, user.id),
+      this.stmt(`INSERT OR IGNORE INTO va_messenger_tool_claims(flow_id,user_id,epoch,expires_at)
+        SELECT f.id,u.id,u.epoch,? FROM va_flows f,va_users u
+        JOIN va_messenger_tool_links l ON l.user_id=u.id WHERE l.subject_hash=? AND u.id=? AND u.epoch=? AND u.disabled=0
+        AND f.id=? AND f.used=0 AND f.expires_at>? AND f.browser_hash=? RETURNING flow_id`,
+        Math.min(claims.exp * 1000, flow.expires_at), subject, user.id, user.epoch, flow.id, now, claims.browser)
+    ]);
+    if (!firstResult(claimed)) fail();
+    return json({authorized: true});
+  }
+  async takeMessengerClaim(flow, prior) {
+    if (!this.toolsIssuer) return null;
+    const now = this.now();
+    const pending = await this.stmt('SELECT user_id FROM va_messenger_tool_claims WHERE flow_id=? AND consumed_by IS NULL AND expires_at>?', flow.id, now).first();
+    if (!pending) return null;
+    if (prior && prior.user_id !== pending.user_id) fail(403);
+    const sso = random(), ssoHash = await digest(sso), claim = random();
+    const [_, issued] = await this.db.batch([
+      this.stmt(`UPDATE va_messenger_tool_claims SET consumed_by=?
+        WHERE flow_id=? AND consumed_by IS NULL AND expires_at>? AND (? IS NULL OR user_id=?)
+        AND EXISTS(SELECT 1 FROM va_users u WHERE u.id=va_messenger_tool_claims.user_id
+          AND u.epoch=va_messenger_tool_claims.epoch AND u.disabled=0)
+        AND EXISTS(SELECT 1 FROM va_flows f WHERE f.id=va_messenger_tool_claims.flow_id
+          AND f.used=0 AND f.expires_at>? AND f.browser_hash=?)`,
+        claim, flow.id, now, prior?.user_id ?? null, prior?.user_id ?? null, now, flow.browser_hash),
+      this.stmt(`INSERT INTO va_sso_sessions(token_hash,user_id,epoch,created_at,expires_at)
+        SELECT ?,user_id,epoch,?,? FROM va_messenger_tool_claims WHERE flow_id=? AND consumed_by=? RETURNING user_id`,
+        ssoHash, now, now + 12 * HOUR, flow.id, claim)
+    ]);
+    const granted = firstResult(issued);
+    if (!granted) return null;
+    const row = await this.stmt('SELECT email_index,email_cipher FROM va_users WHERE id=? AND disabled=0', granted.user_id).first();
+    return row ? {row, cookie: cookie(SSO_COOKIE, sso, 12 * 3600)} : null;
   }
   async reserveMail() {
     const now = this.now(), date = new Date(now), monthEnd = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
@@ -424,6 +491,11 @@ export function createAppAccess({ renderPage = renderAccessPage, assets = access
       const asset = assets(url.pathname);
       if (asset && ['GET', 'HEAD'].includes(request.method) && !url.search) return new Response(request.method === 'HEAD' ? null : asset.body, { headers: { ...SECURITY, 'Content-Type': asset.type } });
       const service = new AppAccess(env, { now, sendMail, mailTransport, budgets });
+      if (url.pathname === '/api/app-access/messenger-authorize') {
+        if (url.search || request.method !== 'POST' || request.headers.has('origin') || request.headers.has('cookie') ||
+            request.headers.has('sec-fetch-site') || request.headers.get('x-vellivex-client') !== 'android-messenger') fail(400, 'invalid_request');
+        return await service.authorizeMessenger(await readJson(request), request);
+      }
       if (request.method === 'GET' && url.pathname === '/api/app-access/bootstrap') {
         if (url.searchParams.size > 1 || [...url.searchParams.keys()].some(key => key !== 'flow')) fail(400, 'invalid_request');
         const origin = request.headers.get('origin'), site = request.headers.get('sec-fetch-site');

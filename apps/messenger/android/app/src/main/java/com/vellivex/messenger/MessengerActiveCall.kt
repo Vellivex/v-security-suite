@@ -1,0 +1,270 @@
+package com.vellivex.messenger
+
+import android.content.Intent
+import android.os.SystemClock
+import androidx.annotation.MainThread
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import java.util.UUID
+
+// Only the user gesture, microphone permission and verified conversation can create a session.
+// The service holds the foreground grant, while this application-scoped owner keeps the same
+// renderer, cipher and relay cursor across Home, App Lock and activity recreation.
+internal class MessengerActiveCalls(private val app: MessengerApplication) {
+    var current by mutableStateOf<MessengerActiveCall?>(null)
+        private set
+    var result by mutableStateOf<String?>(null)
+    var groupCallActive by mutableStateOf(false)
+        private set
+
+    @MainThread fun claimGroupCall(): Boolean {
+        if (current != null || groupCallActive || app.emergency.phase().blocksMessenger) return false
+        groupCallActive = true
+        return true
+    }
+
+    @MainThread fun releaseGroupCall() { groupCallActive = false }
+
+    @MainThread fun start(invite: MessengerCallInvite, self: String, allowStun: Boolean) {
+        if (current != null || groupCallActive || app.emergency.phase().blocksMessenger ||
+            app.repository.state.value.userId != self || self !in listOf(invite.caller, invite.callee)) return
+        val call = MessengerActiveCall(app, invite, self, allowStun, ::finished)
+        result = null
+        current = call
+        try {
+            ContextCompat.startForegroundService(app, MessengerActiveCallService.startIntent(app, call.ticket))
+        } catch (_: RuntimeException) {
+            call.serviceFailed()
+        }
+    }
+
+    @MainThread fun leaveScreen() { current?.leaveScreen() }
+    @MainThread fun end() { current?.end() }
+
+    private fun finished(call: MessengerActiveCall, message: String) {
+        if (current !== call) return
+        current = null
+        result = message
+        app.stopService(Intent(app, MessengerActiveCallService::class.java))
+    }
+}
+
+internal class MessengerActiveCall(private val app: MessengerApplication, val invite: MessengerCallInvite,
+    val self: String, private val allowStun: Boolean, private val finished: (MessengerActiveCall, String) -> Unit) {
+    val ticket = UUID.randomUUID().toString()
+    private val caller = invite.caller == self
+    val peer = if (caller) invite.callee else invite.caller
+    private val repository get() = app.repository
+    private val relay = MessengerCallRelay(app, self)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    var stage by mutableStateOf(if (caller) "Opening call…" else "Answering…")
+        private set
+    var connected by mutableStateOf(false)
+        private set
+    var muted by mutableStateOf(false)
+        private set
+    var camera by mutableStateOf(invite.video)
+        private set
+    private var established = false
+    private var completed = false
+    private var begun = false
+    private var relayStarted = !caller
+    val browser = MessengerCallWebView(invite.video, { value ->
+        connected = value == "connected"
+        if (connected) established = true
+        stage = when (value) {
+            "connected" -> "Connected"
+            "reconnecting" -> "Reconnecting…"
+            else -> "Connecting…"
+        }
+    }, { reason ->
+        finish(if (reason == "route") "Couldn’t connect the phones directly. Try the same Wi-Fi network."
+            else "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
+    }, onCameraUnavailable = { camera = false })
+
+    @MainThread fun serviceStarted() {
+        if (completed || begun) return
+        begun = true
+        scope.launch {
+            val accountReady = repository.state.map { it.userId == self && it.recovery == MessengerRecovery.Ready }.distinctUntilChanged()
+            combine(accountReady, MessengerErasure.revision) { ready, _ ->
+                ready && !app.emergency.phase().blocksMessenger
+            }.collect { permitted -> if (!permitted) end() }
+        }
+        scope.launch {
+            repository.incomingCall.collect { incoming ->
+                if (incoming != null && incoming.callId != invite.callId) repository.declineIncomingCall(incoming.callId)
+            }
+        }
+        scope.launch { signal() }
+    }
+
+    fun serviceFailed() = finish("Android could not keep the call open. Reopen Messenger and try again.")
+    fun end() = finish("Call ended.")
+    fun toggleMute() {
+        if (completed) return
+        muted = !muted
+        browser.mute(muted)
+    }
+
+    fun toggleCamera() {
+        if (!connected || !invite.video || completed) return
+        camera = !camera
+        browser.camera(camera)
+    }
+
+    fun leaveScreen() {
+        if (!established) {
+            end()
+            return
+        }
+        if (camera) {
+            camera = false
+            browser.camera(false)
+        }
+    }
+
+    private fun finish(message: String) {
+        if (completed) return
+        completed = true
+        scope.cancel()
+        browser.close()
+        if (relayStarted) finishRelay(relay, invite.callId)
+        finished(this, message)
+    }
+
+    private suspend fun signal() {
+        val cipher = MessengerCallCipher(invite, self)
+        var step = CallStep.VerifyPeer
+        try {
+            check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) && repository.checkCallPeer(invite.roomId, peer))
+            step = CallStep.StartMedia
+            withTimeout(10_000) { browser.ready.await() }
+            if (caller) {
+                // The relay exists before publishing the invitation; a missing service can't ring a contact.
+                relayStarted = true
+                step = CallStep.CreateSession
+                withContext(Dispatchers.IO) { relay.create(invite) }
+                step = CallStep.Invite
+                check(repository.sendCallInvite(invite.roomId, invite))
+                stage = "Waiting for $peer to answer…"
+            } else {
+                relayStarted = true
+            }
+            step = CallStep.StartMedia
+            val mediaRelay = if (allowStun) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
+            browser.start(caller, allowStun, mediaRelay)
+            if (!caller) {
+                val accept = withTimeout(8000) { browser.outgoing.receive() }
+                check(JSONObject(accept).getString("type") == "accept")
+                step = CallStep.SealSignal
+                val sealed = cipher.seal(accept)
+                step = CallStep.SendSignal
+                withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
+            }
+            var after = 0
+            val started = SystemClock.elapsedRealtime()
+            var nextTrustCheck = started + 12_000
+            var answered = !caller
+            while (!completed) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - started > 3_600_000L || (!answered && System.currentTimeMillis() >= invite.expiresAt)) {
+                    finish(if (answered) "Call ended." else "No answer.")
+                    break
+                }
+                if (now >= nextTrustCheck) {
+                    step = CallStep.VerifyPeer
+                    check(repository.checkCallPeer(invite.roomId, peer))
+                    nextTrustCheck = now + 12_000
+                }
+                while (true) {
+                    val outgoing = browser.outgoing.tryReceive().getOrNull() ?: break
+                    step = CallStep.SealSignal
+                    val sealed = cipher.seal(outgoing)
+                    step = CallStep.SendSignal
+                    withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
+                }
+                step = CallStep.ReadSignals
+                val response = withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
+                step = CallStep.OpenSignal
+                if (response.getBoolean("ended")) { finish("Call ended."); break }
+                val events = response.getJSONArray("events")
+                require(events.length() <= 8)
+                for (index in 0 until events.length()) {
+                    step = CallStep.OpenSignal
+                    val event = events.getJSONObject(index)
+                    val seq = event.getInt("seq")
+                    require(seq == after + 1)
+                    val plain = cipher.open(event.getString("data"))
+                    step = CallStep.ApplySignal
+                    val type = JSONObject(plain).getString("type")
+                    require(if (caller) type == "accept" || type == "answer" else type == "offer")
+                    if (type == "accept") answered = true
+                    browser.receive(plain)
+                    after = seq
+                }
+                if (!connected && answered && now - started >= CALL_INVITE_LIFETIME + 40_000) {
+                    finish("Couldn’t connect the phones directly. Try the same Wi-Fi network.")
+                    break
+                }
+                delay(if (connected) 3000 else 700)
+            }
+        } catch (error: CancellationException) {
+            if (error !is kotlinx.coroutines.TimeoutCancellationException) throw error
+            reportCallFailure(step, error)
+            finish(step.failureMessage)
+        } catch (error: Exception) {
+            reportCallFailure(step, error)
+            finish(step.failureMessage)
+        } finally { cipher.close() }
+    }
+}
+
+private fun finishRelay(relay: MessengerCallRelay, id: String) {
+    // Best effort after the UI scope has closed. The server expires abandoned sessions itself.
+    CoroutineScope(Dispatchers.IO).launch { runCatching { relay.end(id) } }
+}
+
+private enum class CallStep(val failureMessage: String) {
+    VerifyPeer("Check that this contact is still verified and both phones are online."),
+    StartMedia("Couldn’t start the call. Check microphone, camera and Android System WebView access."),
+    CreateSession("Couldn’t open the private call service. Try again in a moment."),
+    Invite("Couldn’t send the call invitation. Check your connection and try again."),
+    SendSignal("Couldn’t send the call setup to the other phone. Check your connection."),
+    ReadSignals("Couldn’t receive the call setup from the private call service. Check your connection."),
+    OpenSignal("Couldn’t verify the other phone’s call setup. End the call and try again."),
+    SealSignal("Couldn’t prepare a secure call. End the call and try again."),
+    ApplySignal("The other phone’s call setup isn’t supported. Check that both phones are up to date."),
+}
+
+// Enabled only by a debug instrumentation test. Nothing is written to disk or emitted in a release.
+internal object MessengerCallTestDiagnostics {
+    @Volatile var observer: ((String) -> Unit)? = null
+}
+
+private fun reportCallFailure(step: CallStep, error: Exception) {
+    if (!BuildConfig.DEBUG) return
+    val observer = MessengerCallTestDiagnostics.observer ?: return
+    val location = if (error is MessengerCallRelay.RelayError) {
+        "http=${error.status}"
+    } else {
+        val frame = error.stackTrace.firstOrNull { it.className.startsWith("com.vellivex.messenger.") }
+        if (frame != null) "at=${frame.className.substringAfterLast('.')}.${frame.methodName}:${frame.lineNumber}" else ""
+    }
+    observer("step=${step.name} error=${error.javaClass.simpleName} $location".trimEnd())
+}

@@ -124,6 +124,22 @@ internal class MessengerEmailAuth(context: Context) {
         }
     }
 
+    fun mediaRelay(session: Session): JSONObject? {
+        val base = checkedBaseUrl(session.homeserverUrl)
+        val fixture = debug && URI(base).host in LOOPBACK
+        if (base != checkedBaseUrl(BuildConfig.PRODUCTION_SERVER_URL) && !fixture) return null
+        val connection = request(base, "/_matrix/client/v3/voip/turnServer", "GET", session.accessToken)
+        try {
+            connection.connectTimeout = 2000
+            connection.readTimeout = 2500
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            val response = connection.inputStream.use { readJson(it, 8192) }
+            return callTurnServer(response, URI(base), fixture)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     private fun request(baseUrl: String, path: String, method: String, accessToken: String?): HttpURLConnection =
         (URI(baseUrl + path).toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = method

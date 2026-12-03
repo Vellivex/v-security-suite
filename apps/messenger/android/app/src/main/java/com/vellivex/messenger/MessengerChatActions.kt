@@ -1,5 +1,11 @@
 package com.vellivex.messenger
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,23 +35,30 @@ import androidx.compose.ui.unit.dp
 internal class MessengerChatActions(
     val reply: (String, String, () -> Unit) -> Unit,
     val react: (String, String, Boolean) -> Unit,
+    val edit: (String, String, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
+    val forward: (String, String, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
+    val timed: (String, ChatExpiry, String?, () -> Unit) -> Unit = { _, _, _, _ -> },
+    val earlier: ((Boolean) -> Unit) -> Unit = { it(false) },
 )
 
 internal fun replySummary(message: MessengerMessage?): String {
     if (message == null) return "Earlier message"
     if (message.attachment != null) return safeMediaName(message.attachment.name)
-    if (MessengerCipherRelay.isPackage(message.text)) return "V Cipher package"
+    messengerTransferName(message.text)?.let { return it }
     return message.text.take(100).replace(Regex("\\s+"), " ").trim().ifEmpty { "Message" }
 }
 
 @Composable
-internal fun MessageActionsMenu(message: MessengerMessage, reply: () -> Unit, react: (String, Boolean) -> Unit) {
+internal fun MessageActionsMenu(message: MessengerMessage, reply: () -> Unit, react: (String, Boolean) -> Unit,
+    edit: (() -> Unit)? = null, forward: (() -> Unit)? = null) {
     var menu by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Message actions") }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; reply() })
+            if (edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; edit() })
+            if (forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; forward() })
             DropdownMenuItem(text = { Text("React") }, onClick = { menu = false; picking = true })
         }
     }
@@ -71,4 +84,76 @@ internal fun ReactionCounts(message: MessengerMessage, enabled: Boolean, react: 
                 }) { Text("${reaction.emoji} ${reaction.count}") }
         }
     }
+}
+
+@Composable
+internal fun ChatSearchDialog(state: MessengerState, actions: MessengerChatActions, close: () -> Unit,
+    select: (String) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    var more by remember { mutableStateOf(true) }
+    var loading by remember { mutableStateOf(false) }
+    val matches = remember(query, state.messages) { searchChatMessages(state.messages, query) }
+    AlertDialog(onDismissRequest = close, title = { Text("Search conversation") }, text = { Column {
+        OutlinedTextField(query, { query = it.take(128) }, singleLine = true,
+            modifier = Modifier.fillMaxWidth(), label = { Text("Text, sender or filename") })
+        if (query.isNotBlank()) {
+            if (matches.isEmpty()) Text("No matches in loaded messages.")
+            LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                items(matches, key = { it.id }) { msg ->
+                    TextButton(onClick = { select(msg.id) }) { Text(replySummary(msg)) }
+                }
+            }
+            if (more) TextButton(onClick = {
+                loading = true
+                actions.earlier { remaining -> loading = false; more = remaining }
+            }, enabled = !loading && !state.busy) { Text(if (loading) "Loading…" else "Search earlier messages") }
+        }
+    } }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
+}
+
+@Composable
+internal fun ChatEditDialog(message: MessengerMessage, actions: MessengerChatActions, close: () -> Unit) {
+    var draft by remember(message.id) { mutableStateOf(message.text) }
+    var saving by remember { mutableStateOf(false) }
+    AlertDialog(onDismissRequest = close, title = { Text("Edit message") }, text = {
+        OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, label = { Text("Message") })
+    }, confirmButton = { TextButton(onClick = {
+        saving = true
+        actions.edit(message.id, draft) { ok -> saving = false; if (ok) close() }
+    }, enabled = !saving && draft.isNotBlank() && draft != message.text) { Text("Save") } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
+}
+
+@Composable
+internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerRoom>, actions: MessengerChatActions, close: () -> Unit) {
+    var selected by remember(message.id) { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    val recipient = rooms.find { it.id == selected }
+    AlertDialog(onDismissRequest = close, title = { Text("Forward message") }, text = { Column {
+        Text(replySummary(message))
+        if (message.attachment != null) Text("Forwarding downloads the attachment and uploads a newly encrypted copy.")
+        if (rooms.isEmpty()) Text("No other verified conversations.")
+        LazyColumn(Modifier.heightIn(max = 230.dp)) {
+            items(rooms, key = { it.id }) { room ->
+                TextButton(onClick = { selected = room.id }) {
+                    Text((if (room.id == selected) "✓ " else "") + room.title + (if (room.isGroup) " (group)" else ""))
+                }
+            }
+        }
+    } }, confirmButton = { TextButton(onClick = {
+        if (recipient != null) {
+            sending = true
+            actions.forward(message.id, recipient.id) { ok -> sending = false; if (ok) close() }
+        }
+    }, enabled = !sending && recipient != null) { Text("Forward") } }, dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
+}
+
+@Composable
+internal fun ChatExpiryDialog(selected: ChatExpiry?, select: (ChatExpiry?) -> Unit, close: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text("Timer for next text") }, text = { Column {
+        Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
+        for (duration in listOf(null) + ChatExpiry.entries) TextButton(onClick = { select(duration); close() }) {
+            Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
+        }
+    } }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
 }

@@ -53,3 +53,59 @@ test('callee only acknowledges after explicitly starting and waits for caller of
   assert.equal(captures.length,0); assert.deepEqual(networks,[]);
   window.callStop();
 });
+
+test('backgrounding releases the camera, including a pending restart, while audio stays enabled', async () => {
+  const track = kind => ({kind, enabled:true, readyState:'live', stop() { this.readyState = 'ended'; }});
+  const audio = track('audio'), original = track('video');
+  const tracks = [audio, original];
+  const stream = {
+    getTracks:() => [...tracks],
+    getVideoTracks:() => tracks.filter(t => t.kind === 'video'),
+    addTrack:t => tracks.push(t),
+    removeTrack:t => { const i = tracks.indexOf(t); if (i >= 0) tracks.splice(i, 1); },
+  };
+  let cameraSender, nextCapture, failure;
+  class Peer {
+    addTrack(track) {
+      const sender = {track, async replaceTrack(next) { this.track = next; }};
+      if (track.kind === 'video') cameraSender = sender;
+      return sender;
+    }
+    async createOffer() { return {type:'offer', sdp:'a=fingerprint:sha-256 synthetic\r\na=candidate:1\r\n'}; }
+    async setLocalDescription(value) { this.localDescription = value; this.iceGatheringState = 'complete'; }
+    close() {}
+  }
+  const window = {RTCPeerConnection:Peer, addEventListener() {},
+    MessengerCall:{ready() {}, send() {}, status() {}, cameraUnavailable() {}, failure(reason) { failure = reason; }}};
+  const navigator = {mediaDevices:{getUserMedia(args) {
+    return args.audio ? Promise.resolve(stream) : new Promise(resolve => { nextCapture = resolve; });
+  }}};
+  vm.runInNewContext(script, {window, navigator, RTCPeerConnection:Peer, document:{getElementById:() => ({})},
+    setTimeout, clearTimeout});
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  window.callStart(true, true, false);
+  window.callReceive({type:'accept'});
+  await tick();
+  try {
+    window.callCamera(false);
+    assert.equal(original.readyState, 'ended');
+    assert.equal(cameraSender.track, null);
+    window.callCamera(true);
+    window.callCamera(false);
+    const interrupted = track('video');
+    nextCapture({getVideoTracks:() => [interrupted]});
+    await tick();
+    assert.equal(interrupted.readyState, 'ended');
+    assert.equal(cameraSender.track, null);
+    assert.equal(tracks.length, 1);
+
+    window.callCamera(true);
+    const resumed = track('video');
+    nextCapture({getVideoTracks:() => [resumed]});
+    await tick();
+    assert.equal(cameraSender.track, resumed);
+    assert.equal(audio.readyState, 'live');
+    assert.equal(audio.enabled, true);
+    assert.equal(failure, undefined);
+  } finally { window.callStop(); }
+});

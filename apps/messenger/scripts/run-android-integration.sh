@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -46,6 +46,8 @@ if (( $# >= 3 )); then
     fi
   fi
   system_image='system-images;android-35;google_apis;x86_64'
+  "$sdk_tools/sdkmanager" --install 'platform-tools' 'emulator' "$system_image"
+elif [[ -n ${MESSENGER_DEBUG_APK_DIR:-} ]]; then
   "$sdk_tools/sdkmanager" --install 'platform-tools' 'emulator' "$system_image"
 else
   "$sdk_tools/sdkmanager" --install \
@@ -85,16 +87,21 @@ python3.12 -m venv "$work_dir/venv"
 python="$work_dir/venv/bin/python"
 "$python" -m pip install -r "$messenger_dir/server/requirements.txt"
 if [[ $# == 1 ]]; then
-  (
-    cd -- "$messenger_dir/android"
-    ./gradlew --no-daemon --console=plain assembleDebug assembleDebugAndroidTest
-  )
-  apk_dir="$messenger_dir/android/app/build/outputs/apk"
+  apk_dir=${MESSENGER_DEBUG_APK_DIR:-}
+  if [[ -z $apk_dir ]]; then
+    (
+      cd -- "$messenger_dir/android"
+      ./gradlew --no-daemon --console=plain assembleDebug assembleDebugAndroidTest
+    )
+    apk_dir="$messenger_dir/android/app/build/outputs/apk"
+  fi
   app_apk="$apk_dir/debug/app-x86_64-debug.apk"
   test_apk="$apk_dir/androidTest/debug/app-x86_64-debug-androidTest.apk"
   if [[ ! -f "$test_apk" ]]; then
     test_apk="$apk_dir/androidTest/debug/app-debug-androidTest.apk"
   fi
+  test -s "$app_apk"
+  test -s "$test_apk"
 fi
 
 export ANDROID_AVD_HOME="$work_dir/avd"
@@ -104,10 +111,10 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
 emulator_camera=()
-if [[ $# == 1 && ( $suite == all || $suite == call-* ) ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups ) ]]; then
   emulator_camera=(-camera-front emulated -camera-back emulated)
 fi
-if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* ) ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* || $suite == everyday-groups ) ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -159,9 +166,10 @@ fi
 
 start_synapse() {
   local name=$1
+  shift
   local state="$work_dir/$name"
   "$python" "$messenger_dir/server/dev_server.py" \
-    --state-dir "$state" --port 8008 --mailbox-port 8025 >"$work_dir/$name.log" 2>&1 &
+    --state-dir "$state" --port 8008 --mailbox-port 8025 "$@" >"$work_dir/$name.log" 2>&1 &
   synapse_pid=$!
   if ! curl --noproxy '*' --fail --silent --retry 30 --retry-connrefused --retry-delay 1 \
     --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null; then
@@ -309,6 +317,21 @@ run_incoming_call() {
 }
 
 case "$suite" in
+  everyday-groups)
+    start_synapse groups --group-call-pilot
+    run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key"
+    exit ;;
+  hardened)
+    run_instrumentation MessengerVaultUiTest
+    run_instrumentation MessengerVaultInteropTest
+    run_instrumentation MessengerToolProfileTest
+    exit ;;
+  nearby)
+    run_instrumentation MessengerNearbyTextTest
+    run_instrumentation MessengerNearbyRelayWireTest
+    run_instrumentation MessengerRelayCustodyTest
+    node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}"
+    exit ;;
   call-voice|call-video|call-background|call-card|call-card-denied)
     result=0
     if [[ $suite == call-voice ]]; then
@@ -378,6 +401,9 @@ if [[ $# == 1 ]]; then
   run_instrumentation MessengerMediaUiTest || overall_status=1
   run_instrumentation MessengerAttachmentGalleryTest || overall_status=1
   run_instrumentation MessengerNearbyTextTest || overall_status=1
+  run_instrumentation MessengerNearbyRelayWireTest || overall_status=1
+  run_instrumentation MessengerRelayCustodyTest || overall_status=1
+  node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}" || overall_status=1
   run_instrumentation MessengerCipherRelayTest || overall_status=1
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1
   run_instrumentation MessengerCallWebViewTest || overall_status=1
@@ -397,7 +423,7 @@ if [[ $# == 1 ]]; then
   for mode in call-voice call-video call-background call-card call-card-denied; do
     run_incoming_call "$mode" || overall_status=1
   done
-  start_synapse groups
+  start_synapse groups --group-call-pilot
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse
   start_synapse additional-send

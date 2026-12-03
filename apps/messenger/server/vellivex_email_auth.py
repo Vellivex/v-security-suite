@@ -285,6 +285,8 @@ class EmailCodeModule:
         self.calls = CallRelay(api)
         from vellivex_hardened import HardenedBilling
         self.billing = HardenedBilling(self, config.get("hardened_billing"))
+        from vellivex_tools_sso import MessengerToolsAccessResource
+        MessengerToolsAccessResource(self)
         from vellivex_media_budget import register_media_budget
         register_media_budget(self)
         api.looping_background_call(api.defer_to_thread, 60_000, self.state.prune, desc="vellivex_email_expiry")

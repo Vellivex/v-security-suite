@@ -11,7 +11,10 @@ import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -21,6 +24,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
 import java.util.UUID
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -109,6 +116,7 @@ class MessengerGroupSynapseTest {
             assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
             assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
             assertFalse(bob.sendAttachment(group, "private.mp4", "video/mp4", binary))
+            assertNull("An unverified participant became eligible for group calls", bob.checkedGroupCallRoom(group))
             verifyPair(bob, carol, bobCarol)
             for (member in clients) {
                 assertTrue("Could not open joined group", member.openRoom(group))
@@ -128,6 +136,10 @@ class MessengerGroupSynapseTest {
             assertFalse("The room exposed the call secret", callEvent.toString().contains(invite.secret))
             assertFalse(alice.checkCallPeer(group, bob.userId))
             assertFalse(alice.sendCallInvite(group, newMessengerCallInvite(group, alice.userId, bob.userId, false)))
+            assertNull("A direct room was treated as a group call", alice.checkedGroupCallRoom(aliceBob))
+            val originalBinding = exerciseGroupCall(context, fixture, clients, listOf(namespaces.first(), "default", namespaces.last()), group, auditToken)
+            delay(5_200)
+            exerciseVerifiedGroupVoiceMedia(context, clients, listOf(namespaces.first(), "default", namespaces.last()), group)
             val roomFileEvent = fixture.readEvent(auditToken, aliceBob, file.id)
             assertEquals("m.room.encrypted", roomFileEvent.getString("type"))
             assertFalse(roomFileEvent.toString().contains("report.txt"))
@@ -166,6 +178,21 @@ class MessengerGroupSynapseTest {
             assertTrue(alice.setReaction(group, reply.id, "👍", false))
             bob.await("reaction removal") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 1 }
             assertFalse(bob.setReaction(group, reply.id, "not an emoji", true))
+            val revised = "Revised reply $run"
+            assertFalse("Editing another person's message", alice.editText(group, reply.id, revised))
+            assertTrue("Original sender can edit a delivered text", bob.editText(group, reply.id, revised))
+            alice.await("authenticated replacement") { it.messages.any { item -> item.id == reply.id && item.text == revised && item.edited } }
+            assertEquals(reply.id, searchChatMessages(alice.state.value.messages, "Revised reply $run").single().id)
+            assertTrue(alice.forwardMessage(group, reply.id, aliceBob))
+            assertTrue("Open receiving DM", bob.openRoom(aliceBob))
+            bob.await("independently encrypted forward") { it.messages.any { item -> item.forwarded && item.text == revised } }
+            assertTrue(bob.openRoom(group))
+            val ephemeral = "Expiring $run"
+            assertTrue(bob.sendTimedText(group, ephemeral, ChatExpiry.Hour))
+            val timed = alice.await("timed group text") { it.messages.any { item -> item.text == ephemeral && item.expiresAt != null } }
+                .messages.single { it.text == ephemeral }
+            assertEquals(timed.timestampMillis + ChatExpiry.Hour.millis, timed.expiresAt)
+            assertFalse("Do not duplicate timed content into another chat", alice.forwardMessage(group, timed.id, aliceBob))
             for ((index, sender) in clients.withIndex()) {
                 val sample = "Synthetic group message $run $index"
                 if (sender === alice) {
@@ -212,6 +239,7 @@ class MessengerGroupSynapseTest {
                 remaining.await("remaining members after leave") { state ->
                     state.rooms.any { it.id == group && it.members.map { member -> member.userId }.toSet() == setOf(alice.userId, bob.userId) }
                 }
+                assertNull("Two joined members remained eligible", remaining.checkedGroupCallRoom(group))
                 remaining.closeRoom()
                 assertTrue(remaining.openRoom(group))
                 val history = remaining.await("history of a departed verified sender") { state ->
@@ -226,6 +254,15 @@ class MessengerGroupSynapseTest {
             } }
             assertTrue(carol.joinRoom(group))
             carol.await("rejoined group") { it.selectedRoomId == group && it.canSend }
+            alice.await("a new three-member revision") { state -> state.rooms.any { room ->
+                room.id == group && room.members.size == 3 && room.members.all { it.membershipEvent != null } &&
+                    room.members.single { it.userId == carol.userId }.membershipEvent !=
+                    originalBinding.members.single { it.userId == carol.userId }.membershipEvent
+            } }
+            val fresh = checkNotNull(alice.checkedGroupCallRoom(group))
+            assertFalse("Rejoining resurrected a previous room binding", originalBinding.matches(fresh))
+            val staleCall = MessengerGroupCall.new(MessengerGroupCall.newId(), originalBinding, alice.userId, false)
+            assertFalse("A new invitation accepted a stale roster", alice.sendGroupCallEvent(MessengerGroupCallEvent(staleCall, alice.userId)))
 
             assertTrue(bob.leaveGroup(group))
             assertTrue(carol.leaveGroup(group))
@@ -248,6 +285,95 @@ class MessengerGroupSynapseTest {
                 MessengerSessionStore(context, namespaces[index]).clear()
             }
         }
+    }
+
+    private suspend fun exerciseGroupCall(
+        context: Context, fixture: LocalSynapseFixture, clients: List<MatrixRepository>,
+        namespaces: List<String>, roomId: String, auditToken: String,
+    ): MessengerGroupCallBinding {
+        val users = clients.map { it.userId }
+        val transports = clients.zip(namespaces).map { (client, namespace) ->
+            MessengerGroupCallTransport(context, client.userId, namespace)
+        }
+        val alice = clients.first()
+        val id = MessengerGroupCall.newId()
+        val authority = transports.first()
+        val fallback = "Group call accepted"
+        assertTrue(clients.last().sendMessage(fallback))
+        val ordinary = alice.await("ordinary message with group call fallback text") {
+            it.messages.any { msg -> msg.sender == users.last() && msg.text == fallback }
+        }.messages.first { it.sender == users.last() && it.text == fallback }
+        assertNull("Display text was promoted into a call control", ordinary.groupCallEvent)
+        assertTrue("The synthetic group relay is unavailable", authority.available())
+        val binding = authority.create(roomId, users, id)
+        try {
+            for (client in clients) {
+                val room = checkNotNull(client.checkedGroupCallRoom(roomId))
+                assertTrue("The SDK roster does not match Synapse membership revisions", binding.matches(room))
+            }
+            val call = MessengerGroupCall.new(id, binding, alice.userId, video = true)
+            val invitation = MessengerGroupCallEvent(call, alice.userId)
+            assertFalse("Another account could impersonate the caller", clients.last().sendGroupCallEvent(invitation))
+            assertTrue("Verified group invitation failed", alice.sendGroupCallEvent(invitation))
+            for (client in clients) {
+                val message = client.await("authenticated group invitation") { state ->
+                    state.messages.any { it.groupCallEvent == invitation }
+                }.messages.single { it.groupCallEvent == invitation }
+                assertEquals("m.room.encrypted", fixture.readEvent(auditToken, roomId, message.id).getString("type"))
+            }
+            val accepts = transports.zip(clients).map { (transport, member) ->
+                val accept = MessengerGroupCallEvent(call, member.userId, transport.deviceId(), publicCallKey())
+                assertFalse("A different device ID was accepted", member.sendGroupCallEvent(accept.copy(deviceId = "foreign-device")))
+                transport.accept(accept)
+                accept
+            }
+            coroutineScope {
+                val renewals = launch(Dispatchers.IO) {
+                    while (isActive) {
+                        transports.forEach { it.lease(call) }
+                        delay(1_500)
+                    }
+                }
+                try {
+                    for ((member, accept) in clients.zip(accepts)) {
+                        assertTrue("A confirmed device acceptance failed", member.sendGroupCallEvent(accept))
+                    }
+                    for ((client, transport) in clients.zip(transports)) {
+                        val messages = client.await("three verified remote device echoes, including our own") { state ->
+                            state.messages.mapNotNull { it.groupCallEvent }.containsAll(accepts)
+                        }.messages
+                        val lease = transport.lease(call)
+                        assertEquals(binding, lease.binding)
+                        for (accept in accepts) {
+                            val echoed = messages.single { it.groupCallEvent == accept }
+                            val seat = checkNotNull(lease.devices[echoed.sender])
+                            assertEquals(accept.deviceId, seat.device)
+                            assertEquals(accept.publicKey, seat.publicKey)
+                            val raw = fixture.readEvent(auditToken, roomId, echoed.id)
+                            assertEquals("m.room.encrypted", raw.getString("type"))
+                            assertFalse(raw.toString().contains(checkNotNull(accept.publicKey)))
+                        }
+                    }
+                } finally {
+                    renewals.cancel()
+                }
+            }
+            return binding
+        } finally {
+            authority.end(id)
+        }
+    }
+
+    private fun publicCallKey(): String {
+        val pair = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val point = (pair.public as ECPublicKey).w
+        fun coordinate(value: BigInteger): ByteArray {
+            val unsigned = value.toByteArray().let { if (it[0] == 0.toByte()) it.copyOfRange(1, it.size) else it }
+            return ByteArray(32 - unsigned.size) + unsigned
+        }
+        return groupBase64.encodeToString(byteArrayOf(4) + coordinate(point.affineX) + coordinate(point.affineY))
     }
 
     /** The unmodified SDK decrypts the wire envelope independently; this client never starts sync. */

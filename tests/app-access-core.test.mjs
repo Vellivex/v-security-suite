@@ -422,3 +422,53 @@ test('mail transport requires a bounded successful receipt and rejects redirects
   const valid = createVerificationMailer('re_fixture', { transport: async (url, request) => { calls++; assert.equal(url, 'https://api.resend.com/emails'); assert.equal(request.redirect, 'manual'); assert.match(request.headers['Idempotency-Key'], /^va-signin-/); return Response.json({ id: 'fixture-receipt' }); } });
   await valid(details); assert.equal(calls, 1);
 });
+
+test('Messenger authorizes a short-lived existing account in its exact embedded browser and completes the normal app flow', async () => {
+  const t = fixture();
+  await t.register('https://www.vellivex.com', '/apps/mail', 'reader@example.test');
+  t.jar.clear(); // Fresh tools profile. Its browser has no existing sign-in or app cookie.
+  const pair = await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'}, true, ['sign','verify']);
+  const pin = Buffer.from(await crypto.subtle.exportKey('spki', pair.publicKey)).toString('base64');
+  const flow = await t.flow('https://www.vellivex.com', '/apps/mail');
+  const seconds = Math.floor(t.clock.now/1000);
+  const base = {aud:CENTRAL, iat:seconds, exp:seconds+60, email:'reader@example.test',
+    sub:'@vx_'+ 'a'.repeat(32) + ':messenger.example.test', flow:flow.flowId,
+    browser:await hash(t.jar.get('__Host-vellivex_apps_browser')), audience:flow.audience, path:flow.returnPath};
+  async function proof(overrides = {}) {
+    const header = 'VXTOOLS1.' + Buffer.from(JSON.stringify({...base,...overrides})).toString('base64url');
+    const sig = await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},pair.privateKey, new TextEncoder().encode(header));
+    return header+'.'+Buffer.from(sig).toString('base64url');
+  }
+  const authorize = (value, extraHeaders={}) => t.app.fetch(new Request(CENTRAL+'/api/app-access/messenger-authorize', {
+    method:'POST', headers:{'cf-connecting-ip':'192.0.2.1','content-type':'application/json','x-vellivex-client':'android-messenger',...extraHeaders},
+    body:JSON.stringify({proof:value})}), t.env);
+  const signed = await proof();
+  assert.equal((await authorize(signed)).status,503);
+  t.env.MESSENGER_TOOLS_PUBLIC_SPKI = pin;
+  assert.equal((await authorize(signed, {Origin:'https://www.vellivex.com'})).status,400);
+  assert.equal((await authorize(await proof({browser:token()}))).status,401);
+  assert.equal((await authorize(await proof({path:'/apps/sms'}))).status,401);
+  assert.equal((await authorize(await proof({exp:seconds-1,iat:seconds-61}))).status,401);
+  assert.equal((await authorize(await proof({email:'unregistered@example.test'}))).status,401);
+  const concurrent = await Promise.all([authorize(signed), authorize(signed)]);
+  assert.deepEqual(concurrent.map(r=>r.status).sort(), [200,401]);
+  assert.equal(t.db.count('va_messenger_tool_links'),1);
+  assert.equal(t.db.count('va_messenger_tool_claims'),1);
+  const otherBrowser = await t.call('/api/app-access/bootstrap?flow='+flow.flowId, undefined,
+    {headers:{Cookie:'__Host-vellivex_apps_browser='+token()},updateCookies:false});
+  assert.equal(otherBrowser.status,401);
+  const access = await t.call('/api/app-access/bootstrap?flow='+flow.flowId);
+  assert.equal(access.value.email,'reader@example.test');
+  assert.equal(access.value.signedIn,true);
+  assert.equal(t.db.count('va_sso_sessions'),2);
+  await t.call('/api/app-access/bootstrap?flow='+flow.flowId);
+  assert.equal(t.db.count('va_sso_sessions'),2);
+  const next = await t.call('/api/app-access/continue',{flowId:flow.flowId,csrf:access.value.csrf});
+  assert.equal(next.status,200);
+  const entry = await t.redeem(flow,next.value.redirectTo);
+  assert.equal(entry.status,200);
+  const confirmed=await t.call('/__app_access/validate',{audience:flow.audience,sessionToken:entry.value.sessionToken});
+  assert.equal(confirmed.value.valid,true);
+  assert.equal(confirmed.value.scope.appAccess,true);
+  assert.equal(t.messages.length,1); // Only the existing web account's original verification sent mail.
+});

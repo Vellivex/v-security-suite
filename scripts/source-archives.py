@@ -23,10 +23,26 @@ gradle_launcher = messenger_android + 'gradlew'
 gradle_wrapper = messenger_android + 'gradle/wrapper/gradle-wrapper.jar'
 # Embedded gradle-wrapper.jar from the verified Gradle 8.14.3 binary distribution.
 gradle_wrapper_sha256 = '7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172'
+# Original animation loops from the reviewed generator in apps/messenger/scripts.
+reaction_dir = messenger_android + 'app/src/main/assets/reaction-gifs/'
+reaction_gifs = {reaction_dir + name: digest for name, digest in {
+    'bravo.gif': 'a7aa6f947476ec321f04ecd2304f6895f8de96594df2371b7d30f9c6942115be',
+    'cheers.gif': '796c81549a8907f2ac6f6b0bc0f07ecadcae5f4e02e11d8433ddc3d3f25726f4',
+    'goodnight.gif': '627c6db0434d7598f0364945bb4627334997ae0c8807187dd438d524f3abbb10',
+    'hello.gif': 'fc6f6fedc991e5fd5f793e348d99e2ea987e0283caade7229e81f03ad4ddb460',
+    'laugh.gif': '1aa5acbb0d09a51e13a2402598d7832998897a6db68cb2f47b2b23248208211c',
+    'love.gif': '27c5f4ba85edc2037cfc11733523c4d6cf206c35ed9b09dbddf9af5306aaa760',
+    'no.gif': '3638f879f7a40a0a43cac691c4d122643ef6caace7acd082a75ceaf3ece71270',
+    'thanks.gif': 'a0d9495a45eb013e967b95bbfc1e0fb55fed0f5e828b9fa60334e8dbd6635717',
+    'wow.gif': '57f4e710a5bceeb55e3e20ac38369446c5ec6c66f08d5752b3a1df96436f37dd',
+    'yes.gif': '55bdc2aa155414065bbc7ff53da708fcebbbb6986a290d855f363501c175b6e2',
+}.items()}
 messenger_text_files = {
     messenger_root + 'NOTICE',
     messenger_android + '.gitattributes',
     messenger_android + 'app/src/main/assets/messenger-call/index.html',
+    messenger_android + 'app/src/main/assets/messenger-group-call/index.html',
+    messenger_android + 'vguard/messenger-guard.patch',
     messenger_android + 'app/src/main/assets/messenger-hardened-issuer.spki.b64',
     messenger_android + 'gradle.properties',
     messenger_ui_driver + 'gradle.properties',
@@ -77,7 +93,7 @@ def source_candidate(path):
     kotlin = name.startswith((messenger_android, messenger_ui_driver)) and suffix in {'.kt', '.kts'}
     if not (
         suffix in source_suffixes or kotlin or name in messenger_text_files or name == gradle_wrapper
-        or name in top_files or name in public_hooks or path.name == '.gitignore'
+        or name in reaction_gifs or name in top_files or name in public_hooks or path.name == '.gitignore'
     ):
         raise RuntimeError(f'Unapproved source file type: {name}')
     return name
@@ -111,6 +127,10 @@ public = {name: read_regular(path) for name, path in actual.items()}
 if gradle_wrapper in public and hashlib.sha256(public[gradle_wrapper]).hexdigest() != gradle_wrapper_sha256:
     raise RuntimeError(f'Gradle wrapper SHA-256 mismatch: {gradle_wrapper}')
 for name, data in public.items():
+    if name in reaction_gifs:
+        if hashlib.sha256(data).hexdigest() != reaction_gifs[name]:
+            raise RuntimeError(f'Reaction GIF SHA-256 mismatch: {name}')
+        continue
     if name.startswith(messenger_root) and name != gradle_wrapper:
         try:
             data.decode('utf-8')

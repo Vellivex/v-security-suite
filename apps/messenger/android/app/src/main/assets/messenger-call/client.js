@@ -4,7 +4,9 @@
   const local = document.getElementById('local');
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
-  let watchdog, deadline;
+  let watchdog, deadline, videoSender, mediaRelay;
+  let cameraChange = 0;
+  const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
   function stop() {
@@ -14,6 +16,7 @@
     clearTimeout(deadline);
     if (stream) stream.getTracks().forEach(track => track.stop());
     if (pc) pc.close();
+    mediaRelay = undefined;
     local.srcObject = remote.srcObject = null;
   }
   function fail(reason) {
@@ -24,17 +27,24 @@
   function queue(fn) {
     chain = chain.then(async () => { if (!closed) await fn(); }).catch(() => fail('media'));
   }
+  function watchCamera(track) {
+    track.onended = () => {
+      window.callCamera(false);
+      if (!closed) bridge.cameraUnavailable();
+    };
+  }
   async function makePeer() {
     if (pc || closed) throw Error();
     if (!navigator.mediaDevices || !window.RTCPeerConnection) throw Error();
     const acquired = await navigator.mediaDevices.getUserMedia({
       audio: {echoCancellation:true, noiseSuppression:true},
-      video: video ? {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}} : false
+      video: video ? videoConstraints : false
     });
     if (closed) { acquired.getTracks().forEach(track => track.stop()); throw Error(); }
     stream = acquired;
     local.srcObject = acquired;
     const iceServers = useStun ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
+    if (useStun && mediaRelay) iceServers.push(mediaRelay);
     pc = new RTCPeerConnection({iceServers, iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
     pc.ontrack = event => {
       if (event.streams.length && remote.srcObject !== event.streams[0]) {
@@ -58,8 +68,10 @@
       }
     };
     for (const track of stream.getTracks()) {
-      track.onended = () => fail('media');
-      pc.addTrack(track, stream);
+      if (track.kind === 'video') watchCamera(track);
+      else track.onended = () => fail('media');
+      const sender = pc.addTrack(track, stream);
+      if (track.kind === 'video') videoSender = sender;
     }
     bridge.status('connecting');
     deadline = setTimeout(() => fail('route'), 35000);
@@ -87,9 +99,10 @@
         !desc.sdp.includes('a=candidate:')) return fail('route');
     bridge.send(JSON.stringify({type:desc.type,sdp:desc.sdp}));
   }
-  window.callStart = (outgoing, withVideo, allowStun) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
+    mediaRelay = useStun ? relay : undefined;
     local.hidden = remote.hidden = !video;
     if (!caller) {
       stage = 'awaitOffer';
@@ -117,7 +130,35 @@
     if (stream) stream.getAudioTracks().forEach(track => { track.enabled = !value; });
   };
   window.callCamera = value => {
-    if (stream) stream.getVideoTracks().forEach(track => { track.enabled = value; });
+    if (!videoSender || !stream || closed) return;
+    const change = ++cameraChange;
+    if (!value) {
+      // Stop capture at the device, including while the PIN or lock screen is shown.
+      for (const track of stream.getVideoTracks()) {
+        track.onended = null;
+        track.enabled = false;
+        track.stop();
+        stream.removeTrack(track);
+      }
+      videoSender.replaceTrack(null).catch(() => {});
+      return;
+    }
+    // Keep the negotiated video sender; replacing its track does not require a new offer.
+    (async () => {
+      let track;
+      try {
+        const acquired = await navigator.mediaDevices.getUserMedia({audio:false, video:videoConstraints});
+        track = acquired.getVideoTracks()[0];
+        if (closed || change !== cameraChange) { track.stop(); return; }
+        // Attach before awaiting replaceTrack so an intervening lock releases this track immediately.
+        stream.addTrack(track);
+        await videoSender.replaceTrack(track);
+        if (!closed && change === cameraChange) watchCamera(track);
+      } catch (_) {
+        if (track) { track.stop(); stream.removeTrack(track); }
+        if (!closed && change === cameraChange) bridge.cameraUnavailable();
+      }
+    })();
   };
   window.callStop = stop;
   window.addEventListener('pagehide', stop);

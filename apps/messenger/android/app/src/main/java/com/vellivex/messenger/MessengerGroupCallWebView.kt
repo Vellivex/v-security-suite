@@ -1,0 +1,59 @@
+package com.vellivex.messenger
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.webkit.JavascriptInterface
+import androidx.annotation.Keep
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
+
+internal class MessengerGroupCallWebView(val video:Boolean,private val stateChanged:(String)->Unit,private val failed:()->Unit) {
+    val ready=CompletableDeferred<Unit>()
+    val contribution=CompletableDeferred<JSONObject>()
+    val verified=CompletableDeferred<Unit>()
+    val linksReady=CompletableDeferred<Unit>()
+    val outgoing=Channel<JSONObject>(6)
+    private val main=Handler(Looper.getMainLooper())
+    private var captureAllowed=false
+    private var closed=false
+    private val page=MessengerGroupCallPage(video,"messenger-group-call","group.html",setOf("group.mjs","protocol.mjs","mesh.mjs"),
+        "MessengerGroupCall",{captureAllowed},{failed()})
+
+    @Keep
+    private inner class Bridge {
+        private fun whenOpen(block:()->Unit){main.post { if(!closed) block() }}
+        @JavascriptInterface fun ready()=whenOpen { ready.complete(Unit) }
+        @JavascriptInterface fun contribution(raw:String)=whenOpen {
+            if(raw.length !in 1..8192 || contribution.isCompleted) failed()
+            else runCatching { JSONObject(raw) }.onSuccess { contribution.complete(it) }.onFailure { failed() }
+        }
+        @JavascriptInterface fun verified()=whenOpen { verified.complete(Unit) }
+        @JavascriptInterface fun linksReady()=whenOpen { if(captureAllowed) linksReady.complete(Unit) }
+        @JavascriptInterface fun status(value:String)=whenOpen {
+            if(captureAllowed && value in setOf("connected","connecting")) stateChanged(value)
+        }
+        @JavascriptInterface fun send(raw:String)=whenOpen {
+            if(!captureAllowed || raw.length !in 1..98_000) failed()
+            else runCatching { JSONObject(raw) }.onSuccess { if(!outgoing.trySend(it).isSuccess) failed() }.onFailure { failed() }
+        }
+        @JavascriptInterface fun failed()=whenOpen { this@MessengerGroupCallWebView.failed.invoke() }
+    }
+    fun create(context:Context)=page.create(context,Bridge())
+    fun command(op:String, data:JSONObject=JSONObject()) {
+        if(!closed) page.run("window.groupCommand(${JSONObject.quote(data.put("op",op).toString())})")
+    }
+    fun allowCapture() {
+        check(!closed && !captureAllowed && verified.isCompleted)
+        captureAllowed=true
+        command("start")
+    }
+    fun close() {
+        if(closed)return
+        closed=true
+        captureAllowed=false
+        page.close("""if(window.groupCommand) window.groupCommand('{"op":"stop"}')""")
+        ready.cancel();contribution.cancel();verified.cancel();linksReady.cancel();outgoing.close()
+    }
+}

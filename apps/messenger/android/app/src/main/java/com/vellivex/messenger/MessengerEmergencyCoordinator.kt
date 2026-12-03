@@ -81,8 +81,14 @@ internal class MessengerEmergencyCoordinator(private val app: MessengerApplicati
         MessengerBackgroundSyncService.stop(app)
         app.getSystemService(NotificationManager::class.java)?.cancelAll()
         clearRecoveryClipboard()
-        if (!app.repository.purgeForEmergency() || !clearMessengerMediaData(app)) return false
-        if (!app.alertPreferences.clearForEmergency() || !lock.clearAfterEmergencyHandoff()) return false
+        val toolsRetired = clearHardenedWebProfiles(app)
+        // Each category gets an attempt on every pass, even if another cleanup is still pending.
+        val sessionCleared = app.repository.purgeForEmergency()
+        val mediaCleared = runCatching { clearMessengerMediaData(app) }.getOrDefault(false)
+        val relayCleared = runCatching { MessengerRelayStore(app).clear() }.getOrDefault(false)
+        val alertsCleared = runCatching { app.alertPreferences.clearForEmergency() }.getOrDefault(false)
+        if (!toolsRetired || !sessionCleared || !mediaCleared || !relayCleared || !alertsCleared) return false
+        if (!lock.clearAfterEmergencyHandoff()) return false
         ticket.localPurgeCompleted()
         return true
     }

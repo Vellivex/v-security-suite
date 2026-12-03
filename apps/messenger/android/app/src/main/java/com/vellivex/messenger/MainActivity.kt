@@ -96,10 +96,12 @@ private const val RECOVERED_HISTORY_NOTE = "Your recovery key restores your acco
 class MessengerApplication : Application() {
     val repository by lazy { MatrixRepository(this) }
     internal val emergency by lazy { MessengerEmergencyCoordinator(this) }
+    internal val calls by lazy { MessengerActiveCalls(this) }
     internal val alertPreferences by lazy { MessengerAlertPreferences(this) }
 
     override fun onCreate() {
         super.onCreate()
+        scheduleRetiredHardenedCleanup(this)
         clearMessengerVoiceDrafts(this)
         initializeMessengerPlatform(this)
         emergency.resumePending()
@@ -260,6 +262,9 @@ class MainActivity : FragmentActivity() {
     private val callGesture get() = ViewModelProvider(this)[MessengerCallAnswerGesture::class.java]
     private val pickerState get() = ViewModelProvider(this)[MessengerPickerState::class.java]
     private val mediaPickers = MessengerMediaPickers(this) { if (coordinator.phase().blocksMessenger) null else pickerState }
+    internal val toolFilePickers = MessengerToolFilePickers(this) {
+        if (coordinator.phase().blocksMessenger) null else ViewModelProvider(this)[MessengerToolFileState::class.java]
+    }
     private var resumed by mutableStateOf(false)
     private var privacyCover by mutableStateOf<View?>(null)
     private var originalAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -267,7 +272,10 @@ class MainActivity : FragmentActivity() {
     private var recheckOnReturn = false
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) lockWhenAway("The phone screen turned off.")
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                (application as MessengerApplication).calls.leaveScreen()
+                lockWhenAway("The phone screen turned off.")
+            }
         }
     }
 
@@ -363,6 +371,7 @@ class MainActivity : FragmentActivity() {
         val next = coordinator.phase()
         if (next.blocksMessenger) {
             if (!clearedForErasure) {
+                (application as MessengerApplication).calls.end()
                 clearedForErasure = true
                 gateGeneration++
                 biometric.cancel()
@@ -433,11 +442,13 @@ class MainActivity : FragmentActivity() {
 
     override fun onDestroy() {
         unregisterReceiver(screenOff)
+        toolFilePickers.detach()
         biometric.cancel()
         super.onDestroy()
     }
 
     override fun onPause() {
+        (application as MessengerApplication).calls.leaveScreen()
         coverChat()
         resumed = false
         MessengerBackgroundSyncService.setAppVisible(false)
@@ -447,6 +458,7 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         biometric = MessengerBiometricUnlock(this)
         readErasurePhase()
+        if (!erasurePhase.blocksMessenger) toolFilePickers.restorePending()
         locked = erasurePhase.blocksMessenger || appLock.enabled
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF),
             ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -571,9 +583,15 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         alertsAllowed = MessengerBackgroundSyncService.canShowNotifications(context)
         onPauseOrDispose {}
     }
+    val toolFiles = (androidx.activity.compose.LocalActivity.current as? MainActivity)?.toolFilePickers?.state
+    val returnedToolFile = toolFiles?.result
+    LaunchedEffect(returnedToolFile, state.userId, canUseMessages) {
+        if (canUseMessages && returnedToolFile != null && returnedToolFile.request.owner == state.userId) showTools = true
+    }
     LaunchedEffect(state.userId, state.recovery, state.hasSavedSession) {
         if (state.userId == null && !state.hasSavedSession) {
             pickerState.clear()
+            toolFiles?.clear()
             clearAnswer()
             toolsInput = null
             chooseRecipientFor = null
@@ -596,7 +614,11 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     Scaffold(containerColor = Ink, snackbarHost = { if (!showNearby) SnackbarHost(snackbars) }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             if (showNearby) {
-                MessengerNearbyScreen(onClose = { showNearby = false })
+                var nearbyLockSettings by remember { mutableStateOf(false) }
+                var relayRevision by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+                MessengerNearbyScreen(onClose = { showNearby = false }, setupLock = { nearbyLockSettings = true }, relayRevision = relayRevision)
+                if (nearbyLockSettings) MessengerAppLockSettings(appLock, biometric, biometric.available(),
+                    onSettingsChanged = { relayRevision++; onAppLockChanged() }, onClose = { nearbyLockSettings = false })
             } else if (state.userId == null) {
                 SignIn(state, model, reset = { signOut = true }, nearby = { showNearby = true })
             } else if (!canUseMessages) {
@@ -605,19 +627,29 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                 val closeTools = { showTools = false; toolsInput = null }
                 BackHandler { closeTools() }
                 MessengerHardenedTools(requireNotNull(state.userId), onClose = closeTools,
-                    onUsePackage = { packet -> if (MessengerCipherRelay.isPackage(packet)) { closeTools(); chooseRecipientFor = packet } },
+                    onUsePackage = { packet -> if (messengerTransferName(packet) != null) { closeTools(); chooseRecipientFor = packet } },
                     initialPackage = toolsInput)
             } else if (state.selectedRoomId != null) {
+                androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                    model.repository.refreshTimedMessages()
+                }
                 val media = key(state.userId, state.selectedRoomId) { messengerChatMedia(state, model.repository, mediaPickers, pickerState) }
                 val actions = state.selectedRoomId?.let { roomId ->
                     MessengerChatActions(
                         reply = { id, text, accepted -> model.run { if (sendReply(roomId, id, text)) accepted() } },
                         react = { id, emoji, active -> model.run { setReaction(roomId, id, emoji, active) } },
+                        edit = { id, text, done -> model.run { done(editText(roomId, id, text)) } },
+                        forward = { id, destination, done -> model.run { done(forwardMessage(roomId, id, destination)) } },
+                        timed = { text, expiry, reply, done -> model.run { if (sendTimedText(roomId, text, expiry, reply)) done() } },
+                        earlier = { done -> model.run { done(loadEarlierMessages(roomId)) } },
                     )
                 }
                 Chat(state, back = { model.run { closeRoom() } },
                     send = { text, accepted -> model.send(text, accepted) }, media = media,
-                    callControls = { MessengerCallControls(state) { outgoingCall = it } }, actions = actions,
+                    callControls = {
+                        if (state.selectedRoom?.isGroup == true) MessengerGroupCallControls(state, model.repository)
+                        else MessengerCallControls(state) { outgoingCall = it }
+                    }, actions = actions,
                     openPackage = { packet -> toolsInput = packet; showTools = true },
                     packageDraft = stagedPackage?.takeIf { it.first == state.selectedRoomId }?.second,
                     consumedDraft = { stagedPackage = null },
@@ -1040,10 +1072,16 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var options by remember(state.selectedRoomId) { mutableStateOf(false) }
     var replyTo by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
     var muteSettings by remember(state.selectedRoomId) { mutableStateOf(false) }
+    var searching by remember(state.selectedRoomId) { mutableStateOf(false) }
+    var editId by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
+    var forwardId by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
+    var showTimer by remember(state.selectedRoomId) { mutableStateOf(false) }
+    var nextTimer by remember(state.selectedRoomId) { mutableStateOf<ChatExpiry?>(null) }
+    val chatScope = rememberCoroutineScope()
     media?.selection?.let { pane -> pane(); return }
     LaunchedEffect(state.selectedRoomId, packageDraft) {
         if (packageDraft != null) {
-            if (room?.isGroup == false && state.canSend && MessengerCipherRelay.isPackage(packageDraft)) {
+            if (room?.isGroup == false && state.canSend && messengerTransferName(packageDraft) != null) {
                 replyTo = null
                 draft = packageDraft
             }
@@ -1073,6 +1111,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             if (room?.membership == MessengerMembership.Joined) Box {
                 IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Conversation options") }
                 DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                    if (actions != null) {
+                        DropdownMenuItem(text = { Text("Search conversation") }, onClick = { options = false; searching = true })
+                        DropdownMenuItem(text = { Text("Timer for next text") }, onClick = { options = false; showTimer = true })
+                    }
                     DropdownMenuItem(text = { Text("Notifications") }, onClick = { options = false; muteSettings = true })
                 }
             }
@@ -1104,7 +1146,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 Text("Reply to $summary", color = Accent, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                             val attachment = msg.attachment
-                            val cipher = remember(msg.text, attachment) { attachment == null && MessengerCipherRelay.isPackage(msg.text) }
+                            val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
                             if (attachment != null) {
                                 Text(safeMediaName(attachment.name), fontWeight = FontWeight.SemiBold)
                                 Text(mediaDetails(attachment), color = Muted, fontSize = 12.sp)
@@ -1118,17 +1160,21 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                         TextButton(onClick = { media.save(msg) }, enabled = !media.transferring) { Text("Save a copy…") }
                                     }
                                 }
-                            } else if (cipher) {
-                                Text("V Cipher package", fontWeight = FontWeight.SemiBold)
+                            } else if (transfer != null) {
+                                Text(transfer, fontWeight = FontWeight.SemiBold)
                                 TextButton(onClick = { openPackage(msg.text) }) { Text("Open in Hardened tools") }
                             } else Text(msg.text, fontSize = 16.sp, lineHeight = 23.sp)
                             val canAct = actions != null && state.canSend && !state.busy && state.connection == MessengerConnection.Synced &&
                                 msg.delivery in setOf(MessengerDelivery.Sent, MessengerDelivery.Received)
                             ReactionCounts(msg, canAct) { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) }
                             Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                                if (msg.forwarded) Text("Forwarded · ", fontSize = 10.sp, color = Muted)
+                                if (msg.edited) Text("Edited · ", fontSize = 10.sp, color = Muted)
+                                if (msg.expiresAt != null) Text("Timed · ", fontSize = 10.sp, color = Muted)
                                 Text(messageCaption(msg), fontSize = 10.sp, color = Muted)
                                 if (canAct) MessageActionsMenu(msg, reply = { replyTo = msg.id },
-                                    react = { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) })
+                                    react = { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) },
+                                    edit = { editId = msg.id }, forward = { forwardId = msg.id })
                             }
                             if (msg.own && msg.delivery == MessengerDelivery.Failed) {
                                 TextButton(onClick = { retry(msg.id) }, enabled = !state.busy,
@@ -1167,10 +1213,12 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     TextButton(onClick = { replyTo = null }) { Text("Cancel reply") }
                 }
             }
+            nextTimer?.let { timer -> TextButton(onClick = { showTimer = true }) { Text("Next text disappears after ${timer.label}") } }
             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (media != null) IconButton(onClick = media.attach, enabled = !state.busy && !media.transferring && replyTo == null) { Icon(Icons.Outlined.Add, "Attach media or file") }
-                if (remember(draft) { MessengerCipherRelay.isPackage(draft) }) Column(Modifier.weight(1f)) {
-                    Text("V Cipher package", fontWeight = FontWeight.SemiBold)
+                val draftPackage = remember(draft) { messengerTransferName(draft) }
+                if (draftPackage != null) Column(Modifier.weight(1f)) {
+                    Text(draftPackage, fontWeight = FontWeight.SemiBold)
                     Text("To ${room?.peerId ?: room?.title.orEmpty()}", color = Muted, fontSize = 12.sp)
                     TextButton(onClick = { draft = "" }) { Text("Remove package") }
                 } else OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, placeholder = { Text("Write a message") },
@@ -1181,12 +1229,29 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     val accepted = {
                         if (draft == text && replyTo == target) { draft = ""; replyTo = null }
                     }
-                    if (target == null) send(text, accepted) else actions?.reply?.invoke(target, text, accepted)
-                }, enabled = draft.isNotBlank() && !state.busy && (replyTo == null || state.connection == MessengerConnection.Synced),
+                    val timer = nextTimer
+                    if (timer != null && draftPackage == null && actions != null) actions.timed(text, timer, target) {
+                        if (nextTimer == timer) nextTimer = null
+                        accepted()
+                    } else if (target == null) send(text, accepted) else actions?.reply?.invoke(target, text, accepted)
+                }, enabled = draft.isNotBlank() && !state.busy &&
+                    ((replyTo == null && nextTimer == null) || state.connection == MessengerConnection.Synced),
                     modifier = Modifier.size(54.dp)) { Icon(Icons.AutoMirrored.Outlined.Send, "Send message") }
             }
         }
     }
+    if (actions != null && searching) ChatSearchDialog(state, actions, close = { searching = false }) { id ->
+        searching = false
+        val index = state.messages.indexOfFirst { it.id == id }
+        if (index >= 0) chatScope.launch { list.scrollToItem(index + 1) }
+    }
+    if (actions != null) {
+        state.messages.find { it.id == editId }?.let { ChatEditDialog(it, actions) { editId = null } }
+        state.messages.find { it.id == forwardId }?.let { message ->
+            ChatForwardDialog(message, state.rooms.filter { it.isForwardDestination(room?.id) }, actions) { forwardId = null }
+        }
+    }
+    if (showTimer) ChatExpiryDialog(nextTimer, { nextTimer = it }) { showTimer = false }
     if (room != null && muteSettings) AlertDialog(onDismissRequest = { muteSettings = false }, title = { Text("Conversation notifications") },
         text = { MessengerChatMuteOption(room.id) }, confirmButton = { TextButton(onClick = { muteSettings = false }) { Text("Done") } })
     if (room?.isGroup == true && showMembers) GroupMembersDialog(room, state,

@@ -1,0 +1,79 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {GroupCallSeat, rosterBinding, checkedRoomInvitation} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/protocol.mjs';
+import {GroupCallMesh} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/mesh.mjs';
+import {fixture,users,bound,knownRoom} from './fixtures/group-call/fixture.mjs';
+
+test('consent is required from three distinct verified group devices',async()=>{
+  const {room,seats,events,announce}=await fixture();
+  const seat=seats[0];
+  await assert.rejects(GroupCallSeat.accept(announce,room,users[1],'two',{microphone:false,camera:false,stun:true}));
+  await assert.rejects(GroupCallSeat.accept(announce,room,'@outside:fixture.invalid','four',{microphone:true,camera:false,stun:false}));
+  for(const e of events.slice(0,2)) await seat.addVerifiedAcceptance(e,bound(e.sender,e.content),room);
+  assert.equal(seat.ready,false); assert.throws(()=>new GroupCallMesh(seat,{}));
+  const last=events[2];await seat.addVerifiedAcceptance(last,bound(last.sender,last.content),room);
+  assert.equal(seat.ready,true);
+});
+test('independent directional keys, complete transcript, ordered authenticated delivery',async()=>{
+  const {room,seats,agree}=await fixture(true); await agree();
+  for(let a=0;a<3;a++)for(let b=0;b<3;b++)if(a!==b) {
+    const c=3-a-b;
+    const description={type:'offer',sdp:'synthetic fingerprint '+a+' to '+b};
+    const box=await seats[a].seal(users[b],description,room);
+    assert.equal(JSON.stringify(box).includes(description.sdp),false);
+    await assert.rejects(seats[c].open({...box,to:users[c]},room),'the other accepted group member has no edge key');
+    await assert.rejects(seats[a].open({...box,from:users[b],to:users[a]},room),'reverse direction is a different key');
+    assert.deepEqual(await seats[b].open(box,room),description);
+    await assert.rejects(seats[b].open(box,room));
+  }
+});
+test('changed roster, transient membership event, incomplete lease and identity downgrade abort all subsequent use',async()=>{
+  const changes=[
+    s=>s.members.push({id:'@guest:fixture.invalid',membership:'invite',verified:true,membershipEvent:'$pending'}),
+    s=>s.members[1].membership='invite',s=>s.members[2].verified=false,s=>s.members[1].membershipEvent='$rejoin',
+    s=>s.epoch='new-epoch',s=>s.complete=false,s=>s.leaseHealthy=false,s=>s.online=false,s=>s.encrypted=false,s=>s.group=false];
+  for(const change of changes) {
+    const {room,seats,agree}=await fixture(); await agree();
+    const next=structuredClone(room);change(next);
+    assert.throws(()=>seats[1].revalidate(next));assert.equal(seats[1].signal.aborted,true);
+    await assert.rejects(seats[1].seal(users[0],{},room));
+  }
+  const room=knownRoom();room.members[1]=room.members[0];assert.throws(()=>rosterBinding(room));
+});
+test('unauthenticated events, device substitution, and equivocation end enrollment',async()=>{
+  for(const change of [
+    (event,binding)=>{event.sender=users[2]},(event,binding)=>{event.verified=false},
+    (event,binding)=>{event.encrypted=false},(event,binding)=>{binding.device='OTHER'},
+    (event,binding)=>{binding.call='another-call'},(event,binding)=>{event.content.context[4]=!event.content.context[4]},
+    (event,binding)=>{event.room='!other:fixture.invalid'}]) {
+    const {room,seats,events}=await fixture();const e=events[1];const b=bound(e.sender,e.content);change(e,b);
+    await assert.rejects(seats[0].addVerifiedAcceptance(e,b,room));
+    assert.equal(seats[0].signal.aborted,true);
+  }
+  const {room,seats,events,announce}=await fixture();
+  const e=events[1];await seats[0].addVerifiedAcceptance(e,bound(e.sender,e.content),room);
+  const duplicate=await GroupCallSeat.accept(announce,room,users[1],'SECOND',{microphone:true,camera:false,stun:false});
+  const newEvent={...e,content:duplicate.contribution};
+  await assert.rejects(seats[0].addVerifiedAcceptance(newEvent,bound(e.sender,newEvent.content),room));
+});
+test('expired invitation and mismatched inviter are rejected before media consent',async()=>{
+  let now=16_000_000;const {room,announce,seats}=await fixture(false,()=>now);
+  assert.throws(()=>checkedRoomInvitation({...announce,sender:users[2]},room,now));
+  now+=90_000;assert.throws(()=>checkedRoomInvitation(announce,room,now));
+  assert.throws(()=>seats[1].contribution);assert.equal(seats[1].signal.aborted,true);
+});
+
+test('remote acceptances cannot bypass the local authenticated device binding',async()=>{
+  const {room,seats,events}=await fixture();
+  for(const event of events.slice(1)) await seats[0].addVerifiedAcceptance(event,bound(event.sender,event.content),room);
+  assert.equal(seats[0].ready,false);
+  const self=events[0];await seats[0].addVerifiedAcceptance(self,bound(self.sender,self.content),room);
+  assert.equal(seats[0].ready,true);
+});
+test('the optional STUN choice belongs only to the consenting device',async()=>{
+  const {room,announce}=await fixture(true);
+  const peers=await Promise.all(users.map((user,i)=>GroupCallSeat.accept(announce,room,user,'device'+i,
+    {microphone:true,camera:true,stun:i===1})));
+  assert.deepEqual(peers.map(p=>p.mediaConsent.stun),[false,true,false]);
+  for(const seat of peers) assert.deepEqual(Object.keys(seat.contribution).sort(),['context','seat']);
+});

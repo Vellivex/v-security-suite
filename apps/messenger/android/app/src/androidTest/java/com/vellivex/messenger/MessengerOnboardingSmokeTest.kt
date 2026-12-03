@@ -55,6 +55,16 @@ class MessengerOnboardingSmokeTest {
     fun nearbyOpensFromSignedOutScreenAndReturnsWithoutSigningIn() {
         compose.onNodeWithText("Nearby text without internet").performScrollTo().performClick()
         compose.onNodeWithText("Nearby messages stay in this session. They do not appear in your account’s chats.").assertIsDisplayed()
+        compose.onNodeWithText("Start nearby text").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Offline package relay").performScrollTo().performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasText("Set up App Lock")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Set up App Lock").performScrollTo().assertIsDisplayed()
+        compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        compose.onNodeWithText("Offline package relay").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Nearby is off in Messenger.").performScrollTo().assertIsDisplayed()
         compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         compose.onNodeWithText("Continue with email").performScrollTo().assertIsDisplayed()
     }

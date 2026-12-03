@@ -137,7 +137,7 @@ internal fun readBoundedMedia(input: InputStream): ByteArray {
         val count = input.read(chunk)
         if (count < 0) break
         if (count == 0) throw MessengerFailure("Android could not read this file.")
-        if (count > MAX_ATTACHMENT_BYTES - output.size()) throw MessengerFailure("Choose a file of 5 MiB or less.")
+        if (count > MAX_ATTACHMENT_BYTES - output.size()) throw MessengerFailure("Choose a file of 12 MiB or less.")
         output.write(chunk, 0, count)
     }
     if (output.size() == 0) throw MessengerFailure("This file is empty.")
@@ -150,7 +150,7 @@ internal fun readPickedMedia(context: Context, uri: Uri, pick: MessengerPick): M
     resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
         if (cursor.moveToFirst()) {
             val size = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (size >= 0 && !cursor.isNull(size) && cursor.getLong(size) > MAX_ATTACHMENT_BYTES) throw MessengerFailure("Choose a file of 5 MiB or less.")
+            if (size >= 0 && !cursor.isNull(size) && cursor.getLong(size) > MAX_ATTACHMENT_BYTES) throw MessengerFailure("Choose a file of 12 MiB or less.")
             val displayName = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (displayName >= 0 && !cursor.isNull(displayName)) name = safeMediaName(cursor.getString(displayName))
         }
@@ -163,7 +163,7 @@ internal fun readPickedMedia(context: Context, uri: Uri, pick: MessengerPick): M
                 bytes.copyOfRange(0, 6).toString(Charsets.US_ASCII) !in setOf("GIF87a", "GIF89a"))) throw MessengerFailure("Choose a GIF image.")
         if (pick == MessengerPick.Video && !mime.startsWith("video/")) throw MessengerFailure("Choose a video file.")
         val duration = if (mime.startsWith("video/")) inspectMessengerMediaDuration(bytes, mime)
-            ?: throw MessengerFailure("Choose a supported video up to 60 seconds and 5 MiB.") else null
+            ?: throw MessengerFailure("Choose a supported video up to 5 minutes and 12 MiB.") else null
         return MessengerMediaDraft(name, mime, bytes, durationMillis = duration)
     } catch (e: Exception) { bytes.fill(0); throw e }
 }

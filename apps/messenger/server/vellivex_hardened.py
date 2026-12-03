@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Account-bound hosted checkout and offline access. All prices are verified server-side."""
-import base64
 import contextlib
 import hashlib
 import hmac
@@ -14,33 +13,19 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from synapse.api.errors import Codes, SynapseError
 from synapse.module_api import DirectServeJsonResource
 
 from vellivex_email_auth import admit, private_text, require_fields
 from vellivex_email_state import AddressBudget
+from vellivex_hardened_pilot import GrandfatheredAccounts, PERIOD_MAX, SKU, ticket
 
 BASE = "/_synapse/client/vellivex/hardened/"
-SKU = "vellivex-messenger-hardened"
 RETURN_URL = "https://www.vellivex.com/messenger"
-PERIOD_MAX = 32 * 86_400
 STRIPE_VERSION = "2025-03-31.basil"
 PROVIDER_ID = re.compile(r"[a-zA-Z0-9_]{5,180}\Z")
-
-
-def encode(value):
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
-def ticket(key, owner, expiry, now):
-    if not now < expiry <= now + PERIOD_MAX or "\n" in owner:
-        raise ValueError("Invalid entitlement period or owner")
-    contents = f"{SKU}\n{owner}\n{now}\n{expiry}".encode()
-    header = "VXH1." + encode(contents)
-    signature = key.sign(header.encode("ascii"), ec.ECDSA(hashes.SHA256()))
-    return header + "." + encode(signature)
 
 
 def checked_url(value, host):
@@ -113,6 +98,7 @@ class HardenedBilling:
             with self.connect() as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS purchases
                     (owner TEXT PRIMARY KEY, nonce TEXT NOT NULL, created INTEGER NOT NULL, session TEXT)""")
+        self.cohort = GrandfatheredAccounts(self.db.parent, module.state.identity_secret)
         for name in ("checkout", "status", "portal"):
             module.api.register_web_resource(BASE + name, BillingResource(self, name))
 
@@ -163,7 +149,30 @@ class HardenedBilling:
             return None
         return ticket(self.key, user, min(expiry, now + PERIOD_MAX), now)
 
-    def act(self, user, operation):
+    def act(self, user, operation, registered=None):
+        if self.cohort.exists():
+            if self.module.state.erasure_status(user[1:].split(":", 1)[0]) in ("pending", "complete"):
+                raise ValueError("Account closure is in progress")
+            receipt = self.cohort.grant(user, registered, int(self.clock()))
+            if receipt is not None:
+                if operation == "checkout":
+                    return {"state": "active", "entitlement": receipt, "complimentary": True}
+                if operation == "status":
+                    result = {"state": "active", "entitlement": receipt, "complimentary": True}
+                    if self.provider is not None:
+                        subject = self.subject(user)
+                        row = self.record(subject)
+                        if row and row[2]:
+                            try:
+                                session = self.session(subject, row[2])
+                                subscription = session.get("subscription") or {}
+                                if (session.get("customer") and session["customer"] == subscription.get("customer")
+                                        and subscription.get("metadata", {}).get("vellivex_binding") == subject):
+                                    result["can_manage"] = True
+                            except (OSError, RuntimeError, KeyError, ValueError):
+                                pass  # Complimentary access continues when provider status cannot be verified.
+                    return result
+                # Existing paid customers retain their separately verified portal route.
         if self.provider is None:
             return {"state": "unavailable"}
         if operation in ("checkout", "portal") and self.db.with_name("hardened-restore-review").exists():
@@ -219,6 +228,7 @@ class HardenedBilling:
             return {"url": url}
 
     def close_account(self, user):
+        self.cohort.remove(user)
         if self.db.with_name("hardened-restore-review").exists():
             raise RuntimeError("External billing references must be reconciled after restore")
         if not self.db.exists():
@@ -260,6 +270,12 @@ class BillingResource(DirectServeJsonResource):
         owner = await module.erasure.owner(request)
         admit(request, self.billing.limit)
         try:
-            return 200, await module.api.defer_to_thread(self.billing.act, owner.user.to_string(), self.operation)
+            user = owner.user.to_string()
+            if self.billing.cohort.exists():
+                info = await module.api.get_userinfo_by_id(user)
+                if info is None or info.is_deactivated or not module.erasure.regular_account(info):
+                    raise ValueError("A current regular account is required")
+                return 200, await module.api.defer_to_thread(self.billing.act, user, self.operation, info.creation_ts)
+            return 200, await module.api.defer_to_thread(self.billing.act, user, self.operation)
         except Exception:
             raise SynapseError(503, "Billing is temporarily unavailable.", Codes.UNKNOWN) from None

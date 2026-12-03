@@ -114,6 +114,7 @@ class MessengerIncomingCallTest {
     @Test fun videoCanBeAnsweredFromInboxAndExchangesVideo() = acceptsFromInbox(video = true)
 
     private fun acceptsFromInbox(video: Boolean) = runBlocking<Unit> {
+        grant(Manifest.permission.POST_NOTIFICATIONS)
         val promptForMicrophone = !video && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         if (video) {
             grant(Manifest.permission.RECORD_AUDIO)
@@ -226,8 +227,10 @@ class MessengerIncomingCallTest {
                         awaitText("Connected")
                         awaitText("Mute")
                         if (video) awaitText("Camera off")
-                        compose.onNodeWithText("End call").performClick()
+                        verifyBackgroundMedia(scenario, peerWeb, receivingWeb, video)
+                        if (video) compose.onNodeWithText("End call").performClick()
                         awaitCallClosed()
+                        withTimeout(10_000) { while (ongoingCallNotification() != null || app.calls.current != null) delay(100) }
                         try {
                             withTimeout(15_000) {
                                 while (!withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, last).getBoolean("ended") }) {
@@ -272,6 +275,96 @@ class MessengerIncomingCallTest {
                 awaitCallClosed()
                 mark("reverse call initiated with Android UI and remote decline received")
             }
+        }
+    }
+
+    private fun ongoingCallNotification(): Notification? =
+        context.getSystemService(NotificationManager::class.java).activeNotifications
+            .firstOrNull { it.id == MessengerActiveCallService.ID }?.notification
+
+    private suspend fun verifyBackgroundMedia(scenario: ActivityScenario<MainActivity>, peer: WebView, recipient: WebView, video: Boolean) {
+        val lock = MessengerAppLockStore(context)
+        val pin = "483926"
+        val manager = context.getSystemService(PowerManager::class.java)
+        fun incomingAudio(): Pair<Long, Long> {
+            evaluate(peer, "window.inspectFixtureMedia(false)")
+            val other = evaluate(peer, "window.fixtureAudioRx || 0").toLong()
+            return other to JSONObject(evaluate(recipient, "window.fixtureReadLocal()")).getLong("audioRx")
+        }
+        suspend fun proveAudio() {
+            assertEquals("The receiving phone's microphone is still live", "true", evaluate(recipient,
+                "window.fixturePeer.getSenders().some(s => s.track?.kind === 'audio' && s.track.readyState === 'live' && s.track.enabled && !s.track.muted)"))
+            val before = incomingAudio()
+            withTimeout(18_000) {
+                do {
+                    delay(400)
+                    val now = incomingAudio()
+                } while (now.first <= before.first || now.second <= before.second)
+            }
+        }
+        fun cameraActive(): Boolean = evaluate(recipient,
+            "window.fixtureCameraTrack?.readyState === 'live' && window.fixturePeer.getSenders().some(s => s.track?.kind === 'video')") == "true"
+
+        assertTrue(lock.enroll(pin))
+        try {
+            val notice = requireNotNull(ongoingCallNotification())
+            assertTrue(notice.flags and Notification.FLAG_FOREGROUND_SERVICE != 0)
+            assertEquals("Vellivex call", notice.extras.getCharSequence(Notification.EXTRA_TITLE))
+            assertEquals("End call", notice.actions.single().title.toString())
+            if (video) assertTrue(cameraActive())
+            assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+            compose.waitUntil(12_000) { scenario.state == Lifecycle.State.CREATED }
+            proveAudio()
+            if (video) assertEquals("The original physical camera track must stop when Messenger leaves the screen",
+                "\"ended\"", evaluate(recipient, "window.fixtureCameraTrack.readyState"))
+            shell("input keyevent KEYCODE_SLEEP")
+            withTimeout(10_000) { while (manager.isInteractive) delay(100) }
+            proveAudio()
+            mark("two-way audio advances at Home and while the screen is off")
+            shell("input keyevent KEYCODE_WAKEUP")
+            shell("wm dismiss-keyguard")
+            withTimeout(10_000) { while (!manager.isInteractive || context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) delay(100) }
+            shell("am start -n ${context.packageName}/com.vellivex.messenger.MainActivity")
+            awaitText("Messenger is locked")
+            compose.onNodeWithText("End call").assertDoesNotExist()
+            if (video) assertFalse(cameraActive())
+            unlock(pin)
+            awaitText("Mute")
+            compose.onNodeWithText("Mute").performClick()
+            awaitText("Unmute")
+            withTimeout(5000) {
+                while (evaluate(recipient, "window.fixturePeer.getSenders().find(s => s.track?.kind === 'audio')?.track.enabled") != "false") delay(100)
+            }
+            compose.onNodeWithText("Unmute").performClick()
+            awaitText("Mute")
+            if (video) {
+                awaitText("Camera on")
+                assertFalse(cameraActive())
+                evaluate(peer, "window.inspectFixtureMedia(true)")
+                val frames = evaluate(peer, "window.fixtureVideoRx || 0").toLong()
+                compose.onNodeWithText("Camera on").performClick()
+                withTimeout(20_000) {
+                    while (true) {
+                        delay(250)
+                        evaluate(peer, "window.inspectFixtureMedia(true)")
+                        if (cameraActive() && evaluate(peer, "window.fixtureVideoRx || 0").toLong() > frames) break
+                    }
+                }
+                mark("camera released while locked and new frames received only after explicit Camera on")
+            } else {
+                assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+                compose.waitUntil(12_000) { scenario.state == Lifecycle.State.CREATED }
+                requireNotNull(ongoingCallNotification()).actions.single { it.title.toString() == "End call" }.actionIntent.send()
+                withTimeout(10_000) { while (ongoingCallNotification() != null || app.calls.current != null) delay(100) }
+                shell("am start -n ${context.packageName}/com.vellivex.messenger.MainActivity")
+                unlock(pin)
+                awaitText("Messages")
+                mark("foreground service and media stopped using notification End while Messenger remained locked")
+            }
+        } finally {
+            shell("input keyevent KEYCODE_WAKEUP")
+            shell("wm dismiss-keyguard")
+            assertTrue(lock.disable(pin))
         }
     }
 
@@ -631,6 +724,7 @@ class MessengerIncomingCallTest {
                     window.fixtureCapture = 'requesting';
                     const stream = await mic(...args);
                     window.fixtureCapture = 'live';
+                    if (stream.getVideoTracks().length) window.fixtureCameraTrack = stream.getVideoTracks()[0];
                     return stream;
                 };
                 const Peer = window.RTCPeerConnection;

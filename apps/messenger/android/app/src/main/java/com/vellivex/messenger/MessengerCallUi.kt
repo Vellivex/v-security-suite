@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.KeyguardManager
 import android.os.PowerManager
 import android.content.pm.PackageManager
-import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -28,7 +27,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,20 +41,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.withResumed
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
 
 @Composable
 internal fun MessengerCallControls(state: MessengerState, start: (MessengerCallInvite) -> Unit) {
@@ -87,11 +76,15 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     onStatus: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val relay = remember(self) { MessengerCallRelay(context.applicationContext, self) }
+    val calls = (context.applicationContext as MessengerApplication).calls
+    val active = calls.current
+    LaunchedEffect(calls.result, foreground) {
+        val result = calls.result ?: return@LaunchedEffect
+        if (foreground) { calls.result = null; onStatus(result) }
+    }
     val incoming by repository.incomingCall.collectAsStateWithLifecycle()
     val settings = (context.applicationContext as MessengerApplication).alertPreferences
     val preferencesRevision by settings.revision.collectAsStateWithLifecycle()
-    var active by remember { mutableStateOf<AcceptedCall?>(null) }
     var waitingPermission by remember { mutableStateOf<AcceptedCall?>(null) }
     var accepted by remember { mutableStateOf<AcceptedCall?>(null) }
     var permissionMessage by remember(incoming?.callId) { mutableStateOf<String?>(null) }
@@ -112,7 +105,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         }
     }
     fun begin(invite: MessengerCallInvite, allowStun: Boolean) {
-        if (!foreground || !deviceUnlocked() || active != null || accepted != null || waitingPermission != null) return
+        if (!foreground || !deviceUnlocked() || calls.groupCallActive || active != null || accepted != null || waitingPermission != null) return
         val request = AcceptedCall(invite, allowStun)
         if (hasPermission(invite)) accepted = request else {
             waitingPermission = request
@@ -122,14 +115,20 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     LaunchedEffect(accepted, foreground) {
         val request = accepted ?: return@LaunchedEffect
         if (!foreground || !deviceUnlocked()) return@LaunchedEffect
-        accepted = null
         val invite = request.invite
-        if (!invite.isCurrent(invite.roomId, invite.caller, invite.callee) ||
-            (invite.callee == self && !repository.consumeIncomingCall(invite.callId))) {
-            onStatus("This call has ended.")
-        } else {
-            clearOutgoing()
-            active = request
+        withContext(Dispatchers.Main.immediate) {
+            if (calls.current != null || calls.groupCallActive) {
+                if (invite.callee == self) repository.declineIncomingCall(invite.callId)
+                clearOutgoing()
+                onStatus("Another call is already in progress.")
+            } else if (!invite.isCurrent(invite.roomId, invite.caller, invite.callee) ||
+                (invite.callee == self && !repository.consumeIncomingCall(invite.callId))) {
+                onStatus("This call has ended.")
+            } else {
+                clearOutgoing()
+                calls.start(invite, self, request.allowStun)
+            }
+            accepted = null
         }
     }
     LaunchedEffect(answerCallId, incoming?.callId, foreground) {
@@ -139,12 +138,12 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         val invite = repository.incomingCall.value
         if (invite?.callId == id && invite.callee == self) begin(invite, false)
     }
-    LaunchedEffect(active?.invite?.callId, incoming?.callId) {
+    LaunchedEffect(calls.groupCallActive, incoming?.callId) {
         val other = incoming ?: return@LaunchedEffect
-        if (active != null && active?.invite?.callId != other.callId) repository.declineIncomingCall(other.callId)
+        if (calls.groupCallActive) repository.declineIncomingCall(other.callId)
     }
 
-    val ring = incoming?.takeIf { it.callee == self && active == null && accepted == null && waitingPermission == null }
+    val ring = incoming?.takeIf { it.callee == self && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null }
     val muted = remember(ring?.roomId, preferencesRevision) { ring?.let { settings.isMuted(self, it.roomId) } ?: true }
     MessengerIncomingRingtone(ring?.callId?.takeIf { foreground && !muted })
     if (ring != null && foreground) {
@@ -154,7 +153,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             answer = { begin(ring, discover) }, decline = {
                 scope.launch { repository.declineIncomingCall(ring.callId) }
             })
-    } else if (outgoing != null && foreground && active == null && accepted == null && waitingPermission == null) {
+    } else if (outgoing != null && foreground && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null) {
         var discover by remember(outgoing.callId) { mutableStateOf(false) }
         AlertDialog(onDismissRequest = clearOutgoing,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
@@ -170,13 +169,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             dismissButton = { TextButton(onClick = clearOutgoing) { Text("Cancel") } })
     }
 
-    active?.let { call ->
-        val peer = if (self == call.invite.caller) call.invite.callee else call.invite.caller
-        MessengerCallDialog(call.invite, self, peer, repository, relay, call.allowStun) { result ->
-            active = null
-            onStatus(result)
-        }
-    }
+    if (active != null && active.self == self && foreground) MessengerCallDialog(active)
 }
 
 @Composable
@@ -186,7 +179,7 @@ private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) 
         Checkbox(checked = enabled, onCheckedChange = null)
         Text("Help connect across networks")
     }
-    if (enabled) Text("Cloudflare will see your public IP address to help the phones connect.",
+    if (enabled) Text("Cloudflare sees your IP address for connection discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.",
         style = MaterialTheme.typography.bodySmall)
 }
 
@@ -214,180 +207,24 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
         dismissButton = { OutlinedButton(onClick = decline, modifier = Modifier.testTag("incoming_call_decline")) { Text("Decline") } })
 }
 
-private fun finishRelay(relay: MessengerCallRelay, id: String) {
-    // Best effort after the UI scope has closed. The server expires abandoned sessions itself.
-    CoroutineScope(Dispatchers.IO).launch { runCatching { relay.end(id) } }
-}
-
-private enum class CallStep(val failureMessage: String) {
-    VerifyPeer("Check that this contact is still verified and both phones are online."),
-    StartMedia("Couldn’t start the call. Check microphone, camera and Android System WebView access."),
-    CreateSession("Couldn’t open the private call service. Try again in a moment."),
-    Invite("Couldn’t send the call invitation. Check your connection and try again."),
-    SendSignal("Couldn’t send the call setup to the other phone. Check your connection."),
-    ReadSignals("Couldn’t receive the call setup from the private call service. Check your connection."),
-    OpenSignal("Couldn’t verify the other phone’s call setup. End the call and try again."),
-    SealSignal("Couldn’t prepare a secure call. End the call and try again."),
-    ApplySignal("The other phone’s call setup isn’t supported. Check that both phones are up to date."),
-}
-
-// Enabled only by a debug instrumentation test. Nothing is written to disk or emitted in a release.
-internal object MessengerCallTestDiagnostics {
-    @Volatile var observer: ((String) -> Unit)? = null
-}
-
-private fun reportCallFailure(step: CallStep, error: Exception) {
-    if (!BuildConfig.DEBUG) return
-    val observer = MessengerCallTestDiagnostics.observer ?: return
-    val location = if (error is MessengerCallRelay.RelayError) {
-        "http=${error.status}"
-    } else {
-        val frame = error.stackTrace.firstOrNull { it.className.startsWith("com.vellivex.messenger.") }
-        if (frame != null) "at=${frame.className.substringAfterLast('.')}.${frame.methodName}:${frame.lineNumber}" else ""
-    }
-    observer("step=${step.name} error=${error.javaClass.simpleName} $location".trimEnd())
-}
-
 @Composable
-private fun MessengerCallDialog(invite: MessengerCallInvite, self: String, peer: String, repository: MatrixRepository,
-    relay: MessengerCallRelay, allowStun: Boolean, onFinish: (String) -> Unit) {
-    val caller = invite.caller == self
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var stage by remember(invite) { mutableStateOf(if (caller) "Opening call…" else "Answering…") }
-    var connected by remember(invite) { mutableStateOf(false) }
-    var muted by remember(invite) { mutableStateOf(false) }
-    var camera by remember(invite) { mutableStateOf(invite.video) }
-    var completed by remember(invite) { mutableStateOf(false) }
-    var relayStarted by remember(invite) { mutableStateOf(false) }
-    fun finish(result: String) {
-        if (!completed) {
-            completed = true
-            onFinish(result)
-        }
-    }
-    val browser = remember(invite) {
-        MessengerCallWebView(invite.video, { value ->
-            connected = value == "connected"
-            stage = when (value) { "connected" -> "Connected"; "reconnecting" -> "Reconnecting…"; else -> "Connecting…" }
-        }, { reason ->
-            finish(if (reason == "route") "Couldn’t connect the phones directly. Try the same Wi-Fi network."
-                else "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
-        })
-    }
-    DisposableEffect(browser) {
-        onDispose {
-            browser.close()
-            if (relayStarted) finishRelay(relay, invite.callId)
-        }
-    }
-    LifecycleResumeEffect(browser) {
-        onPauseOrDispose {
-            browser.close()
-            finish("Call ended.")
-        }
-    }
-    LaunchedEffect(browser) {
-        val cipher = MessengerCallCipher(invite, self)
-        var step = CallStep.VerifyPeer
-        try {
-            lifecycle.withResumed {}
-            check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) && repository.checkCallPeer(invite.roomId, peer))
-            step = CallStep.StartMedia
-            withTimeout(10_000) { browser.ready.await() }
-            if (caller) {
-                // The relay exists before publishing the invitation; a missing service can't ring a contact.
-                relayStarted = true
-                step = CallStep.CreateSession
-                withContext(Dispatchers.IO) { relay.create(invite) }
-                step = CallStep.Invite
-                check(repository.sendCallInvite(invite.roomId, invite))
-                stage = "Waiting for $peer to answer…"
-            } else {
-                relayStarted = true
-            }
-            step = CallStep.StartMedia
-            browser.start(caller, allowStun)
-            if (!caller) {
-                val accept = withTimeout(8000) { browser.outgoing.receive() }
-                check(JSONObject(accept).getString("type") == "accept")
-                step = CallStep.SealSignal
-                val sealed = cipher.seal(accept)
-                step = CallStep.SendSignal
-                withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
-            }
-            var after = 0
-            val started = SystemClock.elapsedRealtime()
-            var nextTrustCheck = started + 12_000
-            var answered = !caller
-            while (!completed) {
-                val now = SystemClock.elapsedRealtime()
-                if (now - started > 3_600_000L || (!answered && System.currentTimeMillis() >= invite.expiresAt)) {
-                    finish(if (answered) "Call ended." else "No answer.")
-                    break
-                }
-                if (now >= nextTrustCheck) {
-                    step = CallStep.VerifyPeer
-                    check(repository.checkCallPeer(invite.roomId, peer))
-                    nextTrustCheck = now + 12_000
-                }
-                while (true) {
-                    val outgoing = browser.outgoing.tryReceive().getOrNull() ?: break
-                    step = CallStep.SealSignal
-                    val sealed = cipher.seal(outgoing)
-                    step = CallStep.SendSignal
-                    withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
-                }
-                step = CallStep.ReadSignals
-                val response = withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
-                step = CallStep.OpenSignal
-                if (response.getBoolean("ended")) { finish("Call ended."); break }
-                val events = response.getJSONArray("events")
-                require(events.length() <= 8)
-                for (index in 0 until events.length()) {
-                    step = CallStep.OpenSignal
-                    val event = events.getJSONObject(index)
-                    val seq = event.getInt("seq")
-                    require(seq == after + 1)
-                    val plain = cipher.open(event.getString("data"))
-                    step = CallStep.ApplySignal
-                    val type = JSONObject(plain).getString("type")
-                    require(if (caller) type == "accept" || type == "answer" else type == "offer")
-                    if (type == "accept") answered = true
-                    browser.receive(plain)
-                    after = seq
-                }
-                if (!connected && answered && now - started >= CALL_INVITE_LIFETIME + 40_000) {
-                    finish("Couldn’t connect the phones directly. Try the same Wi-Fi network.")
-                    break
-                }
-                delay(if (connected) 3000 else 700)
-            }
-        } catch (error: CancellationException) {
-            if (error !is kotlinx.coroutines.TimeoutCancellationException) throw error
-            reportCallFailure(step, error)
-            finish(step.failureMessage)
-        } catch (error: Exception) {
-            reportCallFailure(step, error)
-            finish(step.failureMessage)
-        } finally { cipher.close() }
-    }
-
+private fun MessengerCallDialog(call: MessengerActiveCall) {
     AlertDialog(
-        onDismissRequest = { finish("Call ended.") },
+        onDismissRequest = { call.end() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text(if (invite.video) "Video call" else "Voice call") },
+        title = { Text(if (call.invite.video) "Video call" else "Voice call") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(peer)
-            Text(stage)
-            AndroidView(factory = { browser.create(it) },
-                modifier = Modifier.fillMaxWidth().height(if (invite.video) 210.dp else 1.dp))
-            if (connected) Row {
-                TextButton(onClick = { muted = !muted; browser.mute(muted) }) { Text(if (muted) "Unmute" else "Mute") }
-                if (invite.video) TextButton(onClick = { camera = !camera; browser.camera(camera) }) {
-                    Text(if (camera) "Camera off" else "Camera on")
+            Text(call.peer)
+            Text(call.stage)
+            AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },
+                modifier = Modifier.fillMaxWidth().height(if (call.invite.video) 210.dp else 1.dp))
+            if (call.connected) Row {
+                TextButton(onClick = call::toggleMute) { Text(if (call.muted) "Unmute" else "Mute") }
+                if (call.invite.video) TextButton(onClick = call::toggleCamera) {
+                    Text(if (call.camera) "Camera off" else "Camera on")
                 }
             }
         } },
-        confirmButton = { TextButton(onClick = { finish("Call ended.") }) { Text("End call") } },
+        confirmButton = { TextButton(onClick = call::end) { Text("End call") } },
     )
 }

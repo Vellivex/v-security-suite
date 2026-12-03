@@ -62,7 +62,7 @@ import kotlin.math.max
 private const val PREVIEW_EDGE = 1280
 private const val MAX_SOURCE_PIXELS = 64_000_000L
 private const val MAX_TEXT_PREVIEW = 8192
-private const val MAX_VIDEO_MILLIS = 60_000L
+private const val MAX_VIDEO_MILLIS = 300_000L
 private const val MAX_VOICE_MILLIS = 120_000L
 private const val MAX_AUDIO_MILLIS = 600_000L
 

@@ -114,7 +114,8 @@ class MessengerBackgroundSyncService : Service() {
         }
         scope.launch {
             combine(repository.incomingCall, appVisible, messenger.alertPreferences.revision) { call, visible, _ ->
-                val canRing = call != null && call.callee == repository.state.value.userId &&
+                val canRing = call != null && messenger.calls.current == null && !messenger.calls.groupCallActive &&
+                    call.callee == repository.state.value.userId &&
                     call.expiresAt > System.currentTimeMillis() && !visible && messenger.alertPreferences.enabled.value &&
                     !messenger.emergency.phase().blocksMessenger && !messenger.alertPreferences.isMuted(call.callee, call.roomId) &&
                     channelEnabled(notifications, MessengerCallNotifications.CHANNEL)
