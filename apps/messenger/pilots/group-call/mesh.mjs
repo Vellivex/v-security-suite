@@ -1,0 +1,127 @@
+// Experimental browser/WebView engine. A single capture supplies two independent peer connections.
+const CAPTURE_LIMIT_MS=12_000, ICE_LIMIT_MS=5_000, START_LIMIT_MS=35_000;
+
+function fail(message) { throw new Error(message); }
+function timeout(task,limit) {
+  let timer;
+  return Promise.race([task,new Promise((_,reject)=>{ timer=setTimeout(()=>reject(new Error('Call timed out')),limit); })])
+    .finally(()=>clearTimeout(timer));
+}
+function safeSdp(sdp) {
+  if (typeof sdp !== 'string' || sdp.length>65_000 || !sdp.includes('a=fingerprint:sha-256 ') || !sdp.includes('a=candidate:'))
+    fail('No direct connection');
+}
+async function fullDescription(pc,description) {
+  await pc.setLocalDescription(description);
+  if (pc.iceGatheringState!=='complete') {
+    await new Promise(resolve=>{
+      function finish() { clearTimeout(timer); pc.removeEventListener('icegatheringstatechange',change); resolve(); }
+      function change(){ if (pc.iceGatheringState==='complete') finish(); }
+      const timer=setTimeout(finish,ICE_LIMIT_MS);
+      pc.addEventListener('icegatheringstatechange',change); change();
+    });
+  }
+  const d=pc.localDescription; safeSdp(d?.sdp); return {type:d.type,sdp:d.sdp};
+}
+
+export class GroupCallMesh {
+  #seat; #authority; #send; #remote; #scope; #links=new Map(); #local;
+  #lease; #startTimer; #started=false; #renewing=false; #unsubscribe;
+  constructor(seat,{authority,send,onRemote,onClose}) {
+    if (!seat.ready) fail('All three verified seats must consent first');
+    this.#seat=seat; this.#authority=authority; this.#send=send; this.#remote=onRemote;
+    this.#scope=seat.signal;
+    this.#scope.addEventListener('abort',()=>{
+      clearInterval(this.#lease);clearTimeout(this.#startTimer);this.#unsubscribe?.();
+      this.#local?.getTracks().forEach(track=>track.stop());
+      for (const {pc,timer} of this.#links.values()) { clearTimeout(timer); pc.close(); }
+      this.#links.clear(); onClose();
+    },{once:true});
+  }
+  async #fresh() {
+    if (this.#scope.aborted) fail('Call closed');
+    const snapshot=await timeout(this.#authority.read(),2_500);
+    this.#seat.revalidate(snapshot);
+    return snapshot;
+  }
+  setMuted(muted) { for(const track of this.#local?.getAudioTracks()??[]) track.enabled=!muted; }
+  setCamera(enabled) { for(const track of this.#local?.getVideoTracks()??[]) track.enabled=enabled; }
+  stop() { this.#seat.close(); }
+
+  async start() {
+    if (this.#started || this.#scope.aborted) fail('Call already started or closed');
+    this.#started=true;
+    try {
+      if (document.visibilityState !== 'visible') fail('Call must remain visible');
+      document.addEventListener('visibilitychange',()=>{
+        if(document.visibilityState!=='visible') this.stop();
+      },{signal:this.#scope});
+      window.addEventListener('pagehide',()=>this.stop(),{signal:this.#scope,once:true});
+      // subscribe must synchronously install the invalidation handler before the first roster read.
+      this.#unsubscribe=this.#authority.subscribe(()=>this.stop());
+      await this.#fresh();
+      this.#lease=setInterval(async()=>{
+        if (this.#renewing || this.#scope.aborted) return;
+        this.#renewing=true;
+        try { await this.#fresh(); } catch { this.stop(); } finally { this.#renewing=false; }
+      },2_000);
+      const consent=this.#seat.mediaConsent;
+      const capture=navigator.mediaDevices.getUserMedia({
+        audio:{echoCancellation:true,noiseSuppression:true},video:consent.video?{
+          facingMode:'user',width:{ideal:480,max:640},height:{ideal:360,max:480},frameRate:{ideal:12,max:18},
+        }:false,
+      }).then(stream=>{
+        if(this.#scope.aborted){stream.getTracks().forEach(t=>t.stop());fail('Call ended');}
+        return stream;
+      });
+      this.#local=await timeout(capture,CAPTURE_LIMIT_MS);
+      if(this.#scope.aborted) {this.#local.getTracks().forEach(track=>track.stop());fail('Call ended');}
+      for(const track of this.#local.getTracks()) track.onended=()=>this.stop();
+      await this.#fresh();
+      for(const peer of this.#seat.peers) {
+        const pc=new RTCPeerConnection({iceServers:consent.stun?[{urls:'stun:stun.cloudflare.com:3478'}]:[],
+          bundlePolicy:'max-bundle',iceCandidatePoolSize:0});
+        const link={pc,stage:this.#seat.self<peer?'offer':'awaitOffer',timer:null,queue:Promise.resolve()};
+        this.#links.set(peer,link);
+        pc.ontrack=event=>{ if (!this.#scope.aborted && event.streams[0]) this.#remote(peer,event.streams[0]); };
+        pc.oniceconnectionstatechange=()=>{
+          if (this.#scope.aborted) return;
+          const state=pc.iceConnectionState;
+          if(state==='failed'||state==='closed') this.stop();
+          else if(state==='disconnected'){
+            clearTimeout(link.timer); link.timer=setTimeout(()=>this.stop(),6000);
+          }else if(state==='connected'||state==='completed') clearTimeout(link.timer);
+        };
+        for(const track of this.#local.getTracks()) pc.addTrack(track,this.#local);
+      }
+      this.#startTimer=setTimeout(()=>{
+        if ([...this.#links.values()].some(({pc})=>!['connected','completed'].includes(pc.iceConnectionState))) this.stop();
+      },START_LIMIT_MS);
+      for(const [peer,link] of this.#links) if(link.stage==='offer') {
+        link.stage='awaitAnswer';
+        const description=await fullDescription(link.pc,await link.pc.createOffer());
+        await this.#send(await this.#seat.seal(peer,description,await this.#fresh()));
+      }
+    } catch(error) { this.stop();throw error; }
+  }
+
+  // The transport retains early opaque envelopes until start has created both links. Never buffer raw SDP in storage.
+  async receive(box) {
+    if (this.#scope.aborted) fail('Call closed');
+    const link=this.#links.get(box?.from);
+    if (!link) fail('Links not ready');
+    link.queue=link.queue.then(async()=>{
+      const description=await this.#seat.open(box,await this.#fresh());
+      safeSdp(description?.sdp);
+      if ((link.stage==='awaitOffer' && description.type==='offer')||(link.stage==='awaitAnswer' && description.type==='answer')) {
+        link.stage='negotiated';
+        await link.pc.setRemoteDescription({type:description.type,sdp:description.sdp});
+        if(description.type==='offer') {
+          const answer=await fullDescription(link.pc,await link.pc.createAnswer());
+          await this.#send(await this.#seat.seal(box.from,answer,await this.#fresh()));
+        }
+      } else fail('Invalid group call negotiation');
+    }).catch(error=>{this.stop();throw error;});
+    return link.queue;
+  }
+}
