@@ -33,6 +33,8 @@ NAMES = {
     "vellivex_calls.py",
     "vellivex_media_budget.py",
     "deploy/hardened_billing.py",
+    "vellivex_hardened_pilot.py",
+    "deploy/hardened_pilot.py",
 }
 PREFIX = "/_synapse/client/vellivex/"
 OLD_ROUTES = ["/_matrix/client/*", "/_matrix/media/*"] + [
