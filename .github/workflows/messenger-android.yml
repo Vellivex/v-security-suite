@@ -8,7 +8,7 @@ permissions:
   actions: read
   contents: read
 env:
-  CHECK_SHA: 73f3c55eda8fddca1376f6c2b490de5def2541d7
+  CHECK_SHA: 3636f8e9fae59ebd5adc7ed75a36185ddf74bb4b
   SDK_SOURCE: 0a42db55cc9916277abbcfbed00f6aefd68652d5
 jobs:
   locked-media-candidate:
