@@ -66,6 +66,10 @@ Install age on the host to encrypt backups. Keep the age identity separately. A 
     python3 "$messenger_tool" --state-dir "$messenger_state" backup /path/to/new-backup.age \
       --recipient <age-public-recipient>
 
+For a new hybrid backup, use age 1.3 or later on both the backup and recovery systems. Generate a fresh identity with `age-keygen -pq -o recovery.agekey` on the separate recovery system and keep the private identity there. Provide only its public recipient (`age1pq1…`) to the backup host. Add `--require-post-quantum` to the backup command to verify that the installed age accepts the hybrid recipient before pausing the service. The encrypted file uses X25519 and ML-KEM-768. Restore a synthetic archive first and compare its SQL data and media on a fresh, unpublished target. Preserve the existing recovery identities until every archive encrypted with them has passed its retention period.
+
+This protects the new server backup. Messenger conversation encryption and V Cipher identity and signing algorithms have separate migration requirements. See the [age documentation](https://github.com/FiloSottile/age#post-quantum-keys).
+
 To restore, initialize a fresh state directory on an unpublished host with the same Matrix name and its current SMTP credentials. Run restore before start. The command checks the archive, server name, empty target database and fresh OTP state. Running, restarting or paused services block restore. The SQL import is transactional; the staged files and interruption guard are flushed to disk before import, and the installed directories are flushed before the guard is cleared.
 
     python3 "$messenger_tool" --state-dir "$messenger_state" restore /path/to/backup.age \
