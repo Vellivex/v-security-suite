@@ -1,0 +1,30 @@
+name: V Cipher OpenPGP candidate qualification
+on:
+  pull_request:
+    paths: ['.github/workflows/cipher-rfc9980-qualification.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  library:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      RPGP_COMMIT: "56a40045e1d7516e5ec02244ea2884c92bece45f"
+      RUST_TOOLCHAIN: "1.96.0"
+    steps:
+      - name: Fetch the published rPGP v0.21.1 release and verify its revision
+        run: |
+          set -eu
+          git init .
+          git remote add origin https://github.com/rpgp/rpgp.git
+          git fetch --depth=1 origin refs/tags/v0.21.1
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$RPGP_COMMIT"
+          git checkout --detach "$RPGP_COMMIT"
+      - name: Install the pinned compiler and WebAssembly target
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+      - name: Run the released OpenPGP composite signature and encryption vectors
+        run: cargo +"$RUST_TOOLCHAIN" test --locked --no-default-features --features pqc --test pqc
+      - name: Build the same library for a browser WebAssembly target
+        run: cargo +"$RUST_TOOLCHAIN" build --locked --target wasm32-unknown-unknown --lib --no-default-features --features wasm,pqc
