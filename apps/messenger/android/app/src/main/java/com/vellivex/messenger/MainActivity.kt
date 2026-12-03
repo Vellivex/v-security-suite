@@ -16,6 +16,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
@@ -257,15 +259,41 @@ class MainActivity : FragmentActivity() {
     private var gateGeneration by mutableLongStateOf(0L)
     private val pickerState get() = ViewModelProvider(this)[MessengerPickerState::class.java]
     private val mediaPickers = MessengerMediaPickers(this) { if (coordinator.phase().blocksMessenger) null else pickerState }
-    private var resumed = false
+    private var resumed by mutableStateOf(false)
+    private var privacyCover by mutableStateOf<View?>(null)
+    private var originalAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+    private var lockNote by mutableStateOf<String?>(null)
     private var recheckOnReturn = false
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) lockWhenAway()
+            if (intent.action == Intent.ACTION_SCREEN_OFF) lockWhenAway("The phone screen turned off.")
         }
     }
 
-    private fun lockWhenAway() {
+    private fun coverChat() {
+        if (!appLock.enabled || locked || privacyCover != null) return
+        val content = findViewById<ViewGroup>(android.R.id.content) ?: return
+        originalAccessibility = content.importantForAccessibility
+        content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        privacyCover = View(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true
+            content.addView(this, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+    }
+
+    private fun uncoverChat() {
+        val cover = privacyCover ?: return
+        (cover.parent as? ViewGroup)?.let { content ->
+            content.removeView(cover)
+            content.importantForAccessibility = originalAccessibility
+        }
+        privacyCover = null
+    }
+
+    private fun lockWhenAway(reason: String = "Messenger went into the background.") {
+        if (!locked || lockNote == null) lockNote = reason
+
         recheckOnReturn = true
         gateGeneration++
         biometric.cancel()
@@ -281,6 +309,7 @@ class MainActivity : FragmentActivity() {
             getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) return
         biometricMessage = null
         locked = false
+        lockNote = null
         MessengerBackgroundSyncService.setAppVisible(true)
     }
 
@@ -310,6 +339,10 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         readErasurePhase()
+        if (appLock.enabled && (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
+                getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false)) {
+            lockWhenAway("The phone screen is locked.")
+        }
         if (recheckOnReturn) {
             locked = erasurePhase.blocksMessenger || appLock.enabled
             recheckOnReturn = false
@@ -382,10 +415,8 @@ class MainActivity : FragmentActivity() {
         if (erasurePhase == ErasurePhase.Completed) offerUninstall(automatic = true)
     }
 
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        lockWhenAway()
-    }
+    // Android can give a leave hint while Messenger is still visible under a permission
+    // prompt. Pause covers the chat. A full stop or screen-off requires authentication.
 
     override fun onStop() {
         lockWhenAway()
@@ -399,6 +430,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onPause() {
+        coverChat()
         resumed = false
         MessengerBackgroundSyncService.setAppVisible(false)
         super.onPause()
@@ -418,7 +450,12 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (savedInstanceState != null) lockNote = "Android reopened Messenger."
         setContent {
+            val cover = privacyCover
+            if (cover != null && resumed) SideEffect {
+                if (resumed && privacyCover === cover) uncoverChat()
+            }
             MaterialTheme(colorScheme = darkColorScheme(
                 primary = Accent, onPrimary = Ink, background = Ink, surface = Surface,
                 onBackground = Color(0xFFF0F6F9), onSurface = Color(0xFFF0F6F9),
@@ -452,6 +489,7 @@ class MainActivity : FragmentActivity() {
                                 onPinUnlocked = { unlock(generation) },
                                 onEmergencyTriggered = { readErasurePhase(); coordinator.resumePending() },
                                 biometricMessage = biometricMessage,
+                                lockNote = lockNote,
                             )
                         }
                     } else {

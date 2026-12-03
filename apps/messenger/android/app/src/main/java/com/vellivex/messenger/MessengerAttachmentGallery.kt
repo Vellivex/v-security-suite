@@ -11,8 +11,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Size
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -39,7 +37,7 @@ private enum class GalleryAccess { None, Selected, Full }
 private data class GalleryItem(val id: Long, val uri: Uri, val name: String)
 private data class GalleryPage(val entries: List<GalleryItem>, val more: Boolean)
 
-private fun galleryPermissions(video: Boolean): Array<String> {
+internal fun galleryPermissions(video: Boolean): Array<String> {
     if (Build.VERSION.SDK_INT < 33) return arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     val type = if (video) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_MEDIA_IMAGES
     return if (Build.VERSION.SDK_INT >= 34) arrayOf(type, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
@@ -96,21 +94,17 @@ private fun thumbnail(context: Context, item: GalleryItem, video: Boolean): Bitm
     else MediaStore.Images.Thumbnails.getThumbnail(context.contentResolver, item.id, MediaStore.Images.Thumbnails.MICRO_KIND, null)
 
 @Composable
-internal fun MessengerAttachmentGallery(pick: MessengerPick, select: (Uri) -> Unit) {
+internal fun MessengerAttachmentGallery(pick: MessengerPick, select: (Uri) -> Unit, requestPermission: () -> Unit,
+    permissionDenied: Boolean = false) {
     if (pick == MessengerPick.File) return
     val context = LocalContext.current
     val video = pick == MessengerPick.Video
     val permissions = remember(video) { galleryPermissions(video) }
     var access by remember(pick) { mutableStateOf(galleryAccess(context, permissions)) }
     var revision by remember(pick) { mutableIntStateOf(0) }
-    var requested by remember(pick) { mutableStateOf(false) }
     var started by remember(pick) { mutableStateOf(false) }
     val positions = remember(pick, revision) { mutableStateListOf<Long>() }
     val before = positions.lastOrNull()
-    val grant = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        access = galleryAccess(context, permissions)
-        revision++
-    }
     LifecycleResumeEffect(pick) {
         started = true
         access = galleryAccess(context, permissions)
@@ -121,10 +115,10 @@ internal fun MessengerAttachmentGallery(pick: MessengerPick, select: (Uri) -> Un
     val mediaName = if (video) "videos" else "photos"
     if (access != GalleryAccess.Full) {
         if (access == GalleryAccess.None) {
-            Text(if (requested) "To see your $mediaName here, allow access in Android’s permissions for Messenger."
+            Text(if (permissionDenied) "To see your $mediaName here, allow access in Android’s permissions for Messenger."
                 else "Allow Messenger to show your $mediaName here.")
         }
-        TextButton(onClick = { requested = true; grant.launch(permissions) }) {
+        TextButton(onClick = requestPermission) {
             Text(if (access == GalleryAccess.Selected) "Choose more $mediaName" else "Allow access to $mediaName")
         }
     }

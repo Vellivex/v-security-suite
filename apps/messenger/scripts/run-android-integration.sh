@@ -8,6 +8,16 @@ if [[ $# != 1 && $# != 3 && $# != 5 ]]; then
 fi
 
 messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+suite=${MESSENGER_INTEGRATION_SUITE:-all}
+case "$suite" in
+  all) ;;
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint)
+    if [[ $# != 1 ]]; then
+      echo 'Focused suites require a source-built debug app and instrumentation.' >&2
+      exit 2
+    fi ;;
+  *) echo 'Unknown Messenger integration suite.' >&2; exit 2 ;;
+esac
 acceptance_alpha=${MESSENGER_ACCEPTANCE_ALPHA:-alpha06}
 case "$acceptance_alpha" in
   alpha05) target_app_version=5 ;;
@@ -90,10 +100,10 @@ fi
 export ANDROID_AVD_HOME="$work_dir/avd"
 mkdir -- "$ANDROID_AVD_HOME"
 printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --package "$system_image"
-# Only the current debug suite exercises microphone capture. Use an isolated virtual input tone and
+# The call and voice-note tests exercise microphone capture. Use an isolated virtual input tone and
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
-if [[ $# == 1 ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == attachments-extra ) ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -230,6 +240,48 @@ run_instrumentation() {
   fi
 }
 
+run_additional_attachment_send() {
+  local permission
+  for permission in READ_MEDIA_IMAGES READ_MEDIA_VIDEO READ_MEDIA_VISUAL_USER_SELECTED RECORD_AUDIO; do
+    "${adb[@]}" shell pm revoke "$test_app" "android.permission.$permission" || return 1
+    "${adb[@]}" shell pm clear-permission-flags "$test_app" "android.permission.$permission" user-set user-fixed || return 1
+  done
+  run_instrumentation MessengerAdditionalAttachmentSendTest -e messengerMailboxKey "$mailbox_key"
+}
+
+case "$suite" in
+  attachment-component)
+    run_instrumentation MessengerAttachmentGalleryTest
+    exit ;;
+  attachments-extra)
+    start_synapse additional-send
+    stage_media_open_fixture
+    run_additional_attachment_send
+    exit ;;
+  leave-hint)
+    run_instrumentation 'MessengerAppLockFlowTest#userLeaveHintAndPartialPauseKeepUnlockedContent'
+    exit ;;
+  attachments|attachment-lifecycle|attachment-photo|attachment-folder)
+    result=0
+    if [[ $suite == attachments || $suite == attachment-photo ]]; then
+      start_synapse gallery-send
+      run_instrumentation 'MessengerLockedMediaOpenTest#grantedGalleryPhotoReachesSecondAccountWithOnePinUnlock' \
+        -e messengerMailboxKey "$mailbox_key" || result=1
+      stop_synapse
+    fi
+    if [[ $suite == attachments || $suite == attachment-folder ]]; then
+      start_synapse folder-send
+      run_instrumentation 'MessengerLockedMediaOpenTest#selectedFolderStaysInTheUnlockedChatAndHomeRelocks' \
+        -e messengerMailboxKey "$mailbox_key" || result=1
+      stop_synapse
+    fi
+    if [[ $suite == attachments || $suite == attachment-lifecycle ]]; then
+      run_instrumentation MessengerAppLockFlowTest || result=1
+      run_instrumentation MessengerAttachmentGalleryTest || result=1
+    fi
+    exit "$result" ;;
+esac
+
 if [[ $# == 5 ]]; then
   start_synapse upgrade
   run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" \
@@ -275,12 +327,17 @@ if [[ $# == 1 ]]; then
   start_synapse groups
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse
+  start_synapse additional-send
+  if stage_media_open_fixture; then
+    run_additional_attachment_send || overall_status=1
+  else
+    overall_status=1
+  fi
+  stop_synapse
   start_synapse media-open
   "${adb[@]}" shell svc data enable
   "${adb[@]}" shell svc wifi disable
-  if ! stage_media_open_fixture || ! run_instrumentation MessengerLockedMediaOpenTest -e messengerMailboxKey "$mailbox_key"; then
-    overall_status=1
-  fi
+  run_instrumentation MessengerLockedMediaOpenTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   "${adb[@]}" shell svc wifi enable
   stop_synapse
 fi

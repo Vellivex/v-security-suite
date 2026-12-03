@@ -51,6 +51,7 @@
   "apps/messenger/android/app/build.gradle.kts",
   "apps/messenger/android/app/src/androidTest/AndroidManifest.xml",
   "apps/messenger/android/app/src/androidTest/assets/untrusted-loopback-test-fixture.txt",
+  "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerAdditionalAttachmentSendTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerAppLockFlowTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerAppLockSettingsFlowTest.kt",
   "apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerAppLockStoreTest.kt",

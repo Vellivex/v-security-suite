@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -27,6 +26,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -43,6 +45,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,6 +87,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     val room = requireNotNull(state.selectedRoomId)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    var permissionRevision by remember { mutableIntStateOf(0) }
+    var permissionDenied by remember { mutableStateOf(false) }
     var showFoldersAfterGrant by remember { mutableStateOf(false) }
     var browsing by remember { mutableStateOf<MessengerPick?>(null) }
     var choosing by remember { mutableStateOf(false) }
@@ -101,6 +106,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     fun clearUi() {
         runningJob?.cancel(); runningJob = null; progress = null
         choosing = false; browsing = null; recording = false; notice = null; confirmation = null
+        permissionDenied = false
         clearDraft(); clearPreview()
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
@@ -118,13 +124,17 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try { operation() }
             catch (e: CancellationException) { throw e }
-            catch (e: MessengerFailure) { notice = e.message ?: "The attachment could not be opened." }
-            catch (_: Exception) { notice = "The attachment operation could not finish. Check your connection or choose the file again." }
+            catch (e: Exception) {
+                coroutineContext.ensureActive()
+                notice = if (e is MessengerFailure) e.message ?: "The attachment could not be opened."
+                    else "The attachment operation could not finish. Check your connection or choose the file again."
+            }
             finally {
                 if (runningJob === coroutineContext.job) { progress = null; runningJob = null }
             }
         }
         runningJob = job
+        notice = null
         progress = label
         job.start()
     }
@@ -171,9 +181,29 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         if (!state.canSend || uri.scheme != "content") return
         browsing = null
         task("Reading attachment…") {
-            val selected = withContext(Dispatchers.IO) { readPickedMedia(context, uri, pick) }
-            clearDraft(); draft = selected
+            // A cancelled handoff from the IO dispatcher must release its plaintext too.
+            var imported: MessengerMediaDraft? = null
+            try {
+                withContext(Dispatchers.IO) { imported = readPickedMedia(context, uri, pick) }
+                clearDraft()
+                draft = imported
+                imported = null
+            } finally {
+                imported?.bytes?.fill(0)
+            }
         }
+    }
+    val permissionReturn = routing.permissionResult
+    LaunchedEffect(permissionReturn, lifecycleState) {
+        if (permissionReturn == null || lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        val route = routing.takePermissionReturn(owner, room) ?: return@LaunchedEffect
+        if (!state.canSend) return@LaunchedEffect
+        permissionRevision++
+        permissionDenied = !route.granted
+        choosing = false
+        showFoldersAfterGrant = false
+        recording = route.pick == null
+        browsing = route.pick
     }
     val inbound = routing.result
     LaunchedEffect(inbound, lifecycleState) {
@@ -199,28 +229,56 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             if (event != null) read(MediaRead(event, inbound.uri)) else notice = "Reopen this attachment before saving a copy."
         }
     }
-    if (choosing) AlertDialog(onDismissRequest = { choosing = false }, title = { Text("Attach") },
-        text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Up to 5 MiB per attachment. Videos can be up to 60 seconds.", style = MaterialTheme.typography.bodySmall)
-            for (pick in MessengerPick.entries) OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
-                choosing = false
-                showFoldersAfterGrant = false
-                browsing = pick
-            }) { Text(pick.label) }
-            OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { choosing = false; recording = true }) { Text("Record voice note") }
-        } }, confirmButton = { TextButton(onClick = { choosing = false }) { Text("Cancel") } })
-    if (recording) MessengerVoiceRecorder(onDraft = { recording = false; clearDraft(); draft = it }, close = { recording = false })
     val selectedSource = browsing
     val pending = draft
-    val selection: (@Composable () -> Unit)? = if (selectedSource != null) { {
-        MessengerAttachmentBrowser(selectedSource, select = { selectFile(it, selectedSource) },
-            addFolder = { try { pickers.addFolder(owner, room, selectedSource) } catch (e: MessengerFailure) { notice = e.message } },
-            androidPicker = { try { pickers.open(owner, room, selectedSource) } catch (e: MessengerFailure) { notice = e.message } },
-            close = { browsing = null }, startInFolders = showFoldersAfterGrant)
-    } } else if (pending != null) { {
-        val info = attachmentMetadata(pending.name, pending.mime, pending.bytes.size.toLong(), pending.voice, pending.durationMillis)
-        BackHandler { if (progress == null) clearDraft() }
-        Column(Modifier.fillMaxSize().testTag("attachment_review").verticalScroll(rememberScrollState()).padding(16.dp),
+    val operation = progress
+    val pane: (@Composable () -> Unit)? = when {
+        choosing -> { {
+            BackHandler { choosing = false }
+            Column(Modifier.fillMaxSize().testTag("attachment_choices").verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Attach", style = MaterialTheme.typography.titleLarge)
+                Text("Up to 5 MiB per attachment. Videos can be up to 60 seconds.", style = MaterialTheme.typography.bodySmall)
+                for (pick in MessengerPick.entries) {
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        choosing = false
+                        showFoldersAfterGrant = false
+                        browsing = pick
+                    }) { Text(pick.label) }
+                }
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                    choosing = false
+                    recording = true
+                }) { Text("Record voice note") }
+                TextButton(onClick = { choosing = false }) { Text("Cancel") }
+            }
+        } }
+        recording -> { {
+            key(permissionRevision) {
+                MessengerVoiceRecorder(onDraft = {
+                    recording = false
+                    clearDraft()
+                    draft = it
+                }, close = { recording = false }, requestPermission = {
+                    try { pickers.requestMicrophonePermission(owner, room) } catch (e: MessengerFailure) { notice = e.message }
+                }, permissionDenied = permissionDenied)
+            }
+        } }
+        selectedSource != null -> { {
+            key(permissionRevision) {
+                MessengerAttachmentBrowser(selectedSource, select = { selectFile(it, selectedSource) },
+                    addFolder = { try { pickers.addFolder(owner, room, selectedSource) } catch (e: MessengerFailure) { notice = e.message } },
+                    androidPicker = { try { pickers.open(owner, room, selectedSource) } catch (e: MessengerFailure) { notice = e.message } },
+                    requestPermission = {
+                        try { pickers.requestGalleryPermission(owner, room, selectedSource) } catch (e: MessengerFailure) { notice = e.message }
+                    }, permissionDenied = permissionDenied,
+                    close = { browsing = null; notice = null }, startInFolders = showFoldersAfterGrant)
+            }
+        } }
+        pending != null -> { {
+            val info = attachmentMetadata(pending.name, pending.mime, pending.bytes.size.toLong(), pending.voice, pending.durationMillis)
+            BackHandler { if (progress == null) clearDraft() }
+            Column(Modifier.fillMaxSize().testTag("attachment_review").verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Review attachment", style = MaterialTheme.typography.titleLarge)
                 Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
@@ -228,27 +286,45 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
                     modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
                 progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            TextButton(enabled = state.canSend && progress == null && !state.busy, onClick = {
-                val text = caption.trim()
-                task("Sending attachment…") {
-                    val payload = pending.bytes.copyOf()
-                    try {
-                        if (repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text)) clearDraft()
-                        else notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
-                    } finally { payload.fill(0) }
-                }
-            }) { Text("Send attachment") }
-            TextButton(onClick = { clearDraft() }, enabled = progress == null) { Text("Discard") }
+                TextButton(enabled = state.canSend && progress == null && !state.busy, onClick = {
+                    val text = caption.trim()
+                    task("Sending attachment…") {
+                        val payload = pending.bytes.copyOf()
+                        try {
+                            if (repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text)) clearDraft()
+                            else notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
+                        } finally { payload.fill(0) }
+                    }
+                }) { Text("Send attachment") }
+                TextButton(onClick = { clearDraft(); notice = null }, enabled = progress == null) { Text("Discard") }
+            }
+        } }
+        operation != null && openedId == null -> { {
+            BackHandler(onBack = ::clearUi)
+            Column(Modifier.fillMaxSize().testTag("attachment_progress").padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(operation, style = MaterialTheme.typography.titleLarge)
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton(onClick = ::clearUi) { Text("Cancel") }
+            }
+        } }
+        else -> null
+    }
+    val message = notice?.takeIf { openedId == null }
+    val selection: (@Composable () -> Unit)? = if (pane == null && message == null) null else { {
+        Column(Modifier.fillMaxSize()) {
+            if (message != null) Row(Modifier.fillMaxWidth().testTag("attachment_notice").padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(message, modifier = Modifier.weight(1f))
+                TextButton(onClick = { notice = null }) { Text("OK") }
+            }
+            pane?.invoke()
+            if (message != null) BackHandler { notice = null }
         }
-    } } else null
+    } }
     confirmation?.takeIf { it.export != null }?.let { requested -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text("Download using mobile data?") },
         text = { Text("Wi-Fi is unavailable. Download ${safeMediaName(requested.event.attachment?.name.orEmpty())} now?") },
         confirmButton = { TextButton(onClick = { confirmation = null; read(requested, approvedMobile = true) }) { Text("Download") } },
         dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } }) }
-    if (progress != null && draft == null && openedId == null) AlertDialog(onDismissRequest = {}, title = { Text(progress.orEmpty()) },
-        text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = { runningJob?.cancel(); progress = null }) { Text("Cancel") } })
-    notice?.takeIf { openedId == null }?.let { AlertDialog(onDismissRequest = { notice = null }, title = { Text("Attachment") }, text = { Text(it) },
-        confirmButton = { TextButton(onClick = { notice = null }) { Text("OK") } }) }
     return ChatMediaActions(
         selection = selection,
         attach = { clearUi(); choosing = true },

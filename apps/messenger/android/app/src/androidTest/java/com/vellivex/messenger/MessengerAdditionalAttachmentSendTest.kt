@@ -1,0 +1,195 @@
+package com.vellivex.messenger
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
+import java.util.UUID
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@OptIn(ExperimentalTestApi::class)
+@SdkSuppress(minSdkVersion = 33)
+@RunWith(AndroidJUnit4::class)
+class MessengerAdditionalAttachmentSendTest {
+    @get:Rule val compose = createEmptyComposeRule()
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+
+    @Test fun mediaAndFirstUsePermissionsReachPeerAfterOnePinUnlock() = runBlocking<Unit> {
+        val fixture = localFixture()
+        check(android.os.Build.HARDWARE in setOf("goldfish", "ranchu")) { "Use the virtual microphone fixture" }
+        val pin = "536824"
+        val lock = MessengerAppLockStore(context)
+        check(!lock.enabled && !MessengerSessionStore(context, "default").exists()) { "Fresh synthetic device required" }
+        val id = UUID.randomUUID().toString()
+        val sender = (context.applicationContext as MessengerApplication).repository
+        val peer = MatrixRepository(context, "media-send-$id")
+        val resolver = context.contentResolver
+        val rows = mutableListOf<Uri>()
+        val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        val photo = try {
+            bitmap.eraseColor(android.graphics.Color.GREEN)
+            ByteArrayOutputStream().use { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+                out.toByteArray()
+            }
+        } finally { bitmap.recycle() }
+        val gif = Base64.decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", Base64.DEFAULT)
+        val video = context.noBackupFilesDir.resolve("media-open-fixture/video.mp4").readBytes()
+        var enrolled = false
+        try {
+            fun addMedia(collection: Uri, name: String, mime: String, bytes: ByteArray) {
+                val uri = requireNotNull(resolver.insert(collection, ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }))
+                rows += uri
+                requireNotNull(resolver.openOutputStream(uri)).use { it.write(bytes) }
+                check(resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1)
+            }
+            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+            addMedia(MediaStore.Images.Media.getContentUri(volume), "$id.png", "image/png", photo)
+            addMedia(MediaStore.Images.Media.getContentUri(volume), "$id.gif", "image/gif", gif)
+            addMedia(MediaStore.Video.Media.getContentUri(volume), "$id.mp4", "video/mp4", video)
+            assertEquals("First-use gallery access must be reset for this test", PackageManager.PERMISSION_DENIED,
+                context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES))
+            for ((label, client) in listOf("sender" to sender, "reader" to peer)) {
+                fixture.signIn(client, "$label-$id@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+                withTimeout(60_000) { client.state.first { it.recovery == MessengerRecovery.Ready } }
+            }
+            val room = directRoom(sender, peer)
+            verifyPair(sender, peer, room)
+            enrolled = lock.enroll(pin)
+            assertTrue(enrolled)
+            ActivityScenario.launch(MainActivity::class.java).use {
+                compose.onNodeWithTag("app_lock_pin").performTextReplacement(pin)
+                compose.onNodeWithTag("app_lock_submit").performClick()
+                compose.waitUntil(15_000) {
+                    compose.onAllNodes(hasText("Write a message")).fetchSemanticsNodes().isNotEmpty()
+                }
+
+                suspend fun sendAndCheckPeer(name: String, kind: MessengerAttachmentKind, expected: ByteArray? = null) {
+                    expectUnlocked("Review attachment")
+                    expectUnlocked(name)
+                    tap("Send attachment")
+                    val event = withTimeout(60_000) {
+                        peer.state.first { state -> state.messages.any { !it.own && it.attachment?.name == name } }
+                    }.messages.single { !it.own && it.attachment?.name == name }
+                    val attachment = requireNotNull(event.attachment)
+                    assertEquals(kind, attachment.kind)
+                    val received = requireNotNull(peer.readAttachment(room, event.id))
+                    try {
+                        if (expected != null) assertArrayEquals(expected, received)
+                        else {
+                            assertTrue("Empty recorded voice note", received.isNotEmpty())
+                            assertTrue("Recorded voice note is unplayable", (inspectMessengerMediaDuration(received, attachment.mimeType) ?: 0) > 0)
+                        }
+                    } finally { received.fill(0) }
+                    expectUnlocked("Write a message")
+                }
+                fun attach(action: String) {
+                    expectUnlocked("Write a message")
+                    compose.onNodeWithContentDescription("Attach media or file").performClick()
+                    tap(action)
+                }
+                attach("Photo")
+                tap("Allow access to photos")
+                allowInAndroid("gallery", "Allow all", "Allow full access", "Allow")
+                tap("$id.png")
+                sendAndCheckPeer("$id.png", MessengerAttachmentKind.Image, photo)
+
+                attach("GIF")
+                expectUnlocked("Choose a GIF")
+                tap("$id.gif")
+                sendAndCheckPeer("$id.gif", MessengerAttachmentKind.Gif, gif)
+
+                instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.READ_MEDIA_VIDEO)
+                attach("Short video")
+                expectUnlocked("Choose a video")
+                tap("$id.mp4")
+                sendAndCheckPeer("$id.mp4", MessengerAttachmentKind.Video, video)
+
+                attach("Record voice note")
+                assertEquals("First-use microphone permission must be reset for this test", PackageManager.PERMISSION_DENIED,
+                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
+                tap("Allow microphone")
+                allowInAndroid("microphone", "While using the app")
+                tap("Record")
+                expectUnlocked("Stop and review")
+                delay(1_500) // Capture a decodable note from the emulator's private virtual input.
+                tap("Stop and review")
+                sendAndCheckPeer("Voice note.m4a", MessengerAttachmentKind.Voice)
+                assertTrue(lock.enabled)
+            }
+        } finally {
+            rows.forEach { resolver.delete(it, null, null) }
+            photo.fill(0)
+            gif.fill(0)
+            video.fill(0)
+            if (enrolled) check(lock.disable(pin))
+            try { sender.signOut() } finally {
+                try { peer.close() } finally { MessengerSessionStore(context, "media-send-$id").clear() }
+            }
+        }
+    }
+
+    private fun expectUnlocked(label: String) {
+        fun has(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+        compose.waitUntil(15_000) { has(label) || has("Messenger is locked") }
+        assertFalse("Messenger requested the PIN before showing $label", has("Messenger is locked"))
+    }
+
+    private fun tap(label: String) {
+        expectUnlocked(label)
+        compose.onNodeWithText(label).performClick()
+    }
+
+    private fun allowInAndroid(permission: String, vararg labels: String) {
+        val end = SystemClock.elapsedRealtime() + 15_000
+        while (SystemClock.elapsedRealtime() < end) {
+            val root = instrumentation.uiAutomation.rootInActiveWindow
+            if (root?.packageName?.toString()?.endsWith(".permissioncontroller") == true) {
+                for (label in labels) {
+                    if (root.findAccessibilityNodeInfosByText(label).any { button ->
+                            val text = button.text?.toString() ?: return@any false
+                            val matches = text.equals(label, ignoreCase = true) ||
+                                (label == "Allow all" && text.startsWith("Allow all ", ignoreCase = true))
+                            matches && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        }) return
+                }
+            }
+            SystemClock.sleep(100)
+        }
+        throw AssertionError("Android did not offer $permission access in the permission controller")
+    }
+}

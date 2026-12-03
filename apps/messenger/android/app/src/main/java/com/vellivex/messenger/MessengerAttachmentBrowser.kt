@@ -66,7 +66,8 @@ private fun listAttachmentNodes(context: Context, parent: AttachmentNode?, pick:
 
 @Composable
 internal fun MessengerAttachmentBrowser(pick: MessengerPick, select: (Uri) -> Unit, addFolder: () -> Unit,
-    androidPicker: () -> Unit, close: () -> Unit, startInFolders: Boolean = false) {
+    androidPicker: () -> Unit, close: () -> Unit, requestPermission: () -> Unit,
+    startInFolders: Boolean = false, permissionDenied: Boolean = false) {
     val context = LocalContext.current
     var folders by remember(pick) { mutableStateOf(startInFolders || pick == MessengerPick.File) }
     var path by remember(pick) { mutableStateOf(emptyList<AttachmentNode>()) }
@@ -120,7 +121,7 @@ internal fun MessengerAttachmentBrowser(pick: MessengerPick, select: (Uri) -> Un
                 }
             }
             if (path.isEmpty()) OutlinedButton(onClick = addFolder) { Text("Add a folder") }
-        } else Column(Modifier.weight(1f).fillMaxWidth()) { MessengerAttachmentGallery(pick, select) }
+        } else Column(Modifier.weight(1f).fillMaxWidth()) { MessengerAttachmentGallery(pick, select, requestPermission, permissionDenied) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = ::back) { Text(if (path.isNotEmpty() && folders) "Back" else "Cancel") }
             TextButton(onClick = androidPicker) { Text("Android file picker") }
