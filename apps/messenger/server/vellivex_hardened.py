@@ -3,15 +3,11 @@
 import contextlib
 import hashlib
 import hmac
-import json
 import re
 import secrets
 import sqlite3
 import threading
 import time
-from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -21,61 +17,12 @@ from synapse.module_api import DirectServeJsonResource
 from vellivex_email_auth import admit, private_text, require_fields
 from vellivex_email_state import AddressBudget
 from vellivex_hardened_pilot import GrandfatheredAccounts, PERIOD_MAX, SKU, ticket
+from vellivex_stripe_api import Stripe, checked_url, check_price
+import vellivex_stripe_events as events
 
 BASE = "/_synapse/client/vellivex/hardened/"
 RETURN_URL = "https://www.vellivex.com/messenger"
-STRIPE_VERSION = "2025-03-31.basil"
 PROVIDER_ID = re.compile(r"[a-zA-Z0-9_]{5,180}\Z")
-
-
-def checked_url(value, host):
-    url = urlsplit(value)
-    if url.scheme != "https" or url.netloc != host or not url.path.startswith("/"):
-        raise ValueError("Unexpected provider URL")
-    return value
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def check_price(price, expected_id, live):
-    recurring = price.get("recurring") or {}
-    if not (price["id"] == expected_id and price["currency"] == "gbp" and price["unit_amount"] == 499
-            and recurring.get("interval") == "month" and recurring.get("interval_count") == 1
-            and price.get("livemode") is live):
-        raise ValueError("Hardened price must be GBP 4.99 per month in the configured account")
-
-
-class Stripe:
-    def __init__(self, key):
-        if not key.startswith(("rk_test_", "rk_live_")):
-            raise ValueError("Supply a restricted Stripe key")
-        self.key = key
-        self.live = key.startswith("rk_live_")
-        self.http = build_opener(NoRedirect())
-
-    def api(self, method, path, fields=None, nonce=None):
-        if not path.startswith("/v1/") or "://" in path:
-            raise ValueError("Invalid provider resource")
-        data = urlencode(fields or {}).encode("ascii")
-        url = "https://api.stripe.com" + path
-        if method == "GET" and data:
-            url += "?" + data.decode("ascii")
-        headers = {"Authorization": "Bearer " + self.key, "Stripe-Version": STRIPE_VERSION}
-        if nonce is not None:
-            headers["Idempotency-Key"] = nonce
-        req = Request(url, data=data if method == "POST" else None, headers=headers, method=method)
-        try:
-            with self.http.open(req, timeout=10) as response:
-                data = response.read(512 * 1024 + 1)
-        except HTTPError:
-            # Provider bodies may contain account, checkout or payment information.
-            raise RuntimeError("Billing provider rejected the request") from None
-        if len(data) > 512 * 1024:
-            raise ValueError("Unexpectedly large provider response")
-        return json.loads(data)
 
 
 class HardenedBilling:
@@ -83,6 +30,7 @@ class HardenedBilling:
         self.module = module
         self.db = module.state.database.with_name("hardened.sqlite")
         self.key = self.provider = self.price = None
+        self.events_secret = self.portal_configuration = None
         self.clock = clock
         self.locks = [threading.Lock() for _ in range(32)]
         self.limit = AddressBudget(per_address=20, total=120)
@@ -93,12 +41,24 @@ class HardenedBilling:
             self.price = settings["price_id"]
             if not PROVIDER_ID.fullmatch(self.price) or not self.price.startswith("price_"):
                 raise ValueError("Invalid Hardened price ID")
+            portal = settings.get("portal_configuration_id")
+            secret_path = settings.get("stripe_webhook_secret_file")
+            if portal is not None or secret_path is not None:
+                if not isinstance(portal, str) or not re.fullmatch(r"bpc_[A-Za-z0-9_]{1,176}", portal) or not secret_path:
+                    raise ValueError("Incomplete dedicated portal or events configuration")
+                secret = private_text(secret_path)
+                if not re.fullmatch(r"whsec_[A-Za-z0-9_=-]{16,255}", secret):
+                    raise ValueError("Invalid webhook signing secret")
+                self.portal_configuration = portal
+                self.events_secret = secret.encode("ascii")
             self.key = key
             self.provider = provider or Stripe(private_text(settings["stripe_restricted_key_file"]))
             with self.connect() as db:
                 db.execute("""CREATE TABLE IF NOT EXISTS purchases
                     (owner TEXT PRIMARY KEY, nonce TEXT NOT NULL, created INTEGER NOT NULL, session TEXT)""")
+                events.initialize(db)
         self.cohort = GrandfatheredAccounts(self.db.parent, module.state.identity_secret)
+        module.api.register_web_resource(events.ENDPOINT, events.StripeEventResource(self))
         for name in ("checkout", "status", "portal"):
             module.api.register_web_resource(BASE + name, BillingResource(self, name))
 
@@ -134,7 +94,53 @@ class HardenedBilling:
             raise ValueError("Unexpected checkout owner")
         return session
 
-    def grant(self, user, subject, subscription, now):
+    def bound_subscription(self, subject, session):
+        subscription = (session or {}).get("subscription")
+        if subscription and (subscription.get("metadata", {}).get("vellivex_binding") != subject or
+                             not session.get("customer") or session["customer"] != subscription.get("customer")):
+            raise ValueError("Unexpected subscription owner")
+        return subscription
+
+    def matches_checkout_price(self, sid):
+        items = self.provider.api("GET", "/v1/checkout/sessions/" + sid + "/line_items", {"limit": 2})
+        lines = items["data"]
+        return (items["has_more"] is False and len(lines) == 1 and lines[0].get("quantity") == 1
+                and lines[0]["price"]["id"] == self.price)
+
+    def recover_session(self, subject, row):
+        # A network timeout may leave a real Checkout or subscription with only its attempt stored locally.
+        nonce, created, _ = row
+        filters = {"created[gte]": created - 60, "created[lte]": created + 24 * 3600, "limit": 25}
+        found = None
+        seen = set()
+        while True:
+            page = self.provider.api("GET", "/v1/checkout/sessions", filters)
+            if not isinstance(page["data"], list) or type(page["has_more"]) is not bool:
+                raise ValueError("Incomplete checkout recovery")
+            for listed in page["data"]:
+                if listed.get("client_reference_id") != subject or listed.get("mode") != "subscription":
+                    continue
+                attempt = (listed.get("metadata") or {}).get("vellivex_attempt")
+                if attempt is not None and attempt != nonce:
+                    continue
+                session = self.session(subject, listed["id"])
+                if not self.matches_checkout_price(session["id"]):
+                    raise ValueError("Unexpected terms on unresolved account checkout")
+                if found and found["id"] != session["id"]:
+                    raise ValueError("Multiple possible checkouts need review")
+                found = session
+            if not page["has_more"]:
+                break
+            cursor = page["data"][-1]["id"] if page["data"] else None
+            if not isinstance(cursor, str) or not events.SESSION_ID.fullmatch(cursor) or cursor in seen or len(seen) >= 100:
+                raise ValueError("Incomplete checkout recovery")
+            seen.add(cursor)
+            filters["starting_after"] = cursor
+        if found:
+            self.save(subject, nonce, created, found["id"])
+        return found
+
+    def paid_until(self, subject, subscription, now):
         invoice = subscription.get("latest_invoice") or {}
         if (subscription.get("metadata", {}).get("vellivex_binding") != subject or
                 subscription.get("status") != "active" or invoice.get("status") != "paid" or
@@ -147,7 +153,7 @@ class HardenedBilling:
         expiry = items[0]["current_period_end"]
         if type(expiry) is not int or expiry <= now:
             return None
-        return ticket(self.key, user, min(expiry, now + PERIOD_MAX), now)
+        return expiry
 
     def act(self, user, operation, registered=None):
         if self.cohort.exists():
@@ -159,7 +165,7 @@ class HardenedBilling:
                     return {"state": "active", "entitlement": receipt, "complimentary": True}
                 if operation == "status":
                     result = {"state": "active", "entitlement": receipt, "complimentary": True}
-                    if self.provider is not None:
+                    if self.provider is not None and self.portal_configuration:
                         subject = self.subject(user)
                         row = self.record(subject)
                         if row and row[2]:
@@ -183,23 +189,32 @@ class HardenedBilling:
                 raise ValueError("Account closure is in progress")
             row = self.record(subject)
             now = int(self.clock())
-            session = self.session(subject, row[2]) if row and row[2] else None
-            subscription = (session or {}).get("subscription")
-            if subscription and (subscription.get("metadata", {}).get("vellivex_binding") != subject or
-                                 not session.get("customer") or session["customer"] != subscription.get("customer")):
-                raise ValueError("Unexpected subscription owner")
+            if operation == "status" and row and row[2] and self.events_secret:
+                status = events.cached_status(self, subject, row[2], now, user)
+                if status is not None:
+                    return status
+            session = None
+            if row:
+                session = self.session(subject, row[2]) if row[2] else self.recover_session(subject, row)
+            subscription = self.bound_subscription(subject, session)
             if subscription and operation == "portal":
                 customer = session["customer"]
                 if not isinstance(customer, str) or not PROVIDER_ID.fullmatch(customer):
                     raise ValueError("Missing purchase customer")
-                portal = self.provider.api("POST", "/v1/billing_portal/sessions",
-                                           {"customer": customer, "return_url": RETURN_URL})
+                if not self.portal_configuration:
+                    return {"state": "unavailable"}
+                portal = self.provider.api("POST", "/v1/billing_portal/sessions", {
+                    "customer": customer, "return_url": RETURN_URL, "configuration": self.portal_configuration})
                 return {"url": checked_url(portal["url"], "billing.stripe.com")}
             if subscription and subscription.get("status") not in ("canceled", "incomplete_expired"):
-                receipt = self.grant(user, subject, subscription, now)
-                return ({"state": "active", "entitlement": receipt, "can_manage": True} if receipt
-                        else {"state": "pending", "can_manage": True})
+                expiry = self.paid_until(subject, subscription, now)
+                if expiry:
+                    return {"state": "active", "entitlement": ticket(self.key, user, min(expiry, now+PERIOD_MAX), now),
+                            "can_manage": bool(self.portal_configuration)}
+                return {"state": "pending", "can_manage": bool(self.portal_configuration)}
             if operation == "portal":
+                return {"state": "unavailable"}
+            if not self.portal_configuration or not self.events_secret:
                 return {"state": "unavailable"}
             if session and session["status"] == "open":
                 if operation == "checkout":
@@ -211,7 +226,7 @@ class HardenedBilling:
             self.check_price(price)
             if price.get("active") is not True:
                 raise ValueError("Hardened price is inactive")
-            if row and not row[2] and now - row[1] < 23 * 3600:
+            if row and not session and now - row[1] < 23 * 3600:
                 nonce, created = row[:2]
             else:
                 nonce, created = secrets.token_hex(24), now
@@ -219,6 +234,7 @@ class HardenedBilling:
             session = self.provider.api("POST", "/v1/checkout/sessions", {
                 "mode": "subscription", "line_items[0][price]": self.price, "line_items[0][quantity]": 1,
                 "client_reference_id": subject, "subscription_data[metadata][vellivex_binding]": subject,
+                "metadata[vellivex_attempt]": nonce,
                 "success_url": RETURN_URL, "cancel_url": RETURN_URL,
             }, nonce=nonce)
             url = checked_url(session["url"], "checkout.stripe.com")
@@ -238,14 +254,17 @@ class HardenedBilling:
             row = self.record(subject)
             if not row:
                 return
-            if row[2]:
-                if self.provider is None:
-                    raise RuntimeError("Subscription closure needs its configured provider")
-                session = self.session(subject, row[2])
+            if self.provider is None:
+                raise RuntimeError("Subscription closure needs its configured provider")
+            session = self.session(subject, row[2]) if row[2] else self.recover_session(subject, row)
+            if not session and self.clock() - row[1] < 300:
+                raise RuntimeError("Retry closure after the outstanding provider request settles")
+            if session:
+                sid = session["id"]
                 if session["status"] == "open":
-                    self.provider.api("POST", "/v1/checkout/sessions/" + row[2] + "/expire")
-                    session = self.session(subject, row[2])
-                sub = session.get("subscription")
+                    self.provider.api("POST", "/v1/checkout/sessions/" + sid + "/expire")
+                    session = self.session(subject, sid)
+                sub = self.bound_subscription(subject, session)
                 if sub and sub["status"] not in ("canceled", "incomplete_expired"):
                     if (sub["metadata"].get("vellivex_binding") != subject or
                             not PROVIDER_ID.fullmatch(sub["id"]) or not sub["id"].startswith("sub_")):
@@ -257,6 +276,9 @@ class HardenedBilling:
                     raise ValueError("Checkout closure unconfirmed")
             with self.connect() as db:
                 db.execute("DELETE FROM purchases WHERE owner=?", (subject,))
+                if self.provider is not None:
+                    db.execute("DELETE FROM stripe_entitlements WHERE owner=?", (subject,))
+                    db.execute("DELETE FROM stripe_events WHERE owner=?", (subject,))
 
 
 class BillingResource(DirectServeJsonResource):

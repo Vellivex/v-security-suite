@@ -48,7 +48,7 @@ def limited():
 def unpack(request, operation):
     if request.args or (request.getHeader("Content-Type") or "").partition(";")[0].strip().lower() != "application/json":
         raise invalid()
-    limit = MAX_DATA + 512 if operation == "send" else 2048
+    limit = MAX_DATA + 512 if operation == "send" else 4096 if operation == "lease" else 2048
     raw = request.content.read(limit + 1)
     if len(raw) > limit:
         raise SynapseError(413, "Group call request too large.", Codes.TOO_LARGE)
@@ -56,7 +56,13 @@ def unpack(request, operation):
         body = json.loads(raw.decode(), object_pairs_hook=unique_fields)
     except (UnicodeError, ValueError, RecursionError):
         raise invalid() from None
-    if type(body) is not dict or set(body) != FIELDS[operation]:
+    if type(body) is not dict:
+        raise invalid()
+    probe = operation == "lease" and set(body) == {"id", "status", "binding", "caller"} and body.get("status") is True
+    bound_end = operation == "end" and set(body) == {"id", "epoch"} and canonical(body.get("epoch"), 24, 18, 18)
+    if probe and (not isinstance(body["caller"], str) or not isinstance(body["binding"], list)):
+        raise invalid()
+    if not probe and not bound_end and set(body) != FIELDS[operation]:
         raise invalid()
     if operation != "capabilities" and not canonical(body["id"], 22, 16, 16):
         raise invalid()
@@ -267,13 +273,20 @@ class GroupCallRelay:
 
     async def operate(self, operation, data, actor):
         if operation == "capabilities":
-            return {"version": 1, "maxMembers": 3}
+            return {"version": 1, "maxMembers": 3, "inviteStatus": True}
         key = data["id"]
         if operation == "create":
             return await self.create(key, data["room"], data["users"], actor)
         session = await self.lookup(key, actor)
         user = actor.user
+        if operation == "lease" and data.get("status") is True:
+            # This read grants no seat and refreshes no timers. An unseated member learns
+            # only whether the exact invitation already in their possession is still open.
+            return {"ringing": (user not in session.seats and len(session.seats) < 3
+                                and data["binding"] == session.binding() and data["caller"] == session.creator.user)}
         if operation == "end":
+            if "epoch" in data and data["epoch"] != session.epoch:
+                raise missing()
             del self.sessions[key]
             return {}
         if operation == "accept":

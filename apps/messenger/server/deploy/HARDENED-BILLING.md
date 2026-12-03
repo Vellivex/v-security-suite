@@ -17,17 +17,33 @@ Keep the recovery identity protected separately from the encrypted backup. Recor
 
 ## Configure and test a subscription
 
-1. In an isolated Stripe sandbox, use a **dedicated price for this one installation**. Create an active fixed GBP 4.99 recurring monthly price with a quantity of one. Configure the customer portal with subscription cancellation, invoice viewing and payment method management. Verify the checkout merchant identity and return website. Keep portal plans and quantity changes disabled for this single-plan product.
-2. Create a restricted sandbox API key. The service reads Prices, Checkout Sessions and their line items, Subscriptions and latest Invoices. It creates and expires Checkout Sessions, creates Billing Portal Sessions and cancels subscriptions on account closure. Give the key just the permissions those calls require. For read-only restore reviews use a separate read-only restricted key if available. Store the restricted key in a regular owner-only file. Installation keeps the provider credential under its private Synapse data directory.
-3. Verify the price and pin, then restart the isolated test deployment. The configure command performs a read-only price lookup and stores a local configuration. Repeating it preserves the issuer and configuration. An existing installation using a different price or credential mode requires a separate migration.
+1. Use an isolated Vellivex Stripe sandbox and a dedicated active product with a fixed GBP 4.99 monthly per-unit price. The customer portal must have its own active, non-default configuration. Enable invoice history, payment method updates and cancellation at the end of the current paid period. Disable subscription updates so customers cannot change plans or quantities.
+2. Create a snapshot webhook endpoint for the eight events below. For a production deployment use `https://messenger.vellivex.com/_synapse/client/vellivex/hardened/stripe-events`. For a sandbox use the isolated server's HTTPS hostname with the same path. Save the signing secret associated with that endpoint on the private operator host. Use an owner-only file separate from the service key.
 
-       python deploy/hardened_billing.py --state-dir "$TEST_STATE" configure --mode test --price-id "$TEST_PRICE" --restricted-key-file "$TEST_RESTRICTED_KEY_FILE" --public-key "$TEST_RELEASE_PIN"
+       checkout.session.completed
+       checkout.session.expired
+       checkout.session.async_payment_succeeded
+       checkout.session.async_payment_failed
+       invoice.paid
+       invoice.payment_failed
+       customer.subscription.updated
+       customer.subscription.deleted
+
+3. The service needs a restricted key for reading prices, Checkout Sessions and their line items, subscriptions and invoices. It must be able to create or expire Checkout Sessions, create Billing Portal Sessions, and cancel subscriptions on account closure. The operator checks the authenticated account and dedicated price with that same key. Use a separate read-only restricted review key for the account, product, price, portal configuration and webhook endpoint lookups. Omitting `--review-key-file` uses the service key for those reads. Configure uses GET requests only. Transfer both the service key and the webhook signing secret through private owner-controlled files. Only the service key and endpoint secret are installed in the private Synapse data directory. The review key stays on the operator host.
+
+   Supply the verified issuer public pin from the signed Android release. The command checks the merchant, product, exact price, portal features, callback URL, event selection and mode before storing billing settings. Repeating it with the same inputs is safe. A matching older configuration receives the portal ID and signing-secret file setting. It preserves the issuer, receipt database, complimentary cohort and unrelated server settings. The secret itself cannot be retrieved by reading the endpoint. Use a signed sandbox delivery to confirm the secret and actual network ingress. Keep the test provider login and both secret values out of the command line and application source.
+
+       python deploy/hardened_billing.py --state-dir "$TEST_STATE" configure \
+         --mode test --account-id "$TEST_ACCOUNT" --product-id "$TEST_PRODUCT" --price-id "$TEST_PRICE" \
+         --portal-configuration-id "$TEST_PORTAL" --webhook-endpoint-id "$TEST_ENDPOINT" \
+         --restricted-key-file "$TEST_KEY_FILE" --review-key-file "$TEST_REVIEW_KEY_FILE" \
+         --webhook-secret-file "$TEST_ENDPOINT_SECRET_FILE" --public-key "$TEST_RELEASE_PIN"
        python deploy/manage.py --state-dir "$TEST_STATE" stop
        python deploy/manage.py --state-dir "$TEST_STATE" start
 
 4. With a sandbox account and Android test build pinned to its issuer, check basic Messenger, start monthly checkout explicitly, confirm the amount on Stripe, use Stripe sandbox payment details, then check access in Messenger. Exercise decline, cancel and portal flows, disconnect the phone, open Hardened, then sign out. Verify the second account cannot use the first account's receipt. Account closure must cancel any outstanding subscription. Review provider records and the service response before moving to a separate production installation.
 
-Production activation requires the correct account, invoice and subscription settings, a verified off-host issuer backup, a released Android build with the matching pin, a restricted production key and an explicitly approved activation window. The configure command defaults to test mode. Production uses `--mode live` with its own dedicated price. Keep paid checkout unavailable until sandbox checks and the production merchant review are complete.
+Production activation requires the correct account, invoice and subscription settings, a verified off-host issuer backup, a released Android build with the matching pin, a restricted production key and an explicitly approved activation window. The configure command defaults to test mode. Production uses `--mode live` with the pinned Vellivex merchant, Hardened product and £4.99 price on the Stockholm Messenger host. The operator keeps the private service and webhook credentials outside the normal deployment backup and supplies them when restoring. Keep paid checkout unavailable until sandbox checks and the production merchant review are complete.
 
 Stripe documents [Checkout subscriptions](https://docs.stripe.com/payments/checkout/build-subscriptions), [restricted keys](https://docs.stripe.com/keys), [portal settings](https://docs.stripe.com/customer-management/configure-portal), and [sandbox payment details](https://docs.stripe.com/testing).
 

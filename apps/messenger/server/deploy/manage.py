@@ -169,7 +169,7 @@ def proxy_config(domain: str, mode: str) -> str:
         "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify "
         "/_synapse/client/vellivex/erasure/request /_synapse/client/vellivex/erasure/confirm /_synapse/client/vellivex/erasure/status /_synapse/client/vellivex/erasure/execute "
         "/_synapse/client/vellivex/hardened/status /_synapse/client/vellivex/hardened/checkout /_synapse/client/vellivex/hardened/portal "
-        "/_synapse/client/vellivex/call/create /_synapse/client/vellivex/call/send /_synapse/client/vellivex/call/poll /_synapse/client/vellivex/call/end /_synapse/client/vellivex/hardened/web-access",
+        "/_synapse/client/vellivex/call/create /_synapse/client/vellivex/call/send /_synapse/client/vellivex/call/poll /_synapse/client/vellivex/call/end /_synapse/client/vellivex/hardened/web-access /_synapse/client/vellivex/hardened/stripe-events",
         "    handle @matrix {",
         *guard,
         "        reverse_proxy synapse:8008 {",

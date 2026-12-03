@@ -106,7 +106,7 @@ class GroupCallMatrixIntegration(unittest.TestCase):
         self.assertEqual(self.call("capabilities", alice)[0], 403)
         people = [alice, bob, carol]
         keys = [self.upload_keys(p) for p in [*people, outsider, second_bob]]
-        self.assertEqual(self.call("capabilities", alice), (200, {"version":1,"maxMembers":3}))
+        self.assertEqual(self.call("capabilities", alice), (200, {"version":1,"maxMembers":3,"inviteStatus":True}))
         users = [p["user_id"] for p in people]
         status, queried = self.matrix("POST", "keys/query", {"device_keys":dict.fromkeys(users, [])}, alice)
         self.assertEqual(status, 200)
@@ -133,6 +133,12 @@ class GroupCallMatrixIntegration(unittest.TestCase):
         self.assertTrue(all(member[1].startswith("$") for member in binding[2]))
         self.assertEqual(op("lease", outsider)[0], 403)
         self.assertEqual(op("lease", bob)[0], 403)
+        probe = {"status":True, "binding":binding, "caller":users[0]}
+        self.assertEqual(op("lease", bob, **probe), (200, {"ringing":True}))
+        self.assertEqual(op("lease", bob, **{**probe, "caller":users[2]}), (200, {"ringing":False}))
+        self.assertEqual(op("lease", outsider, **probe)[0], 403)
+        self.assertEqual(op("lease", bob)[0], 403)
+        self.assertEqual(op("end", bob, epoch=secrets.token_urlsafe(18))[0], 404)
         ephemeral = [ec.generate_private_key(ec.SECP256R1()) for _ in people]
         seat_keys = [b64(key.public_key().public_bytes(serialization.Encoding.X962,
                                                        serialization.PublicFormat.UncompressedPoint), True)
