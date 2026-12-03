@@ -49,6 +49,17 @@ ALPHA21_BASELINE = {
 }
 
 
+# The previously deployed Alpha21 server (d5a916d).
+BILLING_BASELINE = {
+    "vellivex_group_calls.py": ["bea7f02ec40112390e1c8fd049691d0f5942358595340dae48471db49d159545"],
+    "vellivex_hardened.py": ["634ba389ac13e4d143e82338e1a53491e2d1abaff66d1796bf9aaaab887ec210"],
+    "vellivex_stripe_api.py": [None],
+    "vellivex_stripe_events.py": [None],
+    "deploy/manage.py": ["0f766049f57c4ad7a73ab160a485553a1a9a90fcbdf7ad37c3fc96ac49910e09"],
+    "deploy/hardened_billing.py": ["102b617ec0db81484179d6b10c5432b5e1276599e825390d822385685ae2fa24"],
+}
+
+
 def git(*args):
     return subprocess.check_output(["git", *args])
 
@@ -72,12 +83,20 @@ def build(revision, output):
     if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/deploy/release_alpha21.py"],
                       stderr=subprocess.DEVNULL).returncode == 0:
         alpha, baseline = 21, ALPHA21_BASELINE
+    billing = subprocess.run([
+        "git", "cat-file", "-e", commit + ":" + ROOT + "/vellivex_stripe_events.py"
+    ], stderr=subprocess.DEVNULL).returncode == 0
+    if billing:
+        baseline = BILLING_BASELINE
     for name, old in baseline.items():
         source = git("show", commit + ":" + ROOT + "/" + name)
         compile(source, name, "exec")
         payload["payload/" + name] = source
         pins[name] = {"before": old, "after": sha(source)}
     record = {"revision": commit, "files": pins}
+    if billing:
+        record["profile"] = "billing"
+        payload["release_stripe_followup.py"] = git("show", commit + ":" + ROOT + "/deploy/release_stripe_followup.py")
     if alpha == 21:
         issuer = git("show", commit + ":apps/messenger/android/app/src/main/assets/messenger-hardened-issuer.spki.b64")
         payload["issuer.spki.b64"] = issuer
@@ -87,10 +106,10 @@ def build(revision, output):
     payload["manifest.json"] = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
     for source, target in [
         ("release_broker.py", "release_broker.py"),
-        (f"ALPHA{alpha}-BROKER-ROLLOUT.md", "README.md"),
+        ("ALPHA21-BILLING-ROLLOUT.md" if billing else f"ALPHA{alpha}-BROKER-ROLLOUT.md", "README.md"),
     ]:
         payload[target] = git("show", commit + ":" + ROOT + "/deploy/" + source)
-    if alpha == 15:
+    if alpha == 15 or billing:
         payload["HARDENED-BILLING.md"] = git("show", commit + ":" + ROOT + "/deploy/HARDENED-BILLING.md")
     payload["SHA256SUMS"] = "".join(
         sha(v) + "  " + k + "\n" for k, v in sorted(payload.items())
@@ -101,7 +120,8 @@ def build(revision, output):
             fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT
         ) as tar:
             for path, data in sorted(payload.items()):
-                info = tarfile.TarInfo(f"alpha{alpha}-broker/" + path)
+                directory = "alpha21-billing" if billing else f"alpha{alpha}-broker"
+                info = tarfile.TarInfo(directory + "/" + path)
                 info.size = len(data)
                 info.mode = 0o644
                 info.uid = info.gid = info.mtime = 0

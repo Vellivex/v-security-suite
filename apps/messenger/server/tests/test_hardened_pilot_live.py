@@ -18,6 +18,8 @@ import time
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from smoke import http
 from test_call_relay_live import port
@@ -76,6 +78,13 @@ class PrivatePilotLiveTests(TestCase):
                 pilot, ordinary = sessions
                 path = "/_synapse/client/vellivex/hardened/"
                 self.assertEqual(http("POST", origin, path + "status", {})[0], 401)
+                event_probe = Request(origin + path + "stripe-events", data=b"{}",
+                                      headers={"Content-Type": "application/json"})
+                with self.assertRaises(HTTPError) as unavailable:
+                    urlopen(event_probe, timeout=5)
+                with unavailable.exception as response:
+                    self.assertEqual(response.code, 503)
+                    self.assertEqual(json.load(response)["error"], "Billing events are disabled.")
                 lookup = lambda op, session: http("POST", origin, path + op, {}, session["access_token"])
                 self.assertEqual(lookup("status", pilot), (200, {"state":"unavailable"}))
                 frozen = state / "approved.json"

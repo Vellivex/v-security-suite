@@ -16,6 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vellivex_hardened import HardenedBilling, SKU, checked_url
 
 
+def dedicated_settings(directory):
+    endpoint_secret = directory / "fixture-events"
+    endpoint_secret.write_text("whsec_" + "fixture" * 6)
+    endpoint_secret.chmod(0o600)
+    return {"portal_configuration_id": "bpc_fixture", "stripe_webhook_secret_file": str(endpoint_secret)}
+
+
 class FixtureProvider:
     live = False
 
@@ -31,11 +38,14 @@ class FixtureProvider:
         if path == "/v1/prices/price_fixture":
             return self.price.copy()
         if path == "/v1/checkout/sessions":
+            if method == "GET":
+                return {"data": list(copy.deepcopy(self.sessions).values()), "has_more": False}
             if nonce not in self.nonces:
                 identifier = "cs_fixture_" + str(len(self.sessions))
                 self.nonces[nonce] = identifier
                 self.sessions[identifier] = {"id": identifier, "client_reference_id": fields["client_reference_id"],
                                              "mode": "subscription", "livemode": False, "status": "open",
+                                             "metadata": {"vellivex_attempt": fields.get("metadata[vellivex_attempt]")},
                                              "url": "https://checkout.stripe.com/c/pay/fixture", "subscription": None}
             if self.fail_once:
                 self.fail_once = False
@@ -43,11 +53,13 @@ class FixtureProvider:
             return copy.deepcopy(self.sessions[self.nonces[nonce]])
         if path.startswith("/v1/checkout/sessions/"):
             identifier = path.split("/")[4]
+            if path.endswith("/line_items"):
+                return {"data": [{"quantity": 1, "price": self.price}], "has_more": False}
             if path.endswith("/expire"):
                 self.sessions[identifier]["status"] = "expired"
             return copy.deepcopy(self.sessions[identifier])
         if path == "/v1/billing_portal/sessions":
-            assert fields["customer"] == "cus_fixture"
+            assert fields["customer"] == "cus_fixture" and fields["configuration"] == "bpc_fixture"
             return {"url": "https://billing.stripe.com/p/session/fixture"}
         if method == "DELETE" and path.startswith("/v1/subscriptions/"):
             self.closed.append(path)
@@ -68,7 +80,7 @@ class HardenedTests(unittest.TestCase):
         self.state = SimpleNamespace(database=folder / "email.sqlite", identity_secret=b"i" * 32,
                                      erasure_status=Mock(return_value="unarmed"))
         self.module = SimpleNamespace(state=self.state, api=SimpleNamespace(register_web_resource=Mock()))
-        self.flow = HardenedBilling(self.module, {"issuer_key_file": str(keyfile), "price_id": "price_fixture"},
+        self.flow = HardenedBilling(self.module, {"issuer_key_file": str(keyfile), "price_id": "price_fixture", **dedicated_settings(folder)},
                                     self.provider, lambda: self.now)
         self.owner = "@fixture:example.test"
         self.other = "@another:example.test"

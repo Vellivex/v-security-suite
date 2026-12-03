@@ -20,8 +20,13 @@ SECRET = bytes(range(32))
 OWNER = hmac.digest(SECRET, b"billing-v1\0" + USER.encode(), "sha256").hex()
 SECOND = "1" * 64
 PRICE = "price_fixture"
+ACCOUNT = "acct_fixture"
+PRODUCT = "prod_fixture"
+PORTAL = "bpc_fixture"
+ENDPOINT = "we_fixture"
 PRICE_DATA = {"id": PRICE, "currency": "gbp", "unit_amount": 499, "recurring": {"interval_count": 1, "interval": "month"},
-              "active": True, "livemode": False}
+              "active": True, "livemode": False, "billing_scheme": "per_unit", "type": "recurring", "product": PRODUCT}
+PRICE_DATA["recurring"]["usage_type"] = "licensed"
 
 
 def page(items, more=False):
@@ -43,10 +48,25 @@ class FauxProvider:
         self.items = [{"id": "li_item", "quantity": 1, "price": {"id": PRICE}}]
         self.sub = {"id": "sub_old", "metadata": {"vellivex_binding": OWNER}, "livemode": False, "status": "active",
                     "customer": "cus_fixture", "items": page(self.items)}
-        self.price = PRICE_DATA.copy()
+        self.price = copy.deepcopy(PRICE_DATA)
+        self.account = {"id": ACCOUNT}
+        self.product = {"id": PRODUCT, "active": True, "livemode": False}
+        self.portal = {"id": PORTAL, "active": True, "is_default": False, "livemode": False, "features": {
+            "invoice_history": {"enabled": True}, "payment_method_update": {"enabled": True},
+            "subscription_cancel": {"enabled": True, "mode": "at_period_end"}, "subscription_update": {"enabled": False}}}
+        self.endpoint = {"id": ENDPOINT, "livemode": False, "status": "enabled", "enabled_events": sorted(op.BILLING_EVENTS),
+                         "url": "https://test.invalid" + op.WEBHOOK_PATH}
 
     def api(self, method, path, fields=None):
         assert method == "GET"
+        if path == "/v1/account":
+            return self.account
+        if path == "/v1/products/" + PRODUCT:
+            return self.product
+        if path == "/v1/billing_portal/configurations/" + PORTAL:
+            return self.portal
+        if path == "/v1/webhook_endpoints/" + ENDPOINT:
+            return self.endpoint
         if path == "/v1/prices/" + PRICE:
             return self.price
         if path == "/v1/subscriptions":
@@ -74,6 +94,15 @@ class HardenedOperatorTests(TestCase):
             db.execute("CREATE TABLE erasure_authorizations(localpart TEXT,state TEXT)")
         self.args = SimpleNamespace(action="reconcile", apply=False, mode="test", price_id=PRICE,
                                     restricted_key_file=self.dir / "fixture-credential")
+
+        self.webhook = self.dir / "supplied-signature"
+        op.atomic_write(self.webhook, "whsec_" + "fixture" * 4)
+        op.atomic_write(self.args.restricted_key_file, self.fake.key)
+
+    def configure(self, mode="test", review_key=None, **overrides):
+        fields = {"account": ACCOUNT, "product": PRODUCT, "portal": PORTAL, "endpoint": ENDPOINT,
+                  "webhook": self.webhook, "review_key": review_key, **overrides}
+        op.configure(self.dir, PRICE, self.args.restricted_key_file, mode, self.pin, **fields)
 
     def test_issuer_repeat_and_matching_pin(self):
         op.issuer(self.dir, self.pin)
@@ -129,8 +158,8 @@ class HardenedOperatorTests(TestCase):
     def test_config_reads_real_price_and_preserves_settings(self):
         op.issuer(self.dir, self.pin)
         with patch.object(op, "provider", return_value=self.fake):
-            op.configure(self.dir, PRICE, self.args.restricted_key_file, "test", self.pin)
-            op.configure(self.dir, PRICE, self.args.restricted_key_file, "test", self.pin)
+            self.configure()
+            self.configure()
             config, block = op.options(self.dir)
             self.assertEqual(config["server_name"], "test.invalid")
             self.assertEqual(block["unrelated"], 123)
@@ -138,7 +167,101 @@ class HardenedOperatorTests(TestCase):
             self.assertNotIn(self.fake.key, self.config.read_text())
             self.fake.price["unit_amount"] = 599
             with self.assertRaises(ValueError):
-                op.configure(self.dir, PRICE, self.args.restricted_key_file, "test", self.pin)
+                self.configure()
+
+    def test_staged_secrets_migrate_legacy_without_changing_the_issuer_or_other_fields(self):
+        op.issuer(self.dir, self.pin)
+        issuer_before = (self.dir / op.ISSUER).read_bytes()
+        config, block = op.options(self.dir)
+        block["hardened_billing"] = {"price_id": PRICE, "issuer_key_file": "/data/" + op.ISSUER,
+            "stripe_restricted_key_file": "/data/" + op.CREDENTIAL, "legacy_option": "keep"}
+        op.write_config(self.config, config)
+        with patch.object(op, "provider", return_value=self.fake):
+            self.configure()
+            config_bytes = self.config.read_bytes()
+            self.configure()
+        self.assertEqual(config_bytes, self.config.read_bytes())
+        settings = op.options(self.dir)[1]["hardened_billing"]
+        self.assertEqual("keep", settings["legacy_option"])
+        self.assertEqual(PORTAL, settings["portal_configuration_id"])
+        self.assertEqual("/data/" + op.WEBHOOK_SECRET, settings["stripe_webhook_secret_file"])
+        self.assertEqual(issuer_before, (self.dir / op.ISSUER).read_bytes())
+        self.assertNotIn(self.webhook.read_bytes(), config_bytes)
+        self.assertEqual(self.webhook.read_bytes(), (self.dir / op.WEBHOOK_SECRET).read_bytes())
+        for name in (op.CREDENTIAL, op.WEBHOOK_SECRET):
+            self.assertEqual(0o600, (self.dir / name).stat().st_mode & 0o777)
+
+    def test_wrong_merchant_product_price_portal_or_hook_cannot_partly_enable_checkout(self):
+        op.issuer(self.dir, self.pin)
+        original = self.config.read_bytes()
+        for resource_name, field, bad in (
+            ("account", "id", "acct_different"), ("price", "product", "prod_elsewhere"),
+            ("price", "billing_scheme", "tiered"), ("price", "transform_quantity", {"divide_by": 10}),
+            ("product", "active", False), ("product", "livemode", True),
+            ("portal", "id", "bpc_other"), ("portal", "is_default", True), ("portal", "active", False),
+            ("portal", "livemode", True), ("endpoint", "url", "https://elsewhere.test" + op.WEBHOOK_PATH),
+            ("endpoint", "status", "disabled"), ("endpoint", "livemode", True), ("endpoint", "enabled_events", ["*"]),
+        ):
+            with self.subTest(resource=resource_name, field=field):
+                fake = FauxProvider()
+                getattr(fake, resource_name)[field] = bad
+                with patch.object(op, "provider", return_value=fake), self.assertRaises(ValueError):
+                    self.configure()
+                self.assertEqual(original, self.config.read_bytes())
+                self.assertFalse((self.dir / op.CREDENTIAL).exists())
+                self.assertFalse((self.dir / op.WEBHOOK_SECRET).exists())
+        for feature, field, bad in (("subscription_cancel", "mode", "immediately"),
+                ("subscription_cancel", "enabled", False), ("invoice_history", "enabled", False),
+                ("payment_method_update", "enabled", False), ("subscription_update", "enabled", True)):
+            fake = FauxProvider()
+            fake.portal["features"][feature][field] = bad
+            with self.subTest(feature=feature), patch.object(op, "provider", return_value=fake), self.assertRaises(ValueError):
+                self.configure()
+        with self.assertRaisesRegex(ValueError, "dedicated live"):
+            self.configure(mode="live")
+        self.assertEqual(original, self.config.read_bytes())
+
+    def test_separate_review_credential_cannot_mask_wrong_runtime_key(self):
+        op.issuer(self.dir, self.pin)
+        review = self.dir / "review-only"
+        wrong = FauxProvider()
+        wrong.account["id"] = "acct_different"
+        def pick(path, mode):
+            return self.fake if path == review else wrong
+        with patch.object(op, "provider", side_effect=pick), self.assertRaisesRegex(ValueError, "service key"):
+            self.configure(review_key=review)
+        self.assertFalse((self.dir / op.CREDENTIAL).exists())
+        with patch.object(op, "provider", return_value=self.fake):
+            self.configure(review_key=review)
+        self.assertNotIn("review-only", self.config.read_text())
+
+    def test_private_signature_and_matching_preexisting_pin_and_price_required(self):
+        op.issuer(self.dir, self.pin)
+        original = self.config.read_bytes()
+        self.webhook.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.configure()
+        self.webhook.chmod(0o600)
+        op.atomic_write(self.webhook, "rk_test_accidental")
+        with self.assertRaisesRegex(ValueError, "signing secret"):
+            self.configure()
+        self.assertEqual(original, self.config.read_bytes())
+        op.atomic_write(self.webhook, "whsec_" + "fixture" * 4)
+        config, block = op.options(self.dir)
+        block["hardened_billing"] = {"price_id": "price_elsewhere"}
+        op.write_config(self.config, config)
+        with self.assertRaisesRegex(ValueError, "different billing"):
+            self.configure()
+        self.assertFalse((self.dir / op.CREDENTIAL).exists())
+
+    def test_sandbox_rejects_the_live_server_before_loading_any_credential(self):
+        config, _ = op.options(self.dir)
+        config["server_name"] = "messenger.vellivex.com"
+        op.write_config(self.config, config)
+        with patch.object(op, "provider") as provider, self.assertRaisesRegex(ValueError, "separate hostnames"):
+            self.configure()
+        provider.assert_not_called()
+        self.assertFalse((self.dir / op.CREDENTIAL).exists())
 
     def test_provider_mode_matches_restricted_key(self):
         op.atomic_write(self.args.restricted_key_file, self.fake.key)

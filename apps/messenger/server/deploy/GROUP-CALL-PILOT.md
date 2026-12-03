@@ -19,13 +19,14 @@ Every operation uses JSON POST under `/_synapse/client/vellivex/group-call/v1/` 
 
 | Path | Fields | Successful response |
 | --- | --- | --- |
-| capabilities | Empty object | `{"version":1,"maxMembers":3}` |
+| capabilities | Empty object | `{"version":1,"maxMembers":3,"inviteStatus":true}` |
 | create | `id, room, users` with exactly three distinct local accounts including the caller | `{"binding":[room, epoch, [[user, joinEventId], ...]]}` with members sorted by account |
 | accept | `id, key` with an uncompressed 65-byte P-256 public key in unpadded base64url | Empty object |
+| lease | `id, status: true, binding, caller` from the original invitation | `{"ringing":true}` while this exact group is ringing for the requesting member. This read leaves seat and expiry state untouched. |
 | lease | `id` | `binding` and sorted `devices` rows of `[user, device, publicKey]` for participants who accepted |
 | send | `id, to, data` with one opaque unpadded base64url envelope | Empty object |
 | poll | `id, from, after` with a per-sender nonnegative sequence cursor | `{"events":[{"seq":1,"data":"..."}]}` with at most one event |
-| end | `id` | Empty object |
+| end | `id`, with optional `epoch` from the invitation | Empty object |
 
 Every accepted device renews its lease every two seconds. A ring expires after 90 seconds. An eight-second lapse by any admitted participant in a full call ends the entire call. Calls expire after one hour. The upper limits are six active calls, one pending or active call per user, three distinct signals per directed pair and 128 KiB of encoded ciphertext per signal. Duplicate sends are idempotent. Polls return immediately. The module also caps requests per minute by user, network address and across the instance.
 

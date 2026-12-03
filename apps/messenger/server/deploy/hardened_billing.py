@@ -23,6 +23,16 @@ from manage import (STOPPED_STATES, Stack, atomic_write, fsync_path, locked, pri
 
 ISSUER = "hardened-issuer.pem"
 CREDENTIAL = "hardened-stripe-key"
+WEBHOOK_SECRET = "hardened-stripe-webhook-secret"
+LIVE_ACCOUNT = "acct_1UUswZAIgl7aedg2"
+LIVE_PRODUCT = "vellivex_messenger_hardened_monthly"
+LIVE_PRICE = "price_1UibziAIgl7aedg2UAlYnWau"
+WEBHOOK_PATH = "/_synapse/client/vellivex/hardened/stripe-events"
+BILLING_EVENTS = {
+    "checkout.session.completed", "checkout.session.expired", "checkout.session.async_payment_succeeded",
+    "checkout.session.async_payment_failed", "invoice.paid", "invoice.payment_failed",
+    "customer.subscription.updated", "customer.subscription.deleted",
+}
 FLAG = "hardened-restore-review"
 SUBJECT = re.compile(r"[0-9a-f]{64}\Z")
 ID = re.compile(r"[A-Za-z0-9_]{5,180}\Z")
@@ -113,7 +123,7 @@ def restore_issuer(directory, encrypted, identity, public):
 
 
 def provider(credential, mode):
-    from vellivex_hardened import Stripe
+    from vellivex_stripe_api import Stripe
     key = private_read(credential)
     result = Stripe(key)
     if result.live != (mode == "live"):
@@ -122,32 +132,78 @@ def provider(credential, mode):
 
 
 def verified_price(api, price):
-    from vellivex_hardened import check_price
+    from vellivex_stripe_api import check_price
     value = api.api("GET", "/v1/prices/" + price)
     check_price(value, price, api.live)
     return value
 
 
-def configure(directory, price, credential, mode, public):
+def verify_checkout_resources(api, account, product, price, portal, endpoint, domain):
+    if api.api("GET", "/v1/account").get("id") != account:
+        raise ValueError("The restricted key belongs to a different merchant")
+    item = verified_price(api, price)
+    recurring = item.get("recurring") or {}
+    if (item.get("active") is not True or item.get("product") != product or item.get("type") != "recurring"
+            or item.get("billing_scheme") != "per_unit" or item.get("transform_quantity") is not None
+            or recurring.get("usage_type") != "licensed" or item.get("custom_unit_amount") is not None):
+        raise ValueError("Expected the dedicated fixed-price Hardened subscription")
+    product_data = api.api("GET", "/v1/products/" + product)
+    if product_data.get("id") != product or product_data.get("active") is not True or product_data.get("livemode") is not api.live:
+        raise ValueError("The selected Hardened product is unavailable in this merchant and mode")
+    config = api.api("GET", "/v1/billing_portal/configurations/" + portal)
+    features = config.get("features", {})
+    cancel = features.get("subscription_cancel", {})
+    if (config.get("id") != portal or config.get("active") is not True or config.get("livemode") is not api.live
+            or config.get("is_default") is not False or cancel.get("enabled") is not True
+            or cancel.get("mode") != "at_period_end" or features.get("invoice_history", {}).get("enabled") is not True
+            or features.get("payment_method_update", {}).get("enabled") is not True
+            or features.get("subscription_update", {}).get("enabled") is not False):
+        raise ValueError("Dedicated billing portal settings do not match the Hardened plan")
+    hook = api.api("GET", "/v1/webhook_endpoints/" + endpoint)
+    if (hook.get("id") != endpoint or hook.get("livemode") is not api.live or hook.get("status") != "enabled"
+            or hook.get("url") != "https://" + domain + WEBHOOK_PATH or set(hook.get("enabled_events", [])) != BILLING_EVENTS):
+        raise ValueError("The signed billing endpoint has the wrong route, mode, status or events")
+
+
+def configure(directory, price, credential, mode, public, *, account, product, portal, endpoint, webhook, review_key=None):
+    resource(account, "acct_")
     resource(price, "price_")
+    resource(portal, "bpc_")
+    resource(endpoint, "we_")
+    if not ID.fullmatch(product):
+        raise ValueError("Unexpected product identifier")
+    if mode == "live" and (account, product, price) != (LIVE_ACCOUNT, LIVE_PRODUCT, LIVE_PRICE):
+        raise ValueError("Use Vellivex's dedicated live account, product and price")
     config, block = options(directory)
+    domain = config["server_name"]
+    if (mode == "live") != (domain == "messenger.vellivex.com"):
+        raise ValueError("Vellivex production and the isolated sandbox must use separate hostnames and state")
     expected = pin(private_key(private_read(directory / ISSUER).encode()))
     if public.read_text(encoding="ascii").strip() != expected:
         raise ValueError("The Android release and issuer public keys differ")
-    api = provider(credential, mode)
-    if verified_price(api, price)["active"] is not True:
-        raise ValueError("The selected price has been disabled")
+    secret = private_read(webhook)
+    if not re.fullmatch(r"whsec_[A-Za-z0-9_=-]{16,255}", secret):
+        raise ValueError("Expected a dedicated Stripe endpoint signing secret")
     settings = {"price_id": price, "issuer_key_file": "/data/" + ISSUER,
-                "stripe_restricted_key_file": "/data/" + CREDENTIAL}
-    existing = block.get("hardened_billing")
-    if existing and existing != settings:
+                "stripe_restricted_key_file": "/data/" + CREDENTIAL,
+                "portal_configuration_id": portal, "stripe_webhook_secret_file": "/data/" + WEBHOOK_SECRET}
+    existing = block.get("hardened_billing", {})
+    if any(key in existing and existing[key] != value for key, value in settings.items()):
         raise ValueError("Existing installation uses different billing settings")
-    if (directory / CREDENTIAL).exists():
-        provider(directory / CREDENTIAL, mode)
-    if credential.resolve() != (directory / CREDENTIAL).resolve():
-        atomic_write(directory / CREDENTIAL, api.key)
-    if existing != settings:
-        block["hardened_billing"] = settings
+    installed_key = directory / CREDENTIAL
+    if installed_key.exists():
+        provider(installed_key, mode)
+    api = provider(credential, mode)
+    review_api = provider(review_key, mode) if review_key else api
+    if review_key:
+        if api.api("GET", "/v1/account").get("id") != account or verified_price(api, price).get("product") != product:
+            raise ValueError("The service key cannot access this merchant and Hardened price")
+    verify_checkout_resources(review_api, account, product, price, portal, endpoint, domain)
+    for source, destination, contents in ((credential, installed_key, api.key), (webhook, directory / WEBHOOK_SECRET, secret)):
+        if source.resolve() != destination.resolve() and (not destination.exists() or private_read(destination) != contents):
+            atomic_write(destination, contents)
+    if any(existing.get(key) != value for key, value in settings.items()):
+        block["hardened_billing"] = {**existing, **settings}
         write_config(directory / "homeserver.yaml", config)
 
 
@@ -255,7 +311,7 @@ def verify_snapshot(directory, api, price, records):
                     raise ValueError("Restored billing row conflicts with the provider inventory")
 
 def verify_free_install(directory):
-    if options(directory)[1].get("hardened_billing") or (directory / CREDENTIAL).exists():
+    if options(directory)[1].get("hardened_billing") or (directory / CREDENTIAL).exists() or (directory / WEBHOOK_SECRET).exists():
         raise ValueError("An installed billing configuration requires reconciliation by price")
     dbpath = directory / "hardened.sqlite"
     if dbpath.exists():
@@ -353,6 +409,12 @@ def main():
             cmd.add_argument("--price-id", required=action == "configure")
         if action == "configure":
             cmd.add_argument("--public-key", type=Path, required=True)
+            cmd.add_argument("--account-id", required=True)
+            cmd.add_argument("--product-id", required=True)
+            cmd.add_argument("--portal-configuration-id", required=True)
+            cmd.add_argument("--webhook-endpoint-id", required=True)
+            cmd.add_argument("--webhook-secret-file", type=Path, required=True)
+            cmd.add_argument("--review-key-file", type=Path)
         else:
             cmd.add_argument("--apply", action="store_true")
         if action == "reconcile-empty":
@@ -378,7 +440,9 @@ def main():
             case "restore-issuer":
                 restore_issuer(directory, args.backup, args.identity, args.public_key)
             case "configure":
-                configure(directory, args.price_id, args.restricted_key_file, args.mode, args.public_key)
+                configure(directory, args.price_id, args.restricted_key_file, args.mode, args.public_key,
+                          account=args.account_id, product=args.product_id, portal=args.portal_configuration_id,
+                          endpoint=args.webhook_endpoint_id, webhook=args.webhook_secret_file, review_key=args.review_key_file)
             case _:
                 review(stack, directory, args)
 
