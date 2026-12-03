@@ -1,4 +1,4 @@
-name: Messenger attachment and App Lock comparison on Android
+name: Messenger gallery teardown and encrypted photo delivery on Android
 
 on:
   push:
@@ -10,8 +10,7 @@ permissions:
   contents: read
 
 env:
-  EXPECTED_TREE: 21c2364875be37fccc7297a120cc6fa7e8ce4d00
-  BASE_SHA: 1b82654255f7b3b12628e68e82ad946e1b45b844
+  EXPECTED_TREE: 33cb63f55ecd5b323be18de98d40fb69c7d13c63
   SDK_SOURCE: d8a3f31df3e1962af221d6133914cdbb4df1f1d2
 
 jobs:
@@ -20,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [photo, folder, lifecycle, baseline]
+        test: [photo, component]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -95,28 +94,7 @@ jobs:
           export ORG_GRADLE_PROJECT_matrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar"
           runner=apps/messenger/scripts/run-android-integration.sh
           evidence="$RUNNER_TEMP/messenger-evidence"
-          if [[ "$CHECK_MODE" != baseline ]]; then
-            MESSENGER_INTEGRATION_SUITE="attachment-$CHECK_MODE" bash "$runner" "$evidence"
-          else
-            # Run the new assertion on the published Alpha17 app. The only overlays are test sources.
-            git fetch --depth=1 origin "$BASE_SHA"
-            baseline="$RUNNER_TEMP/alpha17"
-            git worktree add --detach "$baseline" "$BASE_SHA"
-            test "$(git rev-parse HEAD:apps/messenger/sdk)" = "$(git -C "$baseline" rev-parse HEAD:apps/messenger/sdk)"
-            test_file=apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerAppLockFlowTest.kt
-            cp "$test_file" "$baseline/$test_file"
-            cp "$runner" "$baseline/$runner"
-            cd "$baseline"
-            if MESSENGER_INTEGRATION_SUITE=leave-hint bash "$runner" "$evidence"; then
-              echo 'Unexpected pass on Alpha17.' >&2
-              exit 1
-            fi
-            report="$evidence/MessengerAppLockFlowTest#userLeaveHintAndPartialPauseKeepUnlockedContent.log"
-            grep -Fq 'java.lang.AssertionError: A leave hint locked the visible Messenger activity' "$report"
-            grep -Fqx 'INSTRUMENTATION_STATUS_CODE: -2' "$report"
-            grep -Fq 'Tests run: 1,  Failures: 1' "$report"
-            echo 'Alpha17 displayed the PIN after a leave hint while Messenger was still resumed.'
-          fi
+          MESSENGER_INTEGRATION_SUITE="attachment-$CHECK_MODE" bash "$runner" "$evidence"
       - name: Save the Android test reports
         if: ${{ !cancelled() && steps.instrument.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
