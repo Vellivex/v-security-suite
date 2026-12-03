@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -55,6 +56,16 @@ class MessengerOnboardingSmokeTest {
     fun nearbyOpensFromSignedOutScreenAndReturnsWithoutSigningIn() {
         compose.onNodeWithText("Nearby text without internet").performScrollTo().performClick()
         compose.onNodeWithText("Nearby messages stay in this session. They do not appear in your account’s chats.").assertIsDisplayed()
+        compose.onNodeWithText("Start nearby text").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Offline package relay").performScrollTo().performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasText("Set up App Lock")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Set up App Lock").performScrollTo().assertIsDisplayed()
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.onNodeWithText("Offline package relay").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Nearby is off in Messenger.").performScrollTo().assertIsDisplayed()
         compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
         compose.onNodeWithText("Continue with email").performScrollTo().assertIsDisplayed()
     }

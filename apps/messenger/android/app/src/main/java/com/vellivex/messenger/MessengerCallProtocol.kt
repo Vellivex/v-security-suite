@@ -1,6 +1,10 @@
 package com.vellivex.messenger
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -56,8 +60,10 @@ internal fun MessengerCallInvite.toCallContent(): String = JSONObject()
         .put("secret", secret)).toString()
 
 internal fun parseMessengerCallInvite(content: JSONObject): MessengerCallInvite? = runCatching {
+    require(content.optString("msgtype") == "m.text" && !content.has("m.relates_to") && !content.has(GROUP_CALL_FIELD))
     val obj = content.getJSONObject(CALL_INVITE_KEY)
-    require(obj.getInt("v") == 1 && obj.get("video") is Boolean)
+    require(obj.getInt("v") == 1 && obj.get("video") is Boolean && obj.get("expires_at") is Number)
+    require(content.getString("body") == if (obj.getBoolean("video")) "Video call invitation" else "Voice call invitation")
     MessengerCallInvite(obj.getString("id"), obj.getString("room"), obj.getString("from"), obj.getString("to"),
         obj.getBoolean("video"), obj.getLong("expires_at"), obj.getString("secret"))
 }.getOrNull()
@@ -103,8 +109,7 @@ internal class MessengerCallCipher(private val invite: MessengerCallInvite, priv
 }
 
 internal class MessengerCallRelay(context: Context, private val self: String, namespace: String = "default") {
-    private val store = MessengerSessionStore(context.applicationContext, namespace)
-    private val auth = MessengerEmailAuth(context.applicationContext)
+    private val http = MessengerCallHttp(context,self,namespace,group=false)
 
     fun create(invite: MessengerCallInvite) {
         require(invite.caller == self)
@@ -114,18 +119,58 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
     fun poll(id: String, after: Int): JSONObject = post("poll", JSONObject().put("id", id).put("after", after))
     fun end(id: String) { post("end", JSONObject().put("id", id)) }
 
-    private fun post(route: String, body: JSONObject): JSONObject {
+    // Before an answer, the relay returns only the ended flag and leaves the device slot free.
+    suspend fun awaitEndOfRing(id: String, expiresAt: Long, stillRinging: () -> Boolean) {
+        while (stillRinging()) {
+            val remaining = expiresAt - System.currentTimeMillis()
+            if (remaining !in 1L..(CALL_INVITE_LIFETIME + 10_000L)) return
+            delay(minOf(remaining, 4_000L))
+            if (!stillRinging() || System.currentTimeMillis() >= expiresAt) return
+            val ended = withContext(Dispatchers.IO) {
+                try {
+                    poll(id, 0).getBoolean("ended")
+                } catch (error: CallHttpError) {
+                    error.code in setOf(401, 403, 404)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // A network or keystore outage cannot confirm a hang-up. The local timer still expires.
+                    false
+                }
+            }
+            if (ended) return
+        }
+    }
+
+    private fun post(route:String,body:JSONObject) = http.post(route,body)
+}
+
+private class CallHttpError(val code: Int) : IOException("Call service unavailable.")
+
+internal class MessengerCallHttp(context:Context, private val self:String, namespace:String, private val group:Boolean) {
+    private val store = MessengerSessionStore(context.applicationContext, namespace)
+    private val auth = MessengerEmailAuth(context.applicationContext)
+
+    fun deviceId():String {
+        val saved=store.read() ?: throw IOException("Sign in to make a call.")
+        saved.storeKey.fill(0)
+        require(saved.session.userId==self)
+        return saved.session.deviceId
+    }
+    fun post(route: String, body: JSONObject): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")
         saved.storeKey.fill(0)
         require(saved.session.userId == self)
         val base = auth.checkedBaseUrl(saved.session.homeserverUrl)
-        val connection = URI("$base/_synapse/client/vellivex/call/$route").toURL().openConnection() as HttpURLConnection
+        val service = if (group) "group-call/v1" else "call"
+        require(route in setOf("capabilities","create","accept","lease","send","poll","end"))
+        val connection = URI("$base/_synapse/client/vellivex/$service/$route").toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false
             connection.useCaches = false
-            connection.connectTimeout = 6500
-            connection.readTimeout = 8500
+            connection.connectTimeout = if (group) 3500 else 6500
+            connection.readTimeout = if (group) 3500 else 8500
             connection.doOutput = true
             connection.setRequestProperty("Authorization", "Bearer ${saved.session.accessToken}")
             connection.setRequestProperty("Content-Type","application/json")
@@ -133,7 +178,8 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
             val data = body.toString().encodeToByteArray()
             connection.setFixedLengthStreamingMode(data.size)
             connection.outputStream.use { it.write(data) }
-            if (connection.responseCode != 200) throw IOException("Call service unavailable.")
+            val status = connection.responseCode
+            if (status != 200) throw CallHttpError(status)
             val result = java.io.ByteArrayOutputStream()
             connection.inputStream.use { stream ->
                 val block = ByteArray(4096)

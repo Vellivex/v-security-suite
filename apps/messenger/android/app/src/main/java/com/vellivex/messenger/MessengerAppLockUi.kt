@@ -228,7 +228,7 @@ internal fun MessengerAppLockSettings(
                     when (selected) {
                         LockAction.Enroll -> Text("Choose six digits you can remember. Your email code and recovery key cannot reset this PIN.")
                         LockAction.Change -> Text("Enter your current Messenger PIN and choose a new six-digit PIN.")
-                        LockAction.Disable -> Text("Messenger will open on this phone without asking for your PIN. Enter your current PIN to confirm.")
+                        LockAction.Disable -> Text("Turning off App Lock clears stored relay packages and opens Messenger without a PIN. Enter your current PIN to confirm.")
                         LockAction.EnableBiometric -> Text("Allow an enrolled fingerprint or another strong biometric on this phone to unlock Messenger. Enter your PIN to confirm.")
                         LockAction.DisableBiometric -> Text("Enter your PIN to switch to PIN-only access.")
                     }

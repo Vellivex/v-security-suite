@@ -25,7 +25,7 @@ internal fun nearbyPermissions(sdk: Int): Array<String> =
     else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
 
 @Composable
-internal fun MessengerNearbyScreen(onClose: () -> Unit) {
+internal fun MessengerNearbyScreen(onClose: () -> Unit, setupLock: () -> Unit, relayRevision: Int) {
     val app = LocalContext.current.applicationContext
     val controller = remember(app) { MessengerNearbyDirect(app) }
     var draft by remember { mutableStateOf("") }
@@ -47,7 +47,7 @@ internal fun MessengerNearbyScreen(onClose: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         TextButton(onClick = leave) { Text("Close nearby text") }
         Text("Nearby text", style = MaterialTheme.typography.headlineMedium)
-        Text("Use Wi-Fi Direct to exchange text with someone beside you. Both people must keep this screen open. Closing it or leaving Messenger clears this nearby conversation, including queued texts.")
+        Text("Keep Nearby open on both phones to exchange text over Wi-Fi Direct. Leaving this screen, switching apps or locking the phone ends the session and clears its queued texts.")
         Text("Nearby messages stay in this session. They do not appear in your account’s chats.")
         Text(controller.status)
         if (!controller.started) {
@@ -76,6 +76,9 @@ internal fun MessengerNearbyScreen(onClose: () -> Unit) {
                     Button(onClick = { controller.approve(peer) }) { Text("I checked the full fingerprint") }
                 }
             }
+        }
+        MessengerRelayPanel(controller, setupLock, relayRevision)
+        if (controller.started) {
             if (controller.verified) {
                 if (controller.peer == null) Text("Only the same open session can receive queued messages. If the other person closes Nearby text, start a new session together.")
                 for (message in controller.messages) {

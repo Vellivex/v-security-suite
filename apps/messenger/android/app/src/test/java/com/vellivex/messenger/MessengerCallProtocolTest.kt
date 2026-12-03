@@ -12,6 +12,9 @@ class MessengerCallProtocolTest {
     @Test fun invitationIsBoundToOneRoomPairAndShortLifetime() {
         val invite = newMessengerCallInvite(room, caller, callee, true)
         assertEquals(invite, parseMessengerCallInvite(JSONObject(invite.toCallContent())))
+        assertNull(parseMessengerCallInvite(JSONObject(invite.toCallContent()).put("body", "Voice call invitation")))
+        assertNull(parseMessengerCallInvite(JSONObject(invite.toCallContent()).put("m.relates_to", JSONObject())))
+        assertNull(parseMessengerCallInvite(JSONObject(invite.toCallContent()).put(GROUP_CALL_FIELD, JSONObject())))
         assertTrue(invite.isCurrent(room, caller, callee))
         assertFalse(invite.isCurrent(room, callee, caller))
         assertFalse(invite.isCurrent("!other:example.org", caller, callee))

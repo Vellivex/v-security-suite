@@ -73,6 +73,7 @@ class MessengerEmergencyDeviceTest {
             settings.arm(challenge, fixture.nextCode(earlier), NORMAL_PIN, EMERGENCY_PIN, EMERGENCY_PIN)
             assertTrue(lock.emergencyEnabled)
             assertEquals(ErasurePhase.Armed, erasure.phase())
+            MessengerRelayStore(application).apply { enable(); assertTrue(configured()) }
             application.alertPreferences.setEnabled(true)
         } finally {
             peer.close()
@@ -86,6 +87,7 @@ class MessengerEmergencyDeviceTest {
         val sessions = MessengerSessionStore(context, "default")
         assertFalse(sessions.exists())
         assertFalse(File(context.noBackupFilesDir, "messenger/default").exists())
+        assertFalse(MessengerRelayStore(context).configured())
         assertFalse(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             .containsAlias("com.vellivex.messenger.session.default"))
         val freshLock = MessengerAppLockStore(context)

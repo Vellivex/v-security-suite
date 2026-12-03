@@ -47,25 +47,32 @@ import org.json.JSONObject
 @Composable
 internal fun MessengerCallControls(state: MessengerState, repository: MatrixRepository) {
     val room = state.selectedRoom ?: return
+    if (room.isGroup) {
+        MessengerGroupCallControls(state, repository)
+        return
+    }
     val self = state.userId ?: return
     val peer = room.peerId ?: return
-    if (room.isGroup || !state.canSend || state.connection != MessengerConnection.Synced) return
+    if (!state.canSend || state.connection != MessengerConnection.Synced) return
 
     val context = LocalContext.current
     val relay = remember(self) { MessengerCallRelay(context.applicationContext, self) }
     var active by remember(room.id, self) { mutableStateOf<MessengerCallInvite?>(null) }
     var proposed by remember(room.id, self) { mutableStateOf<MessengerCallInvite?>(null) }
     var waitingPermission by remember(room.id, self) { mutableStateOf<MessengerCallInvite?>(null) }
-    var dismissed by remember(room.id, self) { mutableStateOf<String?>(null) }
+    var dismissed by remember(room.id, self) { mutableStateOf<List<String>>(emptyList()) }
+    fun dismiss(id: String) { dismissed = (dismissed + id).takeLast(32) }
     var status by remember(room.id, self) { mutableStateOf<String?>(null) }
     var activeStun by remember(room.id, self) { mutableStateOf(false) }
     val incoming = state.messages.asReversed().firstNotNullOfOrNull { event ->
-        event.callInvite?.takeIf { !event.own && event.sender == peer && it.callId != dismissed && it.isCurrent(room.id, peer, self) }
+        event.callInvite?.takeIf { !event.own && event.sender == peer && it.callId !in dismissed && it.isCurrent(room.id, peer, self) }
     }
-    LaunchedEffect(incoming?.callId) {
-        if (incoming != null) {
-            delay((incoming.expiresAt - System.currentTimeMillis()).coerceAtLeast(0))
-            dismissed = incoming.callId
+    LaunchedEffect(incoming?.callId, active?.callId) {
+        if (incoming != null && active == null) {
+            relay.awaitEndOfRing(incoming.callId, incoming.expiresAt) { true }
+            dismiss(incoming.callId)
+            if (proposed?.callId == incoming.callId) proposed = null
+            if (waitingPermission?.callId == incoming.callId) waitingPermission = null
         }
     }
     fun required(invite: MessengerCallInvite) = if (invite.video)
@@ -77,7 +84,7 @@ internal fun MessengerCallControls(state: MessengerState, repository: MatrixRepo
         val invite = waitingPermission
         waitingPermission = null
         if (invite != null && granted(invite) && invite.isCurrent(room.id, invite.caller, invite.callee)) {
-            if (invite.callee == self) dismissed = invite.callId
+            if (invite.callee == self) dismiss(invite.callId)
             active = invite
         } else status = "The call needs microphone access. Video calls also need camera access."
     }
@@ -90,9 +97,14 @@ internal fun MessengerCallControls(state: MessengerState, repository: MatrixRepo
         if (incoming != null && active == null) {
             Text(if (incoming.video) "Incoming video call" else "Incoming voice call")
             Row {
-                TextButton(onClick = { proposed = incoming; status = null }) { Text("Answer") }
                 TextButton(onClick = {
-                    dismissed = incoming.callId
+                    (context.applicationContext as MessengerApplication).alertPreferences.silenceCall(self, room.id, incoming.expiresAt)
+                    proposed = incoming
+                    status = null
+                }) { Text("Answer") }
+                TextButton(onClick = {
+                    (context.applicationContext as MessengerApplication).alertPreferences.silenceCall(self, room.id, incoming.expiresAt)
+                    dismiss(incoming.callId)
                     finishRelay(relay, incoming.callId)
                 }) { Text("Decline") }
             }
@@ -120,7 +132,7 @@ internal fun MessengerCallControls(state: MessengerState, repository: MatrixRepo
                 if (!invite.isCurrent(room.id, invite.caller, invite.callee)) {
                     status = "This call invitation expired."
                 } else if (granted(invite)) {
-                    if (!caller) dismissed = invite.callId
+                    if (!caller) dismiss(invite.callId)
                     active = invite
                 } else {
                     waitingPermission = invite

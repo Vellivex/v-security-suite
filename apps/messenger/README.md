@@ -10,6 +10,12 @@ Everyone in a group needs Alpha13 or later. Start a new conversation, choose **N
 
 Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
 
+## Nearby without internet
+
+Open **Nearby text** from Chats or **Nearby text without internet** before signing in. Both people open Nearby, connect over Wi-Fi Direct and compare both fingerprints in person. Nearby text and its outgoing queue last for the current foreground session. Leaving Nearby, switching apps or locking ends the session. After a temporary link loss, queued texts can reach the same verified phone if both people have kept their sessions open.
+
+Alpha17 can also carry packages sealed for a recipient’s offline V Cipher Vault. Enable App Lock and open **Offline package relay** to opt into encrypted storage. To forward a stored package, connect to a phone, verify its fingerprint and choose to exchange packages on both screens. The other person reviews and accepts each offer. Their acknowledgment confirms that their phone stored a copy. The destination Vault checks the signature and opens the message. A stored copy can cross up to three nearby links and expires within 24 hours. Turning off relay storage, removing App Lock, signing out or triggering emergency deletion clears this phone’s copies.
+
 ## App Lock
 
 Open **Your profile → App Lock** to choose a separate six-digit Messenger PIN for this phone. Once enabled, Messenger asks you to unlock when returning to the app, including from an invitation or a notification. If you have enrolled a strong biometric on the phone, you can enable it as a shortcut. Changing the PIN or turning off App Lock requires the current PIN. Your email code and account recovery key cannot reset the local PIN.

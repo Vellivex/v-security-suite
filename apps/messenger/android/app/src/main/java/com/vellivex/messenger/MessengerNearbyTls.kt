@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.Closeable
@@ -98,14 +99,26 @@ private object NearbyCertificates : X509TrustManager {
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 }
 
-internal fun secureNearbySocket(socket: SSLSocket, server: Boolean) {
+private const val relayApplicationProtocol = "vellivex-nearby-relay/1"
+
+internal fun secureNearbySocket(socket: SSLSocket, server: Boolean, advertiseRelay: Boolean = true): Boolean {
     socket.useClientMode = !server
     if (server) socket.needClientAuth = true
     socket.enabledProtocols = socket.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
     val allowed = setOf("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
         "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
     socket.enabledCipherSuites = socket.supportedCipherSuites.filter { it in allowed }.toTypedArray()
+    // ALPN is inside the authenticated TLS handshake. Legacy clients and older Android versions keep direct text.
+    val offered = if (advertiseRelay && Build.VERSION.SDK_INT >= 29) {
+        try {
+            socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf(relayApplicationProtocol) }
+            true
+        } catch (_: UnsupportedOperationException) { false }
+    } else false
     socket.soTimeout = 12_000
     socket.startHandshake()
     socket.soTimeout = 0
+    return if (offered && Build.VERSION.SDK_INT >= 29) {
+        try { socket.applicationProtocol == relayApplicationProtocol } catch (_: UnsupportedOperationException) { false }
+    } else false
 }

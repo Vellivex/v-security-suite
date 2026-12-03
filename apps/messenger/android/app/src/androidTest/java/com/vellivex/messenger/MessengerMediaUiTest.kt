@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
@@ -72,6 +73,43 @@ class MessengerMediaUiTest {
             compose.onNodeWithText("Allow mobile data").performClick()
             compose.runOnIdle { assertEquals(MobileMediaPolicy.Allow, mediaPolicy(context)) }
         } finally { setMediaPolicy(context, previous) }
+    }
+
+    @Test fun searchFiltersCurrentChatAndClosesWithoutChangingTheComposer() {
+        compose.setContent { MaterialTheme { Chat(state, {}, { _, _ -> }, {}, {}, {}) } }
+        compose.onNodeWithText("Write a message").performTextInput("Unsent draft")
+        compose.onNodeWithContentDescription("Conversation options").performClick()
+        compose.onNodeWithText("Search messages").performClick()
+        compose.onNodeWithText("Search recent messages").performTextInput("NOTES")
+        compose.onNodeWithText("1 match").assertIsDisplayed()
+        compose.onNodeWithText("notes.txt").assertIsDisplayed()
+        compose.onNodeWithText("Search recent messages").performTextReplacement("unrelated")
+        compose.onNodeWithText("No matches in the loaded messages").assertIsDisplayed()
+        compose.onNodeWithText("Close search").performClick()
+        compose.onNodeWithText("Unsent draft").assertIsDisplayed()
+    }
+
+    @Test fun editingAndDeletingOwnSentTextRequireExplicitConfirmation() {
+        val original = sample.copy(text = "Before", timestampMillis = System.currentTimeMillis(),
+            sender = requireNotNull(state.userId), own = true, delivery = MessengerDelivery.Sent,
+            attachment = null, editableText = true)
+        var edit: Triple<String, String, String>? = null
+        var deleted: String? = null
+        val actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> },
+            edit = { id, before, after, done -> edit = Triple(id, before, after); done(true) },
+            delete = { id, done -> deleted = id; done(true) })
+        compose.setContent { MaterialTheme { Chat(state.copy(messages = listOf(original)), {}, { _, _ -> }, {}, {}, {}, actions = actions) } }
+        compose.onNodeWithContentDescription("Message actions").performClick()
+        compose.onNodeWithText("Edit").performClick()
+        compose.onNodeWithText("Message").performTextReplacement("After")
+        compose.runOnIdle { assertNull(edit) }
+        compose.onNodeWithText("Save edit").performClick()
+        compose.runOnIdle { assertEquals(Triple(original.id, "Before", "After"), edit) }
+        compose.onNodeWithContentDescription("Message actions").performClick()
+        compose.onNodeWithText("Delete for everyone").performClick()
+        compose.runOnIdle { assertNull(deleted) }
+        compose.onNodeWithText("Delete").performClick()
+        compose.runOnIdle { assertEquals(original.id, deleted) }
     }
 
     @Test fun replyRequiresExplicitSendAndReactionRequiresExplicitSelection() {

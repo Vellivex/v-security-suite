@@ -14,6 +14,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -26,6 +28,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -43,6 +46,7 @@ class MessengerBackgroundSyncService : Service() {
     private val repository get() = messenger.repository
     private val notifications get() = requireNotNull(getSystemService(NotificationManager::class.java))
     private var foreground = false
+    private var callMonitor: Job? = null
     private var lastAccount: String? = null
     private var lastRoom: String? = null
     private var listensForScreenOff = false
@@ -100,7 +104,24 @@ class MessengerBackgroundSyncService : Service() {
                     getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
                 val account = repository.state.value.userId
                 if (!readingThisChat && account != null && !messenger.alertPreferences.isMuted(account, event.roomId)) {
-                    publishIncomingMessage(account, event.roomId, event.preview)
+                    val expiry = event.callExpiresAt
+                    if (expiry == null || !messenger.alertPreferences.callAlerts) {
+                        publishIncomingMessage(account, event.roomId, event.preview)
+                    } else if (channelEnabled(notifications, INCOMING_CALLS_CHANNEL)) {
+                        messenger.alertPreferences.issueCallTicket(account, event.roomId, expiry)?.let { ticket ->
+                            postNotification(INCOMING_CALL_NOTIFICATION_ID, incomingCallNotification(this@MessengerBackgroundSyncService, ticket, expiry))
+                            callMonitor?.cancel()
+                            event.directCallId?.let { callId ->
+                                callMonitor = scope.launch {
+                                    val relay = MessengerCallRelay(this@MessengerBackgroundSyncService, account)
+                                    relay.awaitEndOfRing(callId, expiry) {
+                                        repository.state.value.userId == account && messenger.alertPreferences.acceptsCallTicket(ticket)
+                                    }
+                                    messenger.alertPreferences.clearCallAlert(ticket)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -166,6 +187,7 @@ class MessengerBackgroundSyncService : Service() {
         if (foreground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
+            messenger.alertPreferences.clearCallAlert()
         }
         active.value = false
         super.onDestroy()
@@ -238,6 +260,10 @@ class MessengerBackgroundSyncService : Service() {
     companion object {
         const val SYNC_STATUS_CHANNEL = "vellivex_sync_status"
         const val INCOMING_MESSAGES_CHANNEL = "vellivex_incoming_messages"
+        const val INCOMING_CALLS_CHANNEL = "vellivex_incoming_calls"
+        const val INCOMING_CALL_NOTIFICATION_ID = 1003
+        internal const val ACTION_OPEN_CALL = "com.vellivex.messenger.action.OPEN_VERIFIED_CALL"
+        internal const val EXTRA_CALL_TICKET = "call_ticket"
         const val SYNC_STATUS_NOTIFICATION_ID = 1001
         const val INCOMING_MESSAGE_NOTIFICATION_ID = 1002
         private const val ACTION_START = "com.vellivex.messenger.action.START_BACKGROUND_SYNC"
@@ -256,6 +282,11 @@ class MessengerBackgroundSyncService : Service() {
             // Preserve both the old Alpha10 channel and any system/user adjustments.
             val missing = listOf(
                 NotificationChannel(SYNC_STATUS_CHANNEL, "Background connection", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(INCOMING_CALLS_CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
+                    enableVibration(true)
+                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE), AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE).build())
+                },
                 NotificationChannel(INCOMING_MESSAGES_CHANNEL, "Incoming messages", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) },
             ).filter { manager.getNotificationChannel(it.id) == null }
             if (missing.isNotEmpty()) manager.createNotificationChannels(missing)
@@ -309,6 +340,27 @@ class MessengerBackgroundSyncService : Service() {
                 .setPublicVersion(publicVersion).build()
         }
 
+        internal fun incomingCallNotification(context: Context, ticket: String, expiresAt: Long): Notification {
+            val intent = Intent(context, MainActivity::class.java).setAction(ACTION_OPEN_CALL)
+                .putExtra(EXTRA_CALL_TICKET, ticket)
+                .setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val open = PendingIntent.getActivity(context, INCOMING_CALL_NOTIFICATION_ID, intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_CANCEL_CURRENT)
+            fun alert() = NotificationCompat.Builder(context, INCOMING_CALLS_CHANNEL)
+                .setSmallIcon(R.drawable.ic_messenger_notification)
+                .setContentTitle("Incoming Vellivex call")
+                .setContentText("Open Messenger to review the invitation.")
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setLocalOnly(true)
+            return alert()
+                .setContentIntent(open)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(alert().setVisibility(NotificationCompat.VISIBILITY_PUBLIC).build())
+                .setTimeoutAfter((expiresAt - System.currentTimeMillis()).coerceIn(1L, CALL_INVITE_LIFETIME + 10_000))
+                .setAutoCancel(true)
+                .build()
+        }
+
         private fun openAppIntent(context: Context, requestCode: Int): PendingIntent = PendingIntent.getActivity(
             context,
             requestCode,
@@ -316,23 +368,27 @@ class MessengerBackgroundSyncService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        fun settingsIntent(context: Context): Intent {
+        fun settingsIntent(context: Context, channel: String = INCOMING_MESSAGES_CHANNEL): Intent {
             val manager = context.getSystemService(NotificationManager::class.java)
-            return if (manager?.areNotificationsEnabled() == true && manager.getNotificationChannel(INCOMING_MESSAGES_CHANNEL) != null) {
+            return if (manager?.areNotificationsEnabled() == true && manager.getNotificationChannel(channel) != null) {
                 Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                    .putExtra(Settings.EXTRA_CHANNEL_ID, INCOMING_MESSAGES_CHANNEL)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
             } else {
                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             }
         }
+
+        private fun channelEnabled(manager: NotificationManager, channel: String): Boolean =
+            manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
 
         private fun notificationsAllowed(context: Context): Boolean {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return false
             return (Build.VERSION.SDK_INT < 33 ||
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
                 manager.areNotificationsEnabled() &&
-                manager.getNotificationChannel(INCOMING_MESSAGES_CHANNEL)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
+                (channelEnabled(manager, INCOMING_MESSAGES_CHANNEL) || ((context.applicationContext as MessengerApplication)
+                    .alertPreferences.callAlerts && channelEnabled(manager, INCOMING_CALLS_CHANNEL)))
         }
     }
 }
