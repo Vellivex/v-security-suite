@@ -27,7 +27,7 @@ from vellivex_email_state import EmailState, InvalidEmail, normalize_email, sign
 OWNER_EMAIL = "v@vellivex.com"
 STABLE_FILES = ("identity-secret", "synapse-signing.key", "macaroon-secret", "invited-emails")
 HOSTNAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
-PILOT_DATABASES = ("hardened.sqlite", "media-budget.sqlite")
+PILOT_DATABASES = ("hardened.sqlite", "media-budget.sqlite", "hardened-grandfather.sqlite")
 FORMAT = 1
 STOPPED_STATES = {"created", "dead", "exited"}
 ACTIVE_STATES = {"paused", "restarting", "running"}

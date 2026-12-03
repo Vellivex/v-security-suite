@@ -48,7 +48,11 @@ def build(revision, output):
     pins = {}
     alpha = 15 if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/vellivex_hardened.py"],
                                  stderr=subprocess.DEVNULL).returncode == 0 else 14
-    for name, old in (ALPHA15_BASELINE if alpha == 15 else BASELINE).items():
+    baseline = dict(ALPHA15_BASELINE if alpha == 15 else BASELINE)
+    if subprocess.run(["git", "cat-file", "-e", commit + ":" + ROOT + "/vellivex_hardened_pilot.py"],
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        baseline.update({"vellivex_hardened_pilot.py": None, "deploy/hardened_pilot.py": None})
+    for name, old in baseline.items():
         source = git("show", commit + ":" + ROOT + "/" + name)
         compile(source, name, "exec")
         payload["payload/" + name] = source

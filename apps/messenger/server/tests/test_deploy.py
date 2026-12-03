@@ -155,7 +155,7 @@ class DeploymentTests(unittest.TestCase):
             kwargs["stdout"].write(b"synthetic-pg")
         source_data = source_state / "synapse"
         import sqlite3
-        for name in ("hardened.sqlite", "media-budget.sqlite"):
+        for name in ("hardened.sqlite", "media-budget.sqlite", "hardened-grandfather.sqlite"):
             with sqlite3.connect(source_data / name) as fixture:
                 fixture.execute("CREATE TABLE evidence(sample INTEGER)")
                 fixture.execute("INSERT INTO evidence VALUES (47)")
@@ -174,7 +174,7 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(target, "database"), patch.object(target, "service_states", return_value=set()), \
                 patch.object(target, "compose", side_effect=load), patch("manage.subprocess.run", side_effect=age):
             restore(target, archive, self.root / "unused-identity")
-        for name in ("hardened.sqlite", "media-budget.sqlite"):
+        for name in ("hardened.sqlite", "media-budget.sqlite", "hardened-grandfather.sqlite"):
             snapshot = dest / "synapse" / name
             with sqlite3.connect(snapshot) as fixture:
                 self.assertEqual(fixture.execute("SELECT sample FROM evidence").fetchone(), (47,))
