@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|leave-hint)
+  attachments|attachment-lifecycle|attachment-photo|attachment-folder|leave-hint)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -244,17 +244,25 @@ case "$suite" in
   leave-hint)
     run_instrumentation 'MessengerAppLockFlowTest#userLeaveHintAndPartialPauseKeepUnlockedContent'
     exit ;;
-  attachments)
-    run_instrumentation MessengerAppLockFlowTest
-    run_instrumentation MessengerAttachmentGalleryTest
-    start_synapse gallery-send
-    run_instrumentation 'MessengerLockedMediaOpenTest#grantedGalleryPhotoReachesSecondAccountWithOnePinUnlock' \
-      -e messengerMailboxKey "$mailbox_key"
-    stop_synapse
-    start_synapse folder-send
-    run_instrumentation 'MessengerLockedMediaOpenTest#selectedFolderStaysInTheUnlockedChatAndHomeRelocks' \
-      -e messengerMailboxKey "$mailbox_key"
-    exit ;;
+  attachments|attachment-lifecycle|attachment-photo|attachment-folder)
+    result=0
+    if [[ $suite == attachments || $suite == attachment-photo ]]; then
+      start_synapse gallery-send
+      run_instrumentation 'MessengerLockedMediaOpenTest#grantedGalleryPhotoReachesSecondAccountWithOnePinUnlock' \
+        -e messengerMailboxKey "$mailbox_key" || result=1
+      stop_synapse
+    fi
+    if [[ $suite == attachments || $suite == attachment-folder ]]; then
+      start_synapse folder-send
+      run_instrumentation 'MessengerLockedMediaOpenTest#selectedFolderStaysInTheUnlockedChatAndHomeRelocks' \
+        -e messengerMailboxKey "$mailbox_key" || result=1
+      stop_synapse
+    fi
+    if [[ $suite == attachments || $suite == attachment-lifecycle ]]; then
+      run_instrumentation MessengerAppLockFlowTest || result=1
+      run_instrumentation MessengerAttachmentGalleryTest || result=1
+    fi
+    exit "$result" ;;
 esac
 
 if [[ $# == 5 ]]; then

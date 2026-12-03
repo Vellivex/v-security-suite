@@ -3,6 +3,7 @@ package com.vellivex.messenger
 import android.accessibilityservice.AccessibilityService
 import android.app.AlertDialog
 import android.app.KeyguardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -57,7 +58,8 @@ class MessengerAppLockFlowTest {
 
     @Test
     fun launcherRequiresCorrectPinAndRelocksAfterBackgroundAndRecreation() {
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        val launcher = Intent.makeMainActivity(ComponentName(context, MainActivity::class.java))
+        ActivityScenario.launch<MainActivity>(launcher).use { scenario ->
             assertLocked()
             scenario.onActivity { activity ->
                 val flags = activity.window.attributes.flags
@@ -90,7 +92,7 @@ class MessengerAppLockFlowTest {
 
             assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
             compose.waitUntil(10_000) { scenario.state == Lifecycle.State.CREATED }
-            scenario.moveToState(Lifecycle.State.RESUMED)
+            context.startActivity(Intent(launcher).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
             assertLocked()
             unlockToOnboarding()
 
