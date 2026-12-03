@@ -1,0 +1,62 @@
+name: Alpha12 biometric emulator acceptance
+on:
+  pull_request:
+    paths:
+      - '.github/qa/biometric/**'
+      - '.github/workflows/messenger-alpha12-biometric-emulator.yml'
+
+permissions:
+  actions: read
+
+jobs:
+  biometric:
+    if: github.repository == 'Vellivex/v-security-suite' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'qa/messenger-alpha12-biometric-emulator'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch source and validate product revision
+        env:
+          CHECK_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/Vellivex/v-security-suite.git
+          git fetch origin "$CHECK_SHA" c3db9062c2582ee2f46478f9d3be33dac2427217 --depth=2
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CHECK_SHA"
+          git diff --exit-code c3db9062c2582ee2f46478f9d3be33dac2427217 -- apps/messenger
+      - name: Restore verified Matrix SDK from the product build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/messenger-sdk"
+          mkdir "$bundle"
+          cd "$bundle"
+          curl --fail --location --silent --show-error --retry 3 -H "Authorization: Bearer $GH_TOKEN" -o bundle.zip \
+            https://api.github.com/repos/Vellivex/v-security-suite/actions/artifacts/15715106635/zip
+          echo 'f3cbef33fa94bedd66a3297b38fd115042300e57ee77898cb75aa8419e0907fd  bundle.zip' | sha256sum -c -
+          unzip -q bundle.zip
+          echo '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' | sha256sum -c -
+          test "$(cat source-commit.txt)" = c3db9062c2582ee2f46478f9d3be33dac2427217
+      - name: Build instrumented app and exercise Android fingerprint prompts
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$ANDROID_HOME/platform-tools:$PATH"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image='system-images;android-35;google_apis;x86_64'
+          "$tools/sdkmanager" --install 'platforms;android-36' 'build-tools;36.0.0' 'build-tools;35.0.0' 'platform-tools' emulator "$image"
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/biometric-avd"
+          mkdir -m 700 "$ANDROID_AVD_HOME"
+          "$tools/avdmanager" create avd --device pixel_5 --name biometric --package "$image" <<< no
+          sed -i '/^hw.fingerprint=/d' "$ANDROID_AVD_HOME/biometric.avd/config.ini"
+          echo 'hw.fingerprint=yes' >> "$ANDROID_AVD_HOME/biometric.avd/config.ini"
+          "$ANDROID_HOME/emulator/emulator" -avd biometric -port 5554 -accel on -cores 2 -memory 2048 \
+            -gpu swiftshader -no-window -no-audio -no-snapshot -no-boot-anim >"$RUNNER_TEMP/biometric-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          cp .github/qa/biometric/MessengerBiometricAvdTest.kt.txt apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerBiometricAvdTest.kt
+          (cd apps/messenger/android && ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" assembleDebug assembleDebugAndroidTest)
+          python3 -u .github/qa/biometric/exercise.py

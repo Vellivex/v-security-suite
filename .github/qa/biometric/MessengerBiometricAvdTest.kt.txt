@@ -1,0 +1,75 @@
+package com.vellivex.messenger
+
+import android.util.Log
+import androidx.activity.compose.setContent
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Runs only on a freshly provisioned AVD. No account or real messages are used. */
+@OptIn(ExperimentalTestApi::class)
+@RunWith(AndroidJUnit4::class)
+class MessengerBiometricAvdTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    private fun awaitText(label: String) {
+        compose.waitUntil(60_000) { compose.onAllNodes(hasText(label)).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    @Test fun enableCancelAndUnlock() {
+        val store = MessengerAppLockStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        assertFalse(store.enabled)
+        assertTrue(store.enroll("608357"))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val biometric = MessengerBiometricUnlock(activity)
+                assertTrue("Android must have an enrolled strong biometric", biometric.available())
+                activity.setContent {
+                    MaterialTheme {
+                        MessengerAppLockSettings(store, biometric, canUseBiometrics = true, onSettingsChanged = {}, onClose = {})
+                    }
+                }
+            }
+            awaitText("App Lock is on")
+            compose.onNodeWithText("Biometric unlock").performScrollTo().performClick()
+            fun submit(digits: String) {
+                compose.onNode(hasSetTextAction() and hasText("Current PIN")).performScrollTo().performTextReplacement(digits)
+                compose.onNodeWithText("Confirm").performClick()
+            }
+            submit("111111")
+            awaitText("Couldn’t confirm the current PIN. Try again.")
+            assertFalse(store.biometricEnabled)
+            submit("608357")
+            awaitText("App Lock is on")
+            assertTrue(store.biometricEnabled)
+            Log.i("VellivexBioQA", "PIN_CONFIRMED_BIOMETRICS_ENABLED")
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            awaitText("Messenger is locked")
+            compose.onNodeWithText("Use biometrics").performClick()
+            Log.i("VellivexBioQA", "CANCEL_PROMPT")
+            awaitText("Enter your Messenger PIN to unlock.")
+            awaitText("Messenger is locked")
+            assertTrue(compose.onAllNodes(hasText("Email address")).fetchSemanticsNodes().isEmpty())
+            compose.onNodeWithText("Use biometrics").performClick()
+            Log.i("VellivexBioQA", "SCAN_ENROLLED_FINGER")
+            awaitText("Email address")
+            assertTrue(compose.onAllNodes(hasText("Messenger is locked")).fetchSemanticsNodes().isEmpty())
+            Log.i("VellivexBioQA", "GATE_OPEN_AFTER_SCAN")
+        }
+        assertTrue(store.disable("608357"))
+    }
+}
