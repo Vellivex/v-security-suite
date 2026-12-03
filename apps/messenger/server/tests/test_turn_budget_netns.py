@@ -38,10 +38,19 @@ print(n,flush=True)"""
                            text=True,stdout=subprocess.PIPE)
         try:
             assert p.stdout.readline().strip()=="ready"
-            run("ip","netns","exec",sender,sys.executable,"-c",
-                "import socket,sys;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind((sys.argv[1],0));"
-                "[s.sendto(b'x'*128,(sys.argv[2],int(sys.argv[3]))) for _ in range(int(sys.argv[4]))]",
-                source,destination,str(port),str(count))
+            sender_code = """import errno, socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind((sys.argv[1], 0))
+    for _ in range(int(sys.argv[4])):
+        try:
+            s.sendto(b'x' * 128, (sys.argv[2], int(sys.argv[3])))
+        except PermissionError as exc:
+            # A local nftables output drop can report EPERM directly to sendto.
+            if exc.errno != errno.EPERM:
+                raise
+"""
+            run("ip", "netns", "exec", sender, sys.executable, "-c", sender_code,
+                source, destination, str(port), str(count))
             result=int(p.stdout.readline()); assert p.wait(timeout=3)==0
             return result
         finally:

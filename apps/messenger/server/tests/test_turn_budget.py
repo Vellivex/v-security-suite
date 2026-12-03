@@ -53,6 +53,25 @@ class TurnBudgetTest(unittest.TestCase):
         self.assertEqual(self.budget.grant(200,8),0)
         with self.assertRaises(ValueError): self.budget.grant(1,1)
 
+    def test_verified_cash_free_plan_uses_the_same_non_refillable_journal(self):
+        size = 1024 ** 3
+        expiry = self.now + timedelta(minutes=5)
+        def approve(plan="free", limit=size, verified_cents=1000, reserve=980, rate=9):
+            return self.budget.approve_free_plan("2026-12", limit, plan, verified_cents, reserve, rate, expiry)
+        for change in ({"plan": "paid"}, {"limit": size + 1}, {"verified_cents": 999},
+                       {"reserve": -1}, {"rate": 0}, {"rate": 10}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                approve(**change)
+        self.assertEqual(approve(), size)
+        self.assertEqual(self.budget.grant(size, 86400), 0)
+        self.assertIn("timeout 300s", self.calls[-1])
+        with self.assertRaises(ValueError):
+            self.approve()
+        with self.assertRaises(ValueError):
+            approve()
+        with self.assertRaises(ValueError):
+            self.budget.grant(1, 1)
+
     def test_parallel_grants_cannot_reissue_an_allowance(self):
         self.approve()
         def grant(_):

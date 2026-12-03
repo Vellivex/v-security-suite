@@ -15,7 +15,7 @@ Obtain approval to publish the existing Stockholm instance IPv4 in a **DNS-only 
 
 Mobile testers can change public addresses. Restrict sources to known tester IPv4 ranges where feasible, or obtain explicit approval for IPv4 internet sources. Record the exact new security-group rule IDs and DNS record ID. Keep the host's TCP 80/443, SSH, existing HTTPS tunnel and database unchanged. This pilot supports IPv4. Corporate networks requiring TLS on 443 remain a separate field case.
 
-Before each activation, verify the AWS account is **still on a free plan that cannot incur charges**, its free-plan expiry instant, remaining in-period transfer allowance, and a conservative reserve for every other workload. A credit balance alone does not establish either coverage or bytes. Verify the existing instance and its existing IPv4, direct Internet gateway, absence of paid intermediary hops, instance CPU-credit terms, and available CPU/memory. The pilot creates no cloud resource and requires no account-plan upgrade. Do not activate on missing or ambiguous information. Other applications and cloud services have independent usage. Use a short grant and close the pilot immediately if the account changes plans.
+Verify the existing instance and IPv4, direct Internet gateway, absence of paid intermediary hops, instance CPU-credit terms, and available CPU/memory. Confirm in AWS Billing that the account is on the **Free plan** and the approval deadline falls within its remaining term. Before activation choose one of the two checks in step 5. Both reserve headroom for other workloads and use the same nonrenewable byte cap. The Free plan closes if its credits are exhausted. Stop the pilot before switching the account to a paid plan. See [AWS Free plan terms](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html).
 
 Inspect the host's existing IPv4 forwarding, Docker `DOCKER-USER` chain, interface, address, routes, port bindings, firewall/NAT policy, existing host logs, systemd `NetworkNamespacePath` and `LoadCredential` support. The host installer refuses address/subnet/port conflicts. Check the security group and existing NAT for conflicting rules as well. Reserve sufficient space for the existing Messenger operator's verified encrypted backup and complete its restore verification before the approved brief Synapse restart.
 
@@ -35,13 +35,20 @@ Use the reviewed release on the existing host. The root commands below run only 
        sudo python3 /usr/local/lib/vellivex-turn/turn_network.py up \
          --uplink "$existing_uplink" --private "$existing_private_ipv4" --public "$existing_public_ipv4"
 
-5. Record the one-time maximum for the current UTC month. The example ceiling is **1 GiB aggregate**, counting ingress and egress together. The operator requires at least twice that amount of verified transfer headroom after the other-workload reserve. Use a smaller ceiling if needed. An existing month's journal cannot be overwritten. The deadline must include an explicit time zone.
+5. Record the one-time maximum for the current UTC month. The example ceiling is **1 GiB aggregate**, counting ingress and egress together. An existing month's journal cannot be overwritten. The deadline must include an explicit time zone. For a pilot using the measured shared free transfer allowance, reserve twice the pilot ceiling after deducting the other workloads' expected bytes.
 
        sudo python3 /usr/local/lib/vellivex-turn/turn_budget.py approve \
          --month "$verified_utc_month" --ceiling-bytes 1073741824 \
          --verified-free-bytes "$verified_remaining_transfer_bytes" \
          --other-use-reserve-bytes "$reserved_other_transfer_bytes" \
          --free-plan-until "$verified_free_plan_deadline"
+
+   When AWS Billing confirms the no-charge Free plan and shows the remaining credit balance, the following alternative works without an account-wide free-transfer usage figure. Check the official [Stockholm AWS Data Transfer Price List](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/eu-north-1/index.json) for `EUN1-DataTransfer-Out-Bytes`, direct outbound to `External`. Take the highest on-demand USD/GB tier and round up to whole cents. At $0.09/GB the operator reserves 20 cents for 1 GiB. This uses twice the IP-byte ceiling at decimal GB pricing even if all shared free transfer has been spent. Enter the current credit balance and reserve in whole US cents. The additional credit headroom covers this pilot's metered internet transfer. Other instances and workloads use their own share of the balance.
+
+       sudo python3 /usr/local/lib/vellivex-turn/turn_budget.py approve-free-plan \
+         --month "$verified_utc_month" --ceiling-bytes 1073741824 --verified-account-plan free \
+         --available-credit-cents "$available_credit_cents" --other-use-reserve-cents "$other_workload_credit_cents" \
+         --maximum-usd-cents-per-gb "$verified_regional_rate_cents" --free-plan-until "$verified_free_plan_deadline"
 
 6. Apply the approved DNS record and limited inbound rules, then start the isolated service (`sudo systemctl daemon-reload` and `sudo systemctl start vellivex-turn-pilot.service`). It has no automatic restart or boot activation. Use `systemctl is-active` to check its process. Ensure systemd did not activate the distribution coturn service.
 7. As the deployment owner, publish the authenticated discovery settings and reload Synapse on the existing compose project. This uses its deployment lock and refuses to replace an unrelated TURN configuration. The only new settings are TURN URLs, a private file-backed secret, 1-hour credentials and disabled guest issuance.
