@@ -322,7 +322,7 @@ jobs:
       - name: Install the local virtual audio backend
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          sudo apt-get install -y --no-install-recommends ffmpeg pulseaudio pulseaudio-utils
       - name: Run native production HTTPS and local Synapse instrumentation
         id: instrumentation
         shell: bash
@@ -355,6 +355,7 @@ jobs:
             ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerLockedMediaOpenTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerErasureTransportTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerEmergencyDeviceTest*.log

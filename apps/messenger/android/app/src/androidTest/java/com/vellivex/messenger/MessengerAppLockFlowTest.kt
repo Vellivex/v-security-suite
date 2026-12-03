@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -59,6 +60,26 @@ class MessengerAppLockFlowTest {
             waitForText("Incorrect PIN. Try again.")
             assertLocked()
             unlockToOnboarding()
+
+            // An in-app window can take focus without sending the user out of Messenger.
+            lateinit var dialog: AlertDialog
+            scenario.onActivity { activity ->
+                dialog = AlertDialog.Builder(activity).setMessage("Fixture confirmation")
+                    .setPositiveButton(android.R.string.ok, null).create()
+                dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                dialog.show()
+            }
+            try {
+                compose.waitUntil(10_000) {
+                    var dialogHasFocus = false
+                    scenario.onActivity { dialogHasFocus = dialog.window?.decorView?.hasWindowFocus() == true }
+                    dialogHasFocus
+                }
+            } finally {
+                scenario.onActivity { dialog.dismiss() }
+            }
+            waitForText("Email address")
+            compose.onNodeWithText("Messenger is locked").assertDoesNotExist()
 
             scenario.moveToState(Lifecycle.State.CREATED)
             scenario.moveToState(Lifecycle.State.RESUMED)

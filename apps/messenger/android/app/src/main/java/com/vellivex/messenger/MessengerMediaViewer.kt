@@ -19,13 +19,17 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.ImageView
 import androidx.annotation.RequiresApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -39,8 +43,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -60,8 +66,9 @@ private const val MAX_VIDEO_MILLIS = 60_000L
 private const val MAX_VOICE_MILLIS = 120_000L
 private const val MAX_AUDIO_MILLIS = 600_000L
 
-/** The caller owns the authenticated bytes. Native codecs never receive a file path or remote URL. */
-private class AttachmentDataSource(private var bytes: ByteArray?) : MediaDataSource() {
+/** Keep the native reader's buffer valid even when the chat discards its preview during playback. */
+private class AttachmentDataSource(input: ByteArray) : MediaDataSource() {
+    private var bytes: ByteArray? = input.copyOf()
     @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
         val data = bytes ?: return -1
         if (position < 0 || offset < 0 || size < 0 || offset > buffer.size - size) throw IOException("Invalid media read")
@@ -73,7 +80,7 @@ private class AttachmentDataSource(private var bytes: ByteArray?) : MediaDataSou
         return count
     }
     @Synchronized override fun getSize(): Long = bytes?.size?.toLong() ?: -1L
-    @Synchronized override fun close() { bytes = null }
+    @Synchronized override fun close() { bytes?.fill(0); bytes = null }
 }
 
 private data class MediaTracks(val width: Int, val height: Int, val durationMillis: Long)
@@ -86,7 +93,7 @@ internal fun inspectMessengerMediaDuration(bytes: ByteArray, mimeType: String): 
 
 private fun inspectTracks(bytes: ByteArray, video: Boolean): MediaTracks? {
     if (bytes.isEmpty() || bytes.size > MAX_ATTACHMENT_BYTES || !recognizableMediaContainer(bytes)) return null
-    val extractor = MediaExtractor()
+    val extractor = try { MediaExtractor() } catch (_: RuntimeException) { return null }
     val source = AttachmentDataSource(bytes)
     try {
         extractor.setDataSource(source)
@@ -124,7 +131,10 @@ private fun inspectTracks(bytes: ByteArray, video: Boolean): MediaTracks? {
         return MediaTracks(width, height, (lengthUs + 999) / 1000)
     } catch (_: IOException) { return null }
     catch (_: RuntimeException) { return null }
-    finally { extractor.release(); source.close() }
+    finally {
+        try { extractor.release() } catch (_: RuntimeException) { }
+        source.close()
+    }
 }
 
 private fun recognizableMediaContainer(data: ByteArray): Boolean {
@@ -146,7 +156,7 @@ private sealed interface PreviewContent {
 }
 
 @Composable
-internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray) {
+internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray, revealInChat: Boolean = false) {
     val resources = LocalContext.current.resources
     val preview by produceState<PreviewContent>(PreviewContent.Loading, attachment, bytes) {
         value = withContext(Dispatchers.IO) {
@@ -162,20 +172,44 @@ internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteA
             } ?: PreviewContent.Unavailable
         }
     }
-    when (val p = preview) {
+    if (revealInChat) {
+        val requester = remember(bytes) { BringIntoViewRequester() }
+        Box(Modifier.fillMaxWidth().bringIntoViewRequester(requester)) {
+            MediaPreviewContent(preview, attachment.name, bytes)
+        }
+        LaunchedEffect(requester, preview) {
+            if (preview != PreviewContent.Loading) {
+                // The message grows after decoding, including when it was the bottom row in the chat.
+                withFrameNanos { }
+                requester.bringIntoView()
+            }
+        }
+    } else {
+        MediaPreviewContent(preview, attachment.name, bytes)
+    }
+}
+
+@Composable
+private fun MediaPreviewContent(p: PreviewContent, name: String, bytes: ByteArray) {
+    when (p) {
         PreviewContent.Loading -> CircularProgressIndicator()
         PreviewContent.Unavailable -> Text("A private preview is unavailable for this file.")
         is PreviewContent.Picture -> key(p.drawable) {
             val drawable = p.drawable
-            AndroidView(factory = { context -> ImageView(context).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                adjustViewBounds = true
-                contentDescription = attachment.name
-                setImageDrawable(drawable)
-            } }, modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp, max = 300.dp))
-            LifecycleResumeEffect(drawable) {
-                (drawable as? Animatable)?.start()
-                onPauseOrDispose { (drawable as? Animatable)?.stop() }
+            val bounds = Modifier.fillMaxWidth().heightIn(min = 60.dp, max = 300.dp)
+            if (drawable is BitmapDrawable) {
+                Image(bitmap = drawable.bitmap.asImageBitmap(), contentDescription = name, modifier = bounds)
+            } else {
+                AndroidView(factory = { context -> ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    adjustViewBounds = true
+                    contentDescription = name
+                    setImageDrawable(drawable)
+                } }, modifier = bounds)
+                LifecycleResumeEffect(drawable) {
+                    (drawable as? Animatable)?.start()
+                    onPauseOrDispose { (drawable as? Animatable)?.stop() }
+                }
             }
         }
         is PreviewContent.PlainText -> Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
@@ -272,7 +306,7 @@ private class AttachmentPlayer(context: Context, bytes: ByteArray, private val t
             media.setAudioAttributes(attributes)
             media.setOnErrorListener { _, _, _ -> if (!closed) fail(); true }
             media.setOnCompletionListener {
-                if (!closed) { playing = false; manager?.abandonAudioFocusRequest(focus) }
+                if (!closed) { playing = false; releaseFocus() }
             }
             media.setOnPreparedListener {
                 if (!closed) {
@@ -300,21 +334,28 @@ private class AttachmentPlayer(context: Context, bytes: ByteArray, private val t
         if (closed || !playing) return
         try { media.pause() } catch (_: RuntimeException) { fail() }
         playing = false
-        manager?.abandonAudioFocusRequest(focus)
+        releaseFocus()
+    }
+    private fun releaseFocus() {
+        try { manager?.abandonAudioFocusRequest(focus) } catch (_: RuntimeException) { }
     }
     fun position(): Int = if (ready && !closed) try { media.currentPosition } catch (_: IllegalStateException) { 0 } else 0
     fun close() {
         if (closed) return
         closed = true; playing = false; ready = false
-        manager?.abandonAudioFocusRequest(focus)
-        media.release(); data.close()
+        releaseFocus()
+        try { media.release() } catch (_: RuntimeException) { }
+        data.close()
     }
 }
 
 @Composable
 private fun AttachmentPlayback(bytes: ByteArray, tracks: MediaTracks) {
     val context = LocalContext.current
-    val player = remember(bytes) { AttachmentPlayer(context, bytes, tracks) }
+    val player = remember(bytes) {
+        try { AttachmentPlayer(context, bytes, tracks) } catch (_: RuntimeException) { null }
+    }
+    if (player == null) { Text("Playback is unavailable on this phone."); return }
     DisposableEffect(player) {
         player.prepare()
         onDispose { player.close() }

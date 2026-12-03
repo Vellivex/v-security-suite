@@ -1,6 +1,7 @@
 package com.vellivex.messenger
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -35,14 +36,22 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal class ChatMediaActions(val attach: () -> Unit, val preview: (MessengerMessage) -> Unit, val save: (MessengerMessage) -> Unit)
+internal class ChatMediaActions(
+    val attach: () -> Unit,
+    val preview: (MessengerMessage) -> Unit,
+    val save: (MessengerMessage) -> Unit,
+    val openedId: String? = null,
+    val transferring: Boolean = false,
+    val reader: @Composable (MessengerMessage) -> Unit = {},
+)
 private data class MediaRead(val event: MessengerMessage, val export: Uri? = null)
-private data class OpenMedia(val event: MessengerMessage, val bytes: ByteArray)
 
 internal fun MessengerRoom?.allowsMediaRead(): Boolean = this != null && encrypted && membership == MessengerMembership.Joined &&
     (if (isGroup) canReadHistory else peerVerified)
@@ -74,13 +83,14 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
     var caption by remember { mutableStateOf("") }
-    var preview by remember { mutableStateOf<OpenMedia?>(null) }
+    var openedId by remember { mutableStateOf<String?>(null) }
+    var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var confirmation by remember { mutableStateOf<MediaRead?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var progress by remember { mutableStateOf<String?>(null) }
     var runningJob by remember { mutableStateOf<Job?>(null) }
     fun clearDraft() { draft?.bytes?.fill(0); draft = null; caption = "" }
-    fun clearPreview() { preview?.bytes?.fill(0); preview = null }
+    fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null }
     fun clearUi() {
         runningJob?.cancel(); runningJob = null; progress = null
         choosing = false; recording = false; notice = null; confirmation = null
@@ -88,19 +98,28 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearUi() }
+    BackHandler(enabled = openedId != null) { clearUi() }
     LaunchedEffect(state.selectedRoom.allowsMediaRead()) {
         if (!state.selectedRoom.allowsMediaRead()) clearUi()
     }
+    LaunchedEffect(openedId, state.messages) {
+        val id = openedId ?: return@LaunchedEffect
+        if (state.messages.none { it.id == id && it.attachment != null }) clearUi()
+    }
     fun task(label: String, operation: suspend () -> Unit) {
         if (runningJob?.isActive == true) return
-        runningJob = scope.launch {
-            progress = label
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try { operation() }
             catch (e: CancellationException) { throw e }
             catch (e: MessengerFailure) { notice = e.message ?: "The attachment could not be opened." }
             catch (_: Exception) { notice = "The attachment operation could not finish. Check your connection or choose the file again." }
-            finally { progress = null }
+            finally {
+                if (runningJob === coroutineContext.job) { progress = null; runningJob = null }
+            }
         }
+        runningJob = job
+        progress = label
+        job.start()
     }
     fun read(request: MediaRead, approvedMobile: Boolean = false) {
         val attachment = request.event.attachment ?: return
@@ -119,7 +138,9 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 if (current.userId != owner || current.selectedRoomId != room || !current.selectedRoom.allowsMediaRead() ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
                 if (destination == null) {
-                    clearPreview(); preview = OpenMedia(request.event, bytes); retained = true
+                    if (openedId != request.event.id) return@task
+                    previewBytes = bytes
+                    retained = true
                 } else {
                     withContext(Dispatchers.IO) {
                         context.contentResolver.openOutputStream(destination, "wt")?.use { it.write(bytes) }
@@ -189,25 +210,51 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 }
             }) { Text("Send attachment") } }, dismissButton = { TextButton(onClick = { clearDraft() }, enabled = progress == null) { Text("Discard") } })
     }
-    preview?.let { opened -> opened.event.attachment?.let { attachment ->
-        AlertDialog(onDismissRequest = ::clearPreview, title = { Text(safeMediaName(attachment.name)) },
-            text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(mediaDetails(attachment), style = MaterialTheme.typography.bodySmall)
-                MessengerMediaPreview(attachment, opened.bytes)
-                if (opened.event.text.isNotBlank()) Text(opened.event.text)
-                Text("A saved copy is stored outside Messenger.", style = MaterialTheme.typography.bodySmall)
-            } }, confirmButton = { TextButton(onClick = ::clearPreview) { Text("Close") } },
-            dismissButton = { TextButton(onClick = { chooseSave(opened.event) }) { Text("Save a copy…") } })
-    } }
-    confirmation?.let { requested -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text("Download using mobile data?") },
+    confirmation?.takeIf { it.export != null }?.let { requested -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text("Download using mobile data?") },
         text = { Text("Wi-Fi is unavailable. Download ${safeMediaName(requested.event.attachment?.name.orEmpty())} now?") },
         confirmButton = { TextButton(onClick = { confirmation = null; read(requested, approvedMobile = true) }) { Text("Download") } },
         dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } }) }
-    if (progress != null && draft == null) AlertDialog(onDismissRequest = {}, title = { Text(progress.orEmpty()) },
+    if (progress != null && draft == null && openedId == null) AlertDialog(onDismissRequest = {}, title = { Text(progress.orEmpty()) },
         text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = { TextButton(onClick = { runningJob?.cancel(); progress = null }) { Text("Cancel") } })
-    notice?.let { AlertDialog(onDismissRequest = { notice = null }, title = { Text("Attachment") }, text = { Text(it) },
+    notice?.takeIf { openedId == null }?.let { AlertDialog(onDismissRequest = { notice = null }, title = { Text("Attachment") }, text = { Text(it) },
         confirmButton = { TextButton(onClick = { notice = null }) { Text("OK") } }) }
-    return ChatMediaActions(attach = { choosing = true }, preview = { read(MediaRead(it)) }, save = ::chooseSave)
+    return ChatMediaActions(
+        attach = { clearUi(); choosing = true },
+        preview = { event ->
+            if (runningJob?.isActive != true) {
+                clearUi()
+                openedId = event.id
+                read(MediaRead(event))
+            }
+        },
+        save = { event -> clearUi(); chooseSave(event) },
+        openedId = openedId,
+        transferring = progress != null,
+        reader = { event ->
+            val bytes = previewBytes
+            val request = confirmation
+            val detail = notice
+            val operation = progress
+            if (bytes != null && event.attachment != null) MessengerMediaPreview(event.attachment, bytes, revealInChat = true)
+            if (request != null) {
+                Text("Download using mobile data?")
+                TextButton(onClick = { confirmation = null; read(request, approvedMobile = true) }) { Text("Download") }
+            }
+            if (operation != null) {
+                Text(operation)
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            if (detail != null) Text(detail)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = ::clearUi) { Text("Close") }
+                if (bytes != null) TextButton(onClick = { chooseSave(event) }) { Text("Save a copy…") }
+                if (detail != null && bytes == null) TextButton(onClick = {
+                    notice = null
+                    read(MediaRead(event))
+                }) { Text("Retry") }
+            }
+        },
+    )
 }
 
 @Composable
