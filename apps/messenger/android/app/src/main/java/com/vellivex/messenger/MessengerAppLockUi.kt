@@ -53,7 +53,7 @@ import kotlinx.coroutines.withContext
 private const val PIN_LENGTH = 6
 
 @Composable
-private fun PinField(label: String, value: String, onChange: (String) -> Unit, enabled: Boolean, modifier: Modifier = Modifier) {
+internal fun PinField(label: String, value: String, onChange: (String) -> Unit, enabled: Boolean, modifier: Modifier = Modifier) {
     OutlinedTextField(
         value = value,
         onValueChange = { input -> if (input.length <= PIN_LENGTH && input.all { it in '0'..'9' }) onChange(input) },
@@ -67,7 +67,7 @@ private fun PinField(label: String, value: String, onChange: (String) -> Unit, e
 }
 
 @Composable
-private fun retrySeconds(store: MessengerAppLockStore, revision: Int): Long {
+internal fun retrySeconds(store: MessengerAppLockStore, revision: Int): Long {
     val seconds by produceState(0L, store, revision) {
         val initial = withContext(Dispatchers.IO) { store.retryAfterMillis() }
         val start = SystemClock.elapsedRealtime()
@@ -82,7 +82,7 @@ private fun retrySeconds(store: MessengerAppLockStore, revision: Int): Long {
 }
 
 @Composable
-private fun PinMessage(message: String) {
+internal fun PinMessage(message: String) {
     Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
 }
 
@@ -92,6 +92,8 @@ internal fun MessengerLockedScreen(
     canUseBiometrics: Boolean,
     onBiometricUnlock: () -> Unit,
     onPinUnlocked: () -> Unit,
+    checkPin: suspend (String) -> MessengerUnlockResult,
+    onEmergencyTriggered: () -> Unit,
     biometricMessage: String? = null,
 ) {
     val scope = rememberCoroutineScope()
@@ -116,11 +118,14 @@ internal fun MessengerLockedScreen(
                         val entry = pin
                         pin = ""
                         scope.launch {
-                            val unlocked = withContext(Dispatchers.IO) { store.verify(entry) }
-                            busy = false
-                            if (unlocked) onPinUnlocked() else {
-                                error = "Incorrect PIN. Try again."
-                                revision++
+                            when (checkPin(entry)) {
+                                MessengerUnlockResult.Unlocked -> { busy = false; onPinUnlocked() }
+                                MessengerUnlockResult.Emergency -> onEmergencyTriggered()
+                                MessengerUnlockResult.Denied -> {
+                                    busy = false
+                                    error = "Incorrect PIN. Try again."
+                                    revision++
+                                }
                             }
                         }
                     }
@@ -145,6 +150,7 @@ internal fun MessengerAppLockSettings(
     canUseBiometrics: Boolean,
     onSettingsChanged: () -> Unit,
     onClose: () -> Unit,
+    emergency: MessengerEmergencySettingsActions? = null,
 ) {
     val scope = rememberCoroutineScope()
     var action by remember { mutableStateOf<LockAction?>(null) }
@@ -156,11 +162,14 @@ internal fun MessengerAppLockSettings(
     var revision by remember { mutableIntStateOf(0) }
     var enabled by remember { mutableStateOf<Boolean?>(null) }
     var usesBiometric by remember { mutableStateOf(false) }
+    var hasEmergencyPin by remember { mutableStateOf(false) }
+    var showEmergency by remember { mutableStateOf(false) }
     val seconds = retrySeconds(store, revision)
     LaunchedEffect(store, revision) {
-        val state = withContext(Dispatchers.IO) { store.enabled to store.biometricEnabled }
+        val state = withContext(Dispatchers.IO) { Triple(store.enabled, store.biometricEnabled, store.emergencyEnabled) }
         enabled = state.first
         usesBiometric = state.second
+        hasEmergencyPin = state.third
     }
     fun select(next: LockAction?) {
         current = ""
@@ -170,6 +179,17 @@ internal fun MessengerAppLockSettings(
         action = next
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { select(null) }
+    if (showEmergency && emergency != null) {
+        MessengerEmergencySettingsDialog(emergency, store, close = {
+            showEmergency = false
+            revision++
+        }, changed = {
+            showEmergency = false
+            revision++
+            onSettingsChanged()
+        })
+        return
+    }
     val selected = action
     val needsNewPin = selected == LockAction.Enroll || selected == LockAction.Change
     val needsCurrent = selected != LockAction.Enroll
@@ -198,7 +218,10 @@ internal fun MessengerAppLockSettings(
                                     Switch(checked = usesBiometric, onCheckedChange = null)
                                 }
                             }
-                            TextButton(onClick = { select(LockAction.Disable) }) { Text(LockAction.Disable.label) }
+                            if (emergency != null) OutlinedButton(onClick = { showEmergency = true }) { Text("Emergency deletion") }
+                            val canDisable = !hasEmergencyPin && (emergency == null || emergency.phase == ErasurePhase.Off)
+                            if (canDisable) TextButton(onClick = { select(LockAction.Disable) }) { Text(LockAction.Disable.label) }
+                            else Text("Finish or turn off emergency deletion before turning off App Lock.", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 } else {

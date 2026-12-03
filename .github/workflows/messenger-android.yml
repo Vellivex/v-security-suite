@@ -346,6 +346,10 @@ jobs:
             ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerErasureTransportTest.log
+            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyDeviceTest*.log
+            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUninstall.log
             ${{ runner.temp }}/messenger-evidence/MessengerLocalSynapseTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerOnboardingFlowTest.log
             ${{ runner.temp }}/messenger-evidence/MessengerOnboardingRestartTest.log

@@ -25,6 +25,45 @@ def http(method, base, route, body=None, bearer=None):
         return error.code, {}
 
 
+def check_owner_erasure(origin, mailbox, secret, email, token):
+    """Exercise only this run's generated example.test account on the loopback fixture."""
+    assert origin.startswith("http://127.0.0.1:") and mailbox.startswith("http://127.0.0.1:")
+    assert email.endswith("@example.test")
+    erasure = "/_synapse/client/vellivex/erasure/"
+    request = {"email": email, "action": "enroll"}
+    assert http("POST", origin, erasure + "request", request)[0] in (401, 403)
+    status, challenge = http("POST", origin, erasure + "request", request, token)
+    if status == 429:
+        # The fixture deliberately retains the normal one-minute OTP resend window.
+        time.sleep(61)
+        status, challenge = http("POST", origin, erasure + "request", request, token)
+    assert status == 200 and set(challenge) == {"challenge_id"}, status
+    status, delivery = http("GET", mailbox, "/" + challenge["challenge_id"], bearer=secret)
+    assert status == 200, status
+    credential = secrets.token_urlsafe(32)
+    status, result = http("POST", origin, erasure + "confirm",
+                          {**challenge, "action": "enroll", "code": delivery["code"], "credential": credential}, token)
+    assert status == 200 and result.get("state") == "armed", status
+    assert http("GET", origin, "/_matrix/client/v3/account/whoami", bearer=token)[0] == 200
+    # A normal sign-out cannot substitute for closure: the one-use account credential
+    # must close this account, invalidate its session, and leave a replayable receipt.
+    for _ in range(30):
+        status, result = http("POST", origin, erasure + "execute", {"credential": credential})
+        if status == 200 and result.get("state") == "complete":
+            break
+        assert status == 202 and result.get("state") == "pending", status
+        time.sleep(1)
+    else:
+        raise AssertionError("Synthetic account closure did not complete")
+    assert http("POST", origin, erasure + "execute", {"credential": credential}) == (200, {"state": "complete"})
+    assert http("GET", origin, "/_matrix/client/v3/account/whoami", bearer=token)[0] in (401, 403)
+    status, challenge = http("POST", origin, "/_synapse/client/vellivex/email/request", {"email": email})
+    assert status == 200 and set(challenge) == {"challenge_id"}, status
+    assert http("GET", mailbox, "/" + challenge["challenge_id"], bearer=secret)[0] == 404
+    assert http("POST", origin, "/_synapse/client/vellivex/email/verify", {**challenge, "code": "00000000"})[0] == 403
+    print("PASS loopback owner-authorized account closure, idempotent receipt, session invalidation and blocked re-login")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default=8008, type=int)
@@ -69,7 +108,18 @@ def main():
     assert http("POST", origin, matrix + "login", login)[0] == 403
     status, identity = http("GET", origin, matrix + "account/whoami", bearer=session["access_token"])
     assert status == 200 and identity["user_id"] == session["user_id"], status
-    assert http("POST", origin, matrix + "logout", {}, bearer=session["access_token"])[0] == 200
+    # End one additional session explicitly and keep the first active for the closure check.
+    status, second_challenge = http("POST", origin, api + "request", {"email": f"control-{secrets.token_hex(5)}@example.test"})
+    assert status == 200, status
+    status, second_delivery = http("GET", mailbox, "/" + second_challenge["challenge_id"], bearer=secret)
+    assert status == 200, status
+    status, second_verified = http("POST", origin, api + "verify", {**second_challenge, "code": second_delivery["code"]})
+    assert status == 200, status
+    status, control = http("POST", origin, matrix + "login", {"type": "m.login.token", "token": second_verified["login_token"]})
+    assert status == 200, status
+    check_owner_erasure(origin, mailbox, secret, email, session["access_token"])
+    assert http("GET", origin, matrix + "account/whoami", bearer=control["access_token"])[0] == 200
+    assert http("POST", origin, matrix + "logout", {}, bearer=control["access_token"])[0] == 200
     print("PASS synthetic email delivery, wrong-code denial, one-use code, one-use Matrix login token and session logout")
 
 

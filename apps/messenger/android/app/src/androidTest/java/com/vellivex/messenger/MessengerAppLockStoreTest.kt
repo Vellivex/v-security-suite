@@ -6,6 +6,7 @@ import java.io.File
 import java.security.KeyStore
 import java.util.UUID
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,5 +70,81 @@ class MessengerAppLockStoreTest {
         assertTrue(file.delete())
         assertTrue(store().enabled)
         assertFalse(store().enroll("111111"))
+    }
+
+    @Test fun emergencyRequiresTwoMatchingDistinctCodesAndNormalPinForSettings() {
+        assertTrue(store().enroll(NORMAL))
+        assertEquals(1, file.readBytes().first().toInt()) // Existing Alpha12/13 format.
+        assertFalse(store().setEmergencyPin(NORMAL, EMERGENCY, OTHER))
+        assertFalse(store().setEmergencyPin(NORMAL, NORMAL, NORMAL))
+        assertFalse(store().setEmergencyPin(NORMAL, "１２３４５６", "１２３４５６"))
+        assertFalse(store().setEmergencyPin(OTHER, EMERGENCY, EMERGENCY))
+        assertFalse(store().emergencyEnabled)
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        assertTrue(store().emergencyEnabled)
+        assertFalse(store().changePin(NORMAL, EMERGENCY))
+        assertFalse(store().disable(NORMAL))
+        assertFalse(store().verify(EMERGENCY))
+        assertFalse(store().setBiometricEnabled(EMERGENCY, true))
+        assertFalse(store().removeEmergencyPin(EMERGENCY))
+        assertFalse(store().emergencyPending)
+        assertTrue(store().changePin(NORMAL, OTHER))
+        assertTrue(store().setEmergencyPin(OTHER, NORMAL, NORMAL))
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(EMERGENCY))
+        assertEquals(MessengerUnlockResult.Unlocked, store().unlock(OTHER))
+        assertTrue(store().removeEmergencyPin(OTHER))
+        assertFalse(store().emergencyEnabled)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
+        assertTrue(store().disable(OTHER))
+    }
+
+    @Test fun onlyLockScreenCommitsEmergencyAndPendingSurvivesRestart() {
+        assertTrue(store().enroll(NORMAL))
+        assertTrue(store().setBiometricEnabled(NORMAL, true))
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        assertFalse(store().verify(EMERGENCY))
+        assertFalse(store().emergencyPending)
+        assertEquals(MessengerUnlockResult.Unlocked, store().unlock(NORMAL))
+        assertEquals(MessengerUnlockResult.Emergency, store().unlock(EMERGENCY))
+        assertTrue(store().emergencyPending)
+        assertTrue(store().enabled)
+        assertFalse(store().biometricEnabled)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
+        assertFalse(store().removeEmergencyPin(NORMAL))
+        assertFalse(store().verify(NORMAL))
+        assertFalse(store().enroll(OTHER))
+        assertTrue(store().clearAfterEmergencyHandoff())
+        assertTrue(store().clearAfterEmergencyHandoff())
+        assertFalse(store().enabled)
+        assertFalse(store().emergencyPending)
+    }
+
+    @Test fun ordinaryAndEmergencyCodesShareThrottle() {
+        assertTrue(store().enroll(NORMAL))
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        repeat(3) { assertEquals(MessengerUnlockResult.Denied, store().unlock(OTHER)) }
+        repeat(2) { assertFalse(store().verify(EMERGENCY)) }
+        assertTrue(store().retryAfterMillis() > 0)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(EMERGENCY))
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
+        assertFalse(store().emergencyPending)
+    }
+
+    @Test fun tamperedEmergencyRecordCannotUnlockOrInitiateErasure() {
+        assertTrue(store().enroll(NORMAL))
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        val bytes = file.readBytes()
+        bytes[bytes.size - 33] = 1 // Change the pending flag without a valid MAC.
+        file.writeBytes(bytes)
+        assertTrue(store().enabled)
+        assertFalse(store().emergencyPending)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(EMERGENCY))
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
+    }
+
+    private companion object {
+        const val NORMAL = "917026"
+        const val EMERGENCY = "485207"
+        const val OTHER = "603194"
     }
 }

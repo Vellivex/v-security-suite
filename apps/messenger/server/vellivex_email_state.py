@@ -2,7 +2,8 @@
 """Persistent one-use email challenges for the isolated Messenger alpha."""
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import base64
 import hashlib
 import hmac
 from ipaddress import IPv6Address, ip_address, ip_network
@@ -26,6 +27,10 @@ DOMAIN_PATTERN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2
 
 
 class InvalidEmail(Exception):
+    pass
+
+
+class AccountClosed(Exception):
     pass
 
 
@@ -117,8 +122,9 @@ def normalize_email(value: object) -> str:
 @dataclass(frozen=True)
 class Challenge:
     id: str
-    code: str
+    code: str = field(repr=False)
     expires_at: int
+    purpose: str = "login"
 
 
 class EmailState:
@@ -172,6 +178,13 @@ class EmailState:
                 CREATE INDEX IF NOT EXISTS challenge_time ON challenges(created_at);
             """)
             db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(challenges)")}
+            if "purpose" not in columns:
+                db.execute("ALTER TABLE challenges ADD COLUMN purpose TEXT NOT NULL DEFAULT 'login'")
+                db.execute("ALTER TABLE challenges ADD COLUMN device_hash BLOB")
+            db.execute("""CREATE TABLE IF NOT EXISTS erasure_authorizations (
+                localpart TEXT PRIMARY KEY, credential_hash BLOB UNIQUE, state TEXT NOT NULL,
+                confirmation_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0, retries INTEGER NOT NULL DEFAULT 0)""")
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_attempts'").fetchone():
                 db.execute("CREATE TABLE mail_attempts (created_at INTEGER NOT NULL)")
                 db.execute("CREATE INDEX mail_attempt_times ON mail_attempts(created_at)")
@@ -214,15 +227,21 @@ class EmailState:
         ).fetchone()[0]
         return next_expiry + period - now
 
-    def issue(self, email: str, client_address: str) -> Challenge:
+    def issue(self, email: str, client_address: str, purpose="login", device_id=None) -> Challenge:
+        if purpose not in ("login", "enroll", "revoke") or (purpose != "login" and not device_id):
+            raise ValueError("Invalid challenge purpose")
         now = int(self.now())
         email_bytes = email.encode("ascii")
         email_hash = self._digest("email-address-v1", email_bytes)
         ip_hash = self._digest("request-address-v1", client_address.encode("utf-8"))
-        challenge = Challenge(secrets.token_urlsafe(32), f"{secrets.randbelow(100_000_000):08}", now + CODE_TTL)
+        localpart = self.localpart_for(email)
+        device_hash = self._digest("erasure-device-v1", device_id.encode()) if device_id else None
+        challenge = Challenge(secrets.token_urlsafe(32), f"{secrets.randbelow(100_000_000):08}", now + CODE_TTL, purpose)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             self._prune(db, now)
+            if self._closed(db, localpart):
+                raise AccountClosed
             retry_after = self._capacity_wait(db, now, DAY_SECONDS, self.day_limit)
             if self.month_limit is not None:
                 retry_after = max(retry_after, self._capacity_wait(db, now, MONTH_SECONDS, self.month_limit))
@@ -246,10 +265,10 @@ class EmailState:
                 raise RateLimited
             db.execute(
                 """INSERT INTO challenges
-                (id, email_hash, ip_hash, localpart, code_hash, created_at, expires_at, state)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')""",
-                (challenge.id, email_hash, ip_hash, self.localpart_for(email),
-                 self._code_digest(challenge.id, challenge.code), now, challenge.expires_at),
+                (id, email_hash, ip_hash, localpart, code_hash, created_at, expires_at, state, purpose, device_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                (challenge.id, email_hash, ip_hash, localpart,
+                 self._code_digest(challenge.id, challenge.code), now, challenge.expires_at, purpose, device_hash),
             )
             db.execute("INSERT INTO mail_attempts VALUES (?)", (now,))
         return challenge
@@ -269,13 +288,13 @@ class EmailState:
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT localpart, code_hash, expires_at, state, attempts FROM challenges WHERE id = ?",
+                "SELECT localpart, code_hash, expires_at, state, attempts FROM challenges WHERE id = ? AND purpose = 'login'",
                 (challenge,),
             ).fetchone()
             if not row:
                 return None
             localpart, code_hash, expires_at, state, attempts = row
-            if state != "ready" or expires_at <= int(self.now()) or attempts >= MAX_ATTEMPTS:
+            if self._closed(db, localpart) or state != "ready" or expires_at <= int(self.now()) or attempts >= MAX_ATTEMPTS:
                 return None
             accepted = hmac.compare_digest(code_hash, self._code_digest(challenge, code))
             db.execute(
@@ -285,3 +304,133 @@ class EmailState:
             if accepted:
                 return localpart
             return None
+
+    @staticmethod
+    def _closed(db, localpart):
+        return db.execute(
+            "SELECT 1 FROM erasure_authorizations WHERE localpart=? AND state IN ('pending','complete')",
+            (localpart,),
+        ).fetchone() is not None
+
+    def credential_hash(self, value):
+        if not isinstance(value, str) or not CHALLENGE_PATTERN.fullmatch(value):
+            return None
+        raw = base64.urlsafe_b64decode(value + "=")
+        if len(raw) != 32 or base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+            return None
+        return hmac.digest(self.identity_secret, b"account-erasure-capability-v1\0" + raw, hashlib.sha256)
+
+    def confirm_erasure(self, localpart, device_id, action, challenge, code, credential):
+        if action not in ("enroll", "revoke") or not isinstance(challenge, str) or not CHALLENGE_PATTERN.fullmatch(challenge):
+            return None
+        if not isinstance(code, str) or not CODE_PATTERN.fullmatch(code):
+            return None
+        digest = self.credential_hash(credential) if action == "enroll" else None
+        if action == "enroll" and digest is None:
+            return None
+        device_hash = self._digest("erasure-device-v1", device_id.encode())
+        status = "armed" if action == "enroll" else "unarmed"
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT code_hash, expires_at, state, attempts FROM challenges
+                   WHERE id=? AND localpart=? AND purpose=? AND device_hash=?""",
+                (challenge, localpart, action, device_hash),
+            ).fetchone()
+            if not row or self._closed(db, localpart):
+                return None
+            expected, expires_at, stage, attempts = row
+            valid_code = hmac.compare_digest(expected, self._code_digest(challenge, code))
+            if stage == "used":
+                receipt = db.execute(
+                    """SELECT credential_hash FROM erasure_authorizations
+                       WHERE localpart=? AND confirmation_id=? AND state=?""", (localpart, challenge, status),
+                ).fetchone()
+                return status if valid_code and receipt and receipt[0] == digest else None
+            if stage != "ready" or attempts >= MAX_ATTEMPTS or expires_at <= int(self.now()):
+                return None
+            db.execute("UPDATE challenges SET attempts=attempts+1 WHERE id=?", (challenge,))
+            if not valid_code:
+                return None
+            if digest and db.execute(
+                "SELECT 1 FROM erasure_authorizations WHERE credential_hash=? AND localpart<>?", (digest, localpart),
+            ).fetchone():
+                return None
+            db.execute("""INSERT INTO erasure_authorizations(localpart, credential_hash, state, confirmation_id)
+                          VALUES(?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET
+                          credential_hash=excluded.credential_hash, state=excluded.state,
+                          confirmation_id=excluded.confirmation_id, retry_at=0""",
+                       (localpart, digest, status, challenge))
+            db.execute("UPDATE challenges SET state='used' WHERE id=?", (challenge,))
+            # A previous consent code must never undo a later change of mind.
+            db.execute("""UPDATE challenges SET state='retired' WHERE localpart=? AND id<>?
+                          AND purpose IN ('enroll','revoke') AND state IN ('ready','pending')""", (localpart, challenge))
+            return status
+
+    def erasure_status(self, localpart, credential=None):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT state, credential_hash FROM erasure_authorizations WHERE localpart=?", (localpart,)).fetchone()
+        if row is None or (credential is not None and
+                           (row[1] is None or not hmac.compare_digest(row[1], self.credential_hash(credential) or b""))):
+            return "unarmed"
+        return row[0]
+
+    def lookup_credential(self, credential):
+        digest = self.credential_hash(credential)
+        if digest is None:
+            return None
+        with closing(self._connect()) as db:
+            return db.execute("SELECT localpart, state FROM erasure_authorizations WHERE credential_hash=?", (digest,)).fetchone()
+
+    def request_erasure(self, localpart, credential):
+        # Re-check after privilege checks: an intervening revocation or rotation wins.
+        digest = self.credential_hash(credential)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state FROM erasure_authorizations WHERE localpart=? AND credential_hash=?",
+                             (localpart, digest)).fetchone()
+            if row is None:
+                return None
+            if row[0] == "armed":
+                db.execute("UPDATE erasure_authorizations SET state='pending', confirmation_id=NULL WHERE localpart=?", (localpart,))
+                db.execute("DELETE FROM challenges WHERE localpart=?", (localpart,))
+                return "pending"
+            return row[0]
+
+    def pending_erasures(self):
+        with closing(self._connect()) as db:
+            return [row[0] for row in db.execute("""SELECT localpart FROM erasure_authorizations
+                        WHERE state='pending' AND retry_at<=? ORDER BY retry_at,localpart LIMIT 8""", (int(self.now()),))]
+
+    def begin_erasure_attempt(self, localpart):
+        with closing(self._connect()) as db, db:
+            now = int(self.now())
+            # Spread repeated service failures, while resuming after a crash without a client.
+            return db.execute("""UPDATE erasure_authorizations
+                SET retry_at=? + min(3600, 60 * (1 << min(retries,6))), retries=min(retries+1,7)
+                WHERE localpart=? AND state='pending' AND retry_at<=?""", (now, localpart, now)).rowcount == 1
+
+    def finish_erasure(self, localpart):
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE erasure_authorizations SET state='complete', retry_at=0 WHERE localpart=? AND state='pending'", (localpart,))
+
+    def export_closures(self):
+        with closing(self._connect()) as db:
+            return [[localpart, digest.hex(), status] for localpart, digest, status in db.execute(
+                "SELECT localpart, credential_hash, state FROM erasure_authorizations WHERE state IN ('pending','complete') ORDER BY localpart"
+            )]
+
+    def import_closures(self, rows):
+        """Restore closure receipts only; an old snapshot cannot re-arm a revoked credential."""
+        if not isinstance(rows, list):
+            raise ValueError("Invalid erasure closure ledger")
+        with closing(self._connect()) as db, db:
+            for row in rows:
+                if not isinstance(row, list) or len(row) != 3 or not all(isinstance(value, str) for value in row):
+                    raise ValueError("Invalid erasure closure record")
+                localpart, digest, status = row
+                if (not re.fullmatch(r"vx_[a-f0-9]{32}", localpart) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                        or status not in ("pending", "complete")):
+                    raise ValueError("Invalid erasure closure record")
+                db.execute("INSERT INTO erasure_authorizations(localpart, credential_hash, state) VALUES(?,?,?)",
+                           (localpart, bytes.fromhex(digest), status))

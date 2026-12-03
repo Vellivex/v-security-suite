@@ -17,7 +17,7 @@ from unittest.mock import call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
 from manage import (
-    FORMAT, OWNER_EMAIL, STABLE_FILES, Stack, backup, fsync_path, initialize, pack,
+    FORMAT, OWNER_EMAIL, STABLE_FILES, Stack, backup, email_state, fsync_path, initialize, pack,
     private_read, proxy_config, restore, unpack,
 )
 
@@ -132,6 +132,49 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((restored / "synapse" / "media" / "file").read_text(), "synthetic ciphertext")
         for name in ("smtp-password", "otp-secret", "email.sqlite"):
             self.assertFalse((restored / "synapse" / name).exists())
+
+    def test_closed_receipts_restore_without_old_armed_credentials_or_otp_state(self):
+        source_state, options = self.initialize_state()
+        # Exercise backup and restore together, substituting local file copies for
+        # external age and PostgreSQL, which have their own Docker smoke test.
+        source = Stack(source_state)
+        state = email_state(source_state / "synapse")
+        completed = state.localpart_for("closed@example.test")
+        pending = state.localpart_for("pending@example.test")
+        rows = [[completed, "00"*32, "complete"], [pending, "01"*32, "pending"]]
+        state.import_closures(rows)
+        code = state.issue("armed@example.test", "192.0.2.1", "enroll", "test-device")
+        state.set_delivery(code.id, True)
+        credential = "A"*43
+        self.assertEqual(state.confirm_erasure(state.localpart_for("armed@example.test"), "test-device",
+                                               "enroll", code.id, code.code, credential), "armed")
+        archive = self.root / "test.age"
+        def age(args, check):
+            shutil.copyfile(args[-1], args[args.index("-o")+1])
+        def dump(*args, **kwargs):
+            kwargs["stdout"].write(b"synthetic-pg")
+        source_data = source_state / "synapse"
+        (source_data / "synapse-signing.key").write_text("synthetic signing identity")
+        (source_data / "synapse-signing.key").chmod(0o600)
+        with patch.object(source, "running", return_value=True), patch.object(source, "service_states", return_value=set()), \
+                patch.object(source, "compose", side_effect=dump), patch("manage.subprocess.run", side_effect=age):
+            backup(source, archive, "age1synthetic")
+        dest = self.root / "destination"
+        initialize(dest, options)
+        target = Stack(dest)
+        def load(*args, **kwargs):
+            if "pg_restore" in args:
+                self.assertEqual(kwargs["stdin"].read(), b"synthetic-pg")
+            return SimpleNamespace(stdout=b"0")
+        with patch.object(target, "database"), patch.object(target, "service_states", return_value=set()), \
+                patch.object(target, "compose", side_effect=load), patch("manage.subprocess.run", side_effect=age):
+            restore(target, archive, self.root / "unused-identity")
+        recovered = email_state(dest / "synapse")
+        self.assertEqual(sorted(recovered.export_closures()), sorted(rows))
+        self.assertIsNone(recovered.lookup_credential(credential))
+        self.assertIsNone(recovered.consume(code.id, code.code))
+        self.assertEqual(recovered.erasure_status(completed), "complete")
+        self.assertEqual(recovered.pending_erasures(), [pending])
 
     def test_restore_rejects_path_traversal_and_symlinks_before_extraction(self):
         for filename, kind in (("synapse/media/../../escape", tarfile.REGTYPE),

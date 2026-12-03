@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 BUNDLE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BUNDLE.parent))
 
-from vellivex_email_state import InvalidEmail, normalize_email, signup_limits
+from vellivex_email_state import EmailState, InvalidEmail, normalize_email, signup_limits
 
 OWNER_EMAIL = "v@vellivex.com"
 STABLE_FILES = ("identity-secret", "synapse-signing.key", "macaroon-secret", "invited-emails")
@@ -164,7 +164,8 @@ def proxy_config(domain: str, mode: str) -> str:
         "{", "    admin off", "    email " + OWNER_EMAIL, "}", "",
         address + " {",
         '    header Strict-Transport-Security "max-age=31536000"',
-        "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify",
+        "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify "
+        "/_synapse/client/vellivex/erasure/request /_synapse/client/vellivex/erasure/confirm /_synapse/client/vellivex/erasure/status /_synapse/client/vellivex/erasure/execute",
         "    handle @matrix {",
         *guard,
         "        reverse_proxy synapse:8008 {",
@@ -365,10 +366,17 @@ def locked(state: Path):
         yield
 
 
+def email_state(directory: Path) -> EmailState:
+    return EmailState(directory / "email.sqlite", bytes.fromhex(private_read(directory / "otp-secret")),
+                      bytes.fromhex(private_read(directory / "identity-secret")))
+
+
 def pack(source: Path, path: Path) -> None:
     with tarfile.open(path, "w") as archive:
         archive.add(source / "metadata.json", arcname="metadata.json")
         archive.add(source / "messenger.dump", arcname="messenger.dump")
+        if (source / "erasure-closures.json").is_file():
+            archive.add(source / "erasure-closures.json", arcname="erasure-closures.json")
         for name in STABLE_FILES + ("media",):
             archive.add(source / "synapse" / name, arcname="synapse/" + name)
 
@@ -378,7 +386,7 @@ def unpack(path: Path, target: Path) -> None:
         files = set()
         for member in archive:
             p = PurePosixPath(member.name)
-            allowed = member.name in {"metadata.json", "messenger.dump"}
+            allowed = member.isfile() and member.name in {"metadata.json", "messenger.dump", "erasure-closures.json"}
             if p.parts[0:2] == ("synapse", "media"):
                 allowed = True
             if len(p.parts) == 2 and p.parts[0] == "synapse" and p.parts[1] in STABLE_FILES:
@@ -412,7 +420,10 @@ def backup(stack: Stack, output: Path, recipient: str) -> None:
             raise ValueError("Could not confirm that Synapse stopped before the backup")
         with TemporaryDirectory(dir=stack.state) as work:
             temporary = Path(work)
-            write_config(temporary / "metadata.json", {"format": FORMAT, "domain": stack.meta["domain"]})
+            write_config(temporary / "metadata.json", {"format": FORMAT, "domain": stack.meta["domain"], "erasure_closures": 1})
+            source_data = stack.state / "synapse"
+            closures = email_state(source_data).export_closures() if (source_data / "email.sqlite").exists() else []
+            atomic_write(temporary / "erasure-closures.json", json.dumps(closures))
             (temporary / "synapse").symlink_to(stack.state / "synapse", target_is_directory=True)
             with (temporary / "messenger.dump").open("wb") as destination:
                 stack.compose("exec", "-T", "database", "pg_dump", "-U", "postgres", "-d", "messenger",
@@ -451,12 +462,19 @@ def restore(stack: Stack, source: Path, identity: Path) -> None:
         unpack(temporary / "archive.tar", temporary / "archive")
         payload = temporary / "archive"
         source_meta = json.loads((payload / "metadata.json").read_text(encoding="utf-8"))
-        if source_meta != {"format": FORMAT, "domain": stack.meta["domain"]}:
+        has_closures = source_meta.pop("erasure_closures", None)
+        ledger = payload / "erasure-closures.json"
+        if (has_closures not in (None, 1) or (has_closures == 1) != ledger.is_file()
+                or source_meta != {"format": FORMAT, "domain": stack.meta["domain"]}):
             raise ValueError("Backup format or Matrix server name does not match this deployment")
         restored_data = temporary / "replacement"
         shutil.copytree(prior_data, restored_data)
         for name in STABLE_FILES:
             atomic_write(restored_data / name, (payload / "synapse" / name).read_text(encoding="utf-8"))
+        if has_closures:
+            rows = json.loads(ledger.read_text(encoding="utf-8"))
+            if rows != []:
+                email_state(restored_data).import_closures(rows)
         shutil.rmtree(restored_data / "media")
         shutil.copytree(payload / "synapse" / "media", restored_data / "media")
         homeserver = json.loads(private_read(restored_data / "homeserver.yaml"))

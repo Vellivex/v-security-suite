@@ -206,52 +206,52 @@ class MessengerGroupSynapseTest {
             assertFalse(alert.extras.containsKey(Notification.EXTRA_MESSAGES))
         }
     }
-
-    private val MatrixRepository.userId: String get() = checkNotNull(state.value.userId)
-
-    private suspend fun directRoom(sender: MatrixRepository, recipient: MatrixRepository): String {
-        val room = checkNotNull(sender.createDirectMessage(recipient.userId))
-        recipient.await("one-to-one invitation") { state ->
-            state.rooms.any { it.id == room && it.encrypted && !it.isGroup && it.membership == MessengerMembership.Invited }
-        }
-        assertTrue(recipient.joinRoom(room))
-        sender.await("joined one-to-one room") { state ->
-            state.rooms.any { it.id == room && it.peerId == recipient.userId && it.membership == MessengerMembership.Joined }
-        }
-        return room
-    }
-
-    private suspend fun verifyPair(first: MatrixRepository, second: MatrixRepository, room: String) {
-        assertTrue(first.openRoom(room))
-        assertTrue(second.openRoom(room))
-        first.beginVerification()
-        second.await("verification request from the selected peer") {
-            it.verification?.let { request ->
-                request.stage == MessengerVerificationStage.Incoming && request.userId == first.userId
-            } == true
-        }
-        second.acceptVerification()
-        val firstSas = checkNotNull(first.await("first comparison") {
-            it.verification?.stage == MessengerVerificationStage.Compare
-        }.verification)
-        val secondSas = checkNotNull(second.await("second comparison") {
-            it.verification?.stage == MessengerVerificationStage.Compare
-        }.verification)
-        assertEquals(second.userId, firstSas.userId)
-        assertEquals(first.userId, secondSas.userId)
-        assertTrue(firstSas.symbols.isNotEmpty() || firstSas.numbers.isNotEmpty())
-        assertTrue("Verification symbols differ", firstSas.symbols == secondSas.symbols)
-        assertTrue("Verification numbers differ", firstSas.numbers == secondSas.numbers)
-        coroutineScope {
-            val confirmation = async { first.confirmVerification() }
-            second.confirmVerification()
-            confirmation.await()
-        }
-        for (member in listOf(first, second)) {
-            member.await("verified direct contact") { it.selectedRoom?.id == room && it.canSend }
-        }
-    }
-
-    private suspend fun MatrixRepository.await(label: String, matches: (MessengerState) -> Boolean): MessengerState =
-        checkNotNull(withTimeoutOrNull(60_000) { state.first(matches) }) { "Timed out waiting for $label" }
 }
+
+private val MatrixRepository.userId: String get() = checkNotNull(state.value.userId)
+
+internal suspend fun directRoom(sender: MatrixRepository, recipient: MatrixRepository): String {
+    val room = checkNotNull(sender.createDirectMessage(recipient.userId))
+    recipient.await("one-to-one invitation") { state ->
+        state.rooms.any { it.id == room && it.encrypted && !it.isGroup && it.membership == MessengerMembership.Invited }
+    }
+    assertTrue(recipient.joinRoom(room))
+    sender.await("joined one-to-one room") { state ->
+        state.rooms.any { it.id == room && it.peerId == recipient.userId && it.membership == MessengerMembership.Joined }
+    }
+    return room
+}
+
+internal suspend fun verifyPair(first: MatrixRepository, second: MatrixRepository, room: String) {
+    assertTrue(first.openRoom(room))
+    assertTrue(second.openRoom(room))
+    first.beginVerification()
+    second.await("verification request from the selected peer") {
+        it.verification?.let { request ->
+            request.stage == MessengerVerificationStage.Incoming && request.userId == first.userId
+        } == true
+    }
+    second.acceptVerification()
+    val firstSas = checkNotNull(first.await("first comparison") {
+        it.verification?.stage == MessengerVerificationStage.Compare
+    }.verification)
+    val secondSas = checkNotNull(second.await("second comparison") {
+        it.verification?.stage == MessengerVerificationStage.Compare
+    }.verification)
+    assertEquals(second.userId, firstSas.userId)
+    assertEquals(first.userId, secondSas.userId)
+    assertTrue(firstSas.symbols.isNotEmpty() || firstSas.numbers.isNotEmpty())
+    assertTrue("Verification symbols differ", firstSas.symbols == secondSas.symbols)
+    assertTrue("Verification numbers differ", firstSas.numbers == secondSas.numbers)
+    coroutineScope {
+        val confirmation = async { first.confirmVerification() }
+        second.confirmVerification()
+        confirmation.await()
+    }
+    for (member in listOf(first, second)) {
+        member.await("verified direct contact") { it.selectedRoom?.id == room && it.canSend }
+    }
+}
+
+private suspend fun MatrixRepository.await(label: String, matches: (MessengerState) -> Boolean): MessengerState =
+    checkNotNull(withTimeoutOrNull(60_000) { state.first(matches) }) { "Timed out waiting for $label" }

@@ -211,6 +211,8 @@ if [[ $# == 1 ]]; then
   run_instrumentation MessengerAppLockStoreTest || overall_status=1
   run_instrumentation MessengerAppLockFlowTest || overall_status=1
   run_instrumentation MessengerAppLockSettingsFlowTest || overall_status=1
+  run_instrumentation MessengerEmergencyUiTest || overall_status=1
+  run_instrumentation MessengerErasureTransportTest || overall_status=1
 fi
 start_synapse core
 run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
@@ -238,5 +240,29 @@ if ! "${adb[@]}" pull "$screenshot_source" "$evidence_dir/$screenshot"; then
 fi
 if [[ "$(file -b --mime-type "$evidence_dir/$screenshot")" != image/png ]]; then
   overall_status=1
+fi
+if [[ $# == 1 && $overall_status == 0 ]]; then
+  stop_synapse
+  # This phase owns a new emulator install and a fresh loopback account database.
+  [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
+  [[ "$("${adb[@]}" shell pm clear "$test_app" | tr -d '\r')" == Success ]]
+  start_synapse emergency
+  run_instrumentation 'MessengerEmergencyDeviceTest#enrollOwnedFixtureAndSeedChat' \
+    -e messengerEmergencyFixture isolated -e messengerMailboxKey "$mailbox_key"
+  unset mailbox_key
+  "${adb[@]}" reverse --remove tcp:8008
+  "${adb[@]}" shell svc wifi disable
+  "${adb[@]}" shell svc data disable
+  run_instrumentation 'MessengerEmergencyDeviceTest#enterEmergencyPinWithoutServiceAndReopen' \
+    -e messengerEmergencyFixture isolated
+  # Instrumentation teardown stops its target. Cold-launch the real app offline and
+  # leave it on Home, so reconnection exercises normal background scheduling.
+  "${adb[@]}" shell am start -W -n "$test_app/com.vellivex.messenger.MainActivity" >/dev/null
+  "${adb[@]}" shell input keyevent KEYCODE_HOME
+  "${adb[@]}" reverse tcp:8008 tcp:8008
+  "${adb[@]}" shell svc data enable
+  "${adb[@]}" shell svc wifi enable
+  "$python" "$messenger_dir/scripts/check-emergency-uninstall.py" "${adb[0]}" "$work_dir/emergency/homeserver.sqlite" \
+    | tee "$evidence_dir/MessengerEmergencyUninstall.log"
 fi
 exit "$overall_status"

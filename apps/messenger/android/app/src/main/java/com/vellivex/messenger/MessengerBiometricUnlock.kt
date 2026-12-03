@@ -16,7 +16,7 @@ import javax.crypto.SecretKey
 /** One prompt owner per Activity. An in-flight unlock is never restored after recreation. */
 internal class MessengerBiometricUnlock(private val activity: FragmentActivity, namespace: String = "primary") {
     private val store = MessengerAppLockStore(activity.applicationContext, namespace)
-    private val keyAlias = if (namespace == "primary") KEY_ALIAS else "$KEY_ALIAS.$namespace"
+    private val keyAlias = store.biometricKeyAlias
     private val manager = BiometricManager.from(activity)
     private var pending: Request? = null
 
@@ -122,7 +122,6 @@ internal class MessengerBiometricUnlock(private val activity: FragmentActivity, 
     }
 
     private companion object {
-        const val KEY_ALIAS = "vellivex.messenger.app-lock.biometric.v1"
         const val KEYSTORE = "AndroidKeyStore"
         const val STRONG = BiometricManager.Authenticators.BIOMETRIC_STRONG
         const val USE_PIN = "Enter your Messenger PIN to unlock."
