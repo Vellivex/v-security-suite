@@ -1,0 +1,24 @@
+--- a/phone-shop.mjs
++++ b/phone-shop.mjs
+@@ -62,6 +62,13 @@
+   "version": "7e5dc41488ea20df77817a6a6b3f7d84",
+   "etag": "6f3b72ba83fcae72606e0e0def35be1d"
+ });
++const candidateAlpha14 = Object.freeze({
++  "key": "Vellivex-Messenger-0.1.0-alpha14-universal.apk",
++  "bytes": 113264430,
++  "sha256": "5cb07e4a4b6c01ec5a44fdc7a9f0a7ade7ab3006d084efb59adb18ee6fb9558b",
++  "version": "7e5dc3b21bc2206c2a8a0b8dbf97c141",
++  "etag": "676c438678c960112ca5efe5cd8e3dda"
++});
+ const candidateReleases = new Map([
+   [CANDIDATE_MESSENGER_APK_PATH, candidateAlpha08],
+   ['/downloads/' + candidateAlpha09.key, candidateAlpha09],
+@@ -69,6 +76,7 @@
+   ['/downloads/' + candidateAlpha11.key, candidateAlpha11],
+   ['/downloads/' + candidateAlpha12.key, candidateAlpha12],
+   ['/downloads/' + candidateAlpha13.key, candidateAlpha13],
++  ['/downloads/' + candidateAlpha14.key, candidateAlpha14],
+ ]);
+ const RETIRED_MESSENGER_APK_PATHS = new Set([
+   '/downloads/Vellivex-Messenger-0.1.0-alpha02-arm64.apk',

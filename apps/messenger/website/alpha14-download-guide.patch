@@ -1,0 +1,58 @@
+--- a/phone-shop.mjs
++++ b/phone-shop.mjs
+@@ -290,11 +290,11 @@
+   </section>`;
+ }
+ function messengerDownloadButton() {
+-  return `<a class="messenger-download" href="/downloads/${candidateAlpha13.key}">Download Alpha13 APK</a>`;
++  return `<a class="messenger-download" href="/downloads/${candidateAlpha14.key}">Download Alpha14 APK</a>`;
+ }
+ function messengerHero(downloadAvailable) {
+   return `<section id="vellivex-messenger-hero" class="wrap" aria-labelledby="vellivex-messenger-title">
+-    <p class="messenger-platform">Alpha13 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha14 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h2 id="vellivex-messenger-title">Vellivex Messenger</h2>
+     <p class="messenger-description">End-to-end encrypted messaging for private conversations and invite-only groups.</p>
+     <div class="messenger-actions">
+@@ -393,11 +393,11 @@
+
+ function messengerSetup(downloadAvailable) {
+   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+-    <meta name="description" content="Install or update Vellivex Messenger Alpha13 on Android. Set up App Lock, message notifications and invite-only encrypted group chats.">
++    <meta name="description" content="Install or update Vellivex Messenger Alpha14 on Android. Set up App Lock, message notifications and invite-only encrypted group chats.">
+     <title>Vellivex Messenger Android setup</title><link rel="canonical" href="${CANONICAL_ORIGIN}${MESSENGER_SETUP_PATH}">
+     <link rel="stylesheet" href="/phones-promotion.css"></head><body class="messenger-setup">
+     <main class="messenger-setup-content"><a class="messenger-guide-link" href="/">← Vellivex</a>
+-    <p class="messenger-platform">Alpha13 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha14 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h1>Set up Vellivex Messenger</h1>
+     <p>Use the email address for your test and an ARM64 or x86-64 device running Android 8.0 or later.</p>
+     <p>This is an early test build. Use test conversations during this alpha.</p>
+@@ -406,6 +406,7 @@
+     <p>In the earlier Alpha09 test on two Android 15 emulators, two test accounts signed in by email, set up recovery, verified each other and received messages in both directions. After both apps restarted, each kept the verified contact and earlier messages. Both received new messages and signed out.</p>
+     <p>Alpha09 reached the sign-in screen on a Pixel 7 running Android 13. In Alpha11 tests on two Android 15 emulators, a message from either device showed a generic alert in the notification shade and on the locked screen. Alert behaviour on your phone can vary with Android settings. An independent security review is pending.</p>
+     ${downloadAvailable ? messengerDownloadButton() : '<p>The APK download is currently unavailable.</p>'}
++    <details><summary>Verify the Alpha14 download</summary><p>The universal APK contains ${candidateAlpha14.bytes.toLocaleString("en-US")} bytes. Its SHA-256 is <code>${candidateAlpha14.sha256}</code>.</p><p><a href="https://github.com/Vellivex/v-security-suite/pull/77">Review the Alpha14 source on GitHub</a>.</p></details>
+     <p><strong>Message history warning:</strong> In this alpha, recovery may not restore any earlier messages, including messages from contacts still using the same phone.</p>
+     <h2>Install and sign in</h2>
+     <ol>
+@@ -426,6 +427,10 @@
+     <h2>Lock Messenger on this phone</h2>
+     <p>In <strong>Your profile</strong>, open <strong>App Lock</strong> and tap <strong>Set up PIN</strong>. Choose a six-digit PIN and enter it again to confirm. Keep it somewhere safe. Your email code and recovery key cannot reset this PIN.</p>
+     <p>Once App Lock is on, Messenger asks you to unlock it when you return to the app. On a supported phone, you can also enable <strong>Biometric unlock</strong> in App Lock settings after setting up your PIN.</p>
++    <h2>Set up an emergency PIN</h2>
++    <p>Emergency deletion is optional. To enable it, sign in, finish setting up account recovery and turn on App Lock. While online, open <strong>Your profile → App Lock → Emergency deletion</strong> and tap <strong>Set up emergency PIN</strong>. Confirm your ordinary Messenger PIN, verify the fresh code sent to your account email and choose a different six-digit emergency PIN. Before using it, you can choose <strong>Turn off emergency deletion</strong> with your ordinary PIN and a fresh email code.</p>
++    <p><strong>Entering the emergency PIN on the Messenger lock screen starts permanent deletion immediately.</strong> Messenger clears its chats, session and keys from this phone, even offline. The app keeps a protected request to close the enrolled Messenger account and retries when it can connect. Keep Messenger installed and keep its app data until it confirms account closure. If you force-stop the app, reopen it to resume delivery.</p>
++    <p>After the server confirms deactivation, Android asks whether to uninstall Messenger the next time the app is open. You decide whether to uninstall. Other people may retain copies of messages, and historical server backups can remain.</p>
+     <h2>Message notifications</h2>
+     <ol>
+       <li>After updating, open <strong>Your profile</strong> on the receiving phone. If it shows <strong>Background alerts are off</strong>, tap <strong>Enable background alerts</strong>. If it asks you to <strong>Set up recovery</strong>, finish that step first. If Android asks, tap <strong>Allow</strong>. Your profile should show <strong>Background alerts are on</strong>. An ongoing notification called <strong>Vellivex background alerts</strong> shows the app is listening. Reopen Messenger after restarting your phone or force-stopping the app.</li>
+@@ -441,7 +446,7 @@
+     </ol>
+     <p>If an older QR code opens a list of Matrix apps, copy the invitation link from your camera or browser. In Vellivex, tap <strong>New conversation</strong>, paste it into <strong>Contact ID or link</strong> and tap <strong>Continue</strong>. You can also enter the Vellivex ID shown below your contact’s QR code. Vellivex Messenger is the only app you need.</p>
+     <h2>Start a private group chat</h2>
+-    <p>In Alpha13, tap <strong>New conversation</strong>, then <strong>New group</strong>. Enter a group name, choose at least two contacts you have already verified in direct conversations and tap <strong>Create group</strong>. Each invited person can tap <strong>Accept invitation</strong> or decline. A group can hold up to 32 people, including its creator.</p>
++    <p>Tap <strong>New conversation</strong>, then <strong>New group</strong>. Enter a group name, choose at least two contacts you have already verified in direct conversations and tap <strong>Create group</strong>. Each invited person can tap <strong>Accept invitation</strong> or decline. A group can hold up to 32 people, including its creator.</p>
+     <p>To send a group message, go online and wait for another person to join. If Messenger asks you to verify someone, open <strong>Members</strong>, open a direct conversation with that person and compare the verification codes. The creator can use <strong>Members</strong> and <strong>Add member</strong> to invite more verified contacts.</p>
+     <p>Group messages are end-to-end encrypted. The messaging server can see the group name and who belongs to it.</p>
+     </main></body></html>`;

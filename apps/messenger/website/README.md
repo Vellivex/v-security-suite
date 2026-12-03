@@ -101,3 +101,16 @@ The original-signed APK contains 112,841,710 bytes and has SHA-256 `12676335f344
 | `alpha13-download-guide.patch` | `ea3dc3700754495a4d1d26366cfcda5c82a2a71bf8790e3906aff421dba24975` | `38784ce289c2342c9f73b10a56d27611566ca9f3cacafd19ba8bd7f077339496` |
 
 Reverse the guide patch to recover the v58 module. Reverse the download patch to recover v57. Both reverse operations reproduce the recorded hashes. Production readback covered all fifteen modules and nine bindings.
+
+## Alpha14 installer and emergency deletion
+
+Website v60 introduced the versioned installer. Website v61 updated the homepage and Messenger setup guide. The guide describes the opt-in emergency PIN and its immediate effect on this phone, retrying an account-closure request when a connection returns, Android’s uninstall confirmation and the limits on removing other copies. [Alpha14 source](https://github.com/Vellivex/v-security-suite/pull/77)
+
+The original-signed APK contains 113,264,430 bytes and has SHA-256 `5cb07e4a4b6c01ec5a44fdc7a9f0a7ade7ab3006d084efb59adb18ee6fb9558b`. Full downloads and byte-range checks matched the signed artifact. The original-signed Alpha13 to Alpha14 upgrade passed separately on a private Android 15 emulator. [Official APK](https://www.vellivex.com/downloads/Vellivex-Messenger-0.1.0-alpha14-universal.apk) · [Product CI](https://github.com/Vellivex/v-security-suite/actions/runs/47124859698) · [Emergency deletion Android test](https://github.com/Vellivex/v-security-suite/actions/runs/47124877277)
+
+| Reviewed change to phone-shop.mjs | Starting SHA-256 | Resulting SHA-256 |
+| --- | --- | --- |
+| `alpha14-pinned-download.patch` | `38784ce289c2342c9f73b10a56d27611566ca9f3cacafd19ba8bd7f077339496` | `e5f46eca527e4ddc0214820fb207d56633d40e53efe4a609a290e6a52a6a2182` |
+| `alpha14-download-guide.patch` | `e5f46eca527e4ddc0214820fb207d56633d40e53efe4a609a290e6a52a6a2182` | `9a001b1d09b158e04d54e09310bf9dac6709bc7d27b74153721a84cf36fb755a` |
+
+Reverse the guide patch to recover the standalone route, then reverse the download patch to recover the preceding release. Both reverse operations reproduce the recorded module hashes.
