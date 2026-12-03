@@ -1,7 +1,6 @@
 name: Messenger backup recovery
 on:
-  push:
-    branches: [security/messenger-hybrid-backup-pilot]
+  pull_request:
     paths:
       - '.github/workflows/messenger-hybrid-backup.yml'
       - 'apps/messenger/server/deploy/**'
