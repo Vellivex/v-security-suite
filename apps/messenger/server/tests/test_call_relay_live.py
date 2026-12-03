@@ -80,12 +80,15 @@ class CallProtocolIntegration(unittest.TestCase):
                 self.assertEqual(call("create", alice, room=room, peer=bob["user_id"])[0], 403)
                 self.assertEqual(http("POST", origin, room_path+"join", {}, bob["access_token"])[0], 200)
                 self.assertEqual(call("create", alice, room=room, peer=bob["user_id"]), (200, {}))
+                # A pending read must return even when there is no acceptance yet.
+                self.assertEqual(call("poll", alice, after=0), (200, {"events":[], "ended":False}))
                 offer = secrets.token_urlsafe(80)
                 self.assertEqual(call("send", alice, data=offer), (200, {}))
                 self.assertEqual(call("poll", alternate, after=0), (200, {"events":[], "ended":False}))
                 self.assertEqual(call("send", bob, data=secrets.token_urlsafe(40)), (200, {}))
                 self.assertEqual(call("poll", bob, after=0), (200, {"events":[{"seq":1,"data":offer}], "ended":False}))
                 self.assertEqual(call("poll", alternate, after=0)[0], 403)
+                self.assertEqual(call("poll", alice, after=1), (200, {"events":[], "ended":False}))
                 self.assertEqual(http("POST", origin, room_path+"leave", {}, bob["access_token"])[0], 200)
                 self.assertEqual(call("poll", alice, after=0)[0], 403)
             finally:

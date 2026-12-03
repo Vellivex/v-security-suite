@@ -1,6 +1,7 @@
 package com.vellivex.messenger
 
 import android.content.Context
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -15,7 +16,8 @@ import javax.crypto.spec.SecretKeySpec
 private val callRandom = SecureRandom()
 private val callEncoder = Base64.getUrlEncoder().withoutPadding()
 private val callDecoder = Base64.getUrlDecoder()
-private const val CALL_INVITE_KEY = "com.vellivex.call"
+internal const val CALL_INVITE_KEY = "com.vellivex.call"
+internal val CALL_INVITE_BODIES = setOf("Voice call invitation", "Video call invitation")
 internal const val CALL_INVITE_LIFETIME = 90_000L
 private const val MAX_CALL_SIGNAL = 70_000
 private const val MAX_CALL_RESPONSE = 256 * 1024
@@ -57,7 +59,9 @@ internal fun MessengerCallInvite.toCallContent(): String = JSONObject()
 
 internal fun parseMessengerCallInvite(content: JSONObject): MessengerCallInvite? = runCatching {
     val obj = content.getJSONObject(CALL_INVITE_KEY)
+    require(content.optString("msgtype") == "m.text" && !content.has("m.relates_to"))
     require(obj.getInt("v") == 1 && obj.get("video") is Boolean)
+    require(content.optString("body") == if (obj.getBoolean("video")) "Video call invitation" else "Voice call invitation")
     MessengerCallInvite(obj.getString("id"), obj.getString("room"), obj.getString("from"), obj.getString("to"),
         obj.getBoolean("video"), obj.getLong("expires_at"), obj.getString("secret"))
 }.getOrNull()
@@ -111,8 +115,57 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
         post("create", JSONObject().put("id", invite.callId).put("room", invite.roomId).put("peer", invite.callee))
     }
     fun send(id: String, data: String) { post("send", JSONObject().put("id", id).put("data", data)) }
-    fun poll(id: String, after: Int): JSONObject = post("poll", JSONObject().put("id", id).put("after", after))
+    // A callee may check for caller hang-up without claiming the call or receiving its media offer.
+    fun isRinging(id: String): Boolean = try {
+        !post("poll", JSONObject().put("id", id).put("after", 0)).getBoolean("ended")
+    } catch (error: RelayError) {
+        if (error.status in setOf(401, 403, 404)) false else throw error
+    }
+
+    private var legacyCallId: String? = null
+
+    suspend fun poll(id: String, after: Int): JSONObject {
+        val started = System.nanoTime()
+        while (true) {
+            // An older relay fails while waiting with an empty cursor. Once identified,
+            // ask it to repeat the last immutable signal so the read returns immediately.
+            val replay = after > 0 && legacyCallId == id
+            val cursor = if (replay) after - 1 else after
+            val response = try {
+                readCursor(id, cursor)
+            } catch (error: RelayError) {
+                if (error.status != 500 || replay) throw error
+                legacyCallId = id
+                if (after == 0) {
+                    // No previous signal exists yet. Wait for a real answer/offer or stop
+                    // at the ringing deadline. An HTTP failure never accepts the call.
+                    if ((System.nanoTime() - started) / 1_000_000L >= CALL_INVITE_LIFETIME) throw error
+                    delay(700)
+                }
+                continue
+            }
+            if (replay && !response.getBoolean("ended")) {
+                val events = response.getJSONArray("events")
+                if (events.length() !in 1..2 || events.getJSONObject(0).getInt("seq") != after)
+                    throw IOException("The call signal sequence changed.")
+                events.remove(0)
+            }
+            return response
+        }
+    }
+
+    private suspend fun readCursor(id: String, cursor: Int): JSONObject {
+        val body = JSONObject().put("id", id).put("after", cursor)
+        return try { post("poll", body) } catch (error: RelayError) {
+            // A final ringing check may briefly occupy this device's long poll as it answers.
+            if (error.status != 429) throw error
+            delay(2_200)
+            post("poll", body)
+        }
+    }
     fun end(id: String) { post("end", JSONObject().put("id", id)) }
+
+    internal class RelayError(val status: Int) : IOException("Call service unavailable (HTTP $status).")
 
     private fun post(route: String, body: JSONObject): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")
@@ -133,7 +186,8 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
             val data = body.toString().encodeToByteArray()
             connection.setFixedLengthStreamingMode(data.size)
             connection.outputStream.use { it.write(data) }
-            if (connection.responseCode != 200) throw IOException("Call service unavailable.")
+            val status = connection.responseCode
+            if (status != 200) throw RelayError(status)
             val result = java.io.ByteArrayOutputStream()
             connection.inputStream.use { stream ->
                 val block = ByteArray(4096)

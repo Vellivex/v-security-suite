@@ -130,13 +130,27 @@ class CallRelay:
             self.calls.pop(key)
 
     async def authenticated(self, request):
-        requester = await self.api.get_user_by_req(request)
+        return self.identity(await self.api.get_user_by_req(request))
+
+    def identity(self, requester):
         user = requester.user.to_string()
         if (not requester.device_id or not requester.access_token_id or requester.is_guest or requester.app_service_id
                 or requester.authenticated_entity != user or not self.api.is_mine(requester.user)
                 or not LOCALPART.fullmatch(requester.user.localpart)):
             raise denied()
         return user, requester.device_id
+
+    async def recheck_poll_session(self, request):
+        # Pinned Synapse binds the authenticated requester to an HTTP request exactly once.
+        # Revalidate the original bearer and account before delivering data after a wait,
+        # without trying to register the same request again.
+        auth = self.api._auth
+        fresh = await auth.get_user_by_access_token(auth.get_access_token_from_request(request))
+        user, device = self.identity(fresh)
+        if (await self.api._store.get_user_locked_status(user)
+                or await self.api._hs.get_account_validity_handler().is_user_expired(user)):
+            raise denied()
+        return user, device
 
     async def room_allows(self, room, caller, callee):
         encryption = ("m.room.encryption", "")
@@ -233,7 +247,7 @@ class CallRelay:
             try:
                 await self.api.sleep(2)
                 # Check both the authenticated device and current room after the bounded long poll.
-                if await self.authenticated(request) != (user, device):
+                if await self.recheck_poll_session(request) != (user, device):
                     raise denied()
                 call_again, side = await self.eligible(key, user, device)
                 if call_again is not call:

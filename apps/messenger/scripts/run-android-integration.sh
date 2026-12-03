@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -103,7 +103,11 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # The call and voice-note tests exercise microphone capture. Use an isolated virtual input tone and
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
-if [[ $# == 1 && ( $suite == all || $suite == attachments-extra ) ]]; then
+emulator_camera=()
+if [[ $# == 1 && ( $suite == all || $suite == call-* ) ]]; then
+  emulator_camera=(-camera-front emulated -camera-back emulated)
+fi
+if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* ) ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -128,7 +132,7 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra ) ]]; then
 fi
 "${adb[0]}" start-server
 "$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader \
-  -no-window "${emulator_audio[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
+  -no-window "${emulator_audio[@]}" "${emulator_camera[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
 emulator_pid=$!
 
 boot_complete=''
@@ -249,7 +253,73 @@ run_additional_attachment_send() {
   run_instrumentation MessengerAdditionalAttachmentSendTest -e messengerMailboxKey "$mailbox_key"
 }
 
+run_incoming_call() {
+  local mode=$1 method result=0
+  case "$mode" in
+    call-voice) method=voiceCanBeAnsweredFromInboxAndExchangesAudio ;;
+    call-video) method=videoCanBeAnsweredFromInboxAndExchangesVideo ;;
+    call-background) method=notificationAnswerWaitsForPinAndDeclineEndsTheCall ;;
+    call-card|call-card-denied) method=notificationRowOpensRingingScreenAndAnswerRespectsPin ;;
+    *) return 2 ;;
+  esac
+  if [[ $mode == call-background || $mode == call-card* ]]; then
+    [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || return 1
+    # A fresh system image can still suppress ordinary apps' notifications during setup.
+    local provisioned setup zen
+    provisioned=$("${adb[@]}" shell settings get global device_provisioned | tr -d '\r')
+    setup=$("${adb[@]}" shell settings get secure user_setup_complete | tr -d '\r')
+    zen=$("${adb[@]}" shell settings get global zen_mode | tr -d '\r')
+    printf 'Before call fixture: device_provisioned=%s user_setup_complete=%s zen_mode=%s\n' "$provisioned" "$setup" "$zen"
+    "${adb[@]}" shell settings put global device_provisioned 1 || return 1
+    "${adb[@]}" shell settings put secure user_setup_complete 1 || return 1
+    if [[ $zen =~ ^[1-9][0-9]*$ ]]; then
+      "${adb[@]}" shell cmd notification set_dnd all || return 1
+    fi
+    [[ "$("${adb[@]}" shell settings get global device_provisioned | tr -d '\r')" == 1 &&
+       "$("${adb[@]}" shell settings get secure user_setup_complete | tr -d '\r')" == 1 ]] || return 1
+  fi
+  local extra=()
+  if [[ $mode == call-card-denied ]]; then
+    "${adb[@]}" shell cmd appops set "$test_app" USE_FULL_SCREEN_INTENT deny || return 1
+    extra=(-e messengerDenyFullScreen true)
+  fi
+  if start_synapse "$mode"; then
+    run_instrumentation "MessengerIncomingCallTest#$method" -e messengerMailboxKey "$mailbox_key" "${extra[@]}" || result=1
+  else
+    result=1
+  fi
+  if [[ $mode == call-background && $result != 0 ]] && command -v tesseract >/dev/null; then
+    # Only the failed synthetic shade test writes this screenshot. Keep it on this runner.
+    local shade_image="$work_dir/failed-call-shade.png"
+    if "${adb[@]}" exec-out run-as "$test_app" cat cache/synthetic-call-shade.png >"$shade_image" &&
+       [[ "$(file -b --mime-type "$shade_image")" == image/png ]]; then
+      tesseract "$shade_image" stdout --psm 11 tsv 2>/dev/null | awk -F '	' '
+        tolower($12) ~ /^(vellivex|caller|incoming|answer|decline|silent|connected|notification|notifications|alerts|call|voice)$/ {
+          print "Android shade pixels:", tolower($12), "left=" $7, "top=" $8, "width=" $9, "height=" $10
+        }' || true
+    fi
+    rm -f "$shade_image"
+    "${adb[@]}" shell run-as "$test_app" rm -f cache/synthetic-call-shade.png || true
+  fi
+  stop_synapse
+  if [[ $mode == call-card-denied ]]; then
+    "${adb[@]}" shell cmd appops set "$test_app" USE_FULL_SCREEN_INTENT default || result=1
+  fi
+  return "$result"
+}
+
 case "$suite" in
+  call-voice|call-video|call-background|call-card|call-card-denied)
+    result=0
+    if [[ $suite == call-voice ]]; then
+      "${adb[@]}" shell pm revoke "$test_app" android.permission.RECORD_AUDIO
+      "${adb[@]}" shell pm clear-permission-flags "$test_app" android.permission.RECORD_AUDIO user-set user-fixed
+    fi
+    run_incoming_call "$suite" || result=1
+    if [[ $suite == call-background ]]; then
+      run_instrumentation 'MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer' || result=1
+    fi
+    exit "$result" ;;
   attachment-component)
     run_instrumentation MessengerAttachmentGalleryTest
     exit ;;
@@ -324,6 +394,9 @@ run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_k
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
 if [[ $# == 1 ]]; then
+  for mode in call-voice call-video call-background call-card call-card-denied; do
+    run_incoming_call "$mode" || overall_status=1
+  done
   start_synapse groups
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse

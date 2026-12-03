@@ -257,6 +257,7 @@ class MainActivity : FragmentActivity() {
     private var locked by mutableStateOf(true)
     private var biometricMessage by mutableStateOf<String?>(null)
     private var gateGeneration by mutableLongStateOf(0L)
+    private val callGesture get() = ViewModelProvider(this)[MessengerCallAnswerGesture::class.java]
     private val pickerState get() = ViewModelProvider(this)[MessengerPickerState::class.java]
     private val mediaPickers = MessengerMediaPickers(this) { if (coordinator.phase().blocksMessenger) null else pickerState }
     private var resumed by mutableStateOf(false)
@@ -318,8 +319,14 @@ class MainActivity : FragmentActivity() {
     private var invitedContact by mutableStateOf<String?>(null)
 
     private fun receiveInvitation(intent: Intent) {
-        if (erasurePhase.blocksMessenger || intent.action != Intent.ACTION_VIEW) return
-        intent.dataString?.let(::vellivexInvitationContact)?.let { invitedContact = it }
+        if (erasurePhase.blocksMessenger) return
+        MessengerCallNotifications.answerRequest(intent)?.let { id ->
+            // Only carry a gesture for a call that is actually ringing on this account.
+            if ((application as MessengerApplication).repository.incomingCall.value?.callId == id) callGesture.id = id
+        }
+        if (intent.action == Intent.ACTION_VIEW) {
+            intent.dataString?.let(::vellivexInvitationContact)?.let { invitedContact = it }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -419,6 +426,7 @@ class MainActivity : FragmentActivity() {
     // prompt. Pause covers the chat. A full stop or screen-off requires authentication.
 
     override fun onStop() {
+        if (!isChangingConfigurations && !erasurePhase.blocksMessenger) callGesture.id = null
         lockWhenAway()
         super.onStop()
     }
@@ -443,8 +451,8 @@ class MainActivity : FragmentActivity() {
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF),
             ContextCompat.RECEIVER_NOT_EXPORTED)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        if (savedInstanceState == null) receiveInvitation(intent)
-        else if (!erasurePhase.blocksMessenger) invitedContact = savedInstanceState.getString("invitedContact")
+        if (savedInstanceState != null && !erasurePhase.blocksMessenger) invitedContact = savedInstanceState.getString("invitedContact")
+        if (savedInstanceState == null || intent.action != Intent.ACTION_VIEW) receiveInvitation(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -494,6 +502,7 @@ class MainActivity : FragmentActivity() {
                         }
                     } else {
                         MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
+                            callForeground = resumed, answerCallId = callGesture.id, clearAnswer = { callGesture.id = null },
                             appLock = appLock, biometric = biometric, mediaPickers = mediaPickers, pickerState = pickerState,
                             onAppLockChanged = {
                                 if (appLock.enabled) (application as MessengerApplication).alertPreferences.hideShownPreviewForAppLock()
@@ -524,6 +533,7 @@ private fun RestoreBackgroundAlerts(model: MessengerViewModel) {
 
 @Composable
 private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, clearInvitation: () -> Unit,
+    callForeground: Boolean, answerCallId: String?, clearAnswer: () -> Unit,
     appLock: MessengerAppLockStore, biometric: MessengerBiometricUnlock, mediaPickers: MessengerMediaPickers,
     pickerState: MessengerPickerState, onAppLockChanged: () -> Unit) {
     val state by model.repository.state.collectAsStateWithLifecycle()
@@ -546,6 +556,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var signOut by remember { mutableStateOf(false) }
     val canUseMessages = state.recovery == MessengerRecovery.Ready
     val snackbars = remember { SnackbarHostState() }
+    var outgoingCall by remember(state.userId) { mutableStateOf<MessengerCallInvite?>(null) }
     val startAlerts = {
         alertsAllowed = MessengerBackgroundSyncService.canShowNotifications(context)
         if (!MessengerBackgroundSyncService.start(context)) scope.launch {
@@ -563,6 +574,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     LaunchedEffect(state.userId, state.recovery, state.hasSavedSession) {
         if (state.userId == null && !state.hasSavedSession) {
             pickerState.clear()
+            clearAnswer()
             toolsInput = null
             chooseRecipientFor = null
             stagedPackage = null
@@ -605,7 +617,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                 }
                 Chat(state, back = { model.run { closeRoom() } },
                     send = { text, accepted -> model.send(text, accepted) }, media = media,
-                    callControls = { MessengerCallControls(state, model.repository) }, actions = actions,
+                    callControls = { MessengerCallControls(state) { outgoingCall = it } }, actions = actions,
                     openPackage = { packet -> toolsInput = packet; showTools = true },
                     packageDraft = stagedPackage?.takeIf { it.first == state.selectedRoomId }?.second,
                     consumedDraft = { stagedPackage = null },
@@ -630,72 +642,79 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
             }
         }
     }
-    if (showNearby) return
-    if (showProfile && state.userId != null && (canUseMessages || state.recovery == MessengerRecovery.SetupRequired)) ProfileDialog(state.userId!!,
-        recoveryReady = canUseMessages,
-        openAppLock = { showProfile = false; showAppLock = true },
-        mediaSettings = { showProfile = false; showMediaSettings = true },
-        tools = { showProfile = false; toolsInput = null; showTools = true },
-        setupRecovery = { showProfile = false; model.createRecoveryKey() },
-        alertsRunning = alertsRunning, alertsRequested = alertsRequested, alertsAllowed = alertsAllowed,
-        toggleAlerts = {
-            if (alertsRequested) {
-                MessengerBackgroundSyncService.stop(context)
-            } else {
-                alertSettings.setEnabled(true)
-                if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
-                        Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else startAlerts()
-            }
-        },
-        close = { showProfile = false }, signOut = { showProfile = false; signOut = true })
-    if (showMediaSettings && canUseMessages) MessengerMediaSettings { showMediaSettings = false; showProfile = true }
-    chooseRecipientFor?.takeIf { canUseMessages }?.let { packet ->
-        val contacts = state.rooms.filter { !it.isGroup && it.encrypted && it.peerVerified && it.membership == MessengerMembership.Joined && it.peerId != null }
-        AlertDialog(onDismissRequest = { chooseRecipientFor = null }, title = { Text("Choose verified recipient") },
-            text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                if (contacts.isEmpty()) Text("Verify a contact in a direct conversation first.")
-                for (contact in contacts.distinctBy { it.peerId }) TextButton(onClick = {
-                    chooseRecipientFor = null
-                    model.run { if (openRoom(contact.id)) stagedPackage = contact.id to packet }
-                }) { Text("${contact.title} · ${contact.peerId}") }
-            } }, confirmButton = { TextButton(onClick = { chooseRecipientFor = null }) { Text("Cancel") } })
+    if (!showNearby) {
+        if (showProfile && state.userId != null && (canUseMessages || state.recovery == MessengerRecovery.SetupRequired)) ProfileDialog(state.userId!!,
+            recoveryReady = canUseMessages,
+            openAppLock = { showProfile = false; showAppLock = true },
+            mediaSettings = { showProfile = false; showMediaSettings = true },
+            tools = { showProfile = false; toolsInput = null; showTools = true },
+            setupRecovery = { showProfile = false; model.createRecoveryKey() },
+            alertsRunning = alertsRunning, alertsRequested = alertsRequested, alertsAllowed = alertsAllowed,
+            toggleAlerts = {
+                if (alertsRequested) {
+                    MessengerBackgroundSyncService.stop(context)
+                } else {
+                    alertSettings.setEnabled(true)
+                    if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
+                            Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else startAlerts()
+                }
+            },
+            close = { showProfile = false }, signOut = { showProfile = false; signOut = true })
+        if (showMediaSettings && canUseMessages) MessengerMediaSettings { showMediaSettings = false; showProfile = true }
+        chooseRecipientFor?.takeIf { canUseMessages }?.let { packet ->
+            val contacts = state.rooms.filter { !it.isGroup && it.encrypted && it.peerVerified && it.membership == MessengerMembership.Joined && it.peerId != null }
+            AlertDialog(onDismissRequest = { chooseRecipientFor = null }, title = { Text("Choose verified recipient") },
+                text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    if (contacts.isEmpty()) Text("Verify a contact in a direct conversation first.")
+                    for (contact in contacts.distinctBy { it.peerId }) TextButton(onClick = {
+                        chooseRecipientFor = null
+                        model.run { if (openRoom(contact.id)) stagedPackage = contact.id to packet }
+                    }) { Text("${contact.title} · ${contact.peerId}") }
+                } }, confirmButton = { TextButton(onClick = { chooseRecipientFor = null }) { Text("Cancel") } })
+        }
+        if (showAppLock) MessengerAppLockSettings(
+            store = appLock, biometric = biometric, canUseBiometrics = biometric.available(),
+            onSettingsChanged = onAppLockChanged, onClose = { showAppLock = false; showProfile = true },
+            emergency = state.userId?.takeIf { canUseMessages }?.let { id ->
+                emergencySettingsActions((context.applicationContext as MessengerApplication), id)
+            },
+        )
+        if ((showNewChat || invitedContact != null) && canUseMessages && state.userId != null &&
+            !showProfile && !showAppLock && !signOut && state.verification == null) {
+            val close = { showNewChat = false; clearInvitation() }
+            NewChatDialog(initialContact = invitedContact, close = close,
+                newGroup = { close(); showNewGroup = true }, create = {
+                close()
+                model.run { createDirectMessage(it) }
+            })
+        }
+        if (showNewGroup && canUseMessages && state.userId != null && invitedContact == null && !showProfile && !showAppLock &&
+            !signOut && state.verification == null) {
+            NewGroupDialog(state, model.creatingGroup, close = { showNewGroup = false }, create = { name, invitees ->
+                model.createGroup(name, invitees) { showNewGroup = false }
+            })
+        }
+        if (signOut) AlertDialog(onDismissRequest = { signOut = false },
+            title = { Text("Sign out of this phone?") },
+            text = { Text(if (canUseMessages || state.recovery == MessengerRecovery.OtherDevice)
+                "Signing out removes the session and keys from this phone. Keep your saved recovery key. $RECOVERED_HISTORY_NOTE To update Messenger, stay signed in and install the update over this app to keep these keys."
+                else "Signing out removes the session and encryption keys from this phone. Set up recovery first if you still have access to your keys here, and keep the saved key. $RECOVERED_HISTORY_NOTE") },
+            confirmButton = { TextButton(onClick = { signOut = false; showNearby = false; clearInvitation(); model.run { signOut() } }) { Text("Sign out") } },
+            dismissButton = { TextButton(onClick = { signOut = false }) { Text("Keep signed in") } })
+        state.verification?.takeIf { canUseMessages }?.let { v -> VerificationDialog(v, state.busy,
+            accept = { model.run { acceptVerification() } },
+            confirm = { model.run { confirmVerification() } },
+            reject = { model.run { rejectVerification() } },
+            cancel = { model.run { cancelVerification() } }) }
     }
-    if (showAppLock) MessengerAppLockSettings(
-        store = appLock, biometric = biometric, canUseBiometrics = biometric.available(),
-        onSettingsChanged = onAppLockChanged, onClose = { showAppLock = false; showProfile = true },
-        emergency = state.userId?.takeIf { canUseMessages }?.let { id ->
-            emergencySettingsActions((context.applicationContext as MessengerApplication), id)
-        },
-    )
-    if ((showNewChat || invitedContact != null) && canUseMessages && state.userId != null &&
-        !showProfile && !showAppLock && !signOut && state.verification == null) {
-        val close = { showNewChat = false; clearInvitation() }
-        NewChatDialog(initialContact = invitedContact, close = close,
-            newGroup = { close(); showNewGroup = true }, create = {
-            close()
-            model.run { createDirectMessage(it) }
-        })
+    val account = state.userId
+    if (canUseMessages && account != null) key(account) {
+        MessengerCallHost(account, state.rooms, model.repository, callForeground, outgoingCall, clearOutgoing = { outgoingCall = null },
+            answerCallId = answerCallId, clearAnswer = clearAnswer,
+            onStatus = { message -> scope.launch { snackbars.showSnackbar(message) } })
     }
-    if (showNewGroup && canUseMessages && state.userId != null && invitedContact == null && !showProfile && !showAppLock &&
-        !signOut && state.verification == null) {
-        NewGroupDialog(state, model.creatingGroup, close = { showNewGroup = false }, create = { name, invitees ->
-            model.createGroup(name, invitees) { showNewGroup = false }
-        })
-    }
-    if (signOut) AlertDialog(onDismissRequest = { signOut = false },
-        title = { Text("Sign out of this phone?") },
-        text = { Text(if (canUseMessages || state.recovery == MessengerRecovery.OtherDevice)
-            "Signing out removes the session and keys from this phone. Keep your saved recovery key. $RECOVERED_HISTORY_NOTE To update Messenger, stay signed in and install the update over this app to keep these keys."
-            else "Signing out removes the session and encryption keys from this phone. Set up recovery first if you still have access to your keys here, and keep the saved key. $RECOVERED_HISTORY_NOTE") },
-        confirmButton = { TextButton(onClick = { signOut = false; showNearby = false; clearInvitation(); model.run { signOut() } }) { Text("Sign out") } },
-        dismissButton = { TextButton(onClick = { signOut = false }) { Text("Keep signed in") } })
-    state.verification?.takeIf { canUseMessages }?.let { v -> VerificationDialog(v, state.busy,
-        accept = { model.run { acceptVerification() } },
-        confirm = { model.run { confirmVerification() } },
-        reject = { model.run { rejectVerification() } },
-        cancel = { model.run { cancelVerification() } }) }
 }
 
 @Composable
@@ -1250,6 +1269,7 @@ private fun ProfileDialog(userId: String, recoveryReady: Boolean, setupRecovery:
                 Text(alertStatus, fontWeight = FontWeight.SemiBold)
                 Text("Alerts say “New Vellivex message”. Android controls sound, banners and lock-screen display. Reopen Messenger after force-stopping it.",
                     color = Muted, fontSize = 12.sp)
+                Text("Enable background alerts to ring for incoming calls while Messenger is in the background.", fontSize = 13.sp)
                 OutlinedButton(onClick = toggleAlerts) { Text(if (alertsRequested) "Stop background alerts" else "Enable background alerts") }
                 MessengerNotificationOptions()
             } else {

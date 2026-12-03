@@ -33,6 +33,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -45,6 +46,7 @@ class MessengerBackgroundSyncService : Service() {
     private var foreground = false
     private var lastAccount: String? = null
     private var lastRoom: String? = null
+    private var postedCall: String? = null
     private var listensForScreenOff = false
     private var listensForNetwork = false
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
@@ -66,6 +68,12 @@ class MessengerBackgroundSyncService : Service() {
             messenger.emergency.resumePending()
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == MessengerCallNotifications.ACTION_DECLINE) {
+            val callId = MessengerCallNotifications.declineRequest(intent)
+            if (foreground && callId != null) scope.launch { repository.declineIncomingCall(callId) }
+            if (!foreground) stopSelf()
+            return if (foreground) START_STICKY else START_NOT_STICKY
         }
         val state = repository.state.value
         if ((intent != null && intent.action != ACTION_START) || !messenger.alertPreferences.enabled.value ||
@@ -95,12 +103,31 @@ class MessengerBackgroundSyncService : Service() {
 
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             repository.backgroundMessageEvents.collect { event ->
-                val readingThisChat = appVisible && repository.state.value.selectedRoomId == event.roomId &&
+                val readingThisChat = appVisible.value && repository.state.value.selectedRoomId == event.roomId &&
                     getSystemService(PowerManager::class.java)?.isInteractive == true &&
                     getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
                 val account = repository.state.value.userId
                 if (!readingThisChat && account != null && !messenger.alertPreferences.isMuted(account, event.roomId)) {
                     publishIncomingMessage(account, event.roomId, event.preview)
+                }
+            }
+        }
+        scope.launch {
+            combine(repository.incomingCall, appVisible, messenger.alertPreferences.revision) { call, visible, _ ->
+                val canRing = call != null && call.callee == repository.state.value.userId &&
+                    call.expiresAt > System.currentTimeMillis() && !visible && messenger.alertPreferences.enabled.value &&
+                    !messenger.emergency.phase().blocksMessenger && !messenger.alertPreferences.isMuted(call.callee, call.roomId) &&
+                    channelEnabled(notifications, MessengerCallNotifications.CHANNEL)
+                if (canRing) call else null
+            }.distinctUntilChanged().collect { call ->
+                if (call == null) {
+                    if (postedCall != null) notifications.cancel(MessengerCallNotifications.ID)
+                    postedCall = null
+                    // Keep a just-tapped Answer ticket valid until the activity receives its intent.
+                    if (repository.incomingCall.value == null) MessengerCallNotifications.invalidate()
+                } else {
+                    postNotification(MessengerCallNotifications.ID, MessengerCallNotifications.notification(this@MessengerBackgroundSyncService, call))
+                    postedCall = call.callId
                 }
             }
         }
@@ -166,6 +193,8 @@ class MessengerBackgroundSyncService : Service() {
         if (foreground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
+            notifications.cancel(MessengerCallNotifications.ID)
+            MessengerCallNotifications.invalidate()
         }
         active.value = false
         super.onDestroy()
@@ -244,10 +273,10 @@ class MessengerBackgroundSyncService : Service() {
         private const val ACTION_STOP = "com.vellivex.messenger.action.STOP_BACKGROUND_SYNC"
         private val active = MutableStateFlow(false)
         val running: StateFlow<Boolean> = active.asStateFlow()
-        @Volatile private var appVisible = false
+        private val appVisible = MutableStateFlow(false)
 
         fun setAppVisible(visible: Boolean) {
-            appVisible = visible
+            appVisible.value = visible
         }
 
         fun canShowNotifications(context: Context): Boolean {
@@ -255,6 +284,7 @@ class MessengerBackgroundSyncService : Service() {
             // Recreating a channel with lower importance can lower an untouched channel.
             // Preserve both the old Alpha10 channel and any system/user adjustments.
             val missing = listOf(
+                MessengerCallNotifications.channel(),
                 NotificationChannel(SYNC_STATUS_CHANNEL, "Background connection", NotificationManager.IMPORTANCE_LOW),
                 NotificationChannel(INCOMING_MESSAGES_CHANNEL, "Incoming messages", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) },
             ).filter { manager.getNotificationChannel(it.id) == null }
@@ -316,23 +346,26 @@ class MessengerBackgroundSyncService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        fun settingsIntent(context: Context): Intent {
+        fun settingsIntent(context: Context, channel: String = INCOMING_MESSAGES_CHANNEL): Intent {
             val manager = context.getSystemService(NotificationManager::class.java)
-            return if (manager?.areNotificationsEnabled() == true && manager.getNotificationChannel(INCOMING_MESSAGES_CHANNEL) != null) {
+            return if (manager?.areNotificationsEnabled() == true && manager.getNotificationChannel(channel) != null) {
                 Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                    .putExtra(Settings.EXTRA_CHANNEL_ID, INCOMING_MESSAGES_CHANNEL)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, channel)
             } else {
                 Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             }
         }
+
+        private fun channelEnabled(manager: NotificationManager, channel: String): Boolean =
+            manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
 
         private fun notificationsAllowed(context: Context): Boolean {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return false
             return (Build.VERSION.SDK_INT < 33 ||
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) &&
                 manager.areNotificationsEnabled() &&
-                manager.getNotificationChannel(INCOMING_MESSAGES_CHANNEL)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
+                (channelEnabled(manager, INCOMING_MESSAGES_CHANNEL) || channelEnabled(manager, MessengerCallNotifications.CHANNEL))
         }
     }
 }

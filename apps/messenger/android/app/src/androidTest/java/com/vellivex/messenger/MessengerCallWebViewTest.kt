@@ -91,7 +91,8 @@ class MessengerCallWebViewTest {
                             val receiver = 1-sender
                             val message = clients[sender].outgoing.tryReceive().getOrNull() ?: continue
                             val plain = ciphers[receiver].open(ciphers[sender].seal(message))
-                            withContext(Dispatchers.Main) { clients[receiver].receive(plain) }
+                            // Signalling resumes on a network worker in the app. The WebView must marshal this offer/answer.
+                            withContext(Dispatchers.IO) { clients[receiver].receive(plain) }
                         }
                         if (views.all { view ->
                                 js(requireNotNull(view), """
