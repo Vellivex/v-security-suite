@@ -1,0 +1,44 @@
+--- a/phone-shop.mjs
++++ b/phone-shop.mjs
+@@ -274,11 +274,11 @@
+   </section>`;
+ }
+ function messengerDownloadButton() {
+-  return `<a class="messenger-download" href="/downloads/${candidateAlpha11.key}">Download Alpha11 APK</a>`;
++  return `<a class="messenger-download" href="/downloads/${candidateAlpha12.key}">Download Alpha12 APK</a>`;
+ }
+ function messengerHero(downloadAvailable) {
+   return `<section id="vellivex-messenger-hero" class="wrap" aria-labelledby="vellivex-messenger-title">
+-    <p class="messenger-platform">Alpha11 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha12 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h2 id="vellivex-messenger-title">Vellivex Messenger</h2>
+     <p class="messenger-description">End-to-end encrypted one-to-one messages with device verification.</p>
+     <div class="messenger-actions">
+@@ -377,11 +377,11 @@
+ 
+ function messengerSetup(downloadAvailable) {
+   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+-    <meta name="description" content="Install or update Vellivex Messenger Alpha11 on Android. Set up message notifications, sign in, recover your account and verify a contact.">
++    <meta name="description" content="Install or update Vellivex Messenger Alpha12 on Android. Set up message notifications, sign in, recover your account and verify a contact.">
+     <title>Vellivex Messenger Android setup</title><link rel="canonical" href="${CANONICAL_ORIGIN}${MESSENGER_SETUP_PATH}">
+     <link rel="stylesheet" href="/phones-promotion.css"></head><body class="messenger-setup">
+     <main class="messenger-setup-content"><a class="messenger-guide-link" href="/">← Vellivex</a>
+-    <p class="messenger-platform">Alpha11 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha12 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h1>Set up Vellivex Messenger</h1>
+     <p>Use the email address for your test and an ARM64 or x86-64 device running Android 8.0 or later.</p>
+     <p>This is an early test build. Use test conversations during this alpha.</p>
+@@ -407,9 +407,12 @@
+     <p>Only one phone can be active at a time. Before moving, save your recovery key, bring your old phone online and choose <strong>Sign out</strong> on that phone first.</p>
+     <p>Sign in again with the same email address and its email code. When you see <strong>Recover your account</strong>, enter the saved <strong>Recovery key</strong> and tap <strong>Recover account</strong> to restore your account’s encryption keys.</p>
+     <p>Earlier conversations may remain unreadable after recovery. If you need access to the message history already available on this phone, keep the existing installation and remain signed in. Without your saved recovery key, you cannot recover your account’s encryption keys after losing this installation.</p>
++    <h2>Lock Messenger on this phone</h2>
++    <p>In <strong>Your profile</strong>, open <strong>App Lock</strong> and tap <strong>Set up PIN</strong>. Choose a six-digit PIN and enter it again to confirm. Keep it somewhere safe. Your email code and recovery key cannot reset this PIN.</p>
++    <p>Once App Lock is on, Messenger asks you to unlock it when you return to the app. On a supported phone, you can also enable <strong>Biometric unlock</strong> in App Lock settings after setting up your PIN.</p>
+     <h2>Message notifications</h2>
+     <ol>
+-      <li>After updating, open <strong>Your profile</strong> on each phone and tap <strong>Enable background alerts</strong> once. If Android asks, tap <strong>Allow</strong>. Your profile should show <strong>Background alerts are on</strong>. An ongoing notification called <strong>Vellivex background alerts</strong> shows the app is listening.</li>
++      <li>After updating, open <strong>Your profile</strong> on the receiving phone. If it shows <strong>Background alerts are off</strong>, tap <strong>Enable background alerts</strong>. If it asks you to <strong>Set up recovery</strong>, finish that step first. If Android asks, tap <strong>Allow</strong>. Your profile should show <strong>Background alerts are on</strong>. An ongoing notification called <strong>Vellivex background alerts</strong> shows the app is listening. Reopen Messenger after restarting your phone or force-stopping the app.</li>
+       <li>On the receiving phone, go to the Home screen or lock it. Send a new message from the other phone. Look in the notification shade or wake the locked screen for <strong>New Vellivex message</strong>. The sender and message text stay private. Vellivex skips the alert while you are reading that conversation.</li>
+       <li>If an alert appears in the shade and you want a banner, tap <strong>Android notification settings</strong> in your profile, open <strong>Incoming messages</strong> if shown, and choose <strong>Pop on screen</strong> or your phone’s banner option if available. Android also controls sound, Do Not Disturb and lock-screen notifications.</li>
+     </ol>

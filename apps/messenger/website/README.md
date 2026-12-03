@@ -77,3 +77,14 @@ The release verifier checks the actual signed APK, and the previous signed Alpha
 ```shell
 node apps/messenger/website/verify-alpha11-release.mjs "$V51_MODULE" "$STANDALONE_MODULE" "$PROMOTED_MODULE" "$MODULES_DIR" "$SIGNED_ALPHA11_APK" "$SIGNED_ALPHA10_APK"
 ```
+
+## Alpha12 installer and App Lock
+
+Website v56 added the standalone Alpha12 installer. Version 57 updated the homepage and Messenger setup guide. The setup guide covers in-place upgrades, optional six-digit PIN setup, biometric unlock and background notification settings. The private bucket stores the original-signed universal APK, 112,792,558 bytes with SHA-256 `18934bfb8b41c6a08fadde176811963a4b0ac923fed062db60d92eecc0f77d69`. A clean download from each deployment matched the signed file. The Alpha11 download remains available. [Official installer](https://www.vellivex.com/downloads/Vellivex-Messenger-0.1.0-alpha12-universal.apk) · [Signed Android 15 upgrade and clean-install test](https://github.com/Vellivex/v-security-suite/actions/runs/47101727796)
+
+| Reviewed change to phone-shop.mjs | Starting SHA-256 | Resulting SHA-256 |
+| --- | --- | --- |
+| `alpha12-pinned-download.patch` | `12f56b92ea0ab9bdad849a78cafa984808d6cab1a749b313ad82b439e991564a` | `036354acaf76c6230aedc100cd1f0ad3f0f94d6b54f8bfa36412058ba0ae1015` |
+| `alpha12-download-guide.patch` | `036354acaf76c6230aedc100cd1f0ad3f0f94d6b54f8bfa36412058ba0ae1015` | `7427455e55bb048997bec85b41b30f49bb2aee6453a8675ad13a37302a128ac6` |
+
+For rollback, reverse the guide patch to recover v56, then reverse the download patch to recover the v55 module. The deployed site retained its other fourteen modules and nine bindings.
