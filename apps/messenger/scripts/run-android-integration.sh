@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -259,8 +259,25 @@ run_incoming_call() {
     call-voice) method=voiceCanBeAnsweredFromInboxAndExchangesAudio ;;
     call-video) method=videoCanBeAnsweredFromInboxAndExchangesVideo ;;
     call-background) method=notificationAnswerWaitsForPinAndDeclineEndsTheCall ;;
+    call-card) method=notificationRowOpensRingingScreenAndAnswerRespectsPin ;;
     *) return 2 ;;
   esac
+  if [[ $mode == call-background || $mode == call-card ]]; then
+    [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || return 1
+    # A fresh system image can still suppress ordinary apps' notifications during setup.
+    local provisioned setup zen
+    provisioned=$("${adb[@]}" shell settings get global device_provisioned | tr -d '\r')
+    setup=$("${adb[@]}" shell settings get secure user_setup_complete | tr -d '\r')
+    zen=$("${adb[@]}" shell settings get global zen_mode | tr -d '\r')
+    printf 'Before call fixture: device_provisioned=%s user_setup_complete=%s zen_mode=%s\n' "$provisioned" "$setup" "$zen"
+    "${adb[@]}" shell settings put global device_provisioned 1 || return 1
+    "${adb[@]}" shell settings put secure user_setup_complete 1 || return 1
+    if [[ $zen =~ ^[1-9][0-9]*$ ]]; then
+      "${adb[@]}" shell cmd notification set_dnd all || return 1
+    fi
+    [[ "$("${adb[@]}" shell settings get global device_provisioned | tr -d '\r')" == 1 &&
+       "$("${adb[@]}" shell settings get secure user_setup_complete | tr -d '\r')" == 1 ]] || return 1
+  fi
   if start_synapse "$mode"; then
     run_instrumentation "MessengerIncomingCallTest#$method" -e messengerMailboxKey "$mailbox_key" || result=1
   else
@@ -271,7 +288,7 @@ run_incoming_call() {
 }
 
 case "$suite" in
-  call-voice|call-video|call-background)
+  call-voice|call-video|call-background|call-card)
     result=0
     if [[ $suite == call-voice ]]; then
       "${adb[@]}" shell pm revoke "$test_app" android.permission.RECORD_AUDIO
@@ -356,7 +373,7 @@ run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_k
 # The core fixture uses six OTP requests from one address, the server's minute budget.
 stop_synapse
 if [[ $# == 1 ]]; then
-  for mode in call-voice call-video call-background; do
+  for mode in call-voice call-video call-background call-card; do
     run_incoming_call "$mode" || overall_status=1
   done
   start_synapse groups

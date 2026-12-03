@@ -3,6 +3,7 @@ package com.vellivex.messenger
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
@@ -30,6 +31,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -104,8 +106,8 @@ class MessengerIncomingCallTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 awaitText("Messages")
                 // The peer has a different account, session store, call cipher and WebRTC engine.
-                // Give its test track a synthetic tone and moving video so camera capture belongs
-                // exclusively to the recipient's real call window.
+                // The caller uses the guest's isolated virtual microphone and generated video.
+                // The Android camera belongs exclusively to the recipient's real call window.
                 val failure = AtomicReference<String?>()
                 val engine = MessengerCallWebView(video, {}, failure::set)
                 lateinit var peerWindow: FrameLayout
@@ -130,13 +132,20 @@ class MessengerIncomingCallTest {
                             allowMicrophone()
                             assertEquals(PackageManager.PERMISSION_GRANTED, context.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
                         }
+                        awaitText("End call")
                         // The broker queues the recipient's consent before the sender can issue an offer.
                         var last = 0
                         var accepted = false
                         var sentOffer = false
                         var receivedAnswer = false
-                        withTimeout(85_000) {
-                            while (true) {
+                        try {
+                            withTimeout(85_000) {
+                              while (true) {
+                                compose.waitForIdle()
+                                check(hasTextOnScreen("End call")) {
+                                    "Recipient ended before media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
+                                        callEvidence(peerWeb)
+                                }
                                 check(failure.get() == null) { "Second WebRTC endpoint failed: ${failure.get()}" }
                                 while (true) {
                                     val message = engine.outgoing.tryReceive().getOrNull() ?: break
@@ -167,7 +176,11 @@ class MessengerIncomingCallTest {
                                     last++
                                 }
                                 delay(100)
+                              }
                             }
+                        } catch (timeout: TimeoutCancellationException) {
+                            throw AssertionError("Call did not exchange media. accept=$accepted offer=$sentOffer answer=$receivedAnswer " +
+                                callEvidence(peerWeb), timeout)
                         }
                         assertTrue(accepted && sentOffer && receivedAnswer)
                         awaitText("Connected")
@@ -210,7 +223,10 @@ class MessengerIncomingCallTest {
         }
     }
 
-    @Test fun notificationAnswerWaitsForPinAndDeclineEndsTheCall() = runBlocking<Unit> {
+    @Test fun notificationAnswerWaitsForPinAndDeclineEndsTheCall() = backgroundAdmission(tapRow = false)
+    @Test fun notificationRowOpensRingingScreenAndAnswerRespectsPin() = backgroundAdmission(tapRow = true)
+
+    private fun backgroundAdmission(tapRow: Boolean) = runBlocking<Unit> {
         grant(Manifest.permission.POST_NOTIFICATIONS)
         grant(Manifest.permission.RECORD_AUDIO)
         withAccounts { pair ->
@@ -225,6 +241,7 @@ class MessengerIncomingCallTest {
                     withTimeout(10_000) { MessengerBackgroundSyncService.running.first { it } }
                     assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
                     compose.waitUntil(12_000) { scenario.state == Lifecycle.State.CREATED }
+                    if (!tapRow) inspectStatusNotification()
                     shell("input keyevent KEYCODE_SLEEP")
                     val power = context.getSystemService(PowerManager::class.java)
                     try {
@@ -235,20 +252,23 @@ class MessengerIncomingCallTest {
                         shell("input keyevent KEYCODE_WAKEUP")
                         shell("wm dismiss-keyguard")
                         withTimeout(10_000) { while (!power.isInteractive || context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) delay(100) }
-                        chooseCallAction(first, answer = false, allowAlreadyVisibleCard = true)
+                        if (tapRow) openNotificationRowAndTap(first, "Decline")
+                        else chooseCallAction(first, answer = false, allowAlreadyVisibleCard = true)
                         withTimeout(15_000) { while (!withContext(Dispatchers.IO) { pair.relay.poll(declined.callId, 0).getBoolean("ended") }) delay(100) }
                         withTimeout(10_000) { while (callNotification() != null) delay(100) }
                         assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
                         val answered = pair.ring(false)
                         val second = awaitNotification()
                         assertPrivateCall(second, pair, answered)
-                        chooseCallAction(second, answer = true, allowAlreadyVisibleCard = false)
+                        if (tapRow) openNotificationRowAndTap(second, "Answer")
+                        else chooseCallAction(second, answer = true, allowAlreadyVisibleCard = false)
                         awaitText("Messenger is locked")
                         compose.onNodeWithText("End call").assertDoesNotExist()
                         val before = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
                         assertFalse(before.getBoolean("ended"))
                         assertEquals("No microphone or acceptance before the app PIN", 0, before.getJSONArray("events").length())
                         unlock(pin)
+                        awaitText("End call")
                         val cipher = MessengerCallCipher(answered, pair.callerId)
                         try {
                             withTimeout(25_000) {
@@ -287,8 +307,14 @@ class MessengerIncomingCallTest {
     }
 
     private fun grant(permission: String) = instrumentation.uiAutomation.grantRuntimePermission(context.packageName, permission)
-    private fun awaitText(value: String) = compose.waitUntil(20_000) {
-        compose.onAllNodes(hasText(value)).fetchSemanticsNodes().isNotEmpty()
+    private fun awaitText(value: String) {
+        try {
+            compose.waitUntil(20_000) { hasTextOnScreen(value) }
+        } catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
+            val labels = listOf("Messages", "Messenger is locked", "Answer", "Decline", "End call", "Answering…",
+                "Connected", "This call has ended.", "Incoming Vellivex voice call", "Incoming voice call", "Incoming video call")
+            throw AssertionError("Did not reach $value; visible call controls=${labels.filter(::hasTextOnScreen)}", error)
+        }
     }
 
     private fun shell(command: String) {
@@ -311,6 +337,38 @@ class MessengerIncomingCallTest {
             val value = notification.extras.getCharSequence(key)?.toString().orEmpty()
             assertFalse(value.contains(pair.callerId) || value.contains(pair.room) || value.contains(invite.secret))
         }
+    }
+
+    private fun inspectStatusNotification() {
+        shell("cmd statusbar expand-notifications")
+        try {
+            val until = SystemClock.elapsedRealtime() + 4_000
+            while (SystemClock.elapsedRealtime() < until) {
+                if (instrumentation.uiAutomation.windows.mapNotNull { it.root }.any {
+                    findLabel(it, "Vellivex background alerts") != null
+                }) {
+                    android.util.Log.i("MessengerCallTest", "Control: ordinary background notification visible in Android shade.")
+                    return
+                }
+                SystemClock.sleep(200)
+            }
+            android.util.Log.i("MessengerCallTest", "Control: ordinary notification not visible to shade accessibility.")
+        } finally { shell("cmd statusbar collapse") }
+    }
+
+    /** Dispatch the system-managed notification row PendingIntent, then press the real app UI. */
+    private fun openNotificationRowAndTap(notification: Notification, action: String) {
+        val automation = instrumentation.uiAutomation
+        automation.adoptShellPermissionIdentity("android.permission.START_ACTIVITIES_FROM_BACKGROUND")
+        try {
+            val options = ActivityOptions.makeBasic()
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                options.setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+            }
+            requireNotNull(notification.contentIntent).send(context, 0, null, null, null, null, options.toBundle())
+        } finally { automation.dropShellPermissionIdentity() }
+        awaitText("Incoming Vellivex voice call")
+        compose.onNodeWithText(action).performClick()
     }
 
     private fun allowMicrophone() {
@@ -341,6 +399,7 @@ class MessengerIncomingCallTest {
         var openedRow = false
         var packageNames = emptySet<String>()
         var diagnostics = emptySet<String>()
+        var rowIds = emptySet<String>()
         try {
             while (SystemClock.elapsedRealtime() < end) {
                 val roots = (automation.windows.mapNotNull { it.root } + listOfNotNull(automation.rootInActiveWindow)).distinct()
@@ -361,8 +420,25 @@ class MessengerIncomingCallTest {
                     shadeAt = SystemClock.elapsedRealtime()
                 }
                 val shadeRoots = roots.filter { it.packageName?.toString() in setOf("com.android.systemui", "android") }
-                val labels = listOf("Vellivex caller", "Incoming call", "Expand", "Answer", "Decline")
-                diagnostics = labels.filterTo(mutableSetOf()) { target -> shadeRoots.any { findLabel(it, target) != null } }
+                val labels = listOf("Vellivex", "Incoming", "Background alerts", "Call", "Expand", "Answer", "Decline",
+                    "Notifications", "No notifications", "Silent", "Quick Settings", "Connected", "Android Setup", "Manage")
+                diagnostics = labels.filterTo(mutableSetOf()) { target ->
+                    shadeRoots.any { it.findAccessibilityNodeInfosByText(target).any { node -> node.isVisibleToUser } }
+                }
+                rowIds = shadeRoots.flatMap { root ->
+                    val queue = java.util.ArrayDeque<AccessibilityNodeInfo>()
+                    val ids = mutableSetOf<String>()
+                    queue.add(root)
+                    var visited = 0
+                    while (queue.isNotEmpty() && visited++ < 300) {
+                        val node = queue.remove()
+                        node.viewIdResourceName?.let { id ->
+                            if (node.isVisibleToUser && listOf("notif", "shade", "qs_", "call").any { part -> id.contains(part, true) }) ids += id
+                        }
+                        for (index in 0 until node.childCount) node.getChild(index)?.let(queue::add)
+                    }
+                    ids
+                }.toSet()
                 for (root in shadeRoots) {
                     if (findLabel(root, actionLabel)?.let(::click) == true) {
                         android.util.Log.i("MessengerCallTest", "Pressed $label in Android notification shade.")
@@ -389,8 +465,16 @@ class MessengerIncomingCallTest {
             original.flags = originalFlags
             automation.serviceInfo = original
         }
-        fail("No $label button on the ringing card or System UI; shade=$shadeAt, expanded=$expanded, " +
-            "rowOpened=$openedRow, fullscreen=${notification.fullScreenIntent != null}, observedPackages=$packageNames, labels=$diagnostics")
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val stillRinging = app.repository.incomingCall.value != null
+        val power = context.getSystemService(PowerManager::class.java)
+        val status = manager.activeNotifications.any { it.notification.category == Notification.CATEGORY_SERVICE }
+        val provisioning = android.provider.Settings.Global.getInt(context.contentResolver, "device_provisioned", -1)
+        val setup = android.provider.Settings.Secure.getInt(context.contentResolver, "user_setup_complete", -1)
+        fail("No $label button on the ringing card or System UI; provisioned=$provisioning setup=$setup running=$stillRinging " +
+            "callPosted=${callNotification() != null} servicePosted=$status importance=${manager.getNotificationChannel(notification.channelId)?.importance} " +
+            "interactive=${power.isInteractive} interruption=${manager.currentInterruptionFilter} shade=$shadeAt, expanded=$expanded, " +
+            "rowOpened=$openedRow, fullscreen=${notification.fullScreenIntent != null}, observedPackages=$packageNames, labels=$diagnostics, rowIds=$rowIds")
     }
 
     private fun findLabel(root: AccessibilityNodeInfo, value: String): AccessibilityNodeInfo? =
@@ -408,6 +492,18 @@ class MessengerIncomingCallTest {
         return false
     }
 
+    private fun hasTextOnScreen(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+
+    private fun callEvidence(web: WebView): String {
+        val labels = listOf("Answering…", "Connecting…", "Connected", "End call", "Messenger is locked",
+            "The call ended or the private call service is unavailable.", "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
+        val visible = labels.filter(::hasTextOnScreen)
+        val peer = evaluate(web, """({capture:window.fixtureCapture || 'none', ice:window.fixturePeer?.iceConnectionState || 'none',
+           local:window.fixturePeer?.localDescription?.type || 'none', remote:window.fixturePeer?.remoteDescription?.type || 'none',
+           audioRx:window.fixtureAudioRx || 0, videoRx:window.fixtureVideoRx || 0, audioTx:window.fixtureAudioTx || 0})""")
+        return "recipient=$visible peer=$peer"
+    }
+
     private fun evaluate(web: WebView, expression: String): String {
         val complete = CountDownLatch(1)
         val result = AtomicReference("")
@@ -423,14 +519,11 @@ class MessengerIncomingCallTest {
                 window.RTCPeerConnection = class extends Peer {
                     constructor(...args) { super(...args); window.fixturePeer = this; }
                 };
+                const realCapture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
                 navigator.mediaDevices.getUserMedia = async (request) => {
-                    const audio = new AudioContext();
-                    await audio.resume();
-                    const output = audio.createMediaStreamDestination();
-                    const tone = audio.createOscillator();
-                    tone.connect(output);
-                    tone.start();
-                    const stream = output.stream;
+                    window.fixtureCapture = 'requesting';
+                    const stream = await realCapture({audio:request.audio, video:false});
+                    window.fixtureCapture = 'live';
                     if (request.video) {
                         const canvas = document.createElement('canvas');
                         canvas.width = 96;
@@ -451,6 +544,9 @@ class MessengerIncomingCallTest {
                     const pc = window.fixturePeer;
                     if (pc) pc.getStats().then(stats => {
                         const reports = Array.from(stats.values());
+                        window.fixtureAudioRx = reports.find(r => r.type === 'inbound-rtp' && r.kind === 'audio')?.bytesReceived || 0;
+                        window.fixtureVideoRx = reports.find(r => r.type === 'inbound-rtp' && r.kind === 'video')?.framesDecoded || 0;
+                        window.fixtureAudioTx = reports.find(r => r.type === 'outbound-rtp' && r.kind === 'audio')?.bytesSent || 0;
                         const audio = reports.some(r => r.type === 'inbound-rtp' && r.kind === 'audio' && r.bytesReceived > 0 && r.packetsReceived > 0);
                         const frames = reports.some(r => r.type === 'inbound-rtp' && r.kind === 'video' && r.framesDecoded > 0);
                         const sent = reports.some(r => r.type === 'outbound-rtp' && r.kind === 'audio' && r.packetsSent > 0);
