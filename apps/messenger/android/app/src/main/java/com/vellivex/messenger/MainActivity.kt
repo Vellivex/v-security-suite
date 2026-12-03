@@ -983,6 +983,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var options by remember(state.selectedRoomId) { mutableStateOf(false) }
     var replyTo by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
     var muteSettings by remember(state.selectedRoomId) { mutableStateOf(false) }
+    media?.selection?.let { pane -> pane(); return }
     LaunchedEffect(state.selectedRoomId, packageDraft) {
         if (packageDraft != null) {
             if (room?.isGroup == false && state.canSend && MessengerCipherRelay.isPackage(packageDraft)) {

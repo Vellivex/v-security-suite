@@ -24,7 +24,7 @@ internal enum class MessengerPick(val mime: String, val label: String) {
 }
 
 internal data class MediaPickRequest(val owner: String, val room: String, val pick: MessengerPick? = null,
-    val event: String? = null, val at: Long = SystemClock.elapsedRealtime())
+    val event: String? = null, val folder: Boolean = false, val at: Long = SystemClock.elapsedRealtime())
 internal fun MediaPickRequest.isCurrent(now: Long = SystemClock.elapsedRealtime()) = now - at in 0L..(15 * 60_000L)
 internal data class MediaPickResult(val request: MediaPickRequest, val uri: Uri)
 internal class MessengerPickerState : ViewModel() {
@@ -46,6 +46,8 @@ internal class MessengerMediaPickers(activity: ComponentActivity, private val st
     }
     fun open(owner: String, room: String, pick: MessengerPick) = start(MediaPickRequest(owner, room, pick = pick),
         Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(pick.mime))
+    fun addFolder(owner: String, room: String, pick: MessengerPick) = start(MediaPickRequest(owner, room, pick = pick, folder = true),
+        Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION))
     fun export(owner: String, room: String, event: String, attachment: MessengerAttachment) = start(MediaPickRequest(owner, room, event = event),
         Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(safeMediaMime(attachment.mimeType))
             .putExtra(Intent.EXTRA_TITLE, safeMediaName(attachment.name)))
@@ -129,5 +131,15 @@ internal fun clearMessengerVoiceDrafts(context: Context): Boolean {
     val directory = File(context.cacheDir, "messenger-voice-drafts")
     return !directory.exists() || directory.deleteRecursively()
 }
-internal fun clearMessengerMediaData(context: Context): Boolean = clearMessengerVoiceDrafts(context) &&
-    context.getSharedPreferences("messenger_media_settings", Context.MODE_PRIVATE).edit().clear().commit()
+internal fun clearMessengerMediaData(context: Context): Boolean {
+    var grantsRemoved = true
+    try {
+        for (root in attachmentRoots(context)) {
+            try { if (!forgetAttachmentRoot(context, root)) grantsRemoved = false }
+            catch (_: RuntimeException) { grantsRemoved = false }
+        }
+    } catch (_: RuntimeException) { grantsRemoved = false }
+    val draftsRemoved = clearMessengerVoiceDrafts(context)
+    val settingsRemoved = context.getSharedPreferences("messenger_media_settings", Context.MODE_PRIVATE).edit().clear().commit()
+    return grantsRemoved && draftsRemoved && settingsRemoved
+}
