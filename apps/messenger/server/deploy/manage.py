@@ -27,7 +27,7 @@ from vellivex_email_state import EmailState, InvalidEmail, normalize_email, sign
 OWNER_EMAIL = "v@vellivex.com"
 STABLE_FILES = ("identity-secret", "synapse-signing.key", "macaroon-secret", "invited-emails")
 HOSTNAME = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
-PILOT_DATABASES = ("hardened.sqlite", "media-budget.sqlite")
+PILOT_DATABASES = ("hardened.sqlite", "media-budget.sqlite", "hardened-grandfather.sqlite")
 FORMAT = 1
 STOPPED_STATES = {"created", "dead", "exited"}
 ACTIVE_STATES = {"paused", "restarting", "running"}
@@ -111,7 +111,7 @@ def config_for(domain: str, postgres_password: str, smtp_host: str, smtp_sender:
         "signing_key_path": "/data/synapse-signing.key",
         "macaroon_secret_key": macaroon_secret,
         "media_store_path": "/data/media",
-        "max_upload_size": "5M",
+        "max_upload_size": "12M",
         "log_config": "/data/logging.yaml",
         "database": {
             "name": "psycopg2",
@@ -169,7 +169,7 @@ def proxy_config(domain: str, mode: str) -> str:
         "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify "
         "/_synapse/client/vellivex/erasure/request /_synapse/client/vellivex/erasure/confirm /_synapse/client/vellivex/erasure/status /_synapse/client/vellivex/erasure/execute "
         "/_synapse/client/vellivex/hardened/status /_synapse/client/vellivex/hardened/checkout /_synapse/client/vellivex/hardened/portal "
-        "/_synapse/client/vellivex/call/create /_synapse/client/vellivex/call/send /_synapse/client/vellivex/call/poll /_synapse/client/vellivex/call/end",
+        "/_synapse/client/vellivex/call/create /_synapse/client/vellivex/call/send /_synapse/client/vellivex/call/poll /_synapse/client/vellivex/call/end /_synapse/client/vellivex/hardened/web-access",
         "    handle @matrix {",
         *guard,
         "        reverse_proxy synapse:8008 {",
