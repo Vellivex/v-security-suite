@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -54,9 +55,13 @@ class MessengerGroupUiTest {
         compose.onNodeWithText(group.title).assertDoesNotExist()
         compose.onNodeWithText(alice).performScrollTo().performClick()
         compose.onNodeWithText("Create group").assertIsNotEnabled()
-        compose.onNodeWithText(bob).performScrollTo().performClick()
+        val search = compose.onNode(hasSetTextAction() and hasText("Search contacts"))
+        search.performScrollTo().assertIsDisplayed().performTextReplacement("bob")
+        compose.onNodeWithText(alice).assertDoesNotExist()
+        compose.onNodeWithText(bob).performScrollTo().assertIsDisplayed().performClick()
         compose.onNodeWithText("Create group").assertIsNotEnabled()
-        compose.onNode(hasSetTextAction()).performScrollTo().performTextReplacement("  Weekend  ")
+        compose.onNode(hasSetTextAction() and hasText("Group name")).performScrollTo().assertIsDisplayed()
+            .performTextReplacement("  Weekend  ")
         compose.onNodeWithText("Create group").assertIsEnabled()
         compose.runOnIdle { contacts = listOf(contact(alice), contact(bob, false)) }
         compose.onNodeWithText("Create group").assertIsNotEnabled()

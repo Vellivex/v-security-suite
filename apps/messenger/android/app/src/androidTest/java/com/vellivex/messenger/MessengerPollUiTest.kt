@@ -4,9 +4,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -52,8 +55,11 @@ class MessengerPollUiTest {
         compose.onNodeWithContentDescription("Conversation options").performClick()
         compose.onNodeWithText("New poll").performClick()
         compose.onNodeWithText("Send poll").assertIsNotEnabled()
+        // The open conversation still exposes its own draft field behind the poll dialog.
+        val fields = compose.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog()))
+        fields.assertCountEquals(3)
         for ((index, value) in listOf("Which day?", "Monday", "Saturday").withIndex())
-            compose.onAllNodes(hasSetTextAction())[index].performScrollTo().performTextReplacement(value)
+            fields[index].performScrollTo().assertIsDisplayed().performTextReplacement(value)
         compose.onNodeWithText("Send poll").performClick()
         compose.onNodeWithText("Which day?").assertIsDisplayed()
         compose.onNodeWithText("Vote").performClick()

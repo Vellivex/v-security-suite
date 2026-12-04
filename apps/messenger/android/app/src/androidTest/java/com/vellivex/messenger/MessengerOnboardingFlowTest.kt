@@ -278,7 +278,7 @@ class MessengerOnboardingRestartTest {
         }
         if (upgradeFromVersion == 5L || upgradeFromVersion == 20L) {
             val fingerprintFile = upgradeStateFile()
-            assertTrue("The original Alpha05 session evidence is missing", fingerprintFile.isFile)
+            assertTrue("The original version $upgradeFromVersion session evidence is missing", fingerprintFile.isFile)
             assertTrue("The update replaced the original session, device or local store key",
                 savedSessionFingerprint() == fingerprintFile.readText())
             assertTrue("Could not remove the completed synthetic upgrade fingerprint", fingerprintFile.delete())
@@ -323,9 +323,9 @@ private fun savedSession(): org.matrix.rustcomponents.sdk.Session {
     return record.session
 }
 
-/** Only a one-way fingerprint of synthetic test state crosses the update boundary. */
+/** The runner executes as the target UID. Only this synthetic digest crosses the in-place update. */
 private fun upgradeStateFile() = InstrumentationRegistry.getInstrumentation()
-    .context.filesDir.resolve("alpha05-upgrade-state.sha256")
+    .targetContext.noBackupFilesDir.resolve("messenger-test-upgrade-state.sha256")
 
 private fun savedSessionFingerprint(): String {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
