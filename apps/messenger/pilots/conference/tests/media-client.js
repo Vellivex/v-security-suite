@@ -80,16 +80,19 @@ class TestPhone {
         await this.audio.resume();
         this.oscillator = this.audio.createOscillator();
         this.oscillator.frequency.value = 260 + 13 * index;
-        const gain = this.audio.createGain();
-        gain.gain.value = 0.18;
+        this.sourceGain = this.audio.createGain();
+        this.sourceGain.gain.value = 0.18;
         const destination = this.audio.createMediaStreamDestination();
-        this.oscillator.connect(gain).connect(destination);
+        this.oscillator.connect(this.sourceGain).connect(destination);
+        this.level = this.audio.createAnalyser();
+        this.sourceGain.connect(this.level);
         this.oscillator.start();
         this.microphoneTrack = destination.stream.getAudioTracks()[0];
         const publication = await this.room.localParticipant.publishTrack(this.microphoneTrack, {
             source: Track.Source.Microphone, dtx: false, red: false,
         });
         if (!publication.isEncrypted) throw Error('Cleartext microphone');
+        this.microphonePublication = publication;
     }
 
     async camera(index) {
@@ -111,24 +114,44 @@ class TestPhone {
         if (!publication.isEncrypted) throw Error('Cleartext camera');
     }
 
+    async outgoingAudio() {
+        const wave = new Float32Array(this.level.fftSize);
+        this.level.getFloatTimeDomainData(wave);
+        const sender = this.microphonePublication.track.sender;
+        const stats = await sender.getStats();
+        const sending = [...stats.values()].some(item =>
+            item.type === 'outbound-rtp' && item.kind === 'audio' && item.packetsSent > 0);
+        return { running: this.audio.state === 'running', nonSilent: wave.some(sample => Math.abs(sample) > .05), sending };
+    }
+
+    setTalking(talking) {
+        this.sourceGain.gain.value = talking ? 0.18 : 0;
+    }
+
     async decoded() {
-        const speakers = new Set();
-        const cameras = new Set();
+        const audio = [];
+        const cameras = [];
+        const counts = { announced: 0, subscribed: 0, packets: 0, samples: 0, energy: 0 };
         for (const participant of this.room.remoteParticipants.values()) {
             for (const pub of participant.trackPublications.values()) {
+                if (pub.kind === Track.Kind.Audio) counts.announced++;
                 if (!pub.track) continue;
+                if (pub.kind === Track.Kind.Audio) counts.subscribed++;
                 if (!pub.isEncrypted || !this.room.isE2EEEnabled) throw Error('Unexpected unencrypted track');
                 const stats = await pub.track.getRTCStatsReport();
                 for (const report of stats?.values() || []) {
                     if (report.type !== 'inbound-rtp' || !(report.packetsReceived > 0)) continue;
-                    if (report.kind === 'audio' && report.totalAudioEnergy > 0 && report.totalSamplesReceived > 0)
-                        speakers.add(participant.identity);
-                    if (report.kind === 'video' && report.framesDecoded > 0)
-                        cameras.add(participant.identity);
+                    if (report.kind === 'audio') {
+                        counts.packets++;
+                        if (report.totalSamplesReceived > 0) counts.samples++;
+                        if (report.totalAudioEnergy > 0) counts.energy++;
+                        audio.push([participant.identity, report.totalSamplesReceived || 0, report.totalAudioEnergy || 0]);
+                    }
+                    if (report.kind === 'video' && report.framesDecoded > 0) cameras.push(participant.identity);
                 }
             }
         }
-        return { speakers: [...speakers], cameras: [...cameras] };
+        return { audio, cameras, counts };
     }
 
     async hangup() {

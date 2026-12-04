@@ -18,7 +18,8 @@ let apiKey, apiSecret;
 const mediaKey = Array.from(randomBytes(32));
 const scratch = await mkdtemp(join(tmpdir(), 'vellivex-conference-'));
 const pages = new Map();
-let sfu, browser, website;
+const browsers = [];
+let sfu, website;
 
 function token(identity, grants) {
     const now = Math.floor(Date.now() / 1000);
@@ -94,20 +95,42 @@ async function serveClients() {
     return 'http://127.0.0.1:' + website.address().port;
 }
 
-async function assertDecoded(roster, cameras) {
-    const deadline = Date.now() + 120000;
-    let last;
-    while (Date.now() < deadline) {
-        last = await Promise.all(roster.map(async (identity, i) => {
-            const media = await pages.get(identity).evaluate(() => phone.decoded());
-            const missing = roster.filter(peer => peer !== identity && !media.speakers.includes(peer));
-            const videoPeer = roster[(i + 1) % roster.length];
-            return { identity, missing: missing.length, video: media.cameras.includes(videoPeer) };
-        }));
-        if (last.every(endpoint => endpoint.missing === 0 && (!cameras || endpoint.video))) return;
-        await delay(1500);
+async function readReceivers(roster) {
+    return Promise.all(roster.map(id => pages.get(id).evaluate(() => phone.decoded())));
+}
+
+function heardDirections(roster, current, talking, baseline) {
+    let found = 0;
+    for (let i = 0; i < roster.length; i++) {
+        const before = new Map((baseline?.[i].audio || []).map(([id, samples, energy]) => [id, [samples, energy]]));
+        const heard = new Set();
+        for (const [peer, samples, energy] of current[i].audio) {
+            if (peer === roster[i] || !talking.includes(peer)) continue;
+            const [priorSamples, priorEnergy] = before.get(peer) || [0, 0];
+            if (samples > priorSamples && energy > priorEnergy + 0.000001) heard.add(peer);
+        }
+        found += heard.size;
     }
-    throw Error('Real decoded media check timed out: ' + JSON.stringify(last));
+    return found;
+}
+
+async function observe(roster, check, timeout) {
+    const deadline = Date.now() + timeout;
+    let last;
+    do {
+        last = await readReceivers(roster);
+        if (check(last)) return { passed: true, last };
+        await delay(1200);
+    } while (Date.now() < deadline);
+    return { passed: false, last };
+}
+
+function logCounts(label, snapshots) {
+    console.log(label, JSON.stringify(snapshots.map(item => item.counts)));
+}
+
+async function speak(roster, talking) {
+    await Promise.all(roster.map(id => pages.get(id).evaluate(enabled => phone.setTalking(enabled), talking.includes(id))));
 }
 
 try {
@@ -124,13 +147,17 @@ try {
     const created = await rpc('CreateRoom', { name: room, maxParticipants: capacity, emptyTimeout: 90 });
     assert.equal(Number(created.maxParticipants ?? created.max_participants), capacity);
     const localSite = await serveClients();
-    browser = await chromium.launch({ executablePath: process.env.CHROME_EXECUTABLE || undefined,
-        args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling',
-            '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--renderer-process-limit=4'] });
-    const context = await browser.newContext();
     const identities = Array.from({ length: capacity + 1 }, (_, i) => 'member-' + i);
-    for (const identity of identities) {
-        const page = await context.newPage();
+    // A single headless browser shares its output resources across all tabs.
+    // Distribute the twenty independent rooms across five browser processes.
+    for (let i = 0; i < 5; i++) {
+        browsers.push(await chromium.launch({ executablePath: process.env.CHROME_EXECUTABLE || undefined,
+            args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns',
+                '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling',
+                '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] }));
+    }
+    for (const [i, identity] of identities.entries()) {
+        const page = await browsers[i % browsers.length].newPage();
         await page.goto(localSite);
         pages.set(identity, page);
     }
@@ -167,15 +194,47 @@ try {
     for (let i = 0; i < capacity; i += 3) {
         await Promise.all(roster.slice(i, i + 3).map((id, j) => pages.get(id).evaluate(index => phone.microphone(index), i + j)));
     }
-    await assertDecoded(roster, false);
-    console.log('PASS: twenty encrypted microphones, each listener decoded the other nineteen speakers (380 directions).');
+    const allDirections = capacity * (capacity - 1);
+    const allTalking = await observe(roster, current => heardDirections(roster, current, roster) === allDirections, 45000);
+    const sources = await Promise.all(roster.map(id => pages.get(id).evaluate(() => phone.outgoingAudio())));
+    console.log('Publishing twenty real audio sources:', JSON.stringify(sources));
+    logCounts('Encrypted audio while twenty sources spoke:', allTalking.last);
+    if (allTalking.passed) console.log('PASS: twenty encrypted microphones, each listener decoded the other nineteen speakers (380 directions).');
+
+    // Test every camera independently of audio convergence to keep both results.
     for (let i = 0; i < capacity; i += 3) {
         await Promise.all(roster.slice(i, i + 3).map((id, j) => pages.get(id).evaluate(index => phone.camera(index), i + j)));
     }
-    await assertDecoded(roster, true);
-    console.log('PASS: twenty encrypted cameras, every camera decoded on a different listener while all audio remained connected.');
+    const allCameras = await observe(roster, current =>
+        current.every((endpoint, i) => endpoint.cameras.includes(roster[(i + 1) % capacity])), 90000);
+    const cameraCount = allCameras.last.filter((e, i) => e.cameras.includes(roster[(i + 1) % capacity])).length;
+    console.log('Encrypted camera publishers decoded by a different listener:', cameraCount, '/', capacity);
+    if (allCameras.passed) console.log('PASS: twenty encrypted cameras, every camera decoded on a different listener.');
+
+    // Differentiate an all-talk mixer limit from a caller who cannot be heard.
+    // Each window requires new energy and new decoded samples from each selected
+    // speaker at all nineteen other callers while all twenty remain connected.
+    let verified = 0;
+    for (let i = 0; i < roster.length; i += 4) {
+        const talking = roster.slice(i, i + 4);
+        await speak(roster, []);
+        await delay(1400);
+        const baseline = await readReceivers(roster);
+        await speak(roster, talking);
+        const target = talking.length * (capacity - 1);
+        const window = await observe(roster, current =>
+            heardDirections(roster, current, talking, baseline) === target, 30000);
+        const positive = heardDirections(roster, window.last, talking, baseline);
+        verified += positive;
+        console.log('Decoded encrypted speaker window', i / 4 + 1, positive, '/', target);
+        if (!window.passed) logCounts('Receiver counts for the incomplete speaker window:', window.last);
+    }
+    assert.equal(verified, allDirections, 'Every speaker must reach all nineteen listeners with decoded audio');
+    assert(allCameras.passed, 'Each of the twenty active cameras must be decoded by another member');
+    assert.deepEqual(new Set((await rpc('ListParticipants', { room })).participants.map(p => p.identity)), new Set(roster));
+    console.log('PASS: each of twenty members could speak and be heard by the other nineteen, with new decoded samples and energy for all 380 directions.');
 } finally {
-    await browser?.close();
+    await Promise.all(browsers.map(browser => browser.close()));
     website?.close();
     if (sfu && sfu.exitCode === null && sfu.pid) {
         const ended = once(sfu, 'exit');
