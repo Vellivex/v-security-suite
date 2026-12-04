@@ -92,11 +92,15 @@ private const val MEDIA_EVENT_RETRY_LIMIT = 3uL
 
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null)
 
-class MatrixRepository(
+class MatrixRepository internal constructor(
     context: Context,
-    private val sessionNamespace: String = "default",
-    private val newSdkClientBuilder: () -> ClientBuilder = { ClientBuilder() },
+    private val sessionNamespace: String,
+    private val newSdkClientBuilder: () -> ClientBuilder,
 ) {
+    // The upgrade fixture uses the original constructor while the preceding APK is still installed.
+    constructor(context: Context, sessionNamespace: String = "default") :
+        this(context, sessionNamespace, { ClientBuilder() })
+
     private val appContext = context.applicationContext
     private val primarySession = sessionNamespace == "default"
     private val mediaTransfers = Mutex()

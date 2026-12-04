@@ -39,6 +39,7 @@ class MessengerConferenceMediaTest {
     @Test
     @SdkSuppress(minSdkVersion = Build.VERSION_CODES.TIRAMISU)
     fun twoVerifiedMembersExchangeEncryptedMediaAndReleaseTheirCapture() = runBlocking<Unit> {
+        report("conference_bootstrap_stage", 1)
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val args = InstrumentationRegistry.getArguments()
         val origin = requireNotNull(args.getString("messengerConferenceHomeserver"))
@@ -46,16 +47,20 @@ class MessengerConferenceMediaTest {
         check(origin == "https://localhost:8448" && sfu == "wss://localhost:8449") {
             "Requires the isolated TLS homeserver and conference service."
         }
+        report("conference_bootstrap_stage", 2)
         // Only mailbox/recovery helpers are reused. Native sign-in, SDK sync,
         // discovery and subsequent group requests all use the TLS origin above.
         val mailbox = LocalSynapseFixture("http://127.0.0.1:8008", "http://127.0.0.1:8025",
             requireNotNull(args.getString("messengerMailboxKey")))
+        report("conference_bootstrap_stage", 3)
         val context = instrumentation.targetContext
         val resource = context.resources.getIdentifier("messenger_conference_fixture_ca", "raw", context.packageName)
         check(resource != 0) { "Build the private debug APK with this run's localhost certificate." }
         val fixtureCa = context.resources.openRawResource(resource).use { it.readBytes() }
+        report("conference_bootstrap_stage", 4)
         val suppliedCa = Base64.decode(requireNotNull(args.getString("messengerConferenceCa")), Base64.DEFAULT)
         assertTrue("Fixture and Android trust roots differ", fixtureCa.contentEquals(suppliedCa))
+        report("conference_bootstrap_stage", 5)
         val label = UUID.randomUUID().toString().take(12)
         val namespaces = (0 until 4).map { "conference-$label-$it" }
         val clients = namespaces.map { namespace ->
@@ -63,13 +68,21 @@ class MessengerConferenceMediaTest {
                 ClientBuilder().use { it.addRootCertificates(listOf(fixtureCa)) }
             }
         }
+        report("conference_bootstrap_stage", 6)
         try {
             withTimeout(8 * 60_000L) {
                 for ((index, repository) in clients.withIndex()) {
+                    report("conference_signin_stage", 1)
                     val previous = mailbox.challengeIds()
+                    report("conference_signin_stage", 2)
                     checkNotNull(repository.requestCode(origin, "${namespaces[index]}@example.test"))
-                    assertTrue("Isolated native device sign-in failed", repository.verifyCode(mailbox.nextCode(previous)))
+                    report("conference_signin_stage", 3)
+                    val code = mailbox.nextCode(previous)
+                    report("conference_signin_stage", 4)
+                    assertTrue("Isolated native device sign-in failed", repository.verifyCode(code))
+                    report("conference_signin_stage", 5)
                     mailbox.createRecoveryFor(repository).fill('\u0000')
+                    report("conference_signin_stage", 6)
                     repository.state.first { it.recovery == MessengerRecovery.Ready }
                     report("conference_signed_in_devices", index + 1)
                 }

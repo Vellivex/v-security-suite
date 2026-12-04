@@ -125,6 +125,66 @@ EOF
   "${adb[@]}" reverse tcp:7881 tcp:7881
 }
 
+conference_diagnostics() {
+  local log=$1 result=$2 state=$3
+  "$python" - "$log" "$result" "$state" <<'PYTHON'
+from pathlib import Path
+import re
+import sqlite3
+import sys
+
+log, verdict, state = sys.argv[1:]
+progress = {"bootstrap_stage", "signin_stage", "signed_in_devices", "verified_pairs", "joined_room_members",
+            "service_discovered", "widget_join_gestures", "verified_widgets", "audio_directions",
+            "video_directions", "hangups"}
+sources = {"MessengerConferenceMediaTest", "MessengerConferenceWidgetProbe", "MessengerLocalSynapseTest",
+           "MatrixRepository", "MessengerEmailAuth", "MessengerSessionStore", "MessengerConference",
+           "MessengerConferenceWidget", "MessengerConferenceOlmFixture"}
+exceptions = {"AssertionError", "IllegalArgumentException", "IllegalStateException", "ClassNotFoundException",
+              "NoClassDefFoundError", "SecurityException", "SSLHandshakeException", "SSLPeerUnverifiedException",
+              "ConnectException", "SocketTimeoutException", "TimeoutCancellationException", "UnknownHostException",
+              "NetworkOnMainThreadException", "UnsatisfiedLinkError", "OutOfMemoryError"}
+facts = set()
+with open(log, errors="replace") as records:
+    for line in records:
+        line = line.rstrip("\r\n")
+        marker = re.fullmatch(r"INSTRUMENTATION_STATUS: conference_([a-z_]+)=([0-9]{1,3})", line)
+        if marker and marker[1] in progress:
+            print(f"INSTRUMENTATION_STATUS: conference_{marker[1]}={int(marker[2])}")
+        if verdict != "FAIL":
+            continue
+        if line == "INSTRUMENTATION_STATUS: class=com.vellivex.messenger.MessengerConferenceMediaTest":
+            facts.add("conference_junit_class_seen=1")
+        if line == "INSTRUMENTATION_STATUS: test=twoVerifiedMembersExchangeEncryptedMediaAndReleaseTheirCapture":
+            facts.add("conference_junit_method_seen=1")
+        status = re.fullmatch(r"INSTRUMENTATION_STATUS_CODE: (-?[0-9])", line)
+        if status:
+            facts.add(f"conference_junit_status={int(status[1])}")
+        error = re.match(r"^(?:INSTRUMENTATION_STATUS: stack=|Caused by: |)(?:[A-Za-z_][A-Za-z0-9_$]*\.)*"
+                         r"([A-Za-z_][A-Za-z0-9_$]*)(?:$|:)", line)
+        if error and error[1] in exceptions:
+            facts.add(f"conference_failure_kind={error[1]}")
+        frame = re.fullmatch(r"\s*at com\.vellivex\.messenger\.[A-Za-z0-9_.$<>-]+\(([A-Za-z]+)\.kt:([1-9][0-9]{0,4})\)", line)
+        if frame and frame[1] in sources:
+            facts.add(f"conference_source_line={frame[1]}.kt:{int(frame[2])}")
+if verdict == "FAIL":
+    # Counts distinguish transport failure from incomplete SDK sign-in. No row
+    # contents, usernames, codes or request details are read from either database.
+    for db, table, name in [("email.sqlite", "challenges", "otp_requests"), ("homeserver.sqlite", "devices", "devices")]:
+        database = Path(state, db)
+        try:
+            connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+            try:
+                count, = connection.execute("SELECT count(*) FROM " + table).fetchone()
+                facts.add(f"conference_fixture_{name}={count}")
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            pass
+    print("\n".join(sorted(facts)))
+PYTHON
+}
+
 run_conference_device() {
   start_conference
   run_instrumentation 'MessengerProductionHttpsTest#nativeClientRejectsAnUntrustedLoopbackCertificate'
@@ -143,7 +203,7 @@ run_conference_device() {
        -e class com.vellivex.messenger.MessengerConferenceMediaTest \
        -e disableAnalytics true -e messengerMailboxKey "$mailbox_key" \
        -e messengerConferenceHomeserver https://localhost:8448 -e messengerConferenceSfu wss://localhost:8449 \
-       -e messengerConferenceCa "$(base64 -w0 "$conference_prepared/conference-tls/issuer.der")" "$runner" \
+       -e messengerConferenceCa "$(base64 -w0 "$conference_prepared/conference-tls/issuer.der")" "$runner" 2>&1 \
        | tr -d '\r' >"$log" && grep -Fqx 'INSTRUMENTATION_STATUS_CODE: 0' "$log" && \
        grep -Fqx 'INSTRUMENTATION_CODE: -1' "$log" && grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$log" && \
        ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$log" && \
@@ -151,11 +211,11 @@ run_conference_device() {
        grep -Fqx 'INSTRUMENTATION_STATUS: conference_audio_directions=2' "$log" && \
        grep -Fqx 'INSTRUMENTATION_STATUS: conference_video_directions=2' "$log" && \
        grep -Fqx 'INSTRUMENTATION_STATUS: conference_hangups=2' "$log"; then
-    { grep -E '^INSTRUMENTATION_STATUS: conference_[a-z_]{1,60}=[0-9]{1,12}$' "$log" || true
+    { conference_diagnostics "$log" PASS "$work_dir/conference-synapse"
       echo 'PASS Android conference instrumentation on isolated TLS, Synapse and SFU'
     } | tee "$report"
   else
-    { grep -E '^INSTRUMENTATION_STATUS: conference_[a-z_]{1,60}=[0-9]{1,12}$' "$log" || true
+    { conference_diagnostics "$log" FAIL "$work_dir/conference-synapse"
       echo 'FAIL Android conference instrumentation on isolated TLS, Synapse and SFU'
     } | tee "$report" >&2
     return 1

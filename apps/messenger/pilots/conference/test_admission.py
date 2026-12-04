@@ -122,8 +122,9 @@ class ConferenceMatrixIntegration(unittest.TestCase):
             burst = {"per_second": 150, "burst_count": 300}
             settings.update(registration_shared_secret=self.shared, bcrypt_rounds=4,
                             rc_registration=burst, rc_joins_per_room=burst, rc_joins={"local": burst},
-                            rc_message=burst, rc_room_creation=burst,
-                            rc_invites={"per_room":burst, "per_user":burst, "per_issuer":burst})
+                            rc_message=burst, rc_room_creation=burst)
+            self.assertEqual(settings["rc_invites"]["per_room"]["burst_count"], 99)
+            settings["rc_invites"].update(per_user=burst, per_issuer=burst)
             hs_config.write_text(json.dumps(settings))
             commands = [
                 [os.environ["LIVEKIT_SERVER"], "--config", str(config.parent / "livekit.yaml")],
@@ -190,18 +191,26 @@ class ConferenceMatrixIntegration(unittest.TestCase):
         self.assertEqual((status, caps["maxMembers"], caps["conference"]["maxParticipants"]), (200, 3, 20))
         discovered = http("GET", self.origin, "/_matrix/client/v1/rtc/transports", bearer=alice["access_token"])
         self.assertEqual(discovered, (200, {"transports":[{"type":"livekit","url":config["sfu_url"]}]}))
-        def make(encrypted=True, preset="private_chat", extra=()):
+        def make(members=(bob,), encrypted=True, preset="private_chat", direct=False):
             states = [{"type":"m.room.encryption", "state_key":"", "content":{"algorithm":"m.megolm.v1.aes-sha2"}}]
-            status, created = self.matrix("POST","createRoom",{"preset":preset,"invite":[a["user_id"] for a in (bob, *extra)],
-                                         "initial_state":states if encrypted else []}, alice)
-            self.assertEqual(status, 200)
+            body = {"preset": preset, "is_direct": direct, "invite": [person["user_id"] for person in members],
+                    "initial_state": states if encrypted else []}
+            if not direct:
+                body.update(name="Conference fixture", power_level_content_override={"invite":100, "state_default":100})
+            status, created = self.matrix("POST", "createRoom", body, alice)
+            self.assertEqual(status, 200, created.get("errcode"))
             room = created["room_id"]
-            for person in (bob, *extra):
+            for person in members:
                 self.assertEqual(self.matrix("POST", "rooms/"+quote(room, safe="")+"/join", {}, person)[0], 200)
             return room
-        private, clear, public = make(extra=[self.register() for _ in range(98)]), make(False), make(preset="public_chat")
+        contacts = [bob] + [self.register() for _ in range(98)]
+        for contact in contacts:
+            make([contact], direct=True)
+        private = make(contacts)
+        clear, public = make(encrypted=False), make(preset="public_chat")
         status, membership = self.matrix("GET", "rooms/"+quote(private, safe="")+"/joined_members", None, alice)
-        self.assertEqual((status, len(membership["joined"])), (200,100))
+        self.assertEqual(status, 200)
+        self.assertEqual(set(membership["joined"]), {person["user_id"] for person in [alice, *contacts]})
         # Existing groups can opt in. Only their real creator may amend the one state-event power.
         state_path = "rooms/"+quote(private, safe="")+"/state"
         status, state = self.matrix("GET",state_path,None,alice)
@@ -251,7 +260,7 @@ class ConferenceMatrixIntegration(unittest.TestCase):
         self.assertEqual(token(outsider, private)[0], 403)
         unverified = self.register()
         self.upload_keys(unverified)
-        eligible = make(extra=[unverified])
+        eligible = make([bob, unverified])
         self.assertEqual(token(unverified, eligible)[0],403)
         self.assertEqual(token(alice, private, url="wss://other.invalid")[0], 403)
         self.assertEqual(token(alice, private, slot_id="other")[0], 403)
