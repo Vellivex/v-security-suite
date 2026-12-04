@@ -10,12 +10,17 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -26,7 +31,7 @@ import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -85,7 +90,9 @@ class MessengerAdditionalAttachmentSendTest {
             for ((label, client) in listOf("sender" to sender, "reader" to peer)) {
                 fixture.signIn(client, "$label-$id@example.test")
                 fixture.createRecoveryFor(client).fill('\u0000')
-                withTimeout(60_000) { client.state.first { it.recovery == MessengerRecovery.Ready } }
+                checkNotNull(withTimeoutOrNull(60_000) { client.state.first { it.recovery == MessengerRecovery.Ready } }) {
+                    "$label timed out waiting for recovery readiness (last state ${client.state.value.recovery})"
+                }
             }
             val room = directRoom(sender, peer)
             verifyPair(sender, peer, room)
@@ -98,16 +105,29 @@ class MessengerAdditionalAttachmentSendTest {
                     compose.onAllNodes(hasText("Write a message")).fetchSemanticsNodes().isNotEmpty()
                 }
 
-                suspend fun sendAndCheckPeer(name: String, kind: MessengerAttachmentKind, expected: ByteArray? = null) {
+                suspend fun sendAndCheckPeer(stage: String, name: String, kind: MessengerAttachmentKind, expected: ByteArray? = null) {
                     expectUnlocked("Review attachment")
-                    expectUnlocked(name)
-                    tap("Send attachment")
-                    val event = withTimeout(60_000) {
+                    expectUnlocked(name, stage)
+                    val send = hasText("Send attachment") and isEnabled()
+                    compose.waitUntil("$stage waiting for Send to become enabled", 15_000) {
+                        assertFalse("$stage requested the PIN before sending", hasTextNode("Messenger is locked"))
+                        compose.onAllNodes(send).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    compose.onNode(send).performScrollTo().assertIsEnabled().performClick()
+                    // The repository permits a 120 s upload, followed by the encrypted event send.
+                    compose.waitUntil("$stage waiting for sender to finish", 150_000) {
+                        assertFalse("$stage requested the PIN during sending", hasTextNode("Messenger is locked"))
+                        val rejected = compose.onAllNodes(hasTestTag("attachment_notice")).fetchSemanticsNodes().isNotEmpty()
+                        assertFalse("$stage showed an attachment error on the sender", rejected)
+                        hasTextNode("Write a message")
+                    }
+                    val delivered = checkNotNull(withTimeoutOrNull(60_000) {
                         peer.state.first { state -> state.messages.any { !it.own && it.attachment?.name == name } }
-                    }.messages.single { !it.own && it.attachment?.name == name }
+                    }) { "$stage returned to chat on the sender, but the peer did not receive the attachment" }
+                    val event = delivered.messages.single { !it.own && it.attachment?.name == name }
                     val attachment = requireNotNull(event.attachment)
-                    assertEquals(kind, attachment.kind)
-                    val received = requireNotNull(peer.readAttachment(room, event.id))
+                    assertEquals("$stage received the wrong attachment kind", kind, attachment.kind)
+                    val received = requireNotNull(peer.readAttachment(room, event.id)) { "$stage could not decrypt or download the attachment" }
                     try {
                         if (expected != null) assertArrayEquals(expected, received)
                         else {
@@ -122,22 +142,41 @@ class MessengerAdditionalAttachmentSendTest {
                     compose.onNodeWithContentDescription("Attach media or file").performClick()
                     tap(action)
                 }
+                val gifQueries = listOf("wave", "grateful", "heart", "agree great", "negative",
+                    "joke", "toast", "amazed", "congratulations", "moon")
+                check(gifQueries.size == reactionGifs.size)
+                for (query in gifQueries) {
+                    val entry = matchingChatGifs(query).single()
+                    attach("Search built-in GIFs")
+                    expectUnlocked("Search built-in GIFs")
+                    compose.onNode(hasSetTextAction()).performTextReplacement(query)
+                    expectUnlocked(entry.label)
+                    if (query != "wave") assertTrue(compose.onAllNodes(hasText("Hello")).fetchSemanticsNodes().isEmpty())
+                    tap(entry.label)
+                    val name = "${entry.file}.gif"
+                    val original = context.assets.open("reaction-gifs/$name").use { it.readBytes() }
+                    try { sendAndCheckPeer("Built-in GIF ${entry.label}", name, MessengerAttachmentKind.Gif, original) }
+                    finally { original.fill(0) }
+                }
+                assertEquals("Built-in GIF search should not need gallery access", PackageManager.PERMISSION_DENIED,
+                    context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES))
+
                 attach("Photo")
                 tap("Allow access to photos")
                 allowInAndroid("gallery", "Allow all", "Allow full access", "Allow")
-                tap("$id.png")
-                sendAndCheckPeer("$id.png", MessengerAttachmentKind.Image, photo)
+                tap("$id.png", "gallery photo")
+                sendAndCheckPeer("Gallery photo", "$id.png", MessengerAttachmentKind.Image, photo)
 
                 attach("GIF")
                 expectUnlocked("Choose a GIF")
-                tap("$id.gif")
-                sendAndCheckPeer("$id.gif", MessengerAttachmentKind.Gif, gif)
+                tap("$id.gif", "gallery GIF")
+                sendAndCheckPeer("Gallery GIF", "$id.gif", MessengerAttachmentKind.Gif, gif)
 
                 instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.READ_MEDIA_VIDEO)
                 attach("Short video")
                 expectUnlocked("Choose a video")
-                tap("$id.mp4")
-                sendAndCheckPeer("$id.mp4", MessengerAttachmentKind.Video, video)
+                tap("$id.mp4", "gallery video")
+                sendAndCheckPeer("Gallery video", "$id.mp4", MessengerAttachmentKind.Video, video)
 
                 attach("Record voice note")
                 assertEquals("First-use microphone permission must be reset for this test", PackageManager.PERMISSION_DENIED,
@@ -148,7 +187,7 @@ class MessengerAdditionalAttachmentSendTest {
                 expectUnlocked("Stop and review")
                 delay(1_500) // Capture a decodable note from the emulator's private virtual input.
                 tap("Stop and review")
-                sendAndCheckPeer("Voice note.m4a", MessengerAttachmentKind.Voice)
+                sendAndCheckPeer("Recorded voice note", "Voice note.m4a", MessengerAttachmentKind.Voice)
                 assertTrue(lock.enabled)
             }
         } finally {
@@ -163,14 +202,15 @@ class MessengerAdditionalAttachmentSendTest {
         }
     }
 
-    private fun expectUnlocked(label: String) {
-        fun has(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
-        compose.waitUntil(15_000) { has(label) || has("Messenger is locked") }
-        assertFalse("Messenger requested the PIN before showing $label", has("Messenger is locked"))
+    private fun hasTextNode(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+
+    private fun expectUnlocked(label: String, description: String = label) {
+        compose.waitUntil("Waiting for $description", 15_000) { hasTextNode(label) || hasTextNode("Messenger is locked") }
+        assertFalse("Messenger requested the PIN before showing $description", hasTextNode("Messenger is locked"))
     }
 
-    private fun tap(label: String) {
-        expectUnlocked(label)
+    private fun tap(label: String, description: String = label) {
+        expectUnlocked(label, description)
         compose.onNodeWithText(label).performClick()
     }
 

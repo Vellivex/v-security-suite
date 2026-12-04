@@ -1,7 +1,7 @@
 name: Messenger Alpha21 Android verification
 on:
   push:
-    branches: [qa/messenger-alpha21-validation]
+    branches: [qa/messenger-alpha21-attachment-diagnostics]
 permissions:
   actions: read
   contents: read
@@ -84,6 +84,14 @@ jobs:
               }
           }
           GROOVY
+      - name: Apply the attachment test diagnostics to the verified app source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_file=apps/messenger/android/app/src/androidTest/java/com/vellivex/messenger/MessengerAdditionalAttachmentSendTest.kt
+          git show "$GITHUB_SHA:$test_file" > "$test_file"
+          test "$(git diff --name-only HEAD)" = "$test_file"
+          echo "Attachment instrumentation blob: $(git hash-object "$test_file")"
       - name: Test and build the Android debug and instrumentation APKs once
         shell: bash
         run: |
