@@ -34,7 +34,7 @@ jobs:
       - name: Select the complete Android release matrix
         id: plan
         run: |
-          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
+          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","conference-capacity","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
       - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -193,13 +193,32 @@ jobs:
             sudo chmod u+rw /dev/kvm
           fi
           case "$CASE_NAME" in
-            all|call-*|everyday-groups|attachments-extra|hardened)
+            all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
               sudo apt-get update -qq
               packages=(pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
               if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra ]]; then packages+=(ffmpeg); fi
               sudo apt-get install -y --no-install-recommends "${packages[@]}" ;;
           esac
+      - name: Install pinned SFU in runner temp for the Android conference
+        if: matrix.suite == 'conference-capacity'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/conference-sfu.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz
+          echo "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/conference-sfu"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/conference-sfu"
+          test -x "$RUNNER_TEMP/conference-sfu/livekit-server"
+          echo "LIVEKIT_SERVER=$RUNNER_TEMP/conference-sfu/livekit-server" >> "$GITHUB_ENV"
+          image='docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0'
+          fixture=$(docker create "$image")
+          trap 'docker rm "$fixture" >/dev/null' EXIT
+          docker cp "$fixture:/usr/bin/caddy" "$RUNNER_TEMP/conference-sfu/caddy"
+          test -x "$RUNNER_TEMP/conference-sfu/caddy"
+          "$RUNNER_TEMP/conference-sfu/caddy" version
+          echo "CADDY_BIN=$RUNNER_TEMP/conference-sfu/caddy" >> "$GITHUB_ENV"
       - name: Verify the Android feature with synthetic accounts
         id: instrument
         shell: bash
@@ -223,6 +242,63 @@ jobs:
             result=$(grep -E '^OK \([1-9][0-9]* tests?\)$' "$report" | tail -1 || true)
             printf '%s %s\n' "$(basename "$report" .log)" "${result:-No passing instrumentation result}" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Require group capacity and the embedded conference widget on Android
+        if: matrix.suite == 'all' || matrix.suite == 'standard-ui'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suite in MessengerGroupUiTest MessengerConferenceTest; do
+            grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$suite.log"
+          done
+  capacity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    name: Encrypted chat and conference capacity
+    steps:
+      - name: Fetch the exact Vellivex source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          source_commit=$(git show -s --format='%(trailers:key=Source-commit,valueonly)' FETCH_HEAD)
+          [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --depth=1 origin "$source_commit"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$source_commit"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+      - name: Prepare the pinned synthetic homeserver and conference service
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3.12 -m venv "$RUNNER_TEMP/capacity-python"
+          python="$RUNNER_TEMP/capacity-python/bin/python"
+          "$python" -m pip install -r apps/messenger/server/requirements.txt -r apps/messenger/pilots/conference/requirements.txt
+          mkdir "$RUNNER_TEMP/capacity-wheel"
+          "$python" -m pip download --only-binary=:all: --no-deps -d "$RUNNER_TEMP/capacity-wheel" python-olm==3.2.16
+          wheel=$(find "$RUNNER_TEMP/capacity-wheel" -name '*.whl' -type f)
+          echo "45e76b3f5060a5cf8451140d6c7e3b438f972ff432b6f39d0ca2c7f2296509bb  $wheel" | sha256sum -c -
+          "$python" -m pip install "$wheel"
+          archive="$RUNNER_TEMP/conference-sfu.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz
+          echo "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/capacity-sfu"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/capacity-sfu"
+          test -x "$RUNNER_TEMP/capacity-sfu/livekit-server"
+      - name: Exercise the 100-person encrypted group, racing invitations and the conference admission service
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -eu -c '
+            ip link set lo up
+            exec sudo -u "$1" env LIVEKIT_SERVER="$2" PYTHONPATH="$3" bash -eu -s -- "$4"
+          ' isolated "$(id -un)" "$RUNNER_TEMP/capacity-sfu/livekit-server" "$PWD/apps/messenger/server:$PWD/apps/messenger/server/tests" "$RUNNER_TEMP/capacity-python/bin/python" <<'ISOLATED'
+          "$1" -m unittest discover -s apps/messenger/server/tests -p test_group_capacity.py -v
+          "$1" scripts/test-messenger-large-group.py
+          "$1" apps/messenger/pilots/conference/test_admission.py ConferenceMatrixIntegration -v
+          ISOLATED
   group-authority:
     needs: build
     if: contains(fromJSON(needs.build.outputs.suites), 'everyday-groups')
