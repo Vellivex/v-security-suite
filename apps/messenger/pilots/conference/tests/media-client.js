@@ -1,6 +1,44 @@
 // Synthetic voices and camera frames for the private conference capacity test.
 const { Room, RoomEvent, Track, ExternalE2EEKeyProvider } = window.LivekitClient;
 
+// Only record enums and counts for diagnostics. SDP, IP addresses and credentials stay private.
+window.iceDiagnostics = [];
+window.RTCPeerConnection = class extends RTCPeerConnection {
+    constructor(...options) {
+        super(...options);
+        const record = { ice: this.iceConnectionState, gathering: this.iceGatheringState, local: 0, remote: 0, localTypes: [], remoteTypes: [], successfulPairs: 0 };
+        window.iceDiagnostics.push(record);
+        this.safeCounts = record;
+        this.addEventListener('iceconnectionstatechange', async () => {
+            record.ice = this.iceConnectionState;
+            const stats = await this.getStats().catch(() => null);
+            if (stats) record.successfulPairs = [...stats.values()].filter(entry =>
+                entry.type === 'candidate-pair' && entry.state === 'succeeded').length;
+        });
+        this.addEventListener('icegatheringstatechange', () => { record.gathering = this.iceGatheringState; });
+        this.addEventListener('icecandidate', event => {
+            if (event.candidate?.type) {
+                record.local++;
+                const kind = event.candidate.type + '/' + event.candidate.protocol;
+                if (!record.localTypes.includes(kind)) record.localTypes.push(kind);
+            }
+        });
+        this.addEventListener('signalingstatechange', () => {
+            if (this.remoteDescription) record.remote = Math.max(record.remote, (this.remoteDescription.sdp.match(/^a=candidate:/gm) || []).length);
+        });
+    }
+
+    addIceCandidate(candidate) {
+        if (candidate?.candidate) {
+            this.safeCounts.remote++;
+            const parsed = new RTCIceCandidate(candidate);
+            const kind = parsed.type + '/' + parsed.protocol;
+            if (!this.safeCounts.remoteTypes.includes(kind)) this.safeCounts.remoteTypes.push(kind);
+        }
+        return super.addIceCandidate(candidate);
+    }
+};
+
 class TestPhone {
     async join(url, token, secret) {
         this.keyProvider = new ExternalE2EEKeyProvider();
@@ -20,7 +58,8 @@ class TestPhone {
         });
         await this.keyProvider.setKey(Uint8Array.from(secret).buffer);
         await this.room.setE2EEEnabled(true);
-        await this.room.connect(url, token, { autoSubscribe: false });
+        // The isolated clients can reach one another directly. Never contact fallback STUN or TURN.
+        await this.room.connect(url, token, { autoSubscribe: false, rtcConfig: { iceServers: [] } });
         if (!this.room.localParticipant.isE2EEEnabled) throw Error('E2EE was not enabled');
     }
 

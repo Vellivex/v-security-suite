@@ -37,5 +37,11 @@ jobs:
           set -euo pipefail
           sudo unshare --net -- bash -eu -c '
             ip link set lo up
-            exec sudo -u "$1" env HOME="$2" PATH="$3" LIVEKIT_SERVER="$4" LIVEKIT_CLIENT_DIST="$5" CHROME_EXECUTABLE="$6" node apps/messenger/pilots/conference/tests/media.mjs
+            # Chromium and Pion need a routable local ICE interface. This dummy
+            # device has no physical uplink or peer outside this namespace.
+            ip link add eth0 type dummy
+            ip link set eth0 up
+            ip address add 192.0.2.1/24 dev eth0
+            ip route add default dev eth0
+            exec sudo -u "$1" env VELLIVEX_ISOLATED_TEST_NIC=1 HOME="$2" PATH="$3" LIVEKIT_SERVER="$4" LIVEKIT_CLIENT_DIST="$5" CHROME_EXECUTABLE="$6" node apps/messenger/pilots/conference/tests/media.mjs
           ' test "$(id -un)" "$HOME" "$PATH" "$LIVEKIT_SERVER" "$LIVEKIT_CLIENT_DIST" "$CHROME_EXECUTABLE"

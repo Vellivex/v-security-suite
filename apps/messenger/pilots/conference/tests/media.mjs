@@ -4,9 +4,9 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -45,6 +45,16 @@ async function startServer() {
     const prepare = fileURLToPath(new URL('../loopback.py', import.meta.url));
     execFileSync('python3', [prepare, scratch, '--port', String(port), '--tcp-port', '0', '--udp-port', String(udp)]);
     const configFile = join(scratch, 'livekit.yaml');
+    if (process.env.VELLIVEX_ISOLATED_TEST_NIC === '1') {
+        const interfaces = networkInterfaces();
+        assert.deepEqual(Object.keys(interfaces).sort(), ['eth0', 'lo']);
+        assert(interfaces.eth0.some(address => address.family === 'IPv4' && address.address === '192.0.2.1'));
+        const config = JSON.parse(await readFile(configFile, 'utf8'));
+        config.rtc.node_ip = '192.0.2.1';
+        config.rtc.ips.includes = ['192.0.2.1/32'];
+        await writeFile(configFile, JSON.stringify(config));
+    }
+
     [apiKey, apiSecret] = await Promise.all(['api-key', 'api-secret'].map(name => readFile(join(scratch, name), 'utf8')));
     sfu = spawn(process.env.LIVEKIT_SERVER || 'livekit-server', ['--config', configFile], { stdio: ['ignore', 'pipe', 'pipe'] });
     let spawnError;
@@ -115,7 +125,7 @@ try {
     assert.equal(Number(created.maxParticipants ?? created.max_participants), capacity);
     const localSite = await serveClients();
     browser = await chromium.launch({ executablePath: process.env.CHROME_EXECUTABLE || undefined,
-        args: ['--allow-loopback-in-peer-connection', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling',
+        args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required', '--disable-background-timer-throttling',
             '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--renderer-process-limit=4'] });
     const context = await browser.newContext();
     const identities = Array.from({ length: capacity + 1 }, (_, i) => 'member-' + i);
@@ -125,10 +135,15 @@ try {
         pages.set(identity, page);
     }
     const enter = identity => pages.get(identity).evaluate(async ({ url, ticket, key }) => {
-        await phone.join(url, ticket, key);
+        try {
+            await phone.join(url, ticket, key);
+        } catch {
+            throw Error('SFU join failed: ' + JSON.stringify(window.iceDiagnostics));
+        }
     }, { url: origin.replace('http:', 'ws:'), key: mediaKey,
         ticket: token(identity, { roomJoin: true, room, canSubscribe: true, canPublish: true,
             canPublishData: false, canPublishSources: ['camera', 'microphone'] }) });
+    console.log('Private SFU room and 21 browser clients ready.');
     const roster = identities.slice(0, capacity - 1);
     for (let i = 0; i < roster.length; i += 3) await Promise.all(roster.slice(i, i + 3).map(enter));
     const contenders = identities.slice(capacity - 1);
