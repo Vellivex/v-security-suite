@@ -117,7 +117,13 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                     assertEquals(groupId, recipient.state.value.selectedRoomId)
                     assertEquals(setOf(self), withContext(Dispatchers.IO) { ownRelay.lease(video).devices.keys })
                     onNodeWithText("End call").performClick()
-                    withTimeout(12_000) { while (status(video) != 404) delay(150) }
+                    waitUntil(timeoutMillis = 12_000) { onAllNodesWithText("End call").fetchSemanticsNodes().isEmpty() }
+                    withTimeout(12_000) {
+                        while (status(video) != 404) {
+                            mainClock.advanceTimeBy(150)
+                            delay(150)
+                        }
+                    }
                 } finally { withContext(Dispatchers.IO) { runCatching { relay.end(video.id) } } }
             }
         }

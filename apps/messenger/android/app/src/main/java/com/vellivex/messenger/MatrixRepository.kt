@@ -114,7 +114,8 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
         val self = state.value.userId ?: return
         val event = groupInvitations.take(id) ?: return
         if (self == event.sender || event.call.members.none { it.userId == self }) return
-        withContext(Dispatchers.IO) {
+        // Taking the invitation dismisses its UI and can cancel the effect that initiated the decline.
+        withContext(NonCancellable + Dispatchers.IO) {
             try { MessengerGroupCallTransport(appContext, self, sessionNamespace).decline(event.call) }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* Dismissal stays local if the call already ended or the server is offline. */ }
@@ -149,7 +150,8 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
 
     internal suspend fun declineIncomingCall(callId: String): Boolean {
         val invite = incomingCalls.take(callId) ?: return false
-        return withContext(Dispatchers.IO) {
+        // Finish notifying the caller even if dismissing this invitation cancels its UI effect.
+        return withContext(NonCancellable + Dispatchers.IO) {
             try {
                 MessengerCallRelay(appContext, invite.callee, sessionNamespace).end(callId)
                 true

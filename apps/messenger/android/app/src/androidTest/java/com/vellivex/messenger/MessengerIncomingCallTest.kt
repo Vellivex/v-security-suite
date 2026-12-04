@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -248,10 +249,15 @@ class MessengerIncomingCallTest {
                             try {
                                 val busy = pair.ring(false)
                                 withTimeout(20_000) {
-                                    while (!withContext(Dispatchers.IO) { pair.relay.poll(busy.callId, 0).getBoolean("ended") }) {
-                                        compose.mainClock.advanceTimeBy(700)
-                                        delay(700)
+                                    val remoteEnd = async(Dispatchers.IO) {
+                                        while (!pair.relay.poll(busy.callId, 0).getBoolean("ended")) delay(150)
                                     }
+                                    // The legacy caller can long-poll while Compose processes the recipient's busy decline.
+                                    while (!remoteEnd.isCompleted) {
+                                        compose.mainClock.advanceTimeBy(150)
+                                        delay(150)
+                                    }
+                                    remoteEnd.await()
                                 }
                                 compose.onNodeWithTag("incoming_call_answer").assertDoesNotExist()
                             } finally { scenario.onActivity { app.calls.releaseGroupCall() } }

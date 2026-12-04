@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -102,21 +103,22 @@ class MessengerHostedToolsTest {
         }
         assertTrue("Timed out loading ${tool.name}", finished.await(15, TimeUnit.SECONDS))
         assertFalse("Could not open ${tool.name} fixture", failed.get())
-        assertEquals("Loaded the tool's HTTPS document", JSONObject.quote(tool.entryUrl), js(web, "location.href"))
-        assertEquals("Browser granted the tool a secure context", "true", js(web, "window.isSecureContext"))
-        assertEquals("Document finished loading", JSONObject.quote("complete"), js(web, "document.readyState"))
+        assertEquals("Loaded the tool's HTTPS document", tool.entryUrl, js(web, "location.href"))
+        assertEquals("Browser granted the tool a secure context", true, js(web, "window.isSecureContext"))
+        assertEquals("Document finished loading", "complete", js(web, "document.readyState"))
         compose.runOnUiThread { assertTrue(page.activeDocument()); assertEquals(tool.entryUrl, page.url()) }
         return Opened(page, web, blocked)
     }
 
     private fun close(open: Opened) = compose.runOnUiThread { open.page.close() }
 
-    private fun js(web: WebView, script: String): String {
+    private fun js(web: WebView, script: String): Any? {
         val done = CountDownLatch(1)
-        val value = AtomicReference("")
+        val value = AtomicReference<String?>()
         instrumentation.runOnMainSync { web.evaluateJavascript(script) { value.set(it); done.countDown() } }
         assertTrue("WebView script callback", done.await(5, TimeUnit.SECONDS))
-        return value.get()
+        val encoded = value.get() ?: return null
+        return JSONTokener(encoded).nextValue().takeUnless { it === JSONObject.NULL }
     }
 
     private fun firstButton(open: Opened) {
@@ -137,7 +139,7 @@ class MessengerHostedToolsTest {
         val deadline = SystemClock.elapsedRealtime() + 35_000
         while (SystemClock.elapsedRealtime() < deadline) {
             val value = js(open.web, "document.body.dataset.result || null")
-            if (value != "null") return value
+            if (value is String) return value
             SystemClock.sleep(80)
         }
         throw AssertionError("Timed out waiting for ${open.page.url()}")
@@ -150,19 +152,19 @@ class MessengerHostedToolsTest {
         val key = "test-${UUID.randomUUID()}"
         val other = "@other-${UUID.randomUUID()}:fixture.test"
         for (tool in hosted) {
-            val marker = JSONObject.quote(tool.name)
+            val marker = tool.name
             val field = JSONObject.quote("$key-${tool.name}")
-            val doc = "<button onclick='localStorage.setItem($field,$marker);document.body.dataset.result=localStorage.getItem($field)'>Save local marker</button>"
+            val doc = "<button onclick='localStorage.setItem($field,${JSONObject.quote(marker)});document.body.dataset.result=localStorage.getItem($field)'>Save local marker</button>"
             var current = open(tool, doc)
             try {
                 firstButton(current)
                 assertEquals(marker, outcome(current))
                 js(current.web, "location.assign('https://outside.invalid/unavailable')")
                 compose.waitUntil(5_000) { current.blocked.get() }
-                assertEquals(JSONObject.quote(tool.entryUrl), js(current.web, "location.href"))
+                assertEquals(tool.entryUrl, js(current.web, "location.href"))
             } finally { close(current) }
             current = open(tool, "<p>Other account</p>", other)
-            try { assertEquals("Other owner saw ${tool.name} storage", "null", js(current.web, "localStorage.getItem($field)")) }
+            try { assertEquals("Other owner saw ${tool.name} storage", null, js(current.web, "localStorage.getItem($field)")) }
             finally { close(current) }
             current = open(tool, "<p>Reopened</p>")
             try {
@@ -180,7 +182,7 @@ class MessengerHostedToolsTest {
     }
 
     private fun waitJs(open: Opened, condition: String) =
-        compose.waitUntil(12_000) { js(open.web, "Boolean($condition)") == "true" }
+        compose.waitUntil(12_000) { js(open.web, "Boolean($condition)") == true }
 
     @Test fun realInboxClientsReadAndDeleteSyntheticMailAndSwitchPublicNumberFeeds() {
         prepare()
@@ -193,7 +195,7 @@ class MessengerHostedToolsTest {
             <div id="mail-from"></div><div id="mail-expiry"></div><div id="mail-body"></div>
             <div id="mail-message-heading"></div><div id="mail-messages"></div><div id="mail-status"></div>
             <script>
-              window.turnstile={render:(_,options)=>{setTimeout(()=>options.callback('local-fixture'),0);return 1;},remove(){}};
+              window.turnstile={render:(_,options)=>{setTimeout(()=>options.callback('local-fixture'),0);return 'local-widget';},remove(){}};
               const boxId='a'.repeat(32), boxToken='b'.repeat(64), createdAt=Date.now();
               const box={id:boxId,address:'v'+boxId+'@fixture.invalid',createdAt,expiresAt:createdAt+600000};
               window.requestLog=[];
@@ -221,10 +223,10 @@ class MessengerHostedToolsTest {
             js(mail.web, "document.querySelector('#mail-refresh').click()")
             waitJs(mail, "document.querySelector('#mail-messages button')")
             js(mail.web, "document.querySelector('#mail-messages button').click()")
-            assertEquals(JSONObject.quote("Inbox acceptance body"), js(mail.web, "document.querySelector('#mail-body').textContent"))
+            assertEquals("Inbox acceptance body", js(mail.web, "document.querySelector('#mail-body').textContent"))
             js(mail.web, "document.querySelector('#mail-delete').click()")
             waitJs(mail, "document.querySelector('#mail-address').value==='No active inbox'")
-            assertEquals("true", js(mail.web, "document.querySelector('#mail-messages').childElementCount===0 && requestLog.at(-1).startsWith('DELETE ')"))
+            assertEquals(true, js(mail.web, "document.querySelector('#mail-messages').childElementCount===0 && requestLog.at(-1).startsWith('DELETE ')"))
         } finally { close(mail) }
 
         val smsHtml = """
@@ -253,7 +255,7 @@ class MessengerHostedToolsTest {
             waitJs(sms, "document.querySelector('.sms-body')?.textContent==='Sample from OnlineSim'")
             js(sms.web, "const control=document.querySelector('#sms-provider');control.value='gvpn';control.dispatchEvent(new Event('change'))")
             waitJs(sms, "document.querySelector('.sms-body')?.textContent==='Sample from GetVirtualPhoneNumber'")
-            assertEquals(JSONObject.quote("+447700900123"), js(sms.web, "document.querySelector('#sms-address').value"))
+            assertEquals("+447700900123", js(sms.web, "document.querySelector('#sms-address').value"))
         } finally { close(sms) }
     }
 
@@ -281,13 +283,13 @@ class MessengerHostedToolsTest {
             try {
                 firstButton(open)
                 if (permitted) {
-                    assertEquals(tool.name, JSONObject.quote("$kind-live-ended"), outcome(open))
+                    assertEquals(tool.name, "$kind-live-ended", outcome(open))
                     val expected = if (kind == "video") PermissionRequest.RESOURCE_VIDEO_CAPTURE
                         else PermissionRequest.RESOURCE_AUDIO_CAPTURE
                     assertEquals(tool.name, listOf(expected), requests.get())
                     compose.runOnUiThread { assertTrue(open.page.mediaGranted) }
                 } else {
-                    assertEquals(JSONObject.quote("NotAllowedError"), outcome(open))
+                    assertEquals("NotAllowedError", outcome(open))
                     assertTrue(requests.get().isEmpty())
                 }
             } finally { close(open) }
@@ -326,7 +328,7 @@ class MessengerHostedToolsTest {
                 })
                 try {
                     firstButton(open)
-                    assertEquals(tool.name, JSONObject.quote("$mime:" + bytes.joinToString(",") { (it.toInt() and 255).toString() }), outcome(open))
+                    assertEquals(tool.name, "$mime:" + bytes.joinToString(",") { (it.toInt() and 255).toString() }, outcome(open))
                     assertEquals(tool.name, listOf(allowed), types.get())
                 } finally { close(open) }
             } finally { resolver.delete(row, null, null) }
