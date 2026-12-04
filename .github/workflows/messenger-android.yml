@@ -420,9 +420,10 @@ jobs:
           }
           trap cleanup EXIT
           openssl rand -hex 32 > "$dir/pass"
+          cp "$dir/pass" "$dir/key-pass"
           keytool -genkeypair -keystore "$dir/qa.jks" -storetype PKCS12 -alias temporary-qa -dname 'CN=Temporary Messenger QA' -keyalg RSA -keysize 2048 -validity 1 -storepass:file "$dir/pass" -keypass:file "$dir/pass"
           apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          "$apksigner" sign --ks "$dir/qa.jks" --ks-key-alias temporary-qa --ks-pass "file:$dir/pass" --key-pass "file:$dir/pass" --out "$dir/private-qa.apk" apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$apksigner" sign --ks "$dir/qa.jks" --ks-key-alias temporary-qa --ks-pass "file:$dir/pass" --key-pass "file:$dir/key-pass" --out "$dir/private-qa.apk" apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
           "$apksigner" verify --verbose "$dir/private-qa.apk"
           test -c /dev/kvm
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then sudo chown "$(id -u):$(id -g)" /dev/kvm; sudo chmod u+rw /dev/kvm; fi
