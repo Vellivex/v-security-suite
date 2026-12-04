@@ -9,6 +9,7 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.PowerManager
 import android.os.SystemClock
@@ -28,6 +29,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -422,23 +425,66 @@ class MessengerIncomingCallTest {
                         shell("input keyevent KEYCODE_WAKEUP")
                         shell("wm dismiss-keyguard")
                         withTimeout(10_000) { while (!power.isInteractive || context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) delay(100) }
-                        if (tapRow) openNotificationRowAndTap(first, "Decline")
-                        else chooseCallAction(first, answer = false, allowAlreadyVisibleCard = true)
+                        val retired = mutableListOf<CapturedCallCard>()
+                        if (tapRow) {
+                            retired += openNotificationRow(first, declined)
+                            compose.onNodeWithText("Decline").performClick()
+                        } else chooseCallAction(first, answer = false, allowAlreadyVisibleCard = true)
                         withTimeout(15_000) { while (!withContext(Dispatchers.IO) { pair.relay.poll(declined.callId, 0).getBoolean("ended") }) delay(100) }
                         withTimeout(10_000) { while (callNotification() != null) delay(100) }
+                        if (tapRow) {
+                            retired.single().assertRejected()
+                            assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+                            val cancelled = pair.ring(false)
+                            val cancelledRow = awaitNotification()
+                            assertPrivateCall(cancelledRow, pair, cancelled)
+                            retired += openNotificationRow(cancelledRow, cancelled)
+                            withContext(Dispatchers.IO) { pair.relay.end(cancelled.callId) }
+                            withTimeout(15_000) {
+                                app.repository.incomingCall.first { it == null }
+                                while (callNotification() != null ||
+                                    MessengerCallNotifications.ringingCallId(retired.last().ring) != null) delay(100)
+                            }
+                            retired.last().assertRejected()
+                        }
                         assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
                         val answered = pair.ring(false)
                         val second = awaitNotification()
                         assertPrivateCall(second, pair, answered)
-                        if (tapRow) openNotificationRowAndTap(second, "Answer")
-                        else chooseCallAction(second, answer = true, allowAlreadyVisibleCard = false)
+                        val answeringCard = if (tapRow) {
+                            val card = openNotificationRow(second, answered)
+                            val refreshed = MessengerCallNotifications.notification(context, answered)
+                            assertEquals("Refreshing an invite keeps its open card valid", second.contentIntent, refreshed.contentIntent)
+                            retired.forEach {
+                                it.assertRejected()
+                                it.assertSystemActionsCancelled()
+                            }
+                            compose.onNodeWithText("Answer").performClick()
+                            card
+                        } else {
+                            chooseCallAction(second, answer = true, allowAlreadyVisibleCard = false)
+                            null
+                        }
                         awaitText("Messenger is locked")
+                        if (answeringCard != null) {
+                            MessengerCallNotifications.notification(context, answered)
+                            answeringCard.assertRejected()
+                        }
                         compose.onNodeWithText("End call").assertDoesNotExist()
                         val before = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
                         assertFalse(before.getBoolean("ended"))
                         assertEquals("No microphone or acceptance before the app PIN", 0, before.getJSONArray("events").length())
                         unlock(pin)
-                        awaitText("End call")
+                        try {
+                            awaitText("End call")
+                        } catch (failure: AssertionError) {
+                            val after = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
+                            throw AssertionError("${failure.message}; " +
+                                "inviteUnexpired=${answered.expiresAt > System.currentTimeMillis()}, " +
+                                "stillRinging=${app.repository.incomingCall.value?.callId == answered.callId}, " +
+                                "active=${app.calls.current?.invite?.callId == answered.callId}, " +
+                                "relayEnded=${after.getBoolean("ended")}, eventCount=${after.getJSONArray("events").length()}", failure)
+                        }
                         val cipher = MessengerCallCipher(answered, pair.callerId)
                         try {
                             withTimeout(25_000) {
@@ -549,8 +595,28 @@ class MessengerIncomingCallTest {
         } finally { shell("cmd statusbar collapse") }
     }
 
-    /** Dispatch the system-managed notification row PendingIntent, then press the real app UI. */
-    private fun openNotificationRowAndTap(notification: Notification, action: String) {
+    private class CapturedCallCard(val notification: Notification, val ring: Intent, val answer: Intent, val decline: Intent) {
+        fun assertRejected() {
+            assertTrue("A retired card still identifies a ringing call", MessengerCallNotifications.ringingCallId(ring) == null)
+            assertTrue("A retired card can still request Answer", MessengerCallNotifications.answerRequest(answer) == null)
+            assertTrue("A retired card can still request Decline", MessengerCallNotifications.declineRequest(decline) == null)
+        }
+
+        fun assertSystemActionsCancelled() {
+            val actions = listOf(notification.contentIntent,
+                notification.extras.getParcelable(Notification.EXTRA_ANSWER_INTENT, PendingIntent::class.java),
+                notification.extras.getParcelable(Notification.EXTRA_DECLINE_INTENT, PendingIntent::class.java))
+            for (action in actions) {
+                val handle = requireNotNull(action)
+                assertThrows("Android must cancel handles from an earlier call", PendingIntent.CanceledException::class.java) {
+                    handle.send()
+                }
+            }
+        }
+    }
+
+    /** Dispatch the system-managed row and capture the actions derived from the actual activity intent. */
+    private fun openNotificationRow(notification: Notification, invite: MessengerCallInvite): CapturedCallCard {
         val automation = instrumentation.uiAutomation
         automation.adoptShellPermissionIdentity("android.permission.START_ACTIVITIES_FROM_BACKGROUND")
         try {
@@ -561,7 +627,19 @@ class MessengerIncomingCallTest {
             requireNotNull(notification.contentIntent).send(context, 0, null, null, null, null, options.toBundle())
         } finally { automation.dropShellPermissionIdentity() }
         awaitText("Incoming Vellivex voice call")
-        compose.onNodeWithText(action).performClick()
+        var delivered: Intent? = null
+        compose.waitUntil(10_000) {
+            delivered = compose.runOnUiThread {
+                ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MessengerRingingActivity>()
+                    .firstOrNull { MessengerCallNotifications.ringingCallId(it.intent) == invite.callId }
+                    ?.let { Intent(it.intent) }
+            }
+            delivered != null
+        }
+        val ring = requireNotNull(delivered)
+        return CapturedCallCard(notification, ring, requireNotNull(MessengerCallNotifications.answerFromRinging(context, ring)),
+            requireNotNull(MessengerCallNotifications.declineFromRinging(context, ring)))
     }
 
     private fun allowMicrophone() {

@@ -22,7 +22,10 @@ internal object MessengerCallNotifications {
 
     // Only a ticket created for our immutable PendingIntent can request Answer on the exported activity.
     // Keep invitations, account/room IDs and encryption material out of Android notification extras.
-    private class Ticket(val nonce: String, val callId: String, val expiresAt: Long)
+    private class Ticket(val invite: MessengerCallInvite) {
+        val nonce = UUID.randomUUID().toString()
+        var consumed = false
+    }
     private var current: Ticket? = null
 
     fun channel() = NotificationChannel(CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
@@ -34,7 +37,7 @@ internal object MessengerCallNotifications {
     fun answerRequest(intent: Intent): String? = consume(intent, ACTION_ANSWER)
     fun declineRequest(intent: Intent): String? = consume(intent, ACTION_DECLINE)
 
-    fun ringingCallId(intent: Intent): String? = find(intent, ACTION_RING)?.callId
+    fun ringingCallId(intent: Intent): String? = find(intent, ACTION_RING)?.invite?.callId
 
     fun answerFromRinging(context: Context, intent: Intent): Intent? {
         val ticket = find(intent, ACTION_RING) ?: return null
@@ -51,27 +54,28 @@ internal object MessengerCallNotifications {
 
     @Synchronized private fun consume(intent: Intent, action: String): String? {
         val ticket = find(intent, action) ?: return null
-        current = null
-        return ticket.callId
+        ticket.consumed = true
+        return ticket.invite.callId
     }
 
     @Synchronized private fun find(intent: Intent, action: String): Ticket? {
         if (intent.action != action) return null
         val ticket = current ?: return null
-        if (System.currentTimeMillis() >= ticket.expiresAt) {
+        if (System.currentTimeMillis() >= ticket.invite.expiresAt) {
             current = null
             return null
         }
-        if (intent.getStringExtra(EXTRA_TICKET) != ticket.nonce) return null
+        if (ticket.consumed || intent.getStringExtra(EXTRA_TICKET) != ticket.nonce) return null
         return ticket
     }
 
     @Synchronized fun invalidate() { current = null }
 
     @Synchronized fun notification(context: Context, invite: MessengerCallInvite): Notification {
-        val ticket = Ticket(UUID.randomUUID().toString(), invite.callId, invite.expiresAt)
-        current = ticket
-        val flags = PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        // A visibility change can repost the same invite while its card is already open.
+        val existing = current?.takeIf { it.invite == invite }
+        val ticket = existing ?: Ticket(invite).also { current = it }
+        val flags = PendingIntent.FLAG_IMMUTABLE or (if (existing == null) PendingIntent.FLAG_CANCEL_CURRENT else 0)
         val open = Intent(context, MainActivity::class.java)
             .setFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val answer = PendingIntent.getActivity(context, ID, Intent(open).setAction(ACTION_ANSWER)
