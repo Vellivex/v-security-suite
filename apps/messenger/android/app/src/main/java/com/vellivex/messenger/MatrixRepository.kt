@@ -84,6 +84,9 @@ import uniffi.matrix_sdk_crypto.UtdCause
 import uniffi.ruma_events.StateEventType
 import uniffi.ruma_events.MessageLikeEventType
 
+// The SDK retries the same encrypted event with its original Matrix transaction ID.
+private const val MEDIA_EVENT_RETRY_LIMIT = 3uL
+
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null)
 
 class MatrixRepository(context: Context, private val sessionNamespace: String = "default") {
@@ -559,8 +562,10 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
                         fail("The original conversation changed.")
                     requireMediaSend(c, slot)
                     checkCanSendTo(c, destination, requireJoinedPeer = true)
-                    requireRoom(c, destination.id).use { it.sendRaw("m.room.message", content.toString(),
-                        RequestConfigOverride(retryLimit = 0uL, timeout = null)) }
+                    requireRoom(c, destination.id).use { room ->
+                        val retries = if (attachment == null) 0uL else MEDIA_EVENT_RETRY_LIMIT
+                        room.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = retries, timeout = null))
+                    }
                     true
                 }
             }
@@ -686,7 +691,7 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
             check(MatrixMediaFile.parse(file, c.client.userIdServerName()) != null)
             val content = mediaContent(meta, caption, file)
             requireRoom(c, roomId).use {
-                it.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+                it.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = MEDIA_EVENT_RETRY_LIMIT, timeout = null))
             }
             true
         }
