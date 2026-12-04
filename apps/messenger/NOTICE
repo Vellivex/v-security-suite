@@ -15,6 +15,14 @@ request through the Android interface. See sdk/peer-device-verification.patch
 and sdk/sources.json for the modification and exact source pins. Upstream
 licence and copyright notices remain applicable to the modified SDK.
 
+Element Call embedded Android widget (0.28.2), copyright the upstream authors.
+Messenger distributes the unmodified widget under GNU AGPL version 3. Its licence
+is included as META-INF/ELEMENT-CALL-AGPL-3.0.txt in the APK. The widget's exact
+source, dependency lockfile and build instructions are available at:
+https://github.com/element-hq/element-call/tree/b4dd44bd78c1296fb8c28519bfc41cb488d636fd
+https://github.com/element-hq/element-call/blob/b4dd44bd78c1296fb8c28519bfc41cb488d636fd/.github/workflows/publish-embedded-packages.yaml
+Supply the corresponding Messenger and widget sources alongside downloadable builds.
+
 AndroidX, Jetpack Compose, Kotlin and kotlinx.coroutines: Apache-2.0
 https://developer.android.com/jetpack/androidx
 https://github.com/JetBrains/kotlin

@@ -12,8 +12,12 @@ enum class MessengerMembership { Invited, Joined }
 
 enum class MessengerDelivery { Received, Queued, Sent, Failed }
 
-internal const val GROUP_MAX_MEMBERS = 32
+internal const val GROUP_MAX_MEMBERS = 100
 internal const val GROUP_MAX_NAME_LENGTH = 60
+
+internal fun validGroupInvitees(creator: String?, invitees: List<String>): Boolean =
+    creator != null && invitees.size in 2 until GROUP_MAX_MEMBERS &&
+        creator !in invitees && invitees.toSet().size == invitees.size
 
 internal fun normalizedGroupName(value: String): String? {
     val name = value.trim()
@@ -34,6 +38,16 @@ data class MessengerGroupMember(
     val membershipEvent: String? = null,
 )
 
+internal fun List<MessengerGroupMember>.isCompleteGroupRoster(
+    ownId: String, active: ULong, joined: ULong, invited: ULong,
+): Boolean {
+    val joinedCount = count { it.membership == MessengerMembership.Joined }
+    return size <= GROUP_MAX_MEMBERS && size.toULong() == active &&
+        joinedCount.toULong() == joined && (size - joinedCount).toULong() == invited &&
+        map { it.userId }.toSet().size == size &&
+        any { it.userId == ownId && it.membership == MessengerMembership.Joined }
+}
+
 data class MessengerRoom(
     val id: String,
     val title: String,
@@ -46,6 +60,8 @@ data class MessengerRoom(
     val canInvite: Boolean = false,
     val canReadHistory: Boolean = false,
     val pinned: Boolean = false,
+    val hasConferenceCall: Boolean = false,
+    val canPublishConferenceMembership: Boolean = false,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024

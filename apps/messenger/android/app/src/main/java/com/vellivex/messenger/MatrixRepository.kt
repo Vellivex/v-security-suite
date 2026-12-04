@@ -92,7 +92,11 @@ private const val MEDIA_EVENT_RETRY_LIMIT = 3uL
 
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null)
 
-class MatrixRepository(context: Context, private val sessionNamespace: String = "default") {
+class MatrixRepository(
+    context: Context,
+    private val sessionNamespace: String = "default",
+    private val newSdkClientBuilder: () -> ClientBuilder = { ClientBuilder() },
+) {
     private val appContext = context.applicationContext
     private val primarySession = sessionNamespace == "default"
     private val mediaTransfers = Mutex()
@@ -340,7 +344,7 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
         operation(null, "Could not create the encrypted group.") {
             val c = requireConnection()
             val title = normalizedGroupName(name) ?: fail("Enter a group name of up to $GROUP_MAX_NAME_LENGTH characters.")
-            if (invitees.size !in 2 until GROUP_MAX_MEMBERS || invitees.distinct().size != invitees.size) {
+            if (!validGroupInvitees(c.client.userId(), invitees)) {
                 fail("Choose between 2 and ${GROUP_MAX_MEMBERS - 1} different verified contacts.")
             }
             for (id in invitees) requireVerifiedContact(c, id)
@@ -349,8 +353,13 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
             id
         }
 
-    private suspend fun createPrivateRoom(c: Connection, groupName: String?, peers: List<String>): String =
-        c.client.createRoom(CreateRoomParameters(
+    private suspend fun createPrivateRoom(c: Connection, groupName: String?, peers: List<String>): String {
+        val conference = if (groupName == null) false else try {
+            discoverConference(c, auth.checkedBaseUrl(c.client.session().homeserverUrl)) != null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { false }
+        return c.client.createRoom(CreateRoomParameters(
             name = groupName,
             isEncrypted = true,
             isDirect = groupName == null,
@@ -361,11 +370,12 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
             powerLevelContentOverride = PowerLevels(
                 usersDefault = null, eventsDefault = null, stateDefault = 100,
                 ban = null, kick = null, redact = null, invite = 100, notifications = null,
-                users = emptyMap(), events = emptyMap(),
+                users = emptyMap(), events = if (conference) mapOf(CONFERENCE_MEMBER_EVENT to 0) else emptyMap(),
             ),
             joinRuleOverride = JoinRule.Invite,
             historyVisibilityOverride = RoomHistoryVisibility.Joined,
         ))
+    }
 
     private suspend fun requireVerifiedContact(c: Connection, id: String) {
         val contact = state.value.rooms.firstOrNull {
@@ -679,6 +689,66 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
                 room.latestEncryptionState() != EncryptionState.ENCRYPTED) fail("Verify this contact before calling.")
         }
     }
+
+    private suspend fun discoverConference(c: Connection, origin: String): ConferenceService? {
+        val http = MessengerCallHttp(appContext, c.client.userId(), sessionNamespace, group = true)
+        val advertised = http.post("capabilities", JSONObject()).optJSONObject("conference") ?: return null
+        val service = ConferenceService.parse(advertised, origin) ?: return null
+        val transport = c.client.discoverRtcTransports()?.singleOrNull() as? org.matrix.rustcomponents.sdk.RtcTransport.LiveKit
+        return service.takeIf { transport?.url == it.sfu && transport.serviceUrl == null }
+    }
+
+    internal suspend fun conferenceAvailability(roomId: String): ConferenceAvailability? = withContext(Dispatchers.IO) {
+        val current = gate.withLock {
+            val c = connection ?: return@withLock null
+            if (closed || !state.value.permitsConference(roomId)) return@withLock null
+            c to auth.checkedBaseUrl(c.client.session().homeserverUrl)
+        } ?: return@withContext null
+        val (c, origin) = current
+        val service = discoverConference(c, origin) ?: return@withContext null
+        gate.withLock {
+            if (connection !== c || !state.value.permitsConference(roomId)) return@withLock null
+            requireRoom(c, roomId).use { room ->
+                val power = room.stateEvents(StateEventType.RoomPowerLevels).singleOrNull { it.stateKey.isEmpty() }
+                    ?: return@withLock null
+                if (ordinaryMembersCanCall(JSONObject(power.contentJson))) ConferenceAvailability(service, null, false)
+                else {
+                    val create = room.stateEvents(StateEventType.RoomCreate).singleOrNull { it.stateKey.isEmpty() }
+                    val mayEnable = create?.sender == c.client.userId()
+                    ConferenceAvailability(service, power.eventId ?: return@withLock null, mayEnable)
+                }
+            }
+        }
+    }
+
+    internal suspend fun enableConference(roomId: String, expected: ConferenceAvailability): Boolean = withContext(Dispatchers.IO) {
+        if (expected.powerEvent == null || !expected.mayEnable || conferenceAvailability(roomId) != expected) return@withContext false
+        val self = state.value.userId ?: return@withContext false
+        MessengerCallHttp(appContext, self, sessionNamespace, group = true).enableConference(roomId, expected.powerEvent)
+            .optString("eventId").startsWith("$")
+    }
+
+    internal suspend fun openConference(roomId: String, service: ConferenceService, video: Boolean): MessengerConferenceSession =
+        withContext(Dispatchers.IO) {
+            require(conferenceAvailability(roomId) == ConferenceAvailability(service, null, false))
+            gate.withLock {
+                val c = requireConnection()
+                check(!closed && erasure.permitsSessionAccess() && state.value.permitsConference(roomId))
+                val room = requireRoom(c, roomId)
+                try {
+                    val snapshot = requireNotNull(roomSnapshot(c, room))
+                    check(snapshot.canUseConference() && room.latestEncryptionState() == EncryptionState.ENCRYPTED)
+                    val self = c.client.userId()
+                    val http = MessengerCallHttp(appContext, self, sessionNamespace, group = true)
+                    MessengerConferenceSession.open(c.client, room, service, video, snapshot.hasConferenceCall,
+                        lease = { withContext(Dispatchers.IO) { http.conferenceDevices(roomId) } },
+                        current = { state.value.userId == self && state.value.permitsConference(roomId) })
+                } catch (failure: Throwable) {
+                    room.close()
+                    throw failure
+                }
+            }
+        }
 
     /** Read the SDK's complete current roster under the same session guard used for messaging. */
     suspend fun checkedGroupCallRoom(roomId: String): MessengerRoom? = withContext(Dispatchers.IO) {
@@ -1088,7 +1158,7 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
         val directory = sessionStore.sdkDirectory(saved)
         val client = SqliteStoreBuilder(directory.absolutePath, directory.absolutePath).use { plain ->
             plain.key(saved.storeKey).use { sqlite ->
-                ClientBuilder().use { root ->
+                newSdkClientBuilder().use { root ->
                     root.homeserverUrl(base)
                         .disableWellKnownLookup(true)
                         .sqliteStore(sqlite)
@@ -1536,17 +1606,15 @@ class MatrixRepository(context: Context, private val sessionNamespace: String = 
             }
         }
         val joinedCount = roster.count { it.membership == MessengerMembership.Joined }
-        val complete = roster.size.toULong() == info.activeMembersCount &&
-            joinedCount.toULong() == info.joinedMembersCount &&
-            (roster.size - joinedCount).toULong() == info.invitedMembersCount &&
-            roster.distinctBy { it.userId }.size == roster.size &&
-            roster.any { it.userId == ownId && it.membership == MessengerMembership.Joined }
+        val complete = roster.isCompleteGroupRoster(ownId, info.activeMembersCount, info.joinedMembersCount, info.invitedMembersCount)
         val trusted = complete && roster.all { it.verified }
         val revisions = if (trusted && joinedCount == 3 && roster.size == 3) joinedMembershipEvents(room, roster) else emptyMap()
         return base.copy(
             members = roster.sortedBy { it.userId }.map { it.copy(membershipEvent = revisions[it.userId]) },
             peerVerified = trusted && joinedCount >= 2,
             canReadHistory = trusted,
+            hasConferenceCall = trusted && info.hasRoomCall,
+            canPublishConferenceMembership = trusted && info.powerLevels?.canOwnUserSendState(StateEventType.CallMember) == true,
             canInvite = trusted && roster.size < GROUP_MAX_MEMBERS && info.creators?.contains(ownId) == true &&
                 info.powerLevels?.canOwnUserInvite() == true,
         )

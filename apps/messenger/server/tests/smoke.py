@@ -13,7 +13,7 @@ from emergency_membership_fixture import prepare, grant
 import time
 
 
-def http(method, base, route, body=None, bearer=None):
+def http(method, base, route, body=None, bearer=None, timeout=5):
     headers = {"Accept": "application/json"}
     payload = None
     if body is not None:
@@ -22,7 +22,7 @@ def http(method, base, route, body=None, bearer=None):
     if bearer is not None:
         headers["Authorization"] = "Bearer " + bearer
     try:
-        with urlopen(Request(base + route, data=payload, headers=headers, method=method), timeout=5) as reply:
+        with urlopen(Request(base + route, data=payload, headers=headers, method=method), timeout=timeout) as reply:
             return reply.status, json.load(reply)
     except HTTPError as error:
         return error.code, {}

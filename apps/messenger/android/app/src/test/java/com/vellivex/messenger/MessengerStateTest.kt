@@ -44,6 +44,34 @@ class MessengerStateTest {
     }
 
     @Test
+    fun groupCreatorOccupiesOneOfOneHundredPlaces() {
+        val own = "@owner:example.test"
+        val contacts = (1..100).map { "@member$it:example.test" }
+        assertTrue(validGroupInvitees(own, contacts.take(98)))
+        assertTrue(validGroupInvitees(own, contacts.take(99)))
+        assertFalse(validGroupInvitees(own, contacts))
+        assertFalse(validGroupInvitees(own, contacts.take(98) + contacts.first()))
+        assertFalse(validGroupInvitees(own, contacts.take(98) + own))
+        assertFalse(validGroupInvitees(null, contacts.take(2)))
+    }
+
+    @Test
+    fun completeGroupRosterCountsJoinedAndInvitedAcrossMembershipPages() {
+        val own = "@owner:example.test"
+        val owner = MessengerGroupMember(own, MessengerMembership.Joined, true)
+        val joined = (1..63).map { MessengerGroupMember("@member$it:example.test", MessengerMembership.Joined, true) }
+        val invited = (64..100).map { MessengerGroupMember("@member$it:example.test", MessengerMembership.Invited, true) }
+        val pageOne = listOf(owner) + joined
+        val full = pageOne + invited.take(36)
+        assertTrue((pageOne + invited.take(35)).isCompleteGroupRoster(own, 99uL, 64uL, 35uL))
+        assertTrue(full.isCompleteGroupRoster(own, 100uL, 64uL, 36uL))
+        assertFalse((pageOne + invited).isCompleteGroupRoster(own, 101uL, 64uL, 37uL))
+        assertFalse(full.dropLast(1).isCompleteGroupRoster(own, 100uL, 64uL, 36uL))
+        assertFalse((full.dropLast(1) + invited.first()).isCompleteGroupRoster(own, 100uL, 64uL, 36uL))
+        assertFalse(full.isCompleteGroupRoster(own, 100uL, 63uL, 37uL))
+    }
+
+    @Test
     fun savedSessionTakesPriorityOverAStaleEmailChallenge() {
         val pending = MessengerState(pendingSignInEmail = "fixture@example.test")
         assertTrue(pending.codeRequested)

@@ -26,7 +26,7 @@ def private_file(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def configure(state: Path, port: int, group_calls=False) -> Path:
+def configure(state: Path, port: int, group_calls=False, conference=None) -> Path:
     private_file(state / "otp-secret")
     private_file(state / "identity-secret")
     config = {
@@ -37,6 +37,7 @@ def configure(state: Path, port: int, group_calls=False) -> Path:
         "macaroon_secret_key": private_file(state / "synapse-macaroon-secret"),
         "media_store_path": str(state / "media"),
         "max_upload_size": "12M",
+        "rc_invites": {"per_room": {"per_second": 0.3, "burst_count": 99}},
         "database": {"name": "sqlite3", "args": {"database": str(state / "homeserver.sqlite")}},
         "listeners": [{
             "port": port,
@@ -65,10 +66,15 @@ def configure(state: Path, port: int, group_calls=False) -> Path:
                 "ip_hour_limit": 200,
                 "day_limit": 200,
             },
-        }],
+        }, {"module": "vellivex_group_capacity.MessengerGroupCapacity", "config": {}}],
     }
-    if group_calls:
-        config["modules"].append({"module": "vellivex_group_calls.GroupCallRelay", "config": {}})
+    if conference:
+        config["experimental_features"] = {"msc4143_enabled": True}
+        config["matrix_rtc"] = {"transports": [{"type": "livekit", "url": conference["sfu_url"]}]}
+        config["max_event_delay_duration"] = "1d"
+    if group_calls or conference:
+        group_config = {"conference": conference} if conference else {}
+        config["modules"].append({"module": "vellivex_group_calls.GroupCallRelay", "config": group_config})
     path = state / "homeserver.yaml"
     with path.open("w", encoding="utf-8") as output:
         json.dump(config, output, indent=2)
@@ -122,13 +128,15 @@ def main():
     parser.add_argument("--port", type=int, default=8008)
     parser.add_argument("--mailbox-port", type=int)
     parser.add_argument("--group-call-pilot", action="store_true", help="Enable the isolated three-person call pilot")
+    parser.add_argument("--conference-config", type=Path, help="Isolated local MatrixRTC SFU configuration")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state_dir.resolve()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if state.stat().st_mode & 0o077:
         raise SystemExit("The local state directory must have mode 0700")
-    config_path = configure(state, args.port, args.group_call_pilot)
+    conference = json.loads(args.conference_config.read_text()) if args.conference_config else None
+    config_path = configure(state, args.port, args.group_call_pilot, conference)
     print(f"Vellivex test homeserver: http://127.0.0.1:{args.port}", flush=True)
     server = None
     if args.mailbox_port is not None:

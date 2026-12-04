@@ -22,7 +22,7 @@ Use **Share current location** to preview a single location and confirm which co
 
 ## Private group chats
 
-Everyone in a group needs Alpha13 or later. Start a new conversation, choose **New group**, enter a name and select at least two verified contacts. A group can have up to 32 people including its creator. Each person can accept or decline the invitation. Open the member list to see who has joined, check verification, or leave. The creator can invite more verified contacts from the same service.
+Start a new conversation, choose **New group**, enter a name and select 2–99 verified contacts. Standard groups support 100 people in total, including the creator. Pending invitations reserve a place until the person declines or the invitation is withdrawn. Open the member list to see who has joined and how many places are used. The creator can invite more verified contacts from the same service. Groups above 32 people need an updated Messenger app for every participant and a homeserver configured for larger groups.
 
 Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
 
@@ -39,6 +39,8 @@ For a first test, connect both phones to the same Wi-Fi network. On different ne
 An established one-to-one call can continue carrying audio when you press Home or lock the phone. The ongoing call notification can end the call. For video, Messenger releases the camera when you leave the call screen. Return to Messenger, unlock if prompted and tap **Camera on** to start sharing video again.
 
 Three-person voice and video calls are available on a server with group calls enabled. Create a private group containing exactly three joined and verified accounts. Start a group voice or video call from the conversation. A receiving phone can open the group call from its incoming notification. With App Lock enabled, unlock Messenger and confirm you want to join. Keep the group conversation open during the call. Each phone can independently choose whether to use network discovery.
+
+On a server configured for larger conferences, the room creator can choose **Enable group calls** in an existing private group. Start with **Group voice call** or **Group video call**. Other members can open the chat and choose **Join with voice** or **Join with video**. The limit is 20 people in the call, including the starter. A chat can contain 100 people and only those who join the call take a place. Leaving frees a place for another member. The join screen names the conference server that will see the phone's IP address. The private test setup is described in [Local MatrixRTC conference](pilots/conference/README.md).
 
 ## App Lock
 

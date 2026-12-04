@@ -2,6 +2,8 @@ import com.android.build.api.variant.BuildConfigField
 import groovy.json.JsonSlurper
 import java.net.URI
 import java.net.URISyntaxException
+import java.io.OutputStream
+import java.security.DigestInputStream
 import java.security.MessageDigest
 
 plugins {
@@ -147,6 +149,28 @@ val verifyAndroidPlatformSupport = tasks.register("verifyAndroidPlatformSupport"
 }
 tasks.named("preBuild").configure { dependsOn(verifyAndroidPlatformSupport) }
 
+// The embedded widget runs inside a privileged, room-scoped Matrix widget bridge.
+// Verify the exact AAR that supplies its JavaScript and encryption worker before packaging it.
+val elementCallWidget = configurations.create("elementCallWidget") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+val verifyElementCallWidget = tasks.register("verifyElementCallWidget") {
+    inputs.files(elementCallWidget)
+    doLast {
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(elementCallWidget.singleFile.inputStream(), sha256).use {
+            it.transferTo(OutputStream.nullOutputStream())
+        }
+        val actual = sha256.digest().joinToString("") { "%02x".format(it) }
+        check(actual == "96fea12691c89376134d44d632a77b799356b39ec83496c4f49bfa40faae3db7") {
+            "Element Call widget AAR differs from the reviewed release."
+        }
+    }
+}
+tasks.named("preBuild").configure { dependsOn(verifyElementCallWidget) }
+
 // Keep the standalone release snapshot intact and build its routing engine with
 // Messenger-specific receipt checks, notification target and packet-history policy.
 abstract class PrepareMessengerGuard : Exec() {
@@ -175,6 +199,9 @@ abstract class GenerateDebugNetworkSecurity : Exec() {
 val generateDebugNetworkSecurity = tasks.register<GenerateDebugNetworkSecurity>("generateDebugNetworkSecurity") {
     dependsOn(verifyAndroidPlatformSupport)
     val generator = rootProject.file("generate-debug-network-security.py")
+    val conferenceCa = providers.gradleProperty("messengerConferenceFixtureCa").orNull?.let { file(it) }
+    inputs.property("includeConferenceFixtureCa", conferenceCa != null)
+    if (conferenceCa != null) inputs.file(conferenceCa)
     inputs.file(generator)
     inputs.file(androidPlatformPinsFile)
     inputs.files(androidPlatformSupport)
@@ -186,6 +213,7 @@ val generateDebugNetworkSecurity = tasks.register<GenerateDebugNetworkSecurity>(
             "--pins", androidPlatformPinsFile.absolutePath,
             "--output-dir", outputDirectory.get().asFile.absolutePath,
         )
+        if (conferenceCa != null) args("--conference-ca-der", conferenceCa.absolutePath)
     }
 }
 androidComponents {
@@ -198,6 +226,8 @@ androidComponents {
 
 dependencies {
     implementation(files(matrixSdkAar))
+    add(elementCallWidget.name, "io.element.android:element-call-embedded:0.28.2@aar")
+    implementation(files(elementCallWidget))
     implementation("$androidPlatformArtifact@aar")
     // File-based AARs do not carry Maven transitive dependency resolution.
     implementation("net.java.dev.jna:jna:5.18.1@aar")

@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -28,10 +28,27 @@ evidence_dir=$1
 mkdir -p -- "$evidence_dir"
 evidence_dir=$(cd -- "$evidence_dir" && pwd)
 
+# Only the conference test needs local TLS, SFU media and a private runtime namespace.
+conference_prepared=${MESSENGER_CONFERENCE_RUNTIME_DIR:-}
+if [[ $suite == conference-capacity ]]; then
+  source "$messenger_dir/scripts/android-conference-fixture.sh"
+  if [[ -n $conference_prepared ]]; then
+    conference_require_isolation
+  elif [[ -n ${MESSENGER_DEBUG_APK_DIR:-} ]]; then
+    echo 'Conference tests build an APK with their own temporary public test CA.' >&2
+    exit 2
+  fi
+elif [[ -n $conference_prepared ]]; then
+  echo 'A prepared conference environment may only run the conference suite.' >&2
+  exit 2
+fi
 sdk=${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}
 sdk_tools="$sdk/cmdline-tools/latest/bin"
 system_image='system-images;android-35;default;x86_64'
-if (( $# >= 3 )); then
+if [[ -n $conference_prepared ]]; then
+  # All downloads and assembly finished before entering the isolated namespace.
+  test -x "$conference_prepared/venv/bin/python"
+elif (( $# >= 3 )); then
   app_apk=$(realpath -e -- "$2")
   test_apk=$(realpath -e -- "$3")
   [[ -s "$app_apk" && -s "$test_apk" ]]
@@ -61,6 +78,8 @@ work_dir=$(mktemp -d)
 emulator_pid=''
 audio_pid=''
 synapse_pid=''
+conference_sfu_pid=''
+conference_proxy_pid=''
 adb=("$sdk/platform-tools/adb" -s emulator-5554)
 stop_synapse() {
   if [[ -n "$synapse_pid" ]]; then
@@ -70,6 +89,10 @@ stop_synapse() {
   fi
 }
 cleanup() {
+  local child
+  for child in "$conference_proxy_pid" "$conference_sfu_pid"; do
+    if [[ -n $child ]]; then kill "$child" 2>/dev/null || true; fi
+  done
   stop_synapse
   if [[ -n "$emulator_pid" ]]; then
     kill "$emulator_pid" 2>/dev/null || true
@@ -83,9 +106,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3.12 -m venv "$work_dir/venv"
-python="$work_dir/venv/bin/python"
-"$python" -m pip install -r "$messenger_dir/server/requirements.txt"
+python="${conference_prepared:-$work_dir}/venv/bin/python"
+if [[ -z $conference_prepared ]]; then
+  python3.12 -m venv "$work_dir/venv"
+  "$python" -m pip install -r "$messenger_dir/server/requirements.txt"
+  if [[ $suite == conference-capacity ]]; then
+    "$python" -m pip install -r "$messenger_dir/pilots/conference/requirements.txt"
+    conference_certificates "$work_dir/conference-tls"
+    export ORG_GRADLE_PROJECT_messengerConferenceFixtureCa="$work_dir/conference-tls/issuer.der"
+  fi
+fi
 if [[ $# == 1 && $suite == all ]]; then
   fixture_tool="$messenger_dir/server/tests/emergency_membership_fixture.py"
   if [[ -n ${MESSENGER_DEBUG_APK_DIR:-} ]]; then
@@ -114,6 +144,12 @@ if [[ $# == 1 ]]; then
   test -s "$test_apk"
 fi
 
+if [[ $suite == conference-capacity && -z $conference_prepared ]]; then
+  unzip -p "$app_apk" res/raw/messenger_conference_fixture_ca.der | cmp -s - "$work_dir/conference-tls/issuer.der"
+  conference_isolated_device "$(realpath -e "$0")" "$evidence_dir" "$work_dir" "$apk_dir"
+  exit
+fi
+
 export ANDROID_AVD_HOME="$work_dir/avd"
 mkdir -- "$ANDROID_AVD_HOME"
 printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --package "$system_image"
@@ -121,10 +157,10 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
 emulator_camera=()
-if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups || $suite == hardened ) ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups || $suite == hardened || $suite == conference-capacity ) ]]; then
   emulator_camera=(-camera-front emulated -camera-back emulated)
 fi
-if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* || $suite == everyday-groups || $suite == hardened ) ]]; then
+if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* || $suite == everyday-groups || $suite == hardened || $suite == conference-capacity ) ]]; then
   avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
   sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
   printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
@@ -183,7 +219,7 @@ start_synapse() {
   synapse_pid=$!
   if ! curl --noproxy '*' --fail --silent --retry 30 --retry-connrefused --retry-delay 1 \
     --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null; then
-    tail -80 "$work_dir/$name.log" >&2
+    if [[ $suite != conference-capacity ]]; then tail -80 "$work_dir/$name.log" >&2; fi
     printf 'The local Synapse fixture did not become ready: %s\n' "$name" >&2
     return 1
   fi
@@ -340,7 +376,12 @@ run_hardened_tests() {
 }
 
 case "$suite" in
+  conference-capacity)
+    run_conference_device
+    exit ;;
   standard-ui)
+    run_instrumentation MessengerConferenceTest
+    run_instrumentation MessengerGroupUiTest
     run_instrumentation MessengerChatLayoutTest
     run_instrumentation MessengerNotificationPreferencesTest
     run_instrumentation MessengerLocationUiTest
@@ -454,6 +495,7 @@ if [[ $# == 1 ]]; then
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1
   run_hardened_tests || overall_status=1
   run_instrumentation MessengerCallWebViewTest || overall_status=1
+  run_instrumentation MessengerConferenceTest || overall_status=1
   run_instrumentation MessengerGroupUiTest || overall_status=1
   run_instrumentation MessengerSavedSessionTest || overall_status=1
   run_instrumentation MessengerAppLockStoreTest || overall_status=1

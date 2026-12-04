@@ -69,22 +69,7 @@ class MessengerGroupSynapseTest {
             verifyPair(alice, bob, aliceBob)
             checkDirectChatActivity(alice, bob, aliceBob)
             assertTrue(alice.checkCallPeer(aliceBob, bob.userId))
-            val invite = newMessengerCallInvite(aliceBob, alice.userId, bob.userId, video = true)
-            assertFalse(alice.sendCallInvite(aliceBob, invite.copy(expiresAt = 1L)))
-            assertTrue(alice.sendCallInvite(aliceBob, invite))
-            val incomingCall = bob.await("verified direct call invitation") { state ->
-                state.messages.any { it.callInvite?.callId == invite.callId }
-            }.messages.single { it.callInvite?.callId == invite.callId }
-            assertEquals(alice.userId, incomingCall.sender)
-            assertEquals("Incoming video call", incomingCall.text)
-            alice.await("outgoing video call in conversation history") { state ->
-                state.messages.any { it.own && it.id == incomingCall.id && it.text == "Outgoing video call" && it.callInvite == null }
-            }
-            assertTrue(alice.sendMessage("Video call invitation"))
-            bob.await("ordinary message using the call fallback stays ordinary") { state ->
-                state.messages.any { !it.own && it.text == "Video call invitation" && it.callInvite == null }
-            }
-            assertTrue(bob.checkCallPeer(aliceBob, alice.userId))
+            val (callEventId, callSecret) = checkDirectCallInvitation(alice, bob, aliceBob)
             val binary = ByteArray(2203) { index -> (index * 71).toByte() }
             val caption = "Synthetic attachment $run"
             assertTrue("Verified direct file did not send", alice.sendAttachment(aliceBob, "report.txt", "text/plain", binary, caption = caption))
@@ -141,9 +126,9 @@ class MessengerGroupSynapseTest {
             tokenRecord.storeKey.fill(0)
             exerciseEncryptedLocation(fixture, alice, bob, group, auditToken, fictionalFix)
             exerciseEncryptedGroupPolls(fixture, clients, group, aliceBob, run, auditToken)
-            val callEvent = fixture.readEvent(auditToken, aliceBob, incomingCall.id)
+            val callEvent = fixture.readEvent(auditToken, aliceBob, callEventId)
             assertEquals("m.room.encrypted", callEvent.getString("type"))
-            assertFalse("The room exposed the call secret", callEvent.toString().contains(invite.secret))
+            assertFalse("The room exposed the call secret", callEvent.toString().contains(callSecret))
             assertFalse(alice.checkCallPeer(group, bob.userId))
             assertFalse(alice.sendCallInvite(group, newMessengerCallInvite(group, alice.userId, bob.userId, false)))
             assertNull("A direct room was treated as a group call", alice.checkedGroupCallRoom(aliceBob))
@@ -176,47 +161,7 @@ class MessengerGroupSynapseTest {
             }
             assertFalse(alice.sendAttachment(group, "empty", "application/octet-stream", byteArrayOf()))
             assertFalse(alice.sendAttachment(group, "oversize", "audio/ogg", ByteArray(MAX_ATTACHMENT_BYTES + 1)))
-            val replyTarget = carol.state.value.messages.last { it.attachment != null }.id
-            bob.await("reply target") { state -> state.messages.any { it.id == replyTarget } }
-            assertTrue(bob.sendReply(group, replyTarget, "Reply $run"))
-            val reply = alice.await("group reply") { state -> state.messages.any { it.text == "Reply $run" && it.replyToId != null } }
-                .messages.single { it.text == "Reply $run" }
-            carol.await("reaction target") { state -> state.messages.any { it.id == reply.id } }
-            assertEquals(replyTarget, reply.replyToId)
-            assertTrue(alice.setReaction(group, reply.id, "👍", true))
-            assertTrue(carol.setReaction(group, reply.id, "👍", true))
-            bob.await("two private reactions") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 2 }
-            assertTrue(alice.setReaction(group, reply.id, "👍", false))
-            bob.await("reaction removal") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 1 }
-            assertFalse(bob.setReaction(group, reply.id, "not an emoji", true))
-            val revised = "Revised reply $run"
-            assertFalse("Editing another person's message", alice.editText(group, reply.id, revised))
-            assertTrue("Original sender can edit a delivered text", bob.editText(group, reply.id, revised))
-            alice.await("authenticated replacement") { it.messages.any { item -> item.id == reply.id && item.text == revised && item.edited } }
-            assertEquals(reply.id, searchChatMessages(alice.state.value.messages, "Revised reply $run").single().id)
-            assertTrue(alice.forwardMessage(group, reply.id, aliceBob))
-            assertTrue("Open receiving DM", bob.openRoom(aliceBob))
-            bob.await("independently encrypted forward") { it.messages.any { item -> item.forwarded && item.text == revised } }
-            assertTrue(bob.openRoom(group))
-            val large = ByteArray(5 * 1024 * 1024 + 137) { (it % 251).toByte() }
-            assertTrue(alice.sendAttachment(group, "larger.bin", "application/octet-stream", large))
-            val shared = alice.await("larger than previous attachment maximum") { state ->
-                state.messages.any { it.attachment?.name == "larger.bin" && it.id.startsWith('$') }
-            }.messages.single { it.attachment?.name == "larger.bin" }
-            assertTrue(alice.forwardMessage(group, shared.id, aliceBob))
-            assertTrue(bob.openRoom(aliceBob))
-            val forwardedFile = bob.await("re-encrypted forwarded attachment") { state ->
-                state.messages.any { it.forwarded && it.attachment?.name == "larger.bin" }
-            }.messages.single { it.forwarded && it.attachment?.name == "larger.bin" }
-            assertArrayEquals(large, bob.readAttachment(aliceBob, forwardedFile.id))
-            large.fill(0)
-            assertTrue(bob.openRoom(group))
-            val ephemeral = "Expiring $run"
-            assertTrue(bob.sendTimedText(group, ephemeral, ChatExpiry.Hour))
-            val timed = alice.await("timed group text") { it.messages.any { item -> item.text == ephemeral && item.expiresAt != null } }
-                .messages.single { it.text == ephemeral }
-            assertEquals(timed.timestampMillis + ChatExpiry.Hour.millis, timed.expiresAt)
-            assertFalse("Do not duplicate timed content into another chat", alice.forwardMessage(group, timed.id, aliceBob))
+            checkGroupReplyForwardAndExpiry(clients, group, aliceBob, run)
             for ((index, sender) in clients.withIndex()) {
                 val sample = "Synthetic group message $run $index"
                 if (sender === alice) {
@@ -254,52 +199,11 @@ class MessengerGroupSynapseTest {
                 assertFalse("Plaintext appeared in the server event", raw.toString().contains(sample))
             }
 
-            val carolHistory = alice.state.value.messages.single { it.sender == carol.userId && it.text == "Synthetic group message $run 2" }
-            assertTrue("Could not leave the group", carol.leaveGroup(group))
-            carol.await("group removed after leaving") { it.rooms.none { room -> room.id == group } }
-            assertFalse("Could reopen a group after leaving", carol.openRoom(group))
-            assertFalse("Could send to the group after leaving", carol.sendMessage("left $run"))
-            for (remaining in listOf(alice, bob)) {
-                remaining.await("remaining members after leave") { state ->
-                    state.rooms.any { it.id == group && it.members.map { member -> member.userId }.toSet() == setOf(alice.userId, bob.userId) }
-                }
-                assertNull("Two joined members remained eligible", remaining.checkedGroupCallRoom(group))
-                remaining.closeRoom()
-                assertTrue(remaining.openRoom(group))
-                val history = remaining.await("history of a departed verified sender") { state ->
-                    state.messages.any { it.id == carolHistory.id && it.sender == carol.userId && it.text == carolHistory.text }
-                }
-                assertEquals(MessengerDelivery.Received, history.messages.single { it.id == carolHistory.id }.delivery)
-            }
-            assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
-            assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
-            carol.await("new group invitation") { it.rooms.any { room ->
-                room.id == group && room.isGroup && room.membership == MessengerMembership.Invited
-            } }
-            assertTrue(carol.joinRoom(group))
-            carol.await("rejoined group") { it.selectedRoomId == group && it.canSend }
-            alice.await("a new three-member revision") { state -> state.rooms.any { room ->
-                room.id == group && room.members.size == 3 && room.members.all { it.membershipEvent != null } &&
-                    room.members.single { it.userId == carol.userId }.membershipEvent !=
-                    originalBinding.members.single { it.userId == carol.userId }.membershipEvent
-            } }
-            val fresh = checkNotNull(alice.checkedGroupCallRoom(group))
-            assertFalse("Rejoining resurrected a previous room binding", originalBinding.matches(fresh))
-            val staleCall = MessengerGroupCall.new(MessengerGroupCall.newId(), originalBinding, alice.userId, false)
-            assertFalse("A new invitation accepted a stale roster", alice.sendGroupCallEvent(MessengerGroupCallEvent(staleCall, alice.userId)))
-
-            assertTrue(bob.leaveGroup(group))
-            assertTrue(carol.leaveGroup(group))
-            alice.await("one member remains") { state ->
-                state.rooms.any { it.id == group && it.members.singleOrNull()?.userId == alice.userId }
-            }
-            alice.closeRoom()
-            assertTrue(alice.openRoom(group))
-            alice.await("remaining member can read history") { state ->
-                state.messages.any { it.id == carolHistory.id && it.text == carolHistory.text }
-            }
-            assertFalse("A sole remaining member can still send", alice.state.value.canSend)
-            assertFalse(alice.sendMessage("alone $run"))
+            checkGroupLeaveAndRejoin(clients, group, run, originalBinding)
+            // Reopen the two verified, non-default SDK stores for a real Olm conference-key exchange.
+            alice.close()
+            carol.close()
+            exerciseNativeConferenceProof(context, fixture.matrix, aliceCarol, namespaces.first(), namespaces.last())
         } finally {
             MessengerBackgroundSyncService.stop(context)
             receiver.signOut()
@@ -309,6 +213,125 @@ class MessengerGroupSynapseTest {
                 MessengerSessionStore(context, namespaces[index]).clear()
             }
         }
+    }
+
+    private suspend fun checkGroupReplyForwardAndExpiry(
+        clients: List<MatrixRepository>, group: String, aliceBob: String, run: String,
+    ) {
+        val (alice, bob, carol) = clients
+        val replyTarget = carol.state.value.messages.last { it.attachment != null }.id
+        bob.await("reply target") { state -> state.messages.any { it.id == replyTarget } }
+        assertTrue(bob.sendReply(group, replyTarget, "Reply $run"))
+        val reply = alice.await("group reply") { state -> state.messages.any { it.text == "Reply $run" && it.replyToId != null } }
+            .messages.single { it.text == "Reply $run" }
+        carol.await("reaction target") { state -> state.messages.any { it.id == reply.id } }
+        assertEquals(replyTarget, reply.replyToId)
+        assertTrue(alice.setReaction(group, reply.id, "👍", true))
+        assertTrue(carol.setReaction(group, reply.id, "👍", true))
+        bob.await("two private reactions") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 2 }
+        assertTrue(alice.setReaction(group, reply.id, "👍", false))
+        bob.await("reaction removal") { state -> state.messages.find { it.id == reply.id }?.reactions?.singleOrNull()?.count == 1 }
+        assertFalse(bob.setReaction(group, reply.id, "not an emoji", true))
+        val revised = "Revised reply $run"
+        assertFalse("Editing another person's message", alice.editText(group, reply.id, revised))
+        assertTrue("Original sender can edit a delivered text", bob.editText(group, reply.id, revised))
+        alice.await("authenticated replacement") { it.messages.any { item -> item.id == reply.id && item.text == revised && item.edited } }
+        assertEquals(reply.id, searchChatMessages(alice.state.value.messages, "Revised reply $run").single().id)
+        assertTrue(alice.forwardMessage(group, reply.id, aliceBob))
+        assertTrue("Open receiving DM", bob.openRoom(aliceBob))
+        bob.await("independently encrypted forward") { it.messages.any { item -> item.forwarded && item.text == revised } }
+        assertTrue(bob.openRoom(group))
+        val large = ByteArray(5 * 1024 * 1024 + 137) { (it % 251).toByte() }
+        assertTrue(alice.sendAttachment(group, "larger.bin", "application/octet-stream", large))
+        val shared = alice.await("larger than previous attachment maximum") { state ->
+            state.messages.any { it.attachment?.name == "larger.bin" && it.id.startsWith('$') }
+        }.messages.single { it.attachment?.name == "larger.bin" }
+        assertTrue(alice.forwardMessage(group, shared.id, aliceBob))
+        assertTrue(bob.openRoom(aliceBob))
+        val forwardedFile = bob.await("re-encrypted forwarded attachment") { state ->
+            state.messages.any { it.forwarded && it.attachment?.name == "larger.bin" }
+        }.messages.single { it.forwarded && it.attachment?.name == "larger.bin" }
+        assertArrayEquals(large, bob.readAttachment(aliceBob, forwardedFile.id))
+        large.fill(0)
+        assertTrue(bob.openRoom(group))
+        val ephemeral = "Expiring $run"
+        assertTrue(bob.sendTimedText(group, ephemeral, ChatExpiry.Hour))
+        val timed = alice.await("timed group text") { it.messages.any { item -> item.text == ephemeral && item.expiresAt != null } }
+            .messages.single { it.text == ephemeral }
+        assertEquals(timed.timestampMillis + ChatExpiry.Hour.millis, timed.expiresAt)
+        assertFalse("Do not duplicate timed content into another chat", alice.forwardMessage(group, timed.id, aliceBob))
+    }
+
+    private suspend fun checkGroupLeaveAndRejoin(
+        clients: List<MatrixRepository>, group: String, run: String, originalBinding: MessengerGroupCallBinding,
+    ) {
+        val (alice, bob, carol) = clients
+        val carolHistory = alice.state.value.messages.single { it.sender == carol.userId && it.text == "Synthetic group message $run 2" }
+        assertTrue("Could not leave the group", carol.leaveGroup(group))
+        carol.await("group removed after leaving") { it.rooms.none { room -> room.id == group } }
+        assertFalse("Could reopen a group after leaving", carol.openRoom(group))
+        assertFalse("Could send to the group after leaving", carol.sendMessage("left $run"))
+        for (remaining in listOf(alice, bob)) {
+            remaining.await("remaining members after leave") { state ->
+                state.rooms.any { it.id == group && it.members.map { member -> member.userId }.toSet() == setOf(alice.userId, bob.userId) }
+            }
+            assertNull("Two joined members remained eligible", remaining.checkedGroupCallRoom(group))
+            remaining.closeRoom()
+            assertTrue(remaining.openRoom(group))
+            val history = remaining.await("history of a departed verified sender") { state ->
+                state.messages.any { it.id == carolHistory.id && it.sender == carol.userId && it.text == carolHistory.text }
+            }
+            assertEquals(MessengerDelivery.Received, history.messages.single { it.id == carolHistory.id }.delivery)
+        }
+        assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
+        assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
+        carol.await("new group invitation") { it.rooms.any { room ->
+            room.id == group && room.isGroup && room.membership == MessengerMembership.Invited
+        } }
+        assertTrue(carol.joinRoom(group))
+        carol.await("rejoined group") { it.selectedRoomId == group && it.canSend }
+        alice.await("a new three-member revision") { state -> state.rooms.any { room ->
+            room.id == group && room.members.size == 3 && room.members.all { it.membershipEvent != null } &&
+                room.members.single { it.userId == carol.userId }.membershipEvent !=
+                originalBinding.members.single { it.userId == carol.userId }.membershipEvent
+        } }
+        val fresh = checkNotNull(alice.checkedGroupCallRoom(group))
+        assertFalse("Rejoining resurrected a previous room binding", originalBinding.matches(fresh))
+        val staleCall = MessengerGroupCall.new(MessengerGroupCall.newId(), originalBinding, alice.userId, false)
+        assertFalse("A new invitation accepted a stale roster", alice.sendGroupCallEvent(MessengerGroupCallEvent(staleCall, alice.userId)))
+
+        assertTrue(bob.leaveGroup(group))
+        assertTrue(carol.leaveGroup(group))
+        alice.await("one member remains") { state ->
+            state.rooms.any { it.id == group && it.members.singleOrNull()?.userId == alice.userId }
+        }
+        alice.closeRoom()
+        assertTrue(alice.openRoom(group))
+        alice.await("remaining member can read history") { state ->
+            state.messages.any { it.id == carolHistory.id && it.text == carolHistory.text }
+        }
+        assertFalse("A sole remaining member can still send", alice.state.value.canSend)
+        assertFalse(alice.sendMessage("alone $run"))
+    }
+
+    private suspend fun checkDirectCallInvitation(alice: MatrixRepository, bob: MatrixRepository, aliceBob: String): Pair<String, String> {
+        val invite = newMessengerCallInvite(aliceBob, alice.userId, bob.userId, video = true)
+        assertFalse(alice.sendCallInvite(aliceBob, invite.copy(expiresAt = 1L)))
+        assertTrue(alice.sendCallInvite(aliceBob, invite))
+        val incomingCall = bob.await("verified direct call invitation") { state ->
+            state.messages.any { it.callInvite?.callId == invite.callId }
+        }.messages.single { it.callInvite?.callId == invite.callId }
+        assertEquals(alice.userId, incomingCall.sender)
+        assertEquals("Incoming video call", incomingCall.text)
+        alice.await("outgoing video call in conversation history") { state ->
+            state.messages.any { it.own && it.id == incomingCall.id && it.text == "Outgoing video call" && it.callInvite == null }
+        }
+        assertTrue(alice.sendMessage("Video call invitation"))
+        bob.await("ordinary message using the call fallback stays ordinary") { state ->
+            state.messages.any { !it.own && it.text == "Video call invitation" && it.callInvite == null }
+        }
+        assertTrue(bob.checkCallPeer(aliceBob, alice.userId))
+        return incomingCall.id to invite.secret
     }
 
     private suspend fun exerciseGroupCall(

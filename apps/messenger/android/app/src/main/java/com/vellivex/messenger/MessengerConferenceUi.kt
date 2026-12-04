@@ -1,0 +1,206 @@
+package com.vellivex.messenger
+
+import android.Manifest
+import android.app.KeyguardManager
+import android.content.pm.PackageManager
+import android.os.PowerManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+private data class ConferenceChoice(val service: ConferenceService, val video: Boolean)
+
+@Composable
+internal fun MessengerConferenceControls(state: MessengerState, repository: MatrixRepository,
+    foreground: Boolean, onStatus: (String) -> Unit) {
+    val room = state.selectedRoom ?: return
+    if (!state.permitsConference(room.id)) return
+    key(state.userId, room.id) {
+        ConferenceControls(room, repository, foreground, onStatus)
+    }
+}
+
+@Composable
+private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository,
+    foreground: Boolean, onStatus: (String) -> Unit) {
+    val context = LocalContext.current
+    val calls = (context.applicationContext as MessengerApplication).calls
+    val supported = remember { conferenceWebViewSupported() }
+    if (!supported) return
+    var offer by remember { mutableStateOf<ConferenceAvailability?>(null) }
+    var enable by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var asking by remember { mutableStateOf<ConferenceChoice?>(null) }
+    var pending by remember { mutableStateOf<ConferenceChoice?>(null) }
+    var approved by remember { mutableStateOf<ConferenceChoice?>(null) }
+    var active by remember { mutableStateOf<ConferenceChoice?>(null) }
+    val latestForeground by rememberUpdatedState(foreground)
+    fun unlocked() = latestForeground && context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false &&
+        context.getSystemService(PowerManager::class.java)?.isInteractive == true
+    fun permissions(video: Boolean) = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        else arrayOf(Manifest.permission.RECORD_AUDIO)
+    fun granted(video: Boolean) = permissions(video).all {
+        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+    }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val choice = pending
+        pending = null
+        if (choice != null && granted(choice.video)) approved = choice
+        else onStatus("Allow microphone access for a voice call and camera access for video.")
+    }
+    LaunchedEffect(repository, room.id, room.canPublishConferenceMembership, room.hasConferenceCall, foreground) {
+        if (foreground) offer = try {
+            repository.conferenceAvailability(room.id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { null }
+    }
+    val capability = offer ?: return
+    val endpoint = capability.service
+    if (capability.powerEvent != null) {
+        if (capability.mayEnable) {
+            TextButton(enabled = !checking, onClick = { enable = true }) { Text("Enable group calls") }
+            if (enable) AlertDialog(onDismissRequest = { enable = false },
+                title = { Text("Enable group calls?") }, text = { Text("Allow verified members of this group to join an encrypted conference.") },
+                confirmButton = { Button(onClick = {
+                    enable = false
+                    if (unlocked()) scope.launch {
+                        checking = true
+                        try {
+                            if (!repository.enableConference(room.id, capability)) onStatus("The group changed. Check its current permissions.")
+                            repeat(6) {
+                                val current = repository.conferenceAvailability(room.id)
+                                offer = current
+                                if (current?.powerEvent == null) return@launch
+                                kotlinx.coroutines.delay(600)
+                            }
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                          catch (_: Exception) { onStatus("The group permissions could not be updated.") }
+                        finally { checking = false }
+                    }
+                }) { Text("Enable calls") } }, dismissButton = { TextButton(onClick = { enable = false }) { Text("Cancel") } })
+        } else Text("The group creator can enable conference calls for this chat.")
+        return
+    }
+    Row {
+        TextButton(onClick = { asking = ConferenceChoice(endpoint, false) }) {
+            Text(if (room.hasConferenceCall) "Join with voice" else "Group voice call")
+        }
+        TextButton(onClick = { asking = ConferenceChoice(endpoint, true) }) {
+            Text(if (room.hasConferenceCall) "Join with video" else "Group video call")
+        }
+    }
+    asking?.let { choice ->
+        val label = if (choice.video) "video" else "voice"
+        AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Join group $label call?") },
+            text = { Text("Members of ${room.title} can join. The conference server at ${java.net.URI(endpoint.sfu).host} receives your IP address and forwards end-to-end encrypted media.") },
+            confirmButton = { Button(onClick = {
+                asking = null
+                if (unlocked()) {
+                    if (granted(choice.video)) approved = choice
+                    else { pending = choice; launcher.launch(permissions(choice.video)) }
+                }
+            }) { Text("Continue") } },
+            dismissButton = { TextButton(onClick = { asking = null }) { Text("Cancel") } })
+    }
+    LaunchedEffect(approved, foreground) {
+        val choice = approved ?: return@LaunchedEffect
+        if (!foreground) return@LaunchedEffect
+        approved = null
+        if (unlocked() && granted(choice.video) && calls.claimGroupCall()) active = choice
+        else onStatus("Unlock Messenger and finish your current call before joining.")
+    }
+    active?.let { choice ->
+        DisposableEffect(Unit) { onDispose { calls.releaseGroupCall() } }
+        ConferenceDialog(room.id, choice, repository, available = { unlocked() && granted(choice.video) }) { status ->
+            active = null
+            if (status != null) onStatus(status)
+        }
+    }
+}
+
+@Composable
+private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repository: MatrixRepository,
+    available: () -> Boolean, finish: (String?) -> Unit) {
+    var session by remember { mutableStateOf<MessengerConferenceSession?>(null) }
+    val latestAvailable by rememberUpdatedState(available)
+    val latestFinish by rememberUpdatedState(finish)
+    LaunchedEffect(roomId, choice) {
+        try {
+            session = repository.openConference(roomId, choice.service, choice.video)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            latestFinish("This conference is no longer available.")
+        }
+    }
+    DisposableEffect(session) {
+        val opened = session
+        onDispose { opened?.close() }
+    }
+    LifecycleResumeEffect(Unit) { onPauseOrDispose { latestFinish(null) } }
+    var leave by remember { mutableStateOf(false) }
+    val opened = session
+    LaunchedEffect(leave, opened) {
+        if (leave) {
+            opened?.requestLeave()
+            kotlinx.coroutines.delay(1_500)
+            latestFinish(null)
+        }
+    }
+    Dialog(onDismissRequest = { leave = true },
+        properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                val current = session
+                if (current != null) {
+                    val page = remember(current) {
+                        MessengerConferencePage(current, choice.video, { latestAvailable() },
+                            { latestFinish("The group call could not continue.") })
+                    }
+                    DisposableEffect(page) { onDispose { page.close() } }
+                    AndroidView(factory = { context -> page.create(context).also { page.open() } }, modifier = Modifier.fillMaxWidth().weight(1f))
+                    LaunchedEffect(page) {
+                        try {
+                            current.run(page::send) { latestFinish(null) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            latestFinish("The group call could not continue.")
+                        }
+                    }
+                } else Text("Opening group call…")
+                TextButton(enabled = !leave, onClick = { leave = true }) { Text("Leave group call") }
+            }
+        }
+    }
+}

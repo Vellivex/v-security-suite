@@ -87,7 +87,7 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
         },
         confirmButton = {
             TextButton(onClick = { if (validName != null) create(validName, invitees) },
-                enabled = !creating && !state.busy && validName != null && invitees.size in 2 until GROUP_MAX_MEMBERS) {
+                enabled = !creating && !state.busy && validName != null && validGroupInvitees(state.userId, invitees)) {
                 Text(if (creating) "Creating…" else "Create group")
             }
         },
@@ -121,6 +121,9 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (!joined) Text("The full member list is available after you accept the invitation.", style = MaterialTheme.typography.bodySmall)
+                if (joined && room.canReadHistory) {
+                    Text("${members.size} of $GROUP_MAX_MEMBERS places used, including pending invitations.", style = MaterialTheme.typography.bodySmall)
+                }
                 if (canAdd) OutlinedButton(onClick = { lastInvite = null; adding = true }, enabled = !state.busy) { Text("Add member") }
                 lastInvite?.let { Text("Invitation sent to $it.", style = MaterialTheme.typography.bodySmall) }
                 for (member in members) {

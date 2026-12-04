@@ -1,0 +1,188 @@
+package com.vellivex.messenger
+
+import android.Manifest
+import android.content.Context
+import android.os.Bundle
+import android.os.Build
+import android.util.Base64
+import android.widget.LinearLayout
+import androidx.activity.ComponentActivity
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.rule.GrantPermissionRule
+import java.util.UUID
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.matrix.rustcomponents.sdk.ClientBuilder
+
+/** Dedicated disposable TLS fixture. The two real widgets enter a four-user
+ * encrypted group via the same repository, MatrixRTC driver and SFU as Messenger. */
+@RunWith(AndroidJUnit4::class)
+class MessengerConferenceMediaTest {
+    @get:Rule val mediaPermissions: GrantPermissionRule = GrantPermissionRule.grant(
+        Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA,
+    )
+
+    @Test
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.TIRAMISU)
+    fun twoVerifiedMembersExchangeEncryptedMediaAndReleaseTheirCapture() = runBlocking<Unit> {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        val origin = requireNotNull(args.getString("messengerConferenceHomeserver"))
+        val sfu = requireNotNull(args.getString("messengerConferenceSfu"))
+        check(origin == "https://localhost:8448" && sfu == "wss://localhost:8449") {
+            "Requires the isolated TLS homeserver and conference service."
+        }
+        // Only mailbox/recovery helpers are reused. Native sign-in, SDK sync,
+        // discovery and subsequent group requests all use the TLS origin above.
+        val mailbox = LocalSynapseFixture("http://127.0.0.1:8008", "http://127.0.0.1:8025",
+            requireNotNull(args.getString("messengerMailboxKey")))
+        val context = instrumentation.targetContext
+        val resource = context.resources.getIdentifier("messenger_conference_fixture_ca", "raw", context.packageName)
+        check(resource != 0) { "Build the private debug APK with this run's localhost certificate." }
+        val fixtureCa = context.resources.openRawResource(resource).use { it.readBytes() }
+        val suppliedCa = Base64.decode(requireNotNull(args.getString("messengerConferenceCa")), Base64.DEFAULT)
+        assertTrue("Fixture and Android trust roots differ", fixtureCa.contentEquals(suppliedCa))
+        val label = UUID.randomUUID().toString().take(12)
+        val namespaces = (0 until 4).map { "conference-$label-$it" }
+        val clients = namespaces.map { namespace ->
+            MatrixRepository(context, namespace) {
+                ClientBuilder().use { it.addRootCertificates(listOf(fixtureCa)) }
+            }
+        }
+        try {
+            withTimeout(8 * 60_000L) {
+                for ((index, repository) in clients.withIndex()) {
+                    val previous = mailbox.challengeIds()
+                    checkNotNull(repository.requestCode(origin, "${namespaces[index]}@example.test"))
+                    assertTrue("Isolated native device sign-in failed", repository.verifyCode(mailbox.nextCode(previous)))
+                    mailbox.createRecoveryFor(repository).fill('\u0000')
+                    repository.state.first { it.recovery == MessengerRecovery.Ready }
+                    report("conference_signed_in_devices", index + 1)
+                }
+                val roomId = joinVerifiedGroup(clients)
+                val (alice, bob) = clients
+                val service = awaitService(alice, roomId)
+                assertEquals(origin, service.service.homeserver)
+                assertEquals(sfu, service.service.sfu)
+                if (service.powerEvent != null) {
+                    assertTrue("Creator could not enable group calls", service.mayEnable && alice.enableConference(roomId, service))
+                }
+                val enabled = ConferenceAvailability(service.service, null, false)
+                for (client in listOf(alice, bob)) {
+                    withTimeout(35_000) {
+                        while (client.conferenceAvailability(roomId) != enabled) delay(250)
+                    }
+                }
+                report("conference_service_discovered", 2)
+                exerciseWidgets(context, clients.take(2), namespaces.first(), roomId, enabled.service)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                for ((index, client) in clients.withIndex()) {
+                    try { client.close() } finally { MessengerSessionStore(context, namespaces[index]).clear() }
+                }
+            }
+        }
+    }
+
+    private suspend fun joinVerifiedGroup(clients: List<MatrixRepository>): String {
+        val (alice, bob) = clients
+        // The two media participants explicitly verify each of the other
+        // devices. The remaining two people join only the encrypted chat.
+        var verifiedPairs = 0
+        for (i in 0..1) for (j in i + 1 until clients.size) {
+            val dm = directRoom(clients[i], clients[j])
+            verifyPair(clients[i], clients[j], dm)
+            report("conference_verified_pairs", ++verifiedPairs)
+        }
+        val targets = clients.drop(1).map { checkNotNull(it.state.value.userId) }
+        val room = checkNotNull(alice.createGroup("Conference device fixture", targets))
+        for (participant in clients.drop(1)) {
+            withTimeout(45_000) {
+                participant.state.first { state -> state.rooms.any { it.id == room && it.membership == MessengerMembership.Invited } }
+            }
+            assertTrue("Could not join the isolated encrypted group", participant.joinRoom(room))
+        }
+        for (participant in listOf(alice, bob)) {
+            assertTrue(participant.openRoom(room))
+            withTimeout(45_000) {
+                participant.state.first { state ->
+                    state.permitsConference(room) && state.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined } == 4
+                }
+            }
+        }
+        report("conference_joined_room_members", clients.size)
+        return room
+    }
+
+    private suspend fun awaitService(repository: MatrixRepository, room: String): ConferenceAvailability = withTimeout(45_000) {
+        var available = repository.conferenceAvailability(room)
+        while (available == null) {
+            delay(300)
+            available = repository.conferenceAvailability(room)
+        }
+        available
+    }
+
+    private suspend fun exerciseWidgets(
+        context: Context, members: List<MatrixRepository>, senderNamespace: String, room: String, service: ConferenceService,
+    ) = coroutineScope {
+        val activity = ActivityScenario.launch(ComponentActivity::class.java)
+        val sessions = mutableListOf<MessengerConferenceSession>()
+        val probes = mutableListOf<MessengerConferenceWidgetProbe>()
+        try {
+            lateinit var layout: LinearLayout
+            activity.onActivity { host ->
+                layout = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
+                host.setContentView(layout)
+            }
+            for (client in members) {
+                val session = client.openConference(room, service, video = true)
+                sessions.add(session)
+                val probe = MessengerConferenceWidgetProbe(session, this)
+                probes.add(probe)
+                probe.attach(layout)
+                probe.join()
+                report("conference_widget_join_gestures", probes.size)
+            }
+            withTimeout(110_000) { probes.map { probe -> async { probe.awaitMedia() } }.awaitAll() }
+            val actor = checkNotNull(members.first().state.value.userId)
+            val roster = MessengerCallHttp(context, actor, senderNamespace, group = true).conferenceDevices(room)
+            val seats = roster.getJSONArray("devices")
+            assertEquals("The SFU should admit only the two participating chat members", 2, seats.length())
+            val activeUsers = (0 until seats.length()).map { seats.getJSONArray(it).getString(0) }.toSet()
+            assertEquals(members.map { it.state.value.userId }.toSet(), activeUsers)
+            report("conference_audio_directions", 2)
+            report("conference_video_directions", 2)
+            report("conference_verified_widgets", 2)
+            withTimeout(40_000) { probes.map { probe -> async { probe.hangUp() } }.awaitAll() }
+            report("conference_hangups", 2)
+        } finally {
+            withContext(NonCancellable) {
+                try { for (probe in probes.asReversed()) probe.close() }
+                finally {
+                    try { for (session in sessions.asReversed()) session.close() }
+                    finally { activity.close() }
+                }
+            }
+        }
+    }
+
+    private fun report(name: String, value: Int) {
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString(name, value.toString()) })
+    }
+}

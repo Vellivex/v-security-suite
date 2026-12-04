@@ -1,0 +1,176 @@
+package com.vellivex.messenger
+
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.widget.LinearLayout
+import android.webkit.WebView
+import androidx.webkit.WebViewCompat
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+
+/** Observes actual media and admitted key delivery inside the packaged widget. No payload or token leaves the WebView. */
+internal class MessengerConferenceWidgetProbe(
+    private val session: MessengerConferenceSession,
+    private val scope: CoroutineScope,
+) {
+    private val finished = CompletableDeferred<Unit>()
+    private val page = MessengerConferencePage(session, true, { !finished.isCompleted }, {
+        finished.completeExceptionally(AssertionError("Packaged conference WebView rejected a frame"))
+    })
+    private lateinit var web: WebView
+    private lateinit var driver: Job
+
+    suspend fun attach(parent: LinearLayout) = withContext(Dispatchers.Main.immediate) {
+        web = page.create(parent.context)
+        parent.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+        WebViewCompat.addDocumentStartJavaScript(web, OBSERVE_MEDIA, setOf(CONFERENCE_ORIGIN))
+        driver = scope.launch {
+            try {
+                session.run(page::send) { finished.complete(Unit) }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                finished.completeExceptionally(AssertionError("Packaged conference driver stopped"))
+            }
+        }
+        page.open()
+    }
+
+    private suspend fun javascript(script: String): String = withContext(Dispatchers.Main.immediate) {
+        suspendCancellableCoroutine { continuation ->
+            web.evaluateJavascript(script) { value -> if (continuation.isActive) continuation.resume(value ?: "null") }
+        }
+    }
+
+    suspend fun join() = withTimeout(90_000L) {
+        // A real Android touch, including WebView user activation for the camera, audio and WebRTC.
+        val button = """(() => {
+            const b = document.querySelector('[data-testid="lobby_joinCall"]');
+            if (!b || b.disabled) return null;
+            b.scrollIntoView({block:"center"});
+            const r = b.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+            return b.contains(document.elementFromPoint(x, y)) ? [x,y,innerWidth] : null;
+        })()"""
+        var tapped = false
+        while (!tapped) {
+            check(!finished.isCompleted) { "Conference ended before the join gesture" }
+            val raw = javascript(button)
+            if (raw.startsWith("[")) {
+                val coords = JSONArray(raw)
+                withContext(Dispatchers.Main.immediate) {
+                    val scale = web.width / coords.getDouble(2)
+                    val x = (scale * coords.getDouble(0)).toFloat()
+                    val y = (scale * coords.getDouble(1)).toFloat()
+                    val start = SystemClock.uptimeMillis()
+                    fun touch(action: Int) {
+                        val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0)
+                        try { web.dispatchTouchEvent(event) } finally { event.recycle() }
+                    }
+                    touch(MotionEvent.ACTION_DOWN)
+                    delay(45)
+                    touch(MotionEvent.ACTION_UP)
+                }
+                tapped = true
+            } else delay(200)
+        }
+    }
+
+    suspend fun awaitMedia() = withTimeout(120_000L) {
+        while (javascript("window.vxConferenceMedia?.received() === true") != "true") {
+            check(!finished.isCompleted) { "Conference ended before verified media arrived" }
+            delay(250)
+        }
+    }
+
+    suspend fun hangUp() = withTimeout(20_000L) {
+        session.requestLeave()
+        finished.await()
+        while (javascript("window.vxConferenceMedia?.released() === true") != "true") delay(200)
+    }
+
+    suspend fun close() {
+        if (::driver.isInitialized) driver.cancelAndJoin()
+        withContext(Dispatchers.Main.immediate) {
+            if (::web.isInitialized) (web.parent as? LinearLayout)?.removeView(web)
+            page.close()
+        }
+    }
+
+    companion object {
+        private val OBSERVE_MEDIA = """
+            (() => {
+                const pcs = new Set(), captured = new Set(), transforms = new WeakSet();
+                let admitted = false, receivedKey = false, media = false, sampling = false, streak = 0;
+                for (const cls of [RTCRtpReceiver, RTCRtpSender]) {
+                    const original = cls.prototype.createEncodedStreams;
+                    if (original) cls.prototype.createEncodedStreams = function(...args) {
+                        const result = original.apply(this, args);
+                        transforms.add(this);
+                        return result;
+                    };
+                }
+                const Peer = RTCPeerConnection;
+                window.RTCPeerConnection = class extends Peer {
+                    constructor(...args) { super(...args); pcs.add(this); }
+                };
+                const devices = navigator.mediaDevices;
+                const capture = devices.getUserMedia.bind(devices);
+                devices.getUserMedia = async constraints => {
+                    const stream = await capture(constraints);
+                    for (const track of stream.getTracks()) captured.add(track);
+                    return stream;
+                };
+                addEventListener('message', e => {
+                    if (e.source !== window || e.origin !== location.origin) return;
+                    const m = e.data;
+                    if (m?.api === 'fromWidget' && m.action === 'org.matrix.msc4533.rtc_livekit_get_token'
+                        && m.response && !m.response.error) admitted = true;
+                    if (m?.api === 'toWidget' && m.action === 'send_to_device' && !m.response
+                        && m.data?.type === 'io.element.call.encryption_keys' && m.data.encrypted === true
+                        && m.requestId?.startsWith('vx-proof-')) receivedKey = true;
+                });
+                const encrypted = d => transforms.has(d) || d.transform != null;
+                const protectedKind = (arr, kind) => arr.some(d => d.track?.kind === kind && encrypted(d));
+                let previousFrames = 0, previousAudio = 0;
+                setInterval(async () => {
+                    if (sampling || media || !admitted || !receivedKey) return;
+                    sampling = true;
+                    try {
+                        const active = [...pcs].filter(pc => pc.connectionState === 'connected');
+                        const senders = active.flatMap(pc => pc.getSenders()), receivers = active.flatMap(pc => pc.getReceivers());
+                        let audio = 0, frames = 0;
+                        for (const pc of active) {
+                            const stats = await pc.getStats();
+                            for (const s of stats.values()) if (s.type === 'inbound-rtp') {
+                                if (s.kind === 'audio' && s.packetsReceived > 0) audio += s.totalAudioEnergy || 0;
+                                if (s.kind === 'video' && s.packetsReceived > 0) frames += s.framesDecoded || 0;
+                            }
+                        }
+                        const playing = [...document.querySelectorAll('video')].some(v => v.videoWidth > 0 &&
+                            v.readyState >= 2 && v.srcObject?.getVideoTracks().some(t => receivers.some(r => r.track?.id === t.id)));
+                        const protectedMedia = ['audio','video'].every(kind =>
+                            protectedKind(senders, kind) && protectedKind(receivers, kind));
+                        streak = playing && protectedMedia && audio > previousAudio && frames > previousFrames ? streak + 1 : 0;
+                        previousFrames = frames; previousAudio = audio;
+                        media = streak >= 2;
+                    } finally { sampling = false; }
+                }, 750);
+                window.vxConferenceMedia = {
+                    received: () => media,
+                    released: () => captured.size > 0 && [...captured].every(t => t.readyState === 'ended') &&
+                        [...pcs].every(pc => pc.connectionState === 'closed'),
+                };
+            })();
+        """.trimIndent()
+    }
+}

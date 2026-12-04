@@ -1,0 +1,37 @@
+# Local MatrixRTC conference
+
+This opt-in fixture adds encrypted-room admission to a dedicated LiveKit SFU. The existing three-person peer-to-peer call protocol keeps its previous contract. The conference handles up to 20 concurrent ordinary media participants in an invite-only encrypted group with two to 100 joined accounts. A member's phone must explicitly request admission. SFU admission alone establishes transport security. Sender keys and media-frame encryption require a compatible Messenger client.
+
+## Run the gated integration
+
+Use Python 3.12 with `apps/messenger/server/requirements.txt` and the adjacent `requirements.txt` installed. Use the official LiveKit 1.13.11 server on an ordinary Linux host with loopback networking. The amd64 release archive `livekit_1.13.11_linux_amd64.tar.gz` has SHA-256 `1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb`. Extract its `livekit-server` into a private directory after verification.
+
+From the repository root:
+
+```sh
+LIVEKIT_SERVER=/absolute/path/to/livekit-server \
+  PYTHONPATH=apps/messenger/server:apps/messenger/server/tests \
+  python apps/messenger/pilots/conference/test_admission.py ConferenceMatrixIntegration -v
+```
+
+This test starts isolated Synapse and LiveKit instances, signs in disposable Matrix accounts, joins 100 ordinary accounts to an encrypted group, registers actual Matrix device and cross-signing keys for a subset, and checks admission, private-room restrictions, power migration, token grants and removal after membership loss. A separate check opens an authenticated LiveKit signaling connection and reads the actual ICE server URLs supplied to a caller. It requires exactly `stun:localhost:3478`. A separate media load test must verify 20 encrypted senders and receivers and the rejection of a 21st join.
+
+## Local application wiring
+
+1. Run `python apps/messenger/pilots/conference/loopback.py /tmp/vellivex-conference-unique` using a fresh private directory. The generated SFU config binds signaling and media to loopback, uses UDP for media, disables TURN and automatic room creation, sets the 20-participant limit and creates disposable API credentials.
+2. Run `livekit-server --config /tmp/vellivex-conference-unique/livekit.yaml`. From a second shell start the local homeserver using `python apps/messenger/server/dev_server.py --state-dir /tmp/vellivex-hs-unique --port 8008 --mailbox-port 8025 --conference-config /tmp/vellivex-conference-unique/conference.json`.
+3. For TLS frontend integration run Caddy with `--config apps/messenger/pilots/conference/Caddyfile.loopback.txt --adapter caddyfile`. A disposable test device must trust this local test CA. The SFU exposes signaling on its TLS origin, and the native client uses the usual homeserver origin for the authenticated MatrixRTC token request. No legacy OpenID token service is enabled.
+
+Clients on the same machine can use the SFU's host candidate. The fixture explicitly advertises a loopback STUN address to clients. LiveKit 1.13.11 substitutes public Google STUN servers if `rtc.stun_servers` is missing or empty, even with TURN disabled and an explicit SFU node IP. For a local test requiring a STUN responder, run the packaged coturn executable inside the disposable network namespace with `turnserver -n --stun-only --listening-ip=127.0.0.1 --listening-port=3478 --no-tcp --no-tls --no-dtls --no-cli`. Each Android emulator has its own loopback interface.
+
+A production conference requires a separate network configuration. Use only an approved Vellivex-operated discovery endpoint that callers can reach, verify its exact address in the SFU's authenticated join response, and test media from real external devices. The loopback fixture and its test do not authorize public relay access.
+
+The `conference` field is absent from v1 group call capabilities on existing installations. When explicitly configured, it contains `protocol: matrixrtc`, `maxParticipants: 20`, `serviceUrl` (the HTTPS homeserver origin) and `sfuUrl` (the WSS SFU origin). Synapse's authenticated `/rtc/transports` returns one URL-only `livekit` transport. The loopback proxy forwards both stable and unstable Matrix client `rtc/livekit/get_token` paths to the native, bearer-authenticated conference resource. It never proxies the media server's control API.
+
+The server accepts only the local room-wide call slot. It checks the authenticated native Matrix device, valid token, live Megolm/invite-only group, current join event, and the account's current master → self-signing → device Ed25519 chain. A grant is for a single opaque SFU room and MatrixRTC member. It permits microphone/camera publication and subscription. The SFU counts joined connections atomically; outstanding credentials or the number of people in the chat do not reserve all seats. No credentials grant room management or recording.
+
+The authenticated `/_synapse/client/vellivex/conference/v1/devices` POST accepts `{"room":"…"}`. An admitted, connected device receives a room epoch and rows of `[Matrix user, Matrix device, active SFU participant SID, MatrixRTC member ID]`. A client must check recipients' trusted Matrix identities and the current connection before releasing a frame key. The roster never contains nonparticipants. Clients must fail closed on refused or stale leases. A device joining the SFU can receive an empty roster briefly until its connection becomes active.
+
+For an existing group, its creator can enable call membership writes with an authenticated POST to `/_synapse/client/vellivex/conference/v1/enable` containing `room` and `expectedPowerEvent`. The module compares the current power-event revision, retains all unrelated permissions and updates only `org.matrix.msc3401.call.member`. A change in revision returns 409. A short room-local write barrier drains already admitted edits; competing power changes may retry. This requires the pinned, single-writer nonfederated Synapse installation. The call membership event must carry the sender's own device, state key and approved transport. An empty leave event can clear only that same device's state.
+
+An ordinary caller leaving returns their media seat. Loss of room entitlement, trusted device keys or an active grant's Matrix session retires that SFU room. The old SFU alias is never reused. Membership is rechecked at admission, on key roster requests and during a four-second sweep. A dedicated SFU with auto-create disabled is required so a stale ticket cannot reopen a retired room. When Synapse restarts it removes any old Vellivex conference sessions before admitting new calls. Server logs and remote media address exposure need a separate review before operating outside loopback.

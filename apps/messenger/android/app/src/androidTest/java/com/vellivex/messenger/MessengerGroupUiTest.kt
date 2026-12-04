@@ -107,4 +107,21 @@ class MessengerGroupUiTest {
         compose.runOnIdle { assertEquals(cara, invited) }
         compose.onNodeWithText("Invitation sent to $cara.").assertIsDisplayed()
     }
+
+    @Test
+    fun lastPendingInvitationFillsTheHundredthPlaceAndDecliningFreesIt() {
+        val joined = (1..98).map { MessengerGroupMember("@joined$it:example.test", MessengerMembership.Joined, true) }
+        val roster = listOf(MessengerGroupMember(self, MessengerMembership.Joined, true)) + joined
+        var members by mutableStateOf(roster)
+        compose.setContent { MaterialTheme {
+            GroupMembersDialog(group.copy(members = members, canInvite = true, canReadHistory = true),
+                MessengerState(userId = self), close = {}, direct = {}, leave = {}, invite = { _, _ -> })
+        } }
+        compose.onNodeWithText("Add member").assertIsEnabled()
+        compose.runOnIdle { members = roster + MessengerGroupMember(cara, MessengerMembership.Invited, true) }
+        compose.onNodeWithText("100 of 100 places used, including pending invitations.").assertIsDisplayed()
+        compose.onNodeWithText("Add member").assertDoesNotExist()
+        compose.runOnIdle { members = roster }
+        compose.onNodeWithText("Add member").assertIsEnabled()
+    }
 }

@@ -195,11 +195,25 @@ internal class MessengerCallHttp(context: Context, private val self: String, nam
 
     fun post(route: String, body: JSONObject): JSONObject {
         require(route in allowedRoutes)
+        return request("$service/$route", body)
+    }
+
+    fun enableConference(roomId: String, expectedPowerEvent: String): JSONObject {
+        check(group)
+        return request("conference/v1/enable", JSONObject().put("room", roomId).put("expectedPowerEvent", expectedPowerEvent))
+    }
+
+    fun conferenceDevices(roomId: String): JSONObject {
+        check(group)
+        return request("conference/v1/devices", JSONObject().put("room", roomId))
+    }
+
+    private fun request(path: String, body: JSONObject): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")
         saved.storeKey.fill(0)
         require(saved.session.userId == self)
         val base = auth.checkedBaseUrl(saved.session.homeserverUrl)
-        val connection = URI("$base/_synapse/client/vellivex/$service/$route").toURL().openConnection() as HttpURLConnection
+        val connection = URI("$base/_synapse/client/vellivex/$path").toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false

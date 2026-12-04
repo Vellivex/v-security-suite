@@ -1,0 +1,22 @@
+{
+    admin off
+    auto_https disable_redirects
+    skip_install_trust
+}
+
+https://localhost:8448 {
+    bind 127.0.0.1
+    tls internal
+    @token path /_matrix/client/v1/rtc/livekit/get_token /_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token
+    rewrite @token /_synapse/client/vellivex/conference/v1/token
+    reverse_proxy 127.0.0.1:8008
+}
+
+https://localhost:8449 {
+    bind 127.0.0.1
+    tls internal
+    # Keep the RoomService, metrics, profiling and key-management APIs private.
+    @signal path /rtc /rtc/* /rtc/v1 /rtc/v1/*
+    reverse_proxy @signal 127.0.0.1:7880
+    respond 404
+}

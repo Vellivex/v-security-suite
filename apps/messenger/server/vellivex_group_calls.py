@@ -193,6 +193,10 @@ class GroupCallRelay:
         self.api, self.now = api, now
         self.rooms = RoomAuthority(api)
         self.sessions = {}
+        self.conference = None
+        if "conference" in config:
+            from vellivex_conference import ConferenceAuthority
+            self.conference = ConferenceAuthority(self, config["conference"])
         self.ip = AddressBudget(per_address=720, total=3600, now=now)
         self.users = AddressBudget(per_address=180, total=2700, now=now)
         self.starts = AddressBudget(per_address=5, total=45, now=now)
@@ -273,7 +277,10 @@ class GroupCallRelay:
 
     async def operate(self, operation, data, actor):
         if operation == "capabilities":
-            return {"version": 1, "maxMembers": 3, "inviteStatus": True}
+            result = {"version": 1, "maxMembers": 3, "inviteStatus": True}
+            if self.conference is not None:
+                result["conference"] = self.conference.capabilities()
+            return result
         key = data["id"]
         if operation == "create":
             return await self.create(key, data["room"], data["users"], actor)

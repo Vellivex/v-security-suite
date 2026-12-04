@@ -112,6 +112,7 @@ def config_for(domain: str, postgres_password: str, smtp_host: str, smtp_sender:
         "macaroon_secret_key": macaroon_secret,
         "media_store_path": "/data/media",
         "max_upload_size": "12M",
+        "rc_invites": {"per_room": {"per_second": 0.3, "burst_count": 99}},
         "log_config": "/data/logging.yaml",
         "database": {
             "name": "psycopg2",
@@ -148,7 +149,7 @@ def config_for(domain: str, postgres_password: str, smtp_host: str, smtp_sender:
                 "smtp_username": smtp_username,
                 "smtp_password_file": "/data/smtp-password",
             },
-        }],
+        }, {"module": "vellivex_group_capacity.MessengerGroupCapacity", "config": {}}],
     }
 
 

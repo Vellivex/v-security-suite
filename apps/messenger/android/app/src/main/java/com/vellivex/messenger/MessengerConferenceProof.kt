@@ -1,0 +1,365 @@
+package com.vellivex.messenger
+
+import java.security.SecureRandom
+import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import org.matrix.rustcomponents.sdk.Client
+import org.matrix.rustcomponents.sdk.ShieldState
+import org.matrix.rustcomponents.sdk.ToDeviceMessage
+import org.matrix.rustcomponents.sdk.ToDeviceMessageListener
+
+internal const val CONFERENCE_MEDIA_KEY = "io.element.call.encryption_keys"
+private const val CHALLENGE = "com.vellivex.conference.challenge.v1"
+private const val RESPONSE = "com.vellivex.conference.response.v1"
+private const val BINDING = "com.vellivex.conference.binding.v1"
+private val TYPES = listOf(CHALLENGE, RESPONSE, CONFERENCE_MEDIA_KEY)
+private const val MAX_TARGETS = 19
+private const val MAX_WIRE_CHARS = 16_384
+private const val PROOF_LIFETIME_MS = 30_000L
+private val random = SecureRandom()
+
+internal data class ConferenceDevice(val user: String, val device: String) {
+    fun valid() = user.startsWith("@") && value(user, 255) && value(device, 255) && device != "*"
+}
+
+private fun value(text: String, max: Int) = text.length in 1..max && text.none { it <= ' ' || it == '\u007f' }
+
+private data class Seat(val id: ConferenceDevice, val incarnation: String, val member: String) {
+    fun row(): JSONArray = JSONArray().put(id.user).put(id.device).put(incarnation).put(member)
+    companion object {
+        fun parse(row: JSONArray): Seat {
+            require(row.length() == 4 && (0 until 4).all { row.get(it) is String })
+            val seat = Seat(ConferenceDevice(row.getString(0), row.getString(1)), row.getString(2), row.getString(3))
+            require(seat.id.valid() && value(seat.incarnation, 255) && value(seat.member, 512))
+            return seat
+        }
+    }
+}
+
+private data class Roster(val epoch: String, val seats: Map<ConferenceDevice, Seat>) {
+    companion object {
+        fun parse(body: JSONObject): Roster {
+            val epoch = body.getString("epoch")
+            require(body.get("epoch") is String && value(epoch, 255))
+            val rows = body.getJSONArray("devices")
+            require(rows.length() in 1..20)
+            val devices = (0 until rows.length()).map { Seat.parse(rows.getJSONArray(it)) }
+            require(devices.map { it.id.user }.toSet().size == devices.size)
+            require(devices.map { it.incarnation }.toSet().size == devices.size)
+            return Roster(epoch, devices.associateBy { it.id })
+        }
+    }
+}
+
+private data class Pairing(val epoch: String, val from: Seat, val to: Seat) {
+    fun inRoster(roster: Roster): Boolean =
+        epoch == roster.epoch && roster.seats[from.id] == from && roster.seats[to.id] == to
+
+    fun request(room: String, nonce: String): JSONObject = JSONObject().put("room_id", room)
+        .put("epoch", epoch).put("from", from.row()).put("to", to.row()).put("nonce", nonce)
+
+    companion object {
+        fun parse(obj: JSONObject) = Pairing(obj.getString("epoch"), Seat.parse(obj.getJSONArray("from")),
+            Seat.parse(obj.getJSONArray("to")))
+    }
+}
+
+// The crypto SDK supplies sender and device attestations independently of the room, signalling or widget.
+internal interface ConferenceProofTransport {
+    val local: ConferenceDevice
+    fun listen(receive: (String, ConferenceDevice, String) -> Unit): AutoCloseable
+    suspend fun send(type: String, recipients: Set<ConferenceDevice>, content: JSONObject): Set<ConferenceDevice>
+}
+
+internal fun attestedConferenceSender(message: ToDeviceMessage): ConferenceDevice? {
+    val info = message.encryptionInfo ?: return null
+    val device = info.senderDeviceId ?: return null
+    if (info.shieldStateStrict != ShieldState.None || info.senderId != message.senderId ||
+        info.senderCurve25519Key.isNullOrBlank()) return null
+    return ConferenceDevice(info.senderId, device).takeIf { it.valid() }
+}
+
+private class SdkConferenceTransport(private val client: Client) : ConferenceProofTransport {
+    override val local = ConferenceDevice(client.userId(), client.deviceId())
+    override fun listen(receive: (String, ConferenceDevice, String) -> Unit): AutoCloseable {
+        val handle = client.subscribeToCustomToDeviceMessages(TYPES, object : ToDeviceMessageListener {
+            override fun onMessage(message: ToDeviceMessage) {
+                val sender = attestedConferenceSender(message) ?: return
+                receive(message.eventType, sender, message.content)
+            }
+        })
+        return AutoCloseable { handle.cancel(); handle.close() }
+    }
+
+    override suspend fun send(type: String, recipients: Set<ConferenceDevice>, content: JSONObject): Set<ConferenceDevice> {
+        require(recipients.isNotEmpty() && recipients.all { it.valid() && it != local })
+        val devices = recipients.groupBy({ it.user }, { it.device })
+        val failures = client.sendEncryptedToDeviceMessage(type, devices, content.toString()).failures
+        return failures.flatMap { (user, devices) -> devices.map { ConferenceDevice(user, it) } }.toSet()
+    }
+}
+
+private suspend inline fun <T> checked(block: () -> T): T? = try {
+    block()
+} catch (cancel: CancellationException) {
+    throw cancel
+} catch (_: Exception) {
+    null
+}
+
+internal class MessengerConferenceProof internal constructor(
+    private val transport: ConferenceProofTransport,
+    private val roomId: String,
+    private val lease: suspend () -> JSONObject,
+    parent: CoroutineScope,
+    private val attemptMs: Long = 2_000L,
+    private val rosterRetryMs: Long = 500L,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000L },
+) : AutoCloseable {
+    constructor(client: Client, roomId: String, lease: suspend () -> JSONObject, scope: CoroutineScope) :
+        this(SdkConferenceTransport(client), roomId, lease, scope)
+
+    private data class Pending(val nonce: String, val result: CompletableDeferred<Boolean>)
+    private data class Event(val sender: ConferenceDevice, val body: JSONObject)
+    private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
+    private val lock = Any()
+    private val leaseLock = Mutex()
+    private var cachedRoster: Roster? = null
+    private var fetchedAt: Long? = null
+    private val pending = mutableMapOf<Pairing, Pending>()
+    private val verified = mutableMapOf<Pairing, Long>()
+    private val challenges = Channel<Event>(96)
+    private val keys = Channel<Event>(64)
+    private val queued = mutableMapOf<Pair<String, ConferenceDevice>, Int>()
+    private var subscription: AutoCloseable? = null
+    @Volatile private var active = false
+
+    fun start(onKey: (String, String, JSONObject) -> Unit) {
+        synchronized(lock) {
+            check(!active && subscription == null && scope.coroutineContext[Job]?.isActive == true)
+            active = true
+            try { subscription = transport.listen(::receive) }
+            catch (error: Throwable) { active = false; throw error }
+        }
+        repeat(3) {
+            scope.launch {
+                for (event in challenges) {
+                    try { checked { answer(event) } } finally { dequeued(CHALLENGE, event.sender) }
+                }
+            }
+            scope.launch {
+                for (event in keys) {
+                    try { checked { deliver(event, onKey) } } finally { dequeued(CONFERENCE_MEDIA_KEY, event.sender) }
+                }
+            }
+        }
+    }
+
+    private fun receive(type: String, sender: ConferenceDevice, raw: String) {
+        if (!active || type !in TYPES || sender == transport.local || !sender.valid() || raw.length > MAX_WIRE_CHARS) return
+        val body = runCatching { JSONObject(raw) }.getOrNull() ?: return
+        if (body.opt("room_id") != roomId) return
+        if (type == RESPONSE) {
+            // Resolve only an in-flight nonce. No request, media or call state can be created by a reply.
+            val pair = runCatching { Pairing.parse(body) }.getOrNull() ?: return
+            if (pair.from.id != transport.local || pair.to.id != sender) return
+            synchronized(lock) { pending[pair]?.takeIf { it.nonce == body.opt("nonce") }?.result?.complete(true) }
+            return
+        }
+        val channel = if (type == CHALLENGE) challenges else keys
+        synchronized(lock) {
+            val token = type to sender
+            val count = queued[token] ?: 0
+            if (active && count < 5 && channel.trySend(Event(sender, body)).isSuccess) queued[token] = count + 1
+        }
+    }
+
+    private fun dequeued(type: String, sender: ConferenceDevice) = synchronized(lock) {
+        val token = type to sender
+        val count = queued[token] ?: return@synchronized
+        if (count <= 1) queued.remove(token) else queued[token] = count - 1
+    }
+
+    private suspend fun roster(): Roster? = leaseLock.withLock {
+        if (!active) return@withLock null
+        val timestamp = now()
+        if (fetchedAt?.let { timestamp - it in 0 until 500L } == true) return@withLock cachedRoster
+        // Coalesce a rush of participant proofs into one authenticated membership
+        // read. Both failures and successes are cached for at most half a second.
+        cachedRoster = checked { Roster.parse(lease()) }?.takeIf { it.seats.containsKey(transport.local) }
+        fetchedAt = timestamp
+        cachedRoster.takeIf { active && now() - timestamp in 0..2_000L }
+    }
+
+    private suspend fun answer(event: Event) {
+        val body = event.body
+        val pair = Pairing.parse(body)
+        val nonce = body.opt("nonce") as? String ?: return
+        if (nonce.length != 32 || nonce.any { it !in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" } ||
+            pair.to.id != transport.local || pair.from.id != event.sender) return
+        val roster = roster() ?: return
+        if (pair.inRoster(roster) && active) transport.send(RESPONSE, setOf(event.sender), pair.request(roomId, nonce))
+    }
+
+    private suspend fun proof(pair: Pairing): Boolean {
+        val (entry, created) = synchronized(lock) {
+            if (!active) return false
+            val timestamp = now()
+            verified.entries.removeAll { timestamp - it.value !in 0 until PROOF_LIFETIME_MS }
+            if (verified.containsKey(pair)) return true
+            val existing = pending[pair]
+            if (existing != null) existing to false else {
+                if (pending.size >= 40) return false
+                val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(24).also(random::nextBytes))
+                val next = Pending(nonce, CompletableDeferred())
+                pending[pair] = next
+                next to true
+            }
+        }
+        if (!created) return withTimeoutOrNull(attemptMs * 4) { entry.result.await() } == true
+        try {
+            repeat(3) {
+                if (!active) return false
+                val result = withTimeoutOrNull(attemptMs) {
+                    if (checked { transport.send(CHALLENGE, setOf(pair.to.id), pair.request(roomId, entry.nonce)).isEmpty() } != true) false
+                    else entry.result.await()
+                }
+                if (result == true && active) {
+                    synchronized(lock) {
+                        if (!active) return false
+                        if (verified.size >= 80) verified.clear()
+                        verified[pair] = now()
+                    }
+                    return true
+                }
+            }
+            return false
+        } finally {
+            synchronized(lock) { if (pending[pair] === entry) pending.remove(pair); entry.result.complete(false) }
+        }
+    }
+
+    private suspend fun pairFor(peer: ConferenceDevice, waitForJoin: Boolean): Pairing? {
+        // MatrixRTC may announce membership before the SFU confirms the connection.
+        val attempts = if (waitForJoin) 15 else 1
+        repeat(attempts) { index ->
+            if (!active) return null
+            val current = roster()
+            val endpoint = current?.seats?.get(peer)
+            if (current != null && endpoint != null) {
+                val pair = Pairing(current.epoch, current.seats.getValue(transport.local), endpoint)
+                return pair.takeIf { proof(it) }
+            }
+            if (index + 1 < attempts) delay(rosterRetryMs)
+        }
+        return null
+    }
+
+    private fun devices(targets: Set<Pair<String, String>>): Set<ConferenceDevice>? {
+        if (targets.size !in 1..MAX_TARGETS) return null
+        return targets.map { ConferenceDevice(it.first, it.second) }.toSet()
+            .takeIf { peers -> peers.all { it.valid() && it != transport.local } }
+    }
+
+    suspend fun authorize(targets: Set<Pair<String, String>>): Boolean {
+        val peers = devices(targets) ?: return false
+        val pairs = coroutineScope { peers.map { async { pairFor(it, false) } }.awaitAll() }
+        val current = roster() ?: return false
+        return active && pairs.all { it?.inRoster(current) == true }
+    }
+
+    suspend fun sendKeys(targets: Set<Pair<String, String>>, content: JSONObject): Boolean =
+        targets.isNotEmpty() && sendKeysWithFailures(targets, content).isEmpty()
+
+    suspend fun sendKeysWithFailures(targets: Set<Pair<String, String>>, content: JSONObject): Set<Pair<String, String>> {
+        val peers = devices(targets) ?: return targets
+        if (content.has(BINDING) || content.toString().length > 4096 || content.opt("room_id") != roomId) return targets
+        val initial = roster()
+        val (ready, connecting) = peers.partition { initial?.seats?.containsKey(it) == true }
+        // Promptly serve admitted peers. Unreachable or still-connecting devices never
+        // receive the key and do not hold up those already in the conference.
+        val sent = coroutineScope {
+            listOf(async { distribute(ready, content, false) }, async { distribute(connecting, content, true) })
+                .awaitAll().flatten().toSet()
+        }
+        return (peers - sent).map { it.user to it.device }.toSet()
+    }
+
+    private suspend fun distribute(peers: List<ConferenceDevice>, content: JSONObject, waitForJoin: Boolean): Set<ConferenceDevice> {
+        if (peers.isEmpty()) return emptySet()
+        val pairs = coroutineScope { peers.map { async { pairFor(it, waitForJoin) } }.awaitAll().filterNotNull() }
+        val current = roster() ?: return emptySet()
+        val own = current.seats.getValue(transport.local)
+        if (!keyFor(content, own)) return emptySet()
+        val admitted = pairs.filter { it.inRoster(current) }
+        if (admitted.isEmpty() || !active) return emptySet()
+        val binding = JSONObject().put("epoch", current.epoch).put("from", own.row())
+            .put("to", JSONArray().apply { admitted.forEach { put(it.to.row()) } })
+        val enclosed = JSONObject(content.toString()).put(BINDING, binding)
+        val recipients = admitted.map { it.to.id }.toSet()
+        val failed = checked { transport.send(CONFERENCE_MEDIA_KEY, recipients, enclosed) } ?: return emptySet()
+        return recipients - failed
+    }
+
+    private fun keyFor(content: JSONObject, seat: Seat): Boolean {
+        val member = content.optJSONObject("member") ?: return false
+        val key = content.optJSONObject("media_key") ?: return false
+        val encoded = key.opt("key") as? String ?: return false
+        // Element Call encodes a random 128-bit sender key; validate without
+        // logging or retaining the decoded bytes.
+        if (encoded.length !in 22..24 || runCatching { Base64.getDecoder().decode(encoded).size }.getOrNull() != 16) return false
+        return content.opt("room_id") == roomId && content.opt("member_id") == seat.member &&
+            member.opt("claimed_device_id") == seat.id.device && (!member.has("id") || member.opt("id") == seat.member) &&
+            key.opt("index") is Int && key.getInt("index") in 0..255 &&
+            (!content.has("keys") || content.optJSONObject("keys")?.let {
+                it.opt("key") == key.opt("key") && it.opt("index") == key.opt("index")
+            } == true)
+    }
+
+    private suspend fun deliver(event: Event, onKey: (String, String, JSONObject) -> Unit) {
+        val binding = event.body.getJSONObject(BINDING)
+        val from = Seat.parse(binding.getJSONArray("from"))
+        if (from.id != event.sender || !keyFor(event.body, from)) return
+        val recipients = binding.getJSONArray("to")
+        if (recipients.length() !in 1..MAX_TARGETS) return
+        val rows = (0 until recipients.length()).map { Seat.parse(recipients.getJSONArray(it)) }
+        if (rows.map { it.id }.distinct().size != rows.size || rows.any { it.id == from.id }) return
+        val mine = rows.singleOrNull { it.id == transport.local } ?: return
+        val outgoing = Pairing(binding.getString("epoch"), mine, from)
+        if (roster()?.let(outgoing::inRoster) != true || !proof(outgoing) ||
+            roster()?.let(outgoing::inRoster) != true || !active) return
+        val upstream = JSONObject(event.body.toString()).apply { remove(BINDING) }
+        synchronized(lock) { if (active) onKey(event.sender.user, event.sender.device, upstream) }
+    }
+
+    override fun close() {
+        val handle = synchronized(lock) {
+            active = false
+            pending.values.forEach { it.result.complete(false) }
+            pending.clear()
+            verified.clear()
+            queued.clear()
+            subscription.also { subscription = null }
+        }
+        scope.cancel()
+        challenges.close()
+        keys.close()
+        handle?.close()
+    }
+}

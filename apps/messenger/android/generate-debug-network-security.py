@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
@@ -26,7 +27,7 @@ def pinned_sha256(pins: dict, name: str) -> str:
     return value
 
 
-def generate(aar: Path, pins_path: Path, output_dir: Path) -> Path:
+def generate(aar: Path, pins_path: Path, output_dir: Path, conference_ca: Path | None = None) -> Path:
     pins = json.loads(pins_path.read_text(encoding="utf-8"))
     expected_aar = pinned_sha256(pins, "android_support_aar_sha256")
     expected_policy = pinned_sha256(pins, "android_support_network_security_sha256")
@@ -63,6 +64,26 @@ def generate(aar: Path, pins_path: Path, output_dir: Path) -> Path:
     for host in LOOPBACK_HOSTS:
         ET.SubElement(loopback, "domain", {"includeSubdomains": "false"}).text = host
 
+    # A conference integration run builds a private debug APK on the same runner
+    # that generated the CA. Restrict this root to the exact TLS hostname under test.
+    raw_ca = output_dir / "raw" / "messenger_conference_fixture_ca.der"
+    if conference_ca is not None:
+        ca = conference_ca.read_bytes()
+        require(1 <= len(ca) <= 8192, "Expected one public DER certificate")
+        checked = subprocess.run(["openssl", "x509", "-inform", "DER", "-outform", "DER"],
+                                 input=ca, capture_output=True, check=False)
+        require(checked.returncode == 0 and checked.stdout == ca, "Expected one public DER certificate")
+        localhost = next(domain for domain in loopback if domain.text == "localhost")
+        loopback.remove(localhost)
+        local_tls = ET.SubElement(root, "domain-config", {"cleartextTrafficPermitted": "true"})
+        local_tls.append(localhost)
+        anchors = ET.SubElement(local_tls, "trust-anchors")
+        ET.SubElement(anchors, "certificates", {"src": "@raw/messenger_conference_fixture_ca"})
+        raw_ca.parent.mkdir(parents=True, exist_ok=True)
+        raw_ca.write_bytes(ca)
+    else:
+        raw_ca.unlink(missing_ok=True)
+
     ET.indent(root, space="    ")
     destination = output_dir / "xml" / "debug_network_security.xml"
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -77,9 +98,10 @@ def main() -> None:
     parser.add_argument("--aar", type=Path, required=True)
     parser.add_argument("--pins", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--conference-ca-der", type=Path)
     args = parser.parse_args()
     try:
-        destination = generate(args.aar, args.pins, args.output_dir)
+        destination = generate(args.aar, args.pins, args.output_dir, args.conference_ca_der)
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
         parser.exit(1, f"Cannot generate debug network policy: {error}\n")
     print(f"Generated {destination}")

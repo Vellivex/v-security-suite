@@ -663,10 +663,15 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     ) },
                     send = { text, accepted -> model.send(text, accepted) }, media = media,
                     callControls = {
-                        if (state.selectedRoom?.isGroup == true) MessengerGroupCallControls(state) { video ->
-                            state.selectedRoomId?.let { outgoingGroupCall = it to video }
+                        val group = state.selectedRoom?.takeIf { it.isGroup }
+                        if (group == null) MessengerCallControls(state) { outgoingCall = it }
+                        else if (group.members.size == 3 && !group.hasConferenceCall) {
+                            MessengerGroupCallControls(state) { video -> outgoingGroupCall = group.id to video }
+                        } else {
+                            MessengerConferenceControls(state, model.repository, callForeground) { message ->
+                                scope.launch { snackbars.showSnackbar(message) }
+                            }
                         }
-                        else MessengerCallControls(state) { outgoingCall = it }
                     }, actions = actions, activityRepository = model.repository,
                     openPackage = { packet -> toolsInput = packet; showTools = true },
                     packageDraft = stagedPackage?.takeIf { it.first == state.selectedRoomId }?.second,
