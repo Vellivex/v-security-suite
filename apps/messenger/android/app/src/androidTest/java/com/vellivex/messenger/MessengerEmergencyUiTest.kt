@@ -32,7 +32,7 @@ class MessengerEmergencyUiTest {
         var armed = false
         var saved = false
         val actions = MessengerEmergencySettingsActions(
-            phase = ErasurePhase.Preparing, challenge = "fictional-challenge", disabling = false,
+            phase = ErasurePhase.Preparing, challenge = "fictional-challenge", disabling = false, canEnroll = true,
             requestCode = { _, _, _ -> error("Resume should keep the existing challenge") },
             arm = { challenge, code, current, emergency, confirmation ->
                 assertEquals("fictional-challenge", challenge)
@@ -68,6 +68,19 @@ class MessengerEmergencyUiTest {
         code.performTextReplacement("80321457")
         enable.assertIsEnabled().performClick()
         compose.runOnIdle { assertTrue(armed && saved) }
+    }
+
+    @Test
+    fun expiredSetupIsInactiveAndCanBeRemoved() {
+        val store = MessengerAppLockStore(InstrumentationRegistry.getInstrumentation().targetContext, "ui-${UUID.randomUUID()}")
+        val actions = MessengerEmergencySettingsActions(ErasurePhase.Armed, null, false, canEnroll = false,
+            requestCode = { _, _, _ -> error("No network calls") }, arm = { _, _, _, _, _ -> error("Unexpected setup") },
+            disarm = { _, _, _ -> }, refresh = {}, cancelSetup = {})
+        compose.setContent { MaterialTheme { MessengerEmergencySettingsDialog(actions, store, close = {}, changed = {}) } }
+        compose.onNodeWithText("The emergency PIN is inactive.", substring = true).assertExists()
+        compose.onNodeWithText("Emergency deletion is on.").assertDoesNotExist()
+        compose.onNodeWithText("Set up emergency PIN").assertDoesNotExist()
+        compose.onNodeWithText("Turn off emergency deletion").performScrollTo().assertIsEnabled()
     }
 
     @Test

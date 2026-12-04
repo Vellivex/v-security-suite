@@ -6,17 +6,27 @@ The app signs in with an email code, lets you share a Vellivex ID as a QR code o
 
 ## Everyday messages and media
 
+Use the magnifying glass in **Messages** to find a conversation by name or Vellivex ID. Open **Conversation options → Pin conversation** to keep it at the top of your inbox. Pins are stored in your own Matrix account data. You can accept or decline direct and group invitations.
+
+**Conversation options → Chat privacy** controls read receipts and typing indicators for this chat on this device. Both start off. When you enable an indicator, other chat members and the homeserver can see the activity you share while the chat is open.
+
 The message menu includes **Reply**, **React**, **Edit** for your own delivered text, and **Forward** to another verified conversation. Forwarded attachments are re-encrypted for the destination. Open **Conversation options → Search conversation** to find a sender, filename or text. Choose **Search earlier messages** to load more of the conversation.
 
-Use **Conversation options → Timer for next text** to hide one outgoing text after one hour, one day or seven days. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
+Set **Default timer for my texts** in a conversation to apply a timer to future outgoing texts and replies from this device. Use **Timer for next text** for a one-message override, including sending an untimed text. Available durations are one hour, one day and seven days. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
 
 Open **Attach → Search built-in GIFs** for ten searchable animations that work without an external GIF service. **GIF** still lets you pick a file from the phone. With an updated homeserver, Messenger accepts attachments up to 12 MiB and videos up to five minutes within that size. Previous pilot servers retain their existing 5 MiB limit.
+
+Choose **View once** on the review screen for a photo or video. For up to 30 days, a recipient can open it once across devices on the same account. Sending and opening require a connected, updated homeserver. It records an opaque claim before Messenger reveals the item. If the winning device is interrupted at that point, the opening can be lost. Leaving the viewer or backgrounding Messenger ends the viewing session. Older clients get a text placeholder. A supported server backup restore invalidates earlier items. Recipients can still photograph the screen, and modified clients with the encryption keys may retain a copy.
+
+Use **Share current location** to preview a single location and confirm which conversation receives it. The recipient can choose whether to open those coordinates in a map app.
 
 ## Private group chats
 
 Everyone in a group needs Alpha13 or later. Start a new conversation, choose **New group**, enter a name and select at least two verified contacts. A group can have up to 32 people including its creator. Each person can accept or decline the invitation. Open the member list to see who has joined, check verification, or leave. The creator can invite more verified contacts from the same service.
 
 Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
+
+In a verified group, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option.
 
 ## Voice and video calls
 
@@ -28,7 +38,7 @@ For a first test, connect both phones to the same Wi-Fi network. On different ne
 
 An established one-to-one call can continue carrying audio when you press Home or lock the phone. The ongoing call notification can end the call. For video, Messenger releases the camera when you leave the call screen. Return to Messenger, unlock if prompted and tap **Camera on** to start sharing video again.
 
-Three-person voice and video calls are available on a server with group calls enabled. Create a private group containing exactly three joined and verified accounts. Open that conversation on all three devices, start a group voice or video call, and have each participant accept. Keep that conversation open during the call. Each phone can independently choose whether to use network discovery.
+Three-person voice and video calls are available on a server with group calls enabled. Create a private group containing exactly three joined and verified accounts. Start a group voice or video call from the conversation. A receiving phone can open the group call from its incoming notification. With App Lock enabled, unlock Messenger and confirm you want to join. Keep the group conversation open during the call. Each phone can independently choose whether to use network discovery.
 
 ## App Lock
 
@@ -36,9 +46,11 @@ Open **Your profile → App Lock** to choose a separate six-digit Messenger PIN 
 
 App Lock protects access to the app on an unlocked phone. The background service can still receive messages and post the generic alert if you have enabled background alerts.
 
+Signed-in Standard users can permanently delete their own account from their profile. Deletion requires an internet connection, a fresh account email code and explicit confirmation.
+
 ### Emergency deletion
 
-Alpha14 adds an optional emergency PIN. To set it up, sign in, confirm account recovery and open **Your profile → App Lock → Emergency deletion**. Use your ordinary Messenger PIN, the fresh verification code sent to your account email and a different six-digit emergency PIN. Setup requires a connection to a homeserver that supports erasure. Keep the emergency PIN private. Entering it on the Messenger lock screen starts permanent deletion immediately.
+Hardened accounts with a current paid or complimentary entitlement can set up an optional emergency PIN. The ordinary App Lock PIN is free. To set it up, sign in, confirm account recovery and open **Your profile → App Lock → Emergency deletion**. Use your ordinary Messenger PIN, the fresh verification code sent to your account email and a different six-digit emergency PIN. Setup requires a connection to a homeserver that supports erasure. Keep the emergency PIN private. Entering it on the Messenger lock screen starts permanent deletion immediately.
 
 The app clears its local chats, session and keys even while offline. It keeps a protected request that can only close the enrolled account. Android retries delivery when a connection is available. Keep Messenger installed until it confirms account closure. If you force-stop Messenger, reopen it to resume. Uninstalling or clearing app storage before delivery discards the request.
 
@@ -60,7 +72,7 @@ cd apps/messenger/android
 
 The debug APKs are `apps/messenger/android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk` for modern ARM phones and `app-x86_64-debug.apk` in the same directory for the emulator. They use the `com.vellivex.messenger.alpha` application ID and a local debug signer. The build commands recreate a debug APK from source. Release signing and binary reproducibility require separate verification.
 
-This alpha supports one active, cross-signed phone per account. For contact verification the SDK refuses to choose silently between multiple eligible devices.
+A second Android phone can sign in with the account email and use its recovery key to establish a cross-signed session. For a new contact verification the SDK still requires one eligible peer device and refuses to choose silently between several.
 
 For a remote private test, follow [the server deployment instructions](server/deploy/README.md). Build the release APK with `assembleRelease -PmessengerProductionServerUrl=https://YOUR_SERVICE_HOST` and sign it with the retained private release key. Release builds require this HTTPS origin and hide development server settings; they fail configuration if the origin is missing or invalid. Do not distribute an unsigned or placeholder-server release as ready to use.
 
@@ -70,7 +82,7 @@ Your recovery key restores your account’s encryption keys. In this alpha, it m
 
 Save the recovery key in a password manager or somewhere private and confirm its last four characters before opening messages. To update Messenger on an existing phone, stay signed in and install the new APK over the existing app. Keeping the same installation preserves its local keys; uninstalling the app or clearing its data removes them. Set up recovery while you still have access to that signed-in installation.
 
-To move phones, save the key and complete **Sign out** on the old phone while it is online. Signing out removes that phone’s local session and keys, and the app warns about the history limitation before confirmation. Then use your email code and saved recovery key on the new phone. A second trusted phone keeps the conversation view locked until that phone signs out. Earlier messages remain hidden unless they pass the normal sender and verified-device checks. If you lose both the recovery key and access to your trusted phone, an email code alone cannot restore your account’s encryption keys.
+To link another Android phone, keep the original phone signed in. Use your email code and saved recovery key on the new one. Earlier messages remain hidden unless the new device can verify their sender. For a replacement phone, check your chats before signing out on the old phone. Signing out removes its local session and keys. Your email code alone cannot restore the encryption keys.
 
 ## Background alerts
 

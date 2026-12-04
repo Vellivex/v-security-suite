@@ -36,11 +36,7 @@ internal class MessengerEmergencyCoordinator(private val app: MessengerApplicati
 
     suspend fun unlock(pin: String): MessengerUnlockResult = withContext(Dispatchers.IO) {
         operationMutex.withLock {
-            val current = phase()
-            if (current.blocksMessenger) return@withLock MessengerUnlockResult.Denied
-            // An incomplete enrollment can authenticate the ordinary PIN but cannot trigger erasure.
-            val result = if (current == ErasurePhase.Armed) lock.unlock(pin)
-                else if (lock.verify(pin)) MessengerUnlockResult.Unlocked else MessengerUnlockResult.Denied
+            val result = ticket.unlock(pin)
             if (result == MessengerUnlockResult.Emergency) {
                 // The authenticated trigger survives cancellation, process death and a failed enqueue.
                 withContext(NonCancellable) { advancePending() }
@@ -52,6 +48,8 @@ internal class MessengerEmergencyCoordinator(private val app: MessengerApplicati
     fun resumePending() {
         scope.launch {
             operationMutex.withLock { advancePending() }
+            // A network receipt check must never hold up an offline emergency PIN.
+            if (!phase().blocksMessenger) runCatching { ticket.resumeVoluntaryClosureCheck() }
         }
     }
 

@@ -33,6 +33,23 @@ class MessengerNotificationPreferencesTest {
         assertTrue(reopenPrefs().clearForEmergency())
     }
 
+    @Test fun chatPrivacyDefaultsOffAndSurvivesOnlyForThisAccountAndRoomUntilCleanup() {
+        val preferences = reopenPrefs()
+        assertEquals(ChatSharing(), preferences.chatSharing(account, room))
+        assertTrue(preferences.setChatSharing(account, room, ChatSharing(read = true)))
+        assertEquals(ChatSharing(read = true), reopenPrefs().chatSharing(account, room))
+        assertEquals(ChatSharing(), preferences.chatSharing("@other:example.test", room))
+        assertEquals(ChatSharing(), preferences.chatSharing(account, "!other:example.test"))
+        assertFalse(raw.all.keys.any { it.contains(account) || it.contains(room) })
+        assertTrue(preferences.setChatSharing(account, room, ChatSharing(typing = true)))
+        assertEquals(ChatSharing(typing = true), preferences.chatSharing(account, room))
+        assertTrue(preferences.clearForSignOut())
+        assertEquals(ChatSharing(), preferences.chatSharing(account, room))
+        assertTrue(preferences.setChatSharing(account, room, ChatSharing(true, true)))
+        assertTrue(preferences.clearForEmergency())
+        assertEquals(ChatSharing(), preferences.chatSharing(account, room))
+    }
+
     @Test fun upgradeKeepsOptInAndPreviewsRequireSeparateConsentAndAnUnlockedApp() {
         assertTrue(raw.edit().putBoolean("enabled", true).commit())
         val prefs = reopenPrefs()
@@ -67,6 +84,43 @@ class MessengerNotificationPreferencesTest {
         assertFalse(reopenPrefs().isMuted(account, room))
         assertFalse(reopenPrefs().enabled.value)
         assertFalse(reopenPrefs().previews)
+    }
+
+    @Test fun outgoingTextTimersSurviveReopenAndStayWithTheirAccountAndRoom() {
+        val prefs = reopenPrefs()
+        val off = ChatTimerChoice(null)
+        assertEquals(off, prefs.textTimer(account, room))
+        assertNull(prefs.textTimer("", room))
+        assertFalse(prefs.setTextTimer(account, "", ChatTimerChoice(ChatExpiry.Hour)))
+        for (duration in ChatExpiry.entries) {
+            val choice = ChatTimerChoice(duration)
+            assertTrue(prefs.setTextTimer(account, room, choice))
+            assertEquals(choice, reopenPrefs().textTimer(account, room))
+            assertEquals(off, reopenPrefs().textTimer("@other:example.test", room))
+            assertEquals(off, reopenPrefs().textTimer(account, "!other:example.test"))
+        }
+        val other = "!other:example.test"
+        assertTrue(prefs.setTextTimer(account, other, ChatTimerChoice(ChatExpiry.Day)))
+        assertTrue(prefs.setTextTimer(account, room, off))
+        assertEquals(off, reopenPrefs().textTimer(account, room))
+        assertEquals(ChatTimerChoice(ChatExpiry.Day), reopenPrefs().textTimer(account, other))
+        assertFalse(raw.all.toString().contains(account))
+        assertFalse(raw.all.toString().contains(other))
+        assertTrue(prefs.clearForSignOut())
+        assertEquals(off, reopenPrefs().textTimer(account, other))
+    }
+
+    @Test fun lostTimerKeyNeverSilentlySelectsUntimedText() {
+        val prefs = reopenPrefs()
+        assertTrue(prefs.setTextTimer(account, room, ChatTimerChoice(ChatExpiry.Hour)))
+        KeyStore.getInstance("AndroidKeyStore").apply {
+            load(null)
+            deleteEntry("com.vellivex.messenger.muted.$namespace")
+        }
+        assertNull(prefs.textTimer(account, room))
+        assertFalse(prefs.setTextTimer(account, room, ChatTimerChoice(null)))
+        assertTrue(prefs.clearForEmergency())
+        assertEquals(ChatTimerChoice(null), prefs.textTimer(account, room))
     }
 
     @Test fun missingMuteKeyFailsQuietlyUntilEmergencyCleanup() {

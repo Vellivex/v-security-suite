@@ -47,6 +47,8 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
     fun sdkDirectory(value: StoredMessengerSession): File =
         File(directory, value.storeId).apply { check(isDirectory || mkdirs()) }
 
+    fun viewOnceReceipts(storeId: String) = ViewOnceReceipts(File(directory, storeId))
+
     fun hasSdkStore(value: StoredMessengerSession): Boolean =
         File(File(directory, value.storeId), "matrix-sdk-crypto.sqlite3").let { it.isFile && it.length() > 0L }
 

@@ -28,16 +28,18 @@ internal data class ErasureTicket(
     val challenge: String = "",
     val confirming: Boolean = false,
     val submitted: Boolean = false,
+    val voluntary: Boolean = false,
 ) {
     // Keep credentials and identifiers out of diagnostic strings.
     override fun toString() = "ErasureTicket(phase=$phase)"
 }
 
 /** Independent of the chat/session keys that are removed before a queued request can run. */
-internal class ErasureTicketFile(context: Context, namespace: String) {
+internal class ErasureTicketFile(context: Context, namespace: String, closureDraft: Boolean = false) {
     init { require(namespace.matches(Regex("[A-Za-z0-9_-]{1,48}"))) }
-    private val file = AtomicFile(File(context.noBackupFilesDir, "messenger-erasure-$namespace"))
-    private val alias = "com.vellivex.messenger.erasure.$namespace"
+    private val kind = if (closureDraft) "closure-draft" else "erasure"
+    private val file = AtomicFile(File(context.noBackupFilesDir, "messenger-$kind-$namespace"))
+    private val alias = "com.vellivex.messenger.$kind.$namespace"
     private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private fun key() = keyStore().getKey(alias, null) as? SecretKey
     private fun newKey() = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
@@ -66,7 +68,7 @@ internal class ErasureTicketFile(context: Context, namespace: String) {
             val json = JSONObject(clear.toString(Charsets.UTF_8))
             val phase = ErasurePhase.valueOf(json.getString("phase"))
             val ticket = ErasureTicket(phase, json.getString("origin"), json.getString("credential"), json.getString("user"),
-                json.getString("device"), json.getString("action"), json.getString("challenge"), json.getBoolean("confirming"), json.getBoolean("submitted"))
+                json.getString("device"), json.getString("action"), json.getString("challenge"), json.getBoolean("confirming"), json.getBoolean("submitted"), json.optBoolean("voluntary"))
             check(phase != ErasurePhase.Unavailable)
             if (phase !in setOf(ErasurePhase.Off, ErasurePhase.Completed)) {
                 check(ticket.origin.isNotBlank() && ticket.credential.matches(Regex("[a-zA-Z0-9_-]{43}")))
@@ -78,10 +80,19 @@ internal class ErasureTicketFile(context: Context, namespace: String) {
         } finally { clear.fill(0) }
     }
 
+    fun clearClosureDraft() {
+        check(kind == "closure-draft")
+        file.delete()
+        check(!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists() && !File(file.baseFile.path + ".new").exists())
+        val keys = keyStore()
+        keys.deleteEntry(alias)
+        check(!keys.containsAlias(alias))
+    }
+
     fun write(t: ErasureTicket) {
         val json = JSONObject().put("phase", t.phase.name).put("origin", t.origin).put("credential", t.credential)
             .put("user", t.userId).put("device", t.deviceId).put("action", t.action)
-            .put("challenge", t.challenge).put("confirming", t.confirming).put("submitted", t.submitted)
+            .put("challenge", t.challenge).put("confirming", t.confirming).put("submitted", t.submitted).put("voluntary", t.voluntary)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.ENCRYPT_MODE, key() ?: newKey())
             updateAAD(alias.toByteArray(Charsets.UTF_8))

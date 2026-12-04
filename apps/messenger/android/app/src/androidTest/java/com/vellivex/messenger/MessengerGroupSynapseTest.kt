@@ -37,6 +37,9 @@ import org.matrix.rustcomponents.sdk.MediaSource
 /** Three independent Matrix accounts and device stores on a fresh loopback-only Synapse. */
 @RunWith(AndroidJUnit4::class)
 class MessengerGroupSynapseTest {
+    @get:org.junit.Rule val locationPermission: androidx.test.rule.GrantPermissionRule =
+        androidx.test.rule.GrantPermissionRule.grant(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+
     @Test
     @SdkSuppress(minSdkVersion = Build.VERSION_CODES.TIRAMISU)
     fun threeMembersExchangeAttributedCiphertextAfterVerifyingTheirContacts() = runBlocking<Unit> {
@@ -58,10 +61,13 @@ class MessengerGroupSynapseTest {
             val aliceBob = directRoom(alice, bob)
             val aliceCarol = directRoom(alice, carol)
             val bobCarol = directRoom(bob, carol)
+            exerciseAccountPins(alice, carol, aliceCarol)
+            assertFalse("Decline on a joined room must fail", alice.declineInvitation(aliceBob))
             assertTrue(alice.openRoom(aliceBob))
             assertFalse("Unverified direct room accepted a file", alice.sendAttachment(aliceBob, "sample.txt", "text/plain", byteArrayOf(1)))
             assertFalse(alice.checkCallPeer(aliceBob, bob.userId))
             verifyPair(alice, bob, aliceBob)
+            checkDirectChatActivity(alice, bob, aliceBob)
             assertTrue(alice.checkCallPeer(aliceBob, bob.userId))
             val invite = newMessengerCallInvite(aliceBob, alice.userId, bob.userId, video = true)
             assertFalse(alice.sendCallInvite(aliceBob, invite.copy(expiresAt = 1L)))
@@ -115,6 +121,8 @@ class MessengerGroupSynapseTest {
             }
             assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
             assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
+            val fictionalFix = checkNotNull(locationFix(12.34567, -23.45678, 10f, false, android.os.SystemClock.elapsedRealtime()))
+            assertNull(bob.sendLocation(bob.userId, checkNotNull(bob.state.value.selectedRoom), fictionalFix))
             assertFalse(bob.sendAttachment(group, "private.mp4", "video/mp4", binary))
             assertNull("An unverified participant became eligible for group calls", bob.checkedGroupCallRoom(group))
             verifyPair(bob, carol, bobCarol)
@@ -131,6 +139,8 @@ class MessengerGroupSynapseTest {
             val tokenRecord = checkNotNull(MessengerSessionStore(context, namespaces.first()).read())
             val auditToken = tokenRecord.session.accessToken
             tokenRecord.storeKey.fill(0)
+            exerciseEncryptedLocation(fixture, alice, bob, group, auditToken, fictionalFix)
+            exerciseEncryptedGroupPolls(fixture, clients, group, aliceBob, run, auditToken)
             val callEvent = fixture.readEvent(auditToken, aliceBob, incomingCall.id)
             assertEquals("m.room.encrypted", callEvent.getString("type"))
             assertFalse("The room exposed the call secret", callEvent.toString().contains(invite.secret))
@@ -472,6 +482,66 @@ class MessengerGroupSynapseTest {
             assertFalse(alert.extras.containsKey(Notification.EXTRA_MESSAGES))
         }
     }
+}
+
+private suspend fun exerciseAccountPins(alice: MatrixRepository, carol: MatrixRepository, aliceCarol: String) {
+    assertTrue(alice.setConversationPinned(aliceCarol, true))
+    alice.await("pinned conversation first") { it.rooms.firstOrNull()?.let { r -> r.id == aliceCarol && r.pinned } == true }
+    carol.refreshRooms()
+    assertFalse("A pin was shared with the other account", carol.state.value.rooms.any { it.pinned })
+    assertTrue(alice.setConversationPinned(aliceCarol, false))
+    alice.await("unpin") { it.rooms.none { r -> r.pinned } }
+}
+
+private suspend fun exerciseEncryptedLocation(
+    fixture: LocalSynapseFixture, alice: MatrixRepository, bob: MatrixRepository,
+    group: String, auditToken: String, fictionalFix: MessengerLocationFix,
+) {
+    val audience = checkNotNull(alice.state.value.selectedRoom)
+    val freshFix = fictionalFix.copy(elapsedMillis = android.os.SystemClock.elapsedRealtime())
+    assertNull(alice.sendLocation(alice.userId, audience, freshFix.copy(elapsedMillis = 0)))
+    assertNull(alice.sendLocation(alice.userId, audience.copy(members = emptyList()), freshFix))
+    val sentLocation = checkNotNull(alice.sendLocation(alice.userId, audience, freshFix))
+    bob.await("synthetic shared location") { it.messages.any { msg -> msg.id == sentLocation && msg.location == freshFix.point } }
+    val locationWire = fixture.readEvent(auditToken, group, sentLocation)
+    assertEquals("m.room.encrypted", locationWire.getString("type"))
+    assertFalse(locationWire.toString().contains(freshFix.point.geoUri))
+}
+
+private suspend fun exerciseEncryptedGroupPolls(fixture: LocalSynapseFixture, clients: List<MatrixRepository>,
+    group: String, aliceBob: String, run: String, auditToken: String) {
+    val (alice, bob, carol) = clients
+    val poll = checkNotNull(newMessengerPoll("Choose a day $run", listOf("Monday", "Friday"), false))
+    assertNull("Poll accepted a direct conversation", alice.createPoll(aliceBob, poll))
+    val pollId = checkNotNull(alice.createPoll(group, poll))
+    for (client in clients) client.await("group poll creation") { state ->
+        state.messages.any { it.id == pollId && it.poll == poll }
+    }
+    assertNull(bob.voteInPoll(group, pollId, listOf(0, 1)))
+    assertNull(bob.voteInPoll(group, pollId, listOf(2)))
+    assertNull(bob.voteInPoll(aliceBob, pollId, listOf(1)))
+    val ballotId = checkNotNull(bob.voteInPoll(group, pollId, listOf(1)))
+    for (client in clients) {
+        val result = client.await("group poll result") { state -> state.messages.any {
+            it.id == pollId && it.poll?.totals == listOf(0, 1)
+        } }.messages.single { it.id == pollId }.poll!!
+        assertEquals(if (client === bob) setOf(1) else emptySet<Int>(), result.mine)
+    }
+    for (id in listOf(pollId, ballotId)) {
+        val event = fixture.readEvent(auditToken, group, id)
+        assertEquals("m.room.encrypted", event.getString("type"))
+        val content = event.getJSONObject("content")
+        assertFalse(content.has("m.relates_to"))
+        assertFalse(content.toString().contains(poll.question))
+        assertFalse(content.toString().contains(pollId))
+    }
+    delay(5_200)
+    checkNotNull(bob.voteInPoll(group, pollId, listOf(0)))
+    carol.await("group re-vote") { state -> state.messages.any { it.id == pollId && it.poll?.totals == listOf(1, 0) } }
+    delay(5_200)
+    checkNotNull(bob.voteInPoll(group, pollId, emptyList()))
+    carol.await("group vote withdrawal") { state -> state.messages.any { it.id == pollId && it.poll?.voterCount == 0 } }
+    delay(5_200)
 }
 
 private val MatrixRepository.userId: String get() = checkNotNull(state.value.userId)

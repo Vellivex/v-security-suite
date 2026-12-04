@@ -49,6 +49,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.onSizeChanged
@@ -410,7 +412,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun offerUninstall(automatic: Boolean) {
-        if (!resumed || coordinator.phase() != ErasurePhase.Completed) return
+        if (!resumed || coordinator.phase() != ErasurePhase.Completed || coordinator.ticket.isVoluntaryClosure()) return
         val prefs = getSharedPreferences("messenger_erasure_ui", MODE_PRIVATE)
         val alreadyOffered = prefs.getBoolean("offered_uninstall", false)
         if (automatic && alreadyOffered) return
@@ -485,7 +487,13 @@ class MainActivity : FragmentActivity() {
                 LaunchedEffect(erasureRevision) { readErasurePhase() }
                 if (erasurePhase.blocksMessenger) {
                     MessengerEmergencyStatusScreen(erasurePhase, onRetry = ::retryErasure,
-                        onUninstall = { offerUninstall(automatic = false) }, message = erasureMessage)
+                        onUninstall = { offerUninstall(automatic = false) }, message = erasureMessage,
+                        onFinish = if (erasurePhase == ErasurePhase.Completed && coordinator.ticket.isVoluntaryClosure()) ({
+                            lifecycleScope.launch {
+                                withContext(Dispatchers.IO) { coordinator.ticket.dismissCompleted() }
+                                readErasurePhase()
+                            }
+                        }) else null)
                     if (erasurePhase == ErasurePhase.Completed) LifecycleResumeEffect(Unit) {
                         offerUninstall(automatic = true)
                         onPauseOrDispose { }
@@ -556,6 +564,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var alertsAllowed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var showProfile by remember { mutableStateOf(false) }
+    var deleteAccount by remember(state.userId) { mutableStateOf(false) }
     var showAppLock by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
     var showNewGroup by remember { mutableStateOf(false) }
@@ -623,7 +632,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
             } else if (state.userId == null) {
                 SignIn(state, model, reset = { signOut = true }, nearby = { showNearby = true })
             } else if (!canUseMessages) {
-                RecoveryGate(state, model, profile = { showProfile = true }, signOut = { signOut = true }, nearby = { showNearby = true })
+                RecoveryGate(state, model, profile = { showProfile = true }, signOut = { signOut = true }, nearby = { showNearby = true },
+                    deleteAccount = { deleteAccount = true })
             } else if (showTools) {
                 val closeTools = { showTools = false; toolsInput = null }
                 BackHandler { closeTools() }
@@ -643,16 +653,21 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                         forward = { id, destination, done -> model.run { done(forwardMessage(roomId, id, destination)) } },
                         timed = { text, expiry, reply, done -> model.run { if (sendTimedText(roomId, text, expiry, reply)) done() } },
                         earlier = { done -> model.run { done(loadEarlierMessages(roomId)) } },
+                        setPinned = { pinned -> model.run { setConversationPinned(roomId, pinned) } },
                     )
                 }
                 Chat(state.withoutExpiredTexts(), back = { model.run { closeRoom() } },
+                    polls = state.selectedRoomId?.let { roomId -> MessengerPollActions(
+                        create = { poll, done -> model.run { done(createPoll(roomId, poll) != null) } },
+                        vote = { id, selection, done -> model.run { done(voteInPoll(roomId, id, selection) != null) } },
+                    ) },
                     send = { text, accepted -> model.send(text, accepted) }, media = media,
                     callControls = {
                         if (state.selectedRoom?.isGroup == true) MessengerGroupCallControls(state) { video ->
                             state.selectedRoomId?.let { outgoingGroupCall = it to video }
                         }
                         else MessengerCallControls(state) { outgoingCall = it }
-                    }, actions = actions,
+                    }, actions = actions, activityRepository = model.repository,
                     openPackage = { packet -> toolsInput = packet; showTools = true },
                     packageDraft = stagedPackage?.takeIf { it.first == state.selectedRoomId }?.second,
                     consumedDraft = { stagedPackage = null },
@@ -660,6 +675,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     verify = { model.run { beginVerification() } },
                     join = { state.selectedRoomId?.let { id -> model.run { joinRoom(id) } } },
                     leaveGroup = { id -> model.run { leaveGroup(id) } },
+                    declineInvitation = { id -> model.run { declineInvitation(id) } },
                     inviteMember = { roomId, userId, complete -> model.run { complete(inviteGroupMember(roomId, userId)) } },
                     openDirect = { userId ->
                         val existing = state.rooms.firstOrNull { !it.isGroup && it.encrypted && it.peerId == userId }
@@ -670,7 +686,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     })
             } else {
                 Inbox(state, profile = { showProfile = true }, newChat = { showNewChat = true }, nearby = { showNearby = true },
-                    open = { model.run { openRoom(it) } }, refresh = { model.run { refreshRooms() } })
+                    open = { model.run { openRoom(it) } }, refresh = { model.run { refreshRooms() } },
+                    decline = { id -> model.run { declineInvitation(id) } })
             }
             if (!showNearby && (state.busy || model.authenticationPending)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
@@ -678,6 +695,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         }
     }
     if (!showNearby) {
+        if (deleteAccount) state.userId?.let { MessengerVoluntaryClosureDialog(it, close = { deleteAccount = false }) }
         if (showProfile && state.userId != null && (canUseMessages || state.recovery == MessengerRecovery.SetupRequired)) ProfileDialog(state.userId!!,
             recoveryReady = canUseMessages,
             openAppLock = { showProfile = false; showAppLock = true },
@@ -696,7 +714,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     } else startAlerts()
                 }
             },
-            close = { showProfile = false }, signOut = { showProfile = false; signOut = true })
+            close = { showProfile = false }, signOut = { showProfile = false; signOut = true },
+            deleteAccount = { showProfile = false; deleteAccount = true })
         if (showMediaSettings && canUseMessages) MessengerMediaSettings { showMediaSettings = false; showProfile = true }
         chooseRecipientFor?.takeIf { canUseMessages }?.let { packet ->
             val contacts = state.rooms.filter { !it.isGroup && it.encrypted && it.peerVerified && it.membership == MessengerMembership.Joined && it.peerId != null }
@@ -733,7 +752,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         }
         if (signOut) AlertDialog(onDismissRequest = { signOut = false },
             title = { Text("Sign out of this phone?") },
-            text = { Text(if (canUseMessages || state.recovery == MessengerRecovery.OtherDevice)
+            text = { Text(if (canUseMessages)
                 "Signing out removes the session and keys from this phone. Keep your saved recovery key. $RECOVERED_HISTORY_NOTE To update Messenger, stay signed in and install the update over this app to keep these keys."
                 else "Signing out removes the session and encryption keys from this phone. Set up recovery first if you still have access to your keys here, and keep the saved key. $RECOVERED_HISTORY_NOTE") },
             confirmButton = { TextButton(onClick = { signOut = false; showNearby = false; clearInvitation(); model.run { signOut() } }) { Text("Sign out") } },
@@ -755,7 +774,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
 }
 
 @Composable
-private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profile: () -> Unit, signOut: () -> Unit, nearby: () -> Unit) {
+private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profile: () -> Unit, signOut: () -> Unit,
+    nearby: () -> Unit, deleteAccount: () -> Unit) {
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -799,7 +819,7 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
             }
             MessengerRecovery.KeyRequired -> {
                 Text("Recover your account", style = MaterialTheme.typography.headlineLarge)
-                Text("Enter the recovery key you saved. $RECOVERED_HISTORY_NOTE", color = Muted)
+                Text("To link this phone, enter your saved recovery key. Update Messenger on the other phone and keep it signed in to retain its history. $RECOVERED_HISTORY_NOTE", color = Muted)
                 OutlinedTextField(enteredKey, { enteredKey = it.take(192) }, label = { Text("Recovery key") },
                     singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
                     visualTransformation = PasswordVisualTransformation(),
@@ -809,12 +829,7 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
             }
             MessengerRecovery.NoRecovery -> {
                 Text("Recovery isn’t set up", style = MaterialTheme.typography.headlineLarge)
-                Text("If you have a phone where you’re already signed in, set up recovery there first and save the key. Then sign out on that phone and return here. Email sign-in alone can’t restore your account’s encryption keys. $RECOVERED_HISTORY_NOTE", color = Muted)
-                OutlinedButton(onClick = { model.recheckRecovery() }, enabled = !busy) { Text("Check again") }
-            }
-            MessengerRecovery.OtherDevice -> {
-                Text("Sign out on your other phone", style = MaterialTheme.typography.headlineLarge)
-                Text("Messenger supports one active phone for an account. Save your recovery key and sign out in Messenger on your other phone before continuing here. If you can’t access that phone, this device stays locked. $RECOVERED_HISTORY_NOTE", color = Muted)
+                Text("If you have a phone where you’re already signed in, set up recovery there first and save the key. Return here and tap Check again. Email sign-in alone can’t restore your account’s encryption keys. $RECOVERED_HISTORY_NOTE", color = Muted)
                 OutlinedButton(onClick = { model.recheckRecovery() }, enabled = !busy) { Text("Check again") }
             }
             MessengerRecovery.Checking -> {
@@ -826,6 +841,7 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
         }
         OutlinedButton(onClick = nearby) { Text("Nearby text without internet") }
         TextButton(onClick = signOut, enabled = !busy) { Text("Sign out") }
+        TextButton(onClick = deleteAccount, enabled = !busy) { Text("Delete account") }
     }
 }
 
@@ -1008,14 +1024,36 @@ internal fun SavedSessionScreen(state: MessengerState, busy: Boolean, restore: (
 }
 
 @Composable
-private fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Unit, nearby: () -> Unit, open: (String) -> Unit, refresh: () -> Unit) {
+internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Unit, nearby: () -> Unit, open: (String) -> Unit, refresh: () -> Unit,
+    decline: (String) -> Unit = {}) {
     var options by remember { mutableStateOf(false) }
+    var search by remember(state.userId) { mutableStateOf<String?>(null) }
+    var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
+    val query = search.orEmpty().trim()
+    val rooms = remember(state.rooms, query) {
+        if (query.isEmpty()) state.rooms else state.rooms.filter { room ->
+            room.title.contains(query, ignoreCase = true) || room.peerId?.contains(query, ignoreCase = true) == true
+        }
+    }
+    BackHandler(enabled = search != null) { search = null }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(24.dp, 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (search != null) {
+            val focus = remember { FocusRequester() }
+            Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { search = null }) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close conversation search")
+                }
+                OutlinedTextField(search.orEmpty(), { search = it }, label = { Text("Name or Vellivex ID") },
+                    singleLine = true, modifier = Modifier.weight(1f).focusRequester(focus),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done))
+            }
+            LaunchedEffect(Unit) { focus.requestFocus() }
+        } else Row(Modifier.fillMaxWidth().padding(24.dp, 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Messages", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.SemiBold)
                 Text(connectionText(state.connection), color = Muted, style = MaterialTheme.typography.labelMedium)
             }
+            IconButton(onClick = { search = "" }) { Icon(Icons.Outlined.Search, "Search chats") }
             Box {
                 IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Messaging options") }
                 DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
@@ -1027,7 +1065,9 @@ private fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Uni
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .3f))
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (state.rooms.isEmpty()) Column(Modifier.align(Alignment.Center).padding(34.dp),
+            if (rooms.isEmpty() && query.isNotEmpty()) {
+                Text("No matching conversations", color = Muted, modifier = Modifier.align(Alignment.Center))
+            } else if (state.rooms.isEmpty()) Column(Modifier.align(Alignment.Center).padding(34.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(15.dp)) {
                 Icon(Icons.Outlined.Email, null, Modifier.size(48.dp), tint = Accent)
                 Text("Your people. Your space.", fontSize = 23.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
@@ -1035,14 +1075,16 @@ private fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Uni
                     textAlign = TextAlign.Center, lineHeight = 23.sp)
                 OutlinedButton(onClick = profile) { Text("Share my ID") }
             } else LazyColumn(contentPadding = PaddingValues(bottom = 90.dp)) {
-                items(state.rooms, key = { it.id }) { room ->
+                items(rooms, key = { it.id }) { room ->
                     Row(Modifier.fillMaxWidth().clickable { open(room.id) }.padding(22.dp, 18.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         Avatar(room.title)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            if (room.pinned) Text("Pinned", color = Accent, style = MaterialTheme.typography.labelSmall)
                             Text(room.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                             Text(when {
                                 room.isGroup && room.membership == MessengerMembership.Invited -> "Group invitation"
+                                room.membership == MessengerMembership.Invited && !room.encrypted -> "Unencrypted invitation"
                                 room.membership == MessengerMembership.Invited -> "Conversation invitation"
                                 !room.encrypted -> "Messaging blocked · room is not encrypted"
                                 room.isGroup -> groupSummary(room)
@@ -1050,15 +1092,23 @@ private fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Uni
                                 else -> "Verify your contact to start chatting"
                             }, color = Muted, fontSize = 13.sp, maxLines = 2)
                         }
-                        Icon(if (room.encrypted && room.peerVerified) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
+                        if (!room.encrypted && room.membership == MessengerMembership.Invited) {
+                            TextButton(onClick = { declinedRoomId = room.id }, enabled = !state.busy) { Text("Decline") }
+                        } else Icon(if (room.encrypted && room.peerVerified) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
                             if (room.isGroup) null else if (room.peerVerified) "Contact verified" else "Contact not verified",
                             tint = Accent, modifier = Modifier.size(19.dp))
                     }
                 }
             }
-            ExtendedFloatingActionButton(onClick = newChat, containerColor = Accent, contentColor = Ink,
+            if (search == null) ExtendedFloatingActionButton(onClick = newChat, containerColor = Accent, contentColor = Ink,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(24.dp), icon = { Icon(Icons.Outlined.Edit, "New conversation") }, text = { Text("New conversation") })
         }
+    }
+    state.rooms.firstOrNull { it.id == declinedRoomId && it.membership == MessengerMembership.Invited }?.let { invitation ->
+        AlertDialog(onDismissRequest = { declinedRoomId = null }, title = { Text("Decline invitation?") },
+            text = { Text("Decline the invitation from ${invitation.title}?") },
+            confirmButton = { TextButton(onClick = { declinedRoomId = null; decline(invitation.id) }, enabled = !state.busy) { Text("Decline invitation") } },
+            dismissButton = { TextButton(onClick = { declinedRoomId = null }) { Text("Cancel") } })
     }
 }
 
@@ -1067,9 +1117,12 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     verify: () -> Unit, join: () -> Unit, leaveGroup: (String) -> Unit = {}, openDirect: (String) -> Unit = {},
     inviteMember: (String, String, (Boolean) -> Unit) -> Unit = { _, _, complete -> complete(false) },
     media: ChatMediaActions? = null, openPackage: (String) -> Unit = {}, packageDraft: String? = null,
-    consumedDraft: () -> Unit = {}, callControls: @Composable () -> Unit = {}, actions: MessengerChatActions? = null) {
+    consumedDraft: () -> Unit = {}, callControls: @Composable () -> Unit = {}, actions: MessengerChatActions? = null,
+    declineInvitation: (String) -> Unit = {}, activityRepository: MatrixRepository? = null,
+    polls: MessengerPollActions? = null) {
+    var showPoll by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showMembers by remember(state.selectedRoomId) { mutableStateOf(false) }
-    var confirmLeave by remember(state.selectedRoomId) { mutableStateOf(false) }
+    var confirmExit by remember(state.selectedRoomId, state.selectedRoom?.membership) { mutableStateOf<MessengerMembership?>(null) }
     var draft by remember(state.selectedRoomId) { mutableStateOf("") }
     val list = rememberLazyListState()
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -1081,7 +1134,18 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var editId by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
     var forwardId by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
     var showTimer by remember(state.selectedRoomId) { mutableStateOf(false) }
-    var nextTimer by remember(state.selectedRoomId) { mutableStateOf<ChatExpiry?>(null) }
+    var nextTimer by remember(state.userId, state.selectedRoomId) { mutableStateOf<ChatTimerChoice?>(null) }
+    var showDefaultTimer by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
+    var defaultTimer by remember(state.userId, state.selectedRoomId, activityRepository) {
+        mutableStateOf(if (activityRepository == null) ChatTimerChoice(null) else null)
+    }
+    var timerError by remember(state.userId, state.selectedRoomId) { mutableStateOf<String?>(null) }
+    var savingTimer by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
+    var reloadTimer by remember(state.userId, state.selectedRoomId) { mutableIntStateOf(0) }
+    val effectiveTimer = nextTimer ?: defaultTimer
+    var locationAudience by remember(state.userId, state.selectedRoomId, room?.members, room?.peerVerified) {
+        mutableStateOf<MessengerRoom?>(null)
+    }
     val chatScope = rememberCoroutineScope()
     media?.selection?.let { pane -> pane(); return }
     LaunchedEffect(state.selectedRoomId, packageDraft) {
@@ -1093,6 +1157,29 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             consumedDraft()
         }
     }
+    val account = state.userId
+    val roomId = state.selectedRoomId
+    LaunchedEffect(activityRepository, account, roomId, reloadTimer) {
+        if (activityRepository != null && account != null && roomId != null) {
+            defaultTimer = activityRepository.textTimer(account, roomId)
+            timerError = if (defaultTimer == null) "Couldn’t read the timer for this conversation." else null
+        }
+    }
+    var privacyOpen by remember(account, roomId) { mutableStateOf(false) }
+    var sharing by remember(account, roomId) { mutableStateOf<ChatSharing?>(null) }
+    var lastEditAt by remember(account, roomId) { mutableLongStateOf(0L) }
+    LaunchedEffect(activityRepository, account, roomId) {
+        if (activityRepository != null && account != null && roomId != null)
+            sharing = activityRepository.chatSharing(account, roomId)
+    }
+    if (privacyOpen && activityRepository != null && account != null && roomId != null && sharing != null) {
+        ChatSharingDialog(requireNotNull(sharing), change = { new ->
+            activityRepository.setChatSharing(account, roomId, new).also { saved -> if (saved) sharing = new }
+        }, close = { privacyOpen = false })
+    }
+    val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
+        locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer &&
+            confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt)
     val latestMessage = state.messages.lastOrNull()
     // Follow new replies even at the visible-message limit and after the keyboard resizes the list.
     LaunchedEffect(state.selectedRoomId, state.messages.size, latestMessage, viewportSize) {
@@ -1105,6 +1192,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(room?.title ?: "Conversation", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
+                    activity.typing > 0 -> if (room?.isGroup == true) {
+                        if (activity.typing == 1) "One member is typing…" else "${activity.typing} members are typing…"
+                    } else "Typing…"
                     room?.isGroup == true -> if (room.membership == MessengerMembership.Invited) "Group invitation" else groupSummary(room)
                     room?.peerVerified == true -> "Contact verified"
                     else -> "Contact not verified"
@@ -1117,9 +1207,21 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Conversation options") }
                 DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
                     if (actions != null) {
+                        DropdownMenuItem(text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
+                            enabled = !state.busy, onClick = { options = false; actions.setPinned(!room.pinned) })
                         DropdownMenuItem(text = { Text("Search conversation") }, onClick = { options = false; searching = true })
+                        if (activityRepository != null) DropdownMenuItem(text = { Text("Default timer for my texts") },
+                            onClick = { options = false; showDefaultTimer = true })
                         DropdownMenuItem(text = { Text("Timer for next text") }, onClick = { options = false; showTimer = true })
                     }
+                    if (sharing != null && state.canSend) DropdownMenuItem(text = { Text("Chat privacy") },
+                        onClick = { options = false; privacyOpen = true })
+                    if (activityRepository != null) DropdownMenuItem(text = { Text("Share current location") },
+                        enabled = state.canSend && !state.busy && state.connection == MessengerConnection.Synced,
+                        onClick = { options = false; locationAudience = room })
+                    if (room.isGroup && polls != null) DropdownMenuItem(text = { Text("New poll") },
+                        enabled = state.canSend && !state.busy && state.connection == MessengerConnection.Synced,
+                        onClick = { options = false; showPoll = true })
                     DropdownMenuItem(text = { Text("Notifications") }, onClick = { options = false; muteSettings = true })
                 }
             }
@@ -1152,7 +1254,20 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             }
                             val attachment = msg.attachment
                             val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
-                            if (attachment != null) {
+                            if (msg.location != null) {
+                                MessengerLocationCard(msg.location)
+                            } else if (msg.poll != null) {
+                                MessengerPollCard(msg.poll, enabled = polls != null && state.canSend && !state.busy &&
+                                    state.connection == MessengerConnection.Synced) { choices, done ->
+                                    if (polls != null) polls.vote(msg.id, choices, done) else done(false)
+                                }
+                            } else if (attachment?.viewOnce == true) {
+                                Text(attachment.name, fontWeight = FontWeight.SemiBold)
+                                if (msg.openedHere) Text("Opened", color = Muted, fontSize = 12.sp)
+                                else if (!msg.own && media != null && room.allowsMediaRead() && msg.delivery == MessengerDelivery.Received) {
+                                    TextButton(onClick = { media.preview(msg) }, enabled = !media.transferring) { Text("Open once") }
+                                }
+                            } else if (attachment != null) {
                                 Text(safeMediaName(attachment.name), fontWeight = FontWeight.SemiBold)
                                 Text(mediaDetails(attachment), color = Muted, fontSize = 12.sp)
                                 if (msg.text.isNotBlank()) Text(msg.text, fontSize = 16.sp, lineHeight = 23.sp)
@@ -1176,7 +1291,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 if (msg.forwarded) Text("Forwarded · ", fontSize = 10.sp, color = Muted)
                                 if (msg.edited) Text("Edited · ", fontSize = 10.sp, color = Muted)
                                 if (msg.expiresAt != null) Text("Timed · ", fontSize = 10.sp, color = Muted)
-                                Text(messageCaption(msg), fontSize = 10.sp, color = Muted)
+                                val readers = activity.readCounts[msg.id] ?: 0
+                                Text(messageCaption(msg, readers, room?.isGroup == true), fontSize = 10.sp, color = Muted)
                                 if (canAct) MessageActionsMenu(msg, reply = { replyTo = msg.id },
                                     react = { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) },
                                     edit = { editId = msg.id }, forward = { forwardId = msg.id })
@@ -1196,7 +1312,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 if (!inviterVerified) Text("Open Members and verify the person who invited you in a direct conversation.",
                     modifier = Modifier.padding(bottom = 8.dp), color = Muted, fontSize = 14.sp)
                 Button(onClick = join, enabled = !state.busy && room.encrypted && inviterVerified, modifier = Modifier.fillMaxWidth()) { Text("Accept invitation") }
-                if (room.isGroup) TextButton(onClick = { confirmLeave = true }, enabled = !state.busy) { Text("Decline invitation") }
+                TextButton(onClick = { confirmExit = MessengerMembership.Invited }, enabled = !state.busy) { Text("Decline invitation") }
             }
         } else if (!state.canSend) {
             Column(Modifier.fillMaxWidth().background(Surface).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1218,7 +1334,17 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     TextButton(onClick = { replyTo = null }) { Text("Cancel reply") }
                 }
             }
-            nextTimer?.let { timer -> TextButton(onClick = { showTimer = true }) { Text("Next text disappears after ${timer.label}") } }
+            if (messengerTransferName(draft) == null) {
+                if (nextTimer != null || defaultTimer?.duration != null) {
+                    TextButton(onClick = { showTimer = true }) {
+                        Text(effectiveTimer?.duration?.let { "Next text disappears after ${it.label}" } ?: "Next text timer is off")
+                    }
+                    if (effectiveTimer?.duration != null && state.connection != MessengerConnection.Synced)
+                        Text("Reconnect to send a timed text.", style = MaterialTheme.typography.bodySmall)
+                } else if (defaultTimer == null && timerError != null) {
+                    TextButton(onClick = { reloadTimer++ }) { Text("Couldn’t read your text timer. Retry") }
+                }
+            }
             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (media != null) IconButton(onClick = media.attach, enabled = !state.busy && !media.transferring && replyTo == null) { Icon(Icons.Outlined.Add, "Attach media or file") }
                 val draftPackage = remember(draft) { messengerTransferName(draft) }
@@ -1226,25 +1352,39 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     Text(draftPackage, fontWeight = FontWeight.SemiBold)
                     Text("To ${room?.peerId ?: room?.title.orEmpty()}", color = Muted, fontSize = 12.sp)
                     TextButton(onClick = { draft = "" }) { Text("Remove package") }
-                } else OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, placeholder = { Text("Write a message") },
+                } else OutlinedTextField(draft, {
+                    if (it != draft && it.encodeToByteArray().size <= 4096) {
+                        draft = it
+                        lastEditAt = if (it.isBlank()) 0L else android.os.SystemClock.elapsedRealtime()
+                    }
+                }, placeholder = { Text("Write a message") },
                     modifier = Modifier.weight(1f), shape = RoundedCornerShape(25.dp), maxLines = 5)
                 FilledIconButton(onClick = {
                     val text = draft
                     val target = replyTo
+                    val overrideAtSend = nextTimer
                     val accepted = {
-                        if (draft == text && replyTo == target) { draft = ""; replyTo = null }
+                        if (draftPackage == null && nextTimer === overrideAtSend) nextTimer = null
+                        if (draft == text && replyTo == target) { draft = ""; replyTo = null; lastEditAt = 0L }
                     }
-                    val timer = nextTimer
-                    if (timer != null && draftPackage == null && actions != null) actions.timed(text, timer, target) {
-                        if (nextTimer == timer) nextTimer = null
-                        accepted()
-                    } else if (target == null) send(text, accepted) else actions?.reply?.invoke(target, text, accepted)
-                }, enabled = draft.isNotBlank() && !state.busy &&
-                    ((replyTo == null && nextTimer == null) || state.connection == MessengerConnection.Synced),
+                    val duration = effectiveTimer?.duration
+                    if (duration != null && draftPackage == null) actions?.timed?.invoke(text, duration, target, accepted)
+                    else if (target == null) send(text, accepted) else actions?.reply?.invoke(target, text, accepted)
+                }, enabled = draft.isNotBlank() && !state.busy && (draftPackage != null || effectiveTimer != null) &&
+                    ((replyTo == null && (draftPackage != null || effectiveTimer?.duration == null)) ||
+                        state.connection == MessengerConnection.Synced),
                     modifier = Modifier.size(54.dp)) { Icon(Icons.AutoMirrored.Outlined.Send, "Send message") }
             }
         }
     }
+    locationAudience?.takeIf { state.canSend && room?.sameLocationAudience(it) == true }?.let { audience ->
+        if (activityRepository != null && account != null) {
+            ShareMessengerLocationDialog(audience.title, close = { locationAudience = null }) { fix, done ->
+                chatScope.launch { done(activityRepository.sendLocation(account, audience, fix) != null) }
+            }
+        }
+    }
+    if (polls != null && showPoll && room?.isGroup == true) NewMessengerPollDialog(close = { showPoll = false }, create = polls.create)
     if (actions != null && searching) ChatSearchDialog(state, actions, close = { searching = false }) { id ->
         searching = false
         val index = state.messages.indexOfFirst { it.id == id }
@@ -1256,21 +1396,43 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             ChatForwardDialog(message, state.rooms.filter { it.isForwardDestination(room?.id) }, actions) { forwardId = null }
         }
     }
-    if (showTimer) ChatExpiryDialog(nextTimer, { nextTimer = it }) { showTimer = false }
+    if (showTimer) ChatExpiryDialog(effectiveTimer?.duration, false, false, null,
+        select = { nextTimer = it; showTimer = false },
+        inherit = if (nextTimer != null) ({ nextTimer = null; showTimer = false }) else null,
+        close = { showTimer = false })
+    if (showDefaultTimer && activityRepository != null && account != null && roomId != null) {
+        ChatExpiryDialog(defaultTimer?.duration, true, savingTimer, timerError, select = { choice ->
+            if (!savingTimer) {
+                savingTimer = true
+                chatScope.launch {
+                    try {
+                        if (activityRepository.setTextTimer(account, roomId, choice)) {
+                            defaultTimer = choice
+                            timerError = null
+                            showDefaultTimer = false
+                        } else timerError = "Couldn’t save the timer. Try again."
+                    } finally { savingTimer = false }
+                }
+            }
+        }, inherit = null, close = { showDefaultTimer = false })
+    }
     if (room != null && muteSettings) AlertDialog(onDismissRequest = { muteSettings = false }, title = { Text("Conversation notifications") },
         text = { MessengerChatMuteOption(room.id) }, confirmButton = { TextButton(onClick = { muteSettings = false }) { Text("Done") } })
     if (room?.isGroup == true && showMembers) GroupMembersDialog(room, state,
         close = { showMembers = false }, direct = { id -> showMembers = false; openDirect(id) },
-        leave = { showMembers = false; confirmLeave = true },
+        leave = { showMembers = false; confirmExit = MessengerMembership.Joined },
         invite = { id, complete -> inviteMember(room.id, id, complete) })
-    if (room?.isGroup == true && confirmLeave) {
+    if (room != null && confirmExit == room.membership && (room.isGroup || room.membership == MessengerMembership.Invited)) {
         val invited = room.membership == MessengerMembership.Invited
-        AlertDialog(onDismissRequest = { confirmLeave = false },
+        AlertDialog(onDismissRequest = { confirmExit = null },
             title = { Text(if (invited) "Decline invitation?" else "Leave group?") },
             text = { Text(if (invited) "Decline the invitation to ${room.title}?" else "You’ll need another invitation to rejoin ${room.title}.") },
-            confirmButton = { TextButton(onClick = { confirmLeave = false; leaveGroup(room.id) }, enabled = !state.busy) {
+            confirmButton = { TextButton(onClick = {
+                confirmExit = null
+                if (invited) declineInvitation(room.id) else leaveGroup(room.id)
+            }, enabled = !state.busy) {
                 Text(if (invited) "Decline" else "Leave")
-            } }, dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("Cancel") } })
+            } }, dismissButton = { TextButton(onClick = { confirmExit = null }) { Text("Cancel") } })
     }
 }
 
@@ -1304,7 +1466,7 @@ private fun NewChatDialog(initialContact: String?, close: () -> Unit, newGroup: 
 private fun ProfileDialog(userId: String, recoveryReady: Boolean, setupRecovery: () -> Unit, openAppLock: () -> Unit,
     mediaSettings: () -> Unit, tools: () -> Unit,
     alertsRunning: Boolean, alertsRequested: Boolean, alertsAllowed: Boolean, toggleAlerts: () -> Unit,
-    close: () -> Unit, signOut: () -> Unit) {
+    close: () -> Unit, signOut: () -> Unit, deleteAccount: () -> Unit) {
     val context = LocalContext.current
     val invitation = vellivexInvitation(userId)
     val qr = remember(userId) {
@@ -1345,6 +1507,7 @@ private fun ProfileDialog(userId: String, recoveryReady: Boolean, setupRecovery:
             } else {
                 OutlinedButton(onClick = setupRecovery) { Text("Set up recovery") }
             }
+            TextButton(onClick = deleteAccount) { Text("Delete account") }
             Text("Vellivex Messenger ${BuildConfig.VERSION_NAME}\nFree core messaging", color = Muted, fontSize = 11.sp, textAlign = TextAlign.Center)
         } }, confirmButton = { TextButton(onClick = close) { Text("Done") } }, dismissButton = { TextButton(onClick = signOut) { Text("Sign out") } })
 }
@@ -1390,11 +1553,11 @@ private fun connectionText(connection: MessengerConnection): String = when (conn
     MessengerConnection.Offline -> "Offline · waiting for a connection"
 }
 
-private fun messageCaption(message: MessengerMessage): String {
+private fun messageCaption(message: MessengerMessage, readers: Int = 0, group: Boolean = false): String {
     val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestampMillis))
     return if (!message.own) time else "$time · " + when (message.delivery) {
         MessengerDelivery.Queued -> "Queued"
-        MessengerDelivery.Sent -> "Sent to server"
+        MessengerDelivery.Sent -> if (readers == 0) "Sent to server" else if (group) "Read by $readers" else "Read"
         MessengerDelivery.Failed -> "Not sent"
         MessengerDelivery.Received -> "Received"
     }

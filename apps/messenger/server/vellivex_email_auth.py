@@ -74,6 +74,7 @@ class SmtpMailer:
         subject, operation = {
             "login": ("Your Vellivex Messenger sign-in code", "sign in to Messenger"),
             "enroll": ("Set up Vellivex Messenger account erasure", "enable permanent account erasure from your phone"),
+            "close": ("Permanently delete your Vellivex Messenger account", "permanently delete your Messenger account now"),
             "revoke": ("Turn off Vellivex Messenger account erasure", "disable account erasure from your phone"),
         }[challenge.purpose]
         message["Subject"] = subject
@@ -115,6 +116,25 @@ def admit(request, budget: AddressBudget) -> str:
         request.setHeader(b"Cache-Control", b"no-store")
         raise SynapseError(429, "Try again later.", Codes.LIMIT_EXCEEDED) from None
     return address
+
+
+class ViewOnceResource(DirectServeJsonResource):
+    def __init__(self, module):
+        super().__init__()
+        self.module = module
+        self.budget = AddressBudget(per_address=120, total=600)
+
+    async def _async_render_POST(self, request):
+        body = require_fields(request, {"action"}, optional={"epoch", "token"})
+        admit(request, self.budget)
+        owner = await self.module.erasure.owner(request)
+        run = self.module.api.defer_to_thread
+        if body == {"action": "epoch"}:
+            return 200, {"epoch": await run(self.module.state.view_epoch)}
+        if set(body) == {"action", "epoch", "token"} and body["action"] == "claim":
+            granted = await run(self.module.state.claim_view, owner.user.localpart, body["epoch"], body["token"])
+            return 200, {"granted": granted}
+        raise SynapseError(400, "Invalid view-once request.", Codes.INVALID_PARAM)
 
 
 class RequestCode(DirectServeJsonResource):
@@ -281,6 +301,7 @@ class EmailCodeModule:
         api.register_web_resource(VERIFY_PATH, VerifyCode(self))
         from vellivex_erasure import AccountErasure
         self.erasure = AccountErasure(self)
+        api.register_web_resource("/_synapse/client/vellivex/media/view-once", ViewOnceResource(self))
         from vellivex_calls import CallRelay
         self.calls = CallRelay(api)
         from vellivex_hardened import HardenedBilling

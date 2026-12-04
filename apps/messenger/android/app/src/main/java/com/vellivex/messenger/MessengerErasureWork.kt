@@ -16,6 +16,15 @@ import java.util.concurrent.TimeUnit
 
 /** Unique WorkManager jobs contain no account identifier, deletion credential, or session token. */
 internal object MessengerErasureWork {
+    fun enqueueClosureCheck(context: Context, replace: Boolean) {
+        val request = OneTimeWorkRequestBuilder<MessengerVoluntaryClosureWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
+        val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+        WorkManager.getInstance(context).enqueueUniqueWork("messenger-voluntary-closure-check", policy, request)
+            .result.get(15, TimeUnit.SECONDS)
+    }
+
     fun enqueue(context: Context, phase: ErasurePhase, replace: Boolean) {
         val remote = phase == ErasurePhase.PendingServer
         val request = if (remote) {
@@ -31,6 +40,22 @@ internal object MessengerErasureWork {
         // The Operation completes when WorkManager stores the request, independently of the
         // worker and the application coordinator mutex. Callers run on IO.
         WorkManager.getInstance(context).enqueueUniqueWork(name, policy, request).result.get(15, TimeUnit.SECONDS)
+    }
+}
+
+/** Reconcile an already submitted request. This worker stores and sends no email code. */
+class MessengerVoluntaryClosureWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val journal = MessengerErasure(applicationContext)
+        try {
+            journal.reconcileVoluntaryClosure()
+            journal.resumePending()
+            Result.success()
+        } catch (e: CancellationException) { throw e }
+        catch (error: ErasureHttpFailure) {
+            if (error.status in setOf(408, 425, 429) || error.status in 500..599) Result.retry() else Result.failure()
+        } catch (_: java.io.IOException) { Result.retry() }
+        catch (_: Exception) { Result.retry() }
     }
 }
 

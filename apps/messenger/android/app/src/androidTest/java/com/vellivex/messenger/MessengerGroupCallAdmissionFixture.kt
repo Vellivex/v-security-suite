@@ -98,7 +98,9 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                         }
                         requireNotNull(found)
                     }
-                    assertEquals("Incoming group video call", notice.extras.getCharSequence(Notification.EXTRA_TITLE))
+                    assertEquals(Notification.CATEGORY_CALL, notice.category)
+                    assertTrue(notice.flags and Notification.FLAG_INSISTENT != 0)
+                    assertTrue(notice.actions.size >= 2)
                     val text = listOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT).joinToString { notice.extras.getCharSequence(it).toString() }
                     assertTrue((room.members.map { it.userId } + listOf(groupId, room.title, video.id, video.epoch)).none(text::contains))
                     assertEquals(403, status(video))
@@ -107,6 +109,10 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                     automation.adoptShellPermissionIdentity("android.permission.START_ACTIVITIES_FROM_BACKGROUND")
                     try { notice.contentIntent.send(context, 0, null, null, null, null, options.toBundle()) }
                     finally { automation.dropShellPermissionIdentity() }
+                    awaitText("Incoming group video call")
+                    awaitText("Answer")
+                    assertEquals("Lock-screen call card took a media seat", 403, status(video))
+                    onNodeWithText("Answer").performClick()
                     waitUntil("Group call notification reopened Messenger", 15_000) { messengerAt(Stage.RESUMED) }
                     awaitText("Messenger is locked")
                     onNodeWithText("Join").assertDoesNotExist()

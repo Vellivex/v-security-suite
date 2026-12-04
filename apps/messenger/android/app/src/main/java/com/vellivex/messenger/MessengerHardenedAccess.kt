@@ -64,6 +64,7 @@ private fun readHardenedIssuer(context: Context): ByteArray? = try {
 internal data class HardenedSubscriptionStatus(val state: String, val canManage: Boolean, val checkoutOpen: Boolean, val complimentary: Boolean)
 
 internal class MessengerHardenedAccess(context: Context, namespace: String = "default",
+    private val now: () -> Long = { System.currentTimeMillis() / 1000L },
     issuer: (Context) -> ByteArray? = ::readHardenedIssuer) {
     private val app = context.applicationContext
     private val sessions = MessengerSessionStore(app, namespace)
@@ -92,6 +93,11 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
 
     fun validUntil(userId: String): Long? = withSession(userId) { path, key -> expiry(path, key, userId) }
 
+    /** Serialize a local, irreversible PIN decision with receipt replacement and revocation. */
+    fun <T> withValidReceipt(userId: String, action: () -> T): T? = synchronized(lock) {
+        if (validUntil(userId) == null) null else action()
+    }
+
     /** Only the signed-in user can request checkout. A transient backend failure keeps a
      * previously verified, unexpired offline receipt usable. */
     fun refresh(userId: String): HardenedSubscriptionStatus {
@@ -102,10 +108,10 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
             "active" -> {
                 check(accept(userId, response.getString("entitlement")))
             }
-            "available" -> {
+            "available", "pending" -> {
                 check(withSession(userId) { file, _ -> file.delete(); !file.baseFile.exists() } == true)
             }
-            "unavailable", "pending" -> Unit
+            "unavailable" -> Unit
             else -> error("Unrecognised Hardened access status")
         }
         return HardenedSubscriptionStatus(state, response.optBoolean("can_manage"), response.optBoolean("checkout_open"),
@@ -211,6 +217,5 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
     } catch (_: Exception) { null }
 
     private fun aad(userId: String) = "${HardenedReceipt.SKU}\n$userId".toByteArray(Charsets.UTF_8)
-    private fun now() = System.currentTimeMillis() / 1000L
     private companion object { val lock = Any(); const val ALGORITHM = "AES/GCM/NoPadding" }
 }

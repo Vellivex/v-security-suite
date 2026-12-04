@@ -38,7 +38,7 @@ class MessengerEmergencyDeviceTest {
         check(context.packageName == "com.vellivex.messenger.alpha")
     }
 
-    @Test fun enrollOwnedFixtureAndSeedChat() = runBlocking<Unit> {
+    @Test fun seedOwnedFixtureChat() = runBlocking<Unit> {
         val fixture = localFixture()
         check(fixture.matrix == "http://127.0.0.1:8008")
         val sessions = MessengerSessionStore(context, "default")
@@ -47,7 +47,7 @@ class MessengerEmergencyDeviceTest {
         check(!sessions.exists() && !lock.enabled && erasure.phase() == ErasurePhase.Off)
         val owner = application.repository
         val id = UUID.randomUUID().toString().take(16)
-        val email = "erase-$id@example.test"
+        val email = OWNER_EMAIL
         val peerNamespace = "peer-$id"
         val peer = MatrixRepository(context, peerNamespace)
         try {
@@ -66,19 +66,38 @@ class MessengerEmergencyDeviceTest {
             val saved = checkNotNull(sessions.read())
             try { assertTrue(sessions.hasSdkStore(saved)) } finally { saved.storeKey.fill(0) }
             assertTrue(lock.enroll(NORMAL_PIN))
+            val user = checkNotNull(owner.state.value.userId)
+            assertNull(MessengerHardenedAccess(context).validUntil(user))
+            val settings = EmergencyAccountSettings(application, user)
+            val failure = runCatching { settings.requestCode(email, NORMAL_PIN, disable = false) }.exceptionOrNull()
+            assertTrue(failure is MessengerFailure)
+            assertEquals(ErasurePhase.Off, erasure.phase())
             delay((nextCodeTime - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-            val earlier = fixture.challengeIds()
-            val settings = EmergencyAccountSettings(application, checkNotNull(owner.state.value.userId))
-            val challenge = settings.requestCode(email, NORMAL_PIN, disable = false)
-            settings.arm(challenge, fixture.nextCode(earlier), NORMAL_PIN, EMERGENCY_PIN, EMERGENCY_PIN)
-            assertTrue(lock.emergencyEnabled)
-            assertEquals(ErasurePhase.Armed, erasure.phase())
-            MessengerRelayStore(application).apply { enable(); assertTrue(configured()) }
-            application.alertPreferences.setEnabled(true)
         } finally {
             peer.close()
             MessengerSessionStore(context, peerNamespace).clear()
         }
+    }
+
+    @Test fun enrollOwnedFixture() = runBlocking<Unit> {
+        val fixture = localFixture()
+        check(fixture.matrix == "http://127.0.0.1:8008")
+        val owner = application.repository
+        if (owner.state.value.recovery != MessengerRecovery.Ready) {
+            check(owner.restore())
+            withTimeout(45_000) { owner.state.first { it.recovery == MessengerRecovery.Ready } }
+        }
+        val user = checkNotNull(owner.state.value.userId)
+        val status = MessengerHardenedAccess(context).refresh(user)
+        assertTrue(status.state == "active" && status.complimentary)
+        val earlier = fixture.challengeIds()
+        val settings = EmergencyAccountSettings(application, user)
+        val challenge = settings.requestCode(OWNER_EMAIL, NORMAL_PIN, disable = false)
+        settings.arm(challenge, fixture.nextCode(earlier), NORMAL_PIN, EMERGENCY_PIN, EMERGENCY_PIN)
+        assertTrue(MessengerAppLockStore(context).emergencyEnabled)
+        assertEquals(ErasurePhase.Armed, MessengerErasure(context).phase())
+        MessengerRelayStore(application).apply { enable(); assertTrue(configured()) }
+        application.alertPreferences.setEnabled(true)
     }
 
     @Test fun offlineEmergencyDataCannotBeRestored() {
@@ -119,6 +138,7 @@ class MessengerEmergencyDeviceTest {
     }
 
     private companion object {
+        const val OWNER_EMAIL = "erase-owner@example.test"
         const val NORMAL_PIN = "418652"
         const val EMERGENCY_PIN = "635271"
     }

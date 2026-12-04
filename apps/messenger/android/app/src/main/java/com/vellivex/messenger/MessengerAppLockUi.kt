@@ -220,7 +220,14 @@ internal fun MessengerAppLockSettings(
                                     Switch(checked = usesBiometric, onCheckedChange = null)
                                 }
                             }
-                            if (emergency != null) OutlinedButton(onClick = { showEmergency = true }) { Text("Emergency deletion") }
+                            if (emergency != null) {
+                                if (emergency.canEnroll || emergency.phase in setOf(ErasurePhase.Armed, ErasurePhase.Preparing)) {
+                                    OutlinedButton(onClick = { showEmergency = true }) { Text("Emergency deletion") }
+                                } else if (emergency.phase == ErasurePhase.Off) {
+                                    Text("Emergency deletion is available with Hardened. Open Hardened tools to check your access.",
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
                             val canDisable = !hasEmergencyPin && (emergency == null || emergency.phase == ErasurePhase.Off)
                             if (canDisable) TextButton(onClick = { select(LockAction.Disable) }) { Text(LockAction.Disable.label) }
                             else Text("Finish or turn off emergency deletion before turning off App Lock.", style = MaterialTheme.typography.bodySmall)

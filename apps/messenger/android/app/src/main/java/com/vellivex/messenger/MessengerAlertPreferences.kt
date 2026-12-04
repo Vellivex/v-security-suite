@@ -71,6 +71,40 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         } catch (_: Exception) { false }
     }
 
+    @Synchronized fun textTimer(account: String, room: String): ChatTimerChoice? {
+        if (account.isBlank() || room.isBlank()) return null
+        return try {
+            if (!store.contains("timer_key")) return ChatTimerChoice(null)
+            // A lost or replaced Keystore key must never silently turn a saved timer off.
+            val proof = token("", "text timer preferences", false) ?: return null
+            if (store.getString("timer_key", null) != proof) return null
+            val id = token(account, room, false) ?: return null
+            val millis = store.getLong("duration_$id", 0)
+            if (millis == 0L) ChatTimerChoice(null)
+            else ChatExpiry.entries.firstOrNull { it.millis == millis }?.let(::ChatTimerChoice)
+        } catch (_: Exception) { null }
+    }
+
+    @Synchronized fun setTextTimer(account: String, room: String, choice: ChatTimerChoice): Boolean {
+        if (textTimer(account, room) == null) return false
+        return try {
+            val duration = choice.duration
+            val setup = duration != null && muted.isEmpty() && store.all.keys.none {
+                it == "timer_key" || it.startsWith("read_") || it.startsWith("typing_")
+            }
+            val id = token(account, room, setup) ?: return duration == null
+            val edit = store.edit()
+            if (duration == null) {
+                edit.remove("duration_$id")
+                if (store.all.keys.none { it.startsWith("duration_") && it != "duration_$id" }) edit.remove("timer_key")
+            } else {
+                val proof = token("", "text timer preferences", false) ?: return false
+                edit.putString("timer_key", proof).putLong("duration_$id", duration.millis)
+            }
+            edit.commit()
+        } catch (_: Exception) { false }
+    }
+
     // Only account-scoped opaque tags are stored. Neither room IDs nor message text enter preferences.
     private fun token(account: String, room: String, create: Boolean): String? {
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -83,6 +117,23 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         mac.update(account.encodeToByteArray())
         mac.update(0.toByte())
         return Base64.encodeToString(mac.doFinal(room.encodeToByteArray()), Base64.NO_WRAP or Base64.URL_SAFE)
+    }
+
+    // Reuse the account/room-scoped Keystore tag and the existing sign-out/emergency cleanup.
+    @Synchronized fun chatSharing(account: String, room: String): ChatSharing = try {
+        val id = token(account, room, false)
+        if (id == null) ChatSharing() else ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false))
+    } catch (_: Exception) { ChatSharing() }
+
+    @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing): Boolean {
+        if (account.isBlank() || room.isBlank()) return false
+        return try {
+            val id = token(account, room, setting.read || setting.typing) ?: return !setting.read && !setting.typing
+            val edit = store.edit()
+            if (setting.read) edit.putBoolean("read_$id", true) else edit.remove("read_$id")
+            if (setting.typing) edit.putBoolean("typing_$id", true) else edit.remove("typing_$id")
+            edit.commit()
+        } catch (_: Exception) { false }
     }
 
     fun clearForEmergency(): Boolean = clear()

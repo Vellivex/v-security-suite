@@ -223,9 +223,9 @@ class MessengerOnboardingFlowTest {
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
             }
-            if (seedVersion == 5L) {
+            if (seedVersion == 5L || seedVersion == 20L) {
                 val fingerprintFile = upgradeStateFile()
-                assertFalse("Use a fresh Alpha05 upgrade fixture", fingerprintFile.exists())
+                assertFalse("Use a fresh upgrade fixture", fingerprintFile.exists())
                 fingerprintFile.writeText(savedSessionFingerprint())
                 reportUiStage("Retaining the original session, device and local key fingerprint for update")
             }
@@ -259,7 +259,8 @@ class MessengerOnboardingRestartTest {
             val expectedVersion = when (args.getString("messengerUpgradeTargetVersion")) {
                 "5" -> 5L
                 "6" -> 6L
-                else -> throw AssertionError("Name supported upgrade target version 5 or 6")
+                "22" -> 22L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -269,13 +270,13 @@ class MessengerOnboardingRestartTest {
         }
         reportUiStage("Restoring the saved session and encrypted conversation")
         compose.waitForText("Messages")
-        if (upgradeFromVersion == 4L || upgradeFromVersion == 5L) {
+        if (upgradeFromVersion == 4L || upgradeFromVersion == 5L || upgradeFromVersion == 20L) {
             assertEquals("The update did not retain its recovery-ready session",
                 MessengerRecovery.Ready, device.state.value.recovery)
             compose.onNodeWithText("Secure your account").assertDoesNotExist()
             compose.onNodeWithText("Recover your account").assertDoesNotExist()
         }
-        if (upgradeFromVersion == 5L) {
+        if (upgradeFromVersion == 5L || upgradeFromVersion == 20L) {
             val fingerprintFile = upgradeStateFile()
             assertTrue("The original Alpha05 session evidence is missing", fingerprintFile.isFile)
             assertTrue("The update replaced the original session, device or local store key",
@@ -651,7 +652,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "2" -> 2L
         "4" -> 4L
         "5" -> 5L
-        else -> throw AssertionError("$argument must name supported source version 2, 4 or 5")
+        "20" -> 20L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5 or 20")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))
@@ -759,7 +761,7 @@ private fun reportRecoveryWaitState(repository: MatrixRepository, started: Long,
 
 private enum class RecoveryUiError {
     NONE, CONFIRMATION_MISMATCH, SETUP_TIMEOUT, RECOVERY_TIMEOUT, USABILITY_TIMEOUT, SETUP_FAILED,
-    RECOVERY_FAILED, SETTINGS_CHANGED, OTHER_DEVICE, OTHER,
+    RECOVERY_FAILED, SETTINGS_CHANGED, OTHER,
 }
 
 private fun recoveryErrorCategory(message: String?): RecoveryUiError = when (message) {
@@ -771,7 +773,6 @@ private fun recoveryErrorCategory(message: String?): RecoveryUiError = when (mes
     "Could not finish setting up recovery. Keep your key and try again when connected." -> RecoveryUiError.SETUP_FAILED
     "Could not recover with that key. Check the key and your connection, then try again." -> RecoveryUiError.RECOVERY_FAILED
     "Recovery settings changed. If you already saved a recovery key, use it to recover this session." -> RecoveryUiError.SETTINGS_CHANGED
-    "Sign out on your other phone before recovering this account here." -> RecoveryUiError.OTHER_DEVICE
     else -> RecoveryUiError.OTHER
 }
 

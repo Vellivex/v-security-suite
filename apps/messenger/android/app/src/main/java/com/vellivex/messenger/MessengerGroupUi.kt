@@ -34,11 +34,24 @@ private fun verifiedContacts(state: MessengerState): List<MessengerRoom> = state
         room.peerId != null && room.peerId != state.userId
 }.distinctBy { it.peerId }.sortedBy { it.title.lowercase() }
 
+internal fun groupContactMatches(room: MessengerRoom, search: String): Boolean {
+    val term = search.trim()
+    return term.isEmpty() || room.title.contains(term, ignoreCase = true) || room.peerId?.contains(term, ignoreCase = true) == true
+}
+
+@Composable
+private fun GroupContactSearch(search: String, enabled: Boolean, change: (String) -> Unit) {
+    OutlinedTextField(value = search, onValueChange = { change(it.take(256)) }, enabled = enabled,
+        label = { Text("Search contacts") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+}
+
 @Composable
 internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () -> Unit, create: (String, List<String>) -> Unit) {
     var name by remember { mutableStateOf("") }
+    var search by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf(emptySet<String>()) }
     val contacts = remember(state.rooms, state.userId) { verifiedContacts(state) }
+    val shown = remember(contacts, search) { contacts.filter { groupContactMatches(it, search) } }
     val invitees = contacts.mapNotNull { it.peerId }.filter { it in selected }
     val validName = normalizedGroupName(name)
     AlertDialog(onDismissRequest = { if (!creating) close() }, title = { Text("New group") },
@@ -54,7 +67,9 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
                 } else {
                     Text("Choose 2–${GROUP_MAX_MEMBERS - 1} verified contacts · ${invitees.size} selected", fontWeight = FontWeight.Medium)
                 }
-                for (contact in contacts) {
+                if (contacts.isNotEmpty()) GroupContactSearch(search, !creating) { search = it }
+                if (search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
+                for (contact in shown) {
                     val id = requireNotNull(contact.peerId)
                     val checked = id in invitees
                     Row(Modifier.fillMaxWidth().toggleable(value = checked, enabled = !creating && (checked || invitees.size < GROUP_MAX_MEMBERS - 1),
@@ -139,12 +154,16 @@ private fun GroupInviteDialog(contacts: List<MessengerRoom>, busy: Boolean, canc
     var chosen by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    val shown = remember(contacts, search) { contacts.filter { groupContactMatches(it, search) } }
     val selected = chosen?.takeIf { id -> contacts.any { it.peerId == id } }
     AlertDialog(onDismissRequest = { if (!sending) cancel() }, title = { Text("Add member") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (contacts.isEmpty()) Text("No other verified contacts to invite. Verify a contact in a direct conversation first.")
-                for (contact in contacts) {
+                if (contacts.isNotEmpty()) GroupContactSearch(search, !sending) { search = it; chosen = null; failed = false }
+                if (search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
+                for (contact in shown) {
                     val id = requireNotNull(contact.peerId)
                     Row(Modifier.fillMaxWidth().selectable(selected = id == selected, role = Role.RadioButton, enabled = !sending,
                         onClick = { chosen = id; failed = false }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,

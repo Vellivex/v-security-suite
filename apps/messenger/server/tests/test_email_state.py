@@ -24,6 +24,44 @@ class EmailStateTests(unittest.TestCase):
         self.state = EmailState(self.db, b"s" * 32, b"i" * 32, ip_hour_limit=2, now=lambda: self.now)
         self.email = "alice@example.test"
 
+    def test_view_once_account_race_expiry_restore_and_erasure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        owner = self.state.localpart_for(self.email)
+        other = self.state.localpart_for("bob@example.test")
+        epoch = self.state.view_epoch()
+        token = "a" * 43
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda _: self.state.claim_view(owner, epoch, token), range(12)))
+        self.assertEqual(results.count(True), 1)
+        restarted = EmailState(self.db, b"s"*32, b"i"*32, now=lambda: self.now)
+        self.assertFalse(restarted.claim_view(owner, epoch, token))
+        self.assertTrue(restarted.claim_view(other, epoch, token))
+        self.assertFalse(self.state.claim_view(owner, "forged", token))
+        with patch("vellivex_email_state.VIEW_ONCE_ACCOUNT_LIMIT", 1):
+            self.assertFalse(self.state.claim_view(owner, epoch, "b"*43))
+        with patch("vellivex_email_state.VIEW_ONCE_TOTAL_LIMIT", 2):
+            self.assertFalse(self.state.claim_view(other, epoch, "c"*43))
+        fresh = EmailState(self.db.parent / "restored.sqlite", b"s"*32, b"i"*32, now=lambda: self.now)
+        self.assertFalse(fresh.claim_view(owner, epoch, token))
+        with sqlite3.connect(self.db) as db:
+            rows = db.execute("SELECT owner,claim FROM view_once_receipts").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(len(blob) == 32 for row in rows for blob in row))
+            db.execute("INSERT INTO erasure_authorizations(localpart,state) VALUES(?, 'pending')", (owner,))
+        self.state.finish_erasure(owner)
+        self.assertFalse(self.state.claim_view(owner, epoch, "d"*43))
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(1, db.execute("SELECT count(*) FROM view_once_receipts").fetchone()[0])
+        self.now += 30 * DAY_SECONDS
+        self.state.prune()
+        self.assertFalse(self.state.claim_view(other, epoch, token))
+        self.assertTrue(self.state.claim_view(other, self.state.view_epoch(), "d"*43))
+        self.now -= 30 * DAY_SECONDS
+        self.assertFalse(self.state.claim_view(other, epoch, token))
+        with self.assertRaises(RuntimeError):
+            self.state.view_epoch()
+
     def challenge(self, email=None, address="192.0.2.1"):
         result = self.state.issue(email or self.email, address)
         self.state.set_delivery(result.id, True)

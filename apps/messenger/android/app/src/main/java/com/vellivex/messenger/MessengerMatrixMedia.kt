@@ -141,7 +141,7 @@ internal class MatrixMediaFile private constructor(
     }
 }
 
-internal class IncomingMedia(val meta: MessengerAttachment, val caption: String, val file: MatrixMediaFile)
+internal class IncomingMedia(val meta: MessengerAttachment, val caption: String, val file: MatrixMediaFile, val ticket: ViewOnceTicket? = null)
 
 internal fun incomingMedia(type: MessageType, server: String): IncomingMedia? {
     fun from(name: String, caption: String?, source: MediaSource, size: ULong?, mime: String?, duration: Long?, voice: Boolean, expected: String): IncomingMedia? {

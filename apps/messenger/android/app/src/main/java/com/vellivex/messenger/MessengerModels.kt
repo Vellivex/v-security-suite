@@ -45,6 +45,7 @@ data class MessengerRoom(
     val members: List<MessengerGroupMember> = emptyList(),
     val canInvite: Boolean = false,
     val canReadHistory: Boolean = false,
+    val pinned: Boolean = false,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
@@ -57,6 +58,7 @@ data class MessengerAttachment(
     val mimeType: String,
     val size: Long,
     val durationMillis: Long? = null,
+    val viewOnce: Boolean = false,
 )
 
 internal val MESSENGER_REACTIONS = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
@@ -79,6 +81,9 @@ data class MessengerMessage(
     val expiresAt: Long? = null,
     val callRecord: Boolean = false,
     val groupCallEvent: MessengerGroupCallEvent? = null,
+    val poll: MessengerPoll? = null,
+    val location: MessengerLocation? = null,
+    val openedHere: Boolean = false,
 )
 
 enum class MessengerVerificationStage { Incoming, Waiting, Compare, Done, Failed }
@@ -90,7 +95,7 @@ data class MessengerVerification(
     val numbers: List<Int> = emptyList(),
 )
 
-enum class MessengerRecovery { Checking, SetupRequired, KeyRequired, NoRecovery, OtherDevice, Ready }
+enum class MessengerRecovery { Checking, SetupRequired, KeyRequired, NoRecovery, Ready }
 
 data class MessengerState(
     val userId: String? = null,

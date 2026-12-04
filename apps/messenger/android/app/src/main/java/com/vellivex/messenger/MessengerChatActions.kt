@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -39,6 +41,7 @@ internal class MessengerChatActions(
     val forward: (String, String, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
     val timed: (String, ChatExpiry, String?, () -> Unit) -> Unit = { _, _, _, _ -> },
     val earlier: ((Boolean) -> Unit) -> Unit = { it(false) },
+    val setPinned: (Boolean) -> Unit = {},
 )
 
 internal fun replySummary(message: MessengerMessage?): String {
@@ -149,11 +152,18 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
 }
 
 @Composable
-internal fun ChatExpiryDialog(selected: ChatExpiry?, select: (ChatExpiry?) -> Unit, close: () -> Unit) {
-    AlertDialog(onDismissRequest = close, title = { Text("Timer for next text") }, text = { Column {
-        Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
-        for (duration in listOf(null) + ChatExpiry.entries) TextButton(onClick = { select(duration); close() }) {
-            Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
-        }
-    } }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
+internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
+    select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit) {
+    AlertDialog(onDismissRequest = { if (!saving) close() },
+        title = { Text(if (forConversation) "Default timer for my texts" else "Timer for next text") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (forConversation) Text("Applies to new texts and replies you write in this conversation on this device. Timed texts need a connection to send.")
+            Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
+            for (duration in listOf(null) + ChatExpiry.entries) TextButton(enabled = !saving,
+                onClick = { select(ChatTimerChoice(duration)) }) {
+                Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
+            }
+            if (inherit != null) TextButton(onClick = inherit) { Text("Use conversation default") }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        } }, confirmButton = { TextButton(enabled = !saving, onClick = close) { Text("Close") } })
 }

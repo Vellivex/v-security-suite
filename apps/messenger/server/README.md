@@ -27,7 +27,7 @@ The code expires after ten minutes. Five incorrect attempts exhaust a challenge.
 
 ## Verification
 
-    /tmp/vellivex-messenger-venv/bin/python -m unittest discover -s apps/messenger/server/tests
+    PYTHONPATH=apps/messenger/server /tmp/vellivex-messenger-venv/bin/python -m unittest discover -s apps/messenger/server/tests
     /tmp/vellivex-messenger-venv/bin/python apps/messenger/server/tests/smoke.py \
       --mailbox-key-file "$messenger_state/mailbox-key"
 

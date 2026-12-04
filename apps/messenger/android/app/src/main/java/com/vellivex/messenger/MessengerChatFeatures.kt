@@ -8,6 +8,9 @@ internal enum class ChatExpiry(val label: String, val millis: Long) {
     Week("7 days", 604_800_000),
 }
 
+// A choice holding null means explicitly Off. A missing choice inherits the conversation default.
+internal data class ChatTimerChoice(val duration: ChatExpiry?)
+
 internal const val EXPIRY_FIELD = "com.vellivex.timed_text"
 internal const val FORWARDED_FIELD = "com.vellivex.forwarded"
 internal const val TIMED_FALLBACK = "Disappearing message · open in an updated Vellivex Messenger"
@@ -35,7 +38,7 @@ internal fun MessengerState.withoutExpiredTexts(now: Long = System.currentTimeMi
     return copy(messages = messages.filter { it.expiresAt == null || it.expiresAt > now })
 }
 
-internal fun MessengerMessage.canForward() = expiresAt == null && !callRecord &&
+internal fun MessengerMessage.canForward() = location == null && poll == null && attachment?.viewOnce != true && expiresAt == null && !callRecord &&
     delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent) && messengerTransferName(text) == null
 
 internal fun MessengerMessage.canEdit() = own && attachment == null && canForward()
@@ -47,7 +50,7 @@ internal fun searchChatMessages(messages: List<MessengerMessage>, query: String)
     val needle = query.trim()
     if (needle.isEmpty()) return emptyList()
     return messages.asReversed().filter {
-        if (it.expiresAt != null) return@filter false
+        if (it.expiresAt != null || it.attachment?.viewOnce == true) return@filter false
         (it.attachment?.name?.contains(needle, ignoreCase = true) == true) ||
             (messengerTransferName(it.text) == null && it.text.contains(needle, ignoreCase = true)) ||
             it.sender.contains(needle, ignoreCase = true)

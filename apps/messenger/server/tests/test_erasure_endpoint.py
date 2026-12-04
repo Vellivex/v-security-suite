@@ -31,7 +31,7 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
         self.accounts = {}
         for name in (self.localpart, self.other):
             self.accounts[self.mxid(name)] = SimpleNamespace(is_guest=False, is_admin=False, appservice_id=None,
-                                                              is_deactivated=False, user_type=None)
+                                                              is_deactivated=False, user_type=None, creation_ts=123)
         self.lifecycle = SimpleNamespace(deactivate_account=AsyncMock(side_effect=self.deactivate))
         self.api = SimpleNamespace(
             _hs=SimpleNamespace(get_deactivate_account_handler=lambda: self.lifecycle),
@@ -45,6 +45,8 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
         self.module = SimpleNamespace(state=self.state, api=self.api, dev=True, mailer=self.mailer,
                                       requests=AddressBudget(), verifications=AddressBudget(), invited_localparts=None,
                                       mail_slots=SimpleNamespace(acquire=AsyncMock(), release=Mock()))
+        self.module.billing = Mock()
+        self.module.billing.act.return_value = {"state": "active"}
         self.flow = AccountErasure(self.module)
         self.credential = secrets.token_urlsafe(32)
 
@@ -73,6 +75,25 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
     async def post(self, op, body, **kwargs):
         return await ErasureResource(self.flow, op)._async_render_POST(self.req(body, **kwargs))
 
+    async def test_account_scoped_view_once_resource(self):
+        from vellivex_email_auth import ViewOnceResource
+        self.module.erasure = self.flow
+        resource = ViewOnceResource(self.module)
+        async def send(body, **args):
+            return await resource._async_render_POST(self.req(body, **args))
+        status, body = await send({"action": "epoch"})
+        self.assertEqual(status, 200)
+        claim = {"action": "claim", "epoch": body["epoch"], "token": "a" * 43}
+        self.assertEqual((200, {"granted": True}), await send(claim, device="primary"))
+        self.assertEqual((200, {"granted": False}), await send(claim, device="linked"))
+        with self.assertRaises(SynapseError):
+            await send(claim, device=None)
+        with self.assertRaises(SynapseError):
+            await send(dict(claim, owner=self.other))
+        self.accounts[self.mxid(self.localpart)].is_deactivated = True
+        with self.assertRaises(SynapseError):
+            await send({"action": "epoch"})
+
     async def challenge(self, action):
         self.now += 65
         self.assertEqual((await self.post("request", {"email":self.email, "action":action}))[0], 200)
@@ -85,6 +106,60 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
         body = {**await self.challenge("enroll"), "credential":credential or self.credential}
         self.assertEqual(await self.post("confirm", body), (200, {"state":"armed"}))
         return body
+
+    async def test_free_voluntary_closure_requires_fresh_device_bound_consent_and_commits_online(self):
+        self.module.billing.act.side_effect = AssertionError("Voluntary closure cannot depend on membership")
+        receipt = secrets.token_urlsafe(32)
+        with self.assertRaises(SynapseError):
+            await self.post("execute", {"credential": receipt})
+        challenge = await self.challenge("close")
+        body = {**challenge, "credential": receipt}
+        for candidate, device in (({**body, "action": "enroll"}, "phone"), (body, "different"),
+                                  ({**body, "code": "00000000" if body["code"] != "00000000" else "11111111"}, "phone")):
+            with self.assertRaises(SynapseError):
+                await self.post("confirm", candidate, device=device)
+        self.assertEqual(self.state.erasure_status(self.localpart), "unarmed")
+        self.lifecycle.deactivate_account.assert_not_awaited()
+        self.assertEqual(await self.post("confirm", body), (200, {"state": "pending"}))
+        self.assertEqual(await self.post("execute", {"credential": receipt}), (200, {"state": "complete"}))
+        self.assertFalse(self.accounts[self.mxid(self.other)].is_deactivated)
+
+    async def test_voluntary_closure_honours_an_earlier_offline_emergency_receipt_after_restore(self):
+        await self.arm()
+        receipt = secrets.token_urlsafe(32)
+        self.lifecycle.deactivate_account.side_effect = RuntimeError("temporary failure")
+        await self.post("confirm", {**await self.challenge("close"), "credential": receipt})
+        self.assertEqual(self.state.lookup_credential(self.credential), (self.localpart, "pending"))
+        replacement = EmailState(Path(self.root) / "replacement", b"z"*32, self.state.identity_secret)
+        replacement.import_closures(self.state.export_closures())
+        for secret in (receipt, self.credential):
+            self.assertEqual(replacement.lookup_credential(secret), (self.localpart, "pending"))
+        self.now += 61
+        self.lifecycle.deactivate_account.side_effect = self.deactivate
+        for secret in (receipt, self.credential):
+            self.assertEqual(await self.post("execute", {"credential": secret}), (200, {"state": "complete"}))
+
+    async def test_standard_cannot_enroll_or_finish_a_previously_requested_setup(self):
+        for state in ("available", "pending", "unavailable"):
+            self.module.billing.act.return_value = {"state": state}
+            with self.assertRaises(SynapseError):
+                await self.post("request", {"email": self.email, "action": "enroll"})
+        self.mailer.send.assert_not_called()
+        self.module.billing.act.return_value = {"state": "active", "complimentary": True}
+        challenge = await self.challenge("enroll")
+        self.module.billing.act.return_value = {"state": "available"}
+        with self.assertRaises(SynapseError):
+            await self.post("confirm", {**challenge, "credential": self.credential})
+        self.assertIsNone(self.state.lookup_credential(self.credential))
+
+    async def test_revocation_and_authorized_handoff_survive_expiry(self):
+        await self.arm()
+        self.module.billing.act.side_effect = RuntimeError("provider offline")
+        self.assertEqual((await self.post("confirm", await self.challenge("revoke")))[1], {"state": "unarmed"})
+        self.module.billing.act.side_effect = None
+        await self.arm()
+        self.module.billing.act.side_effect = RuntimeError("provider offline")
+        self.assertEqual(await self.post("execute", {"credential": self.credential}), (200, {"state": "complete"}))
 
     async def test_owner_device_purpose_and_ordinary_session_are_required(self):
         with self.assertRaises(SynapseError):

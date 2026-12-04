@@ -14,10 +14,16 @@ import org.matrix.rustcomponents.sdk.Session
 internal class MessengerErasure(
     context: Context,
     private val namespace: String = "default",
+    private val hardened: MessengerHardenedAccess = MessengerHardenedAccess(context, namespace),
+    private val scheduleClosureCheck: (Boolean) -> Unit = { replace ->
+        check(namespace == "default")
+        MessengerErasureWork.enqueueClosureCheck(context.applicationContext, replace)
+    },
     private val scheduleForTest: ((ErasurePhase, Boolean) -> Unit)? = null,
 ) {
     private val app = context.applicationContext
     private val file = ErasureTicketFile(app, namespace)
+    private val closureDraft = ErasureTicketFile(app, namespace, closureDraft = true)
     private val pin = MessengerAppLockStore(app, if (namespace == "default") "primary" else namespace)
     private val sessions = MessengerSessionStore(app, namespace)
     private val http = MessengerErasureHttp(app)
@@ -49,12 +55,31 @@ internal class MessengerErasure(
 
     private fun readForOwner(): ErasureTicket {
         val t = file.read()
-        if (t.phase == ErasurePhase.Preparing || t.phase == ErasurePhase.Armed) requireOwner(t, owner())
+        if (t.phase == ErasurePhase.Preparing || t.phase == ErasurePhase.Armed) {
+            // A committed PIN handoff is sufficient to finish after the session has been removed.
+            if (!(t.phase == ErasurePhase.Armed && pin.emergencyPending && !sessions.exists())) requireOwner(t, owner())
+        }
         return t
     }
 
     fun phase(): ErasurePhase = synchronized(disk) {
         try { readForOwner().phase } catch (_: Exception) { ErasurePhase.Unavailable }
+    }
+
+    fun hardenedUntil(userId: String): Long? = hardened.validUntil(userId)
+
+    private fun requireHardened(userId: String) {
+        if (hardenedUntil(userId) == null) throw MessengerFailure("Check Hardened access in Messenger to set up an emergency PIN.")
+    }
+
+    /** The disk lock also serializes this decision with normal sign-out and changes to the grant. */
+    fun unlock(pinCode: String): MessengerUnlockResult = synchronized(disk) {
+        val current = try { readForOwner() } catch (_: Exception) { return@synchronized MessengerUnlockResult.Denied }
+        if (current.phase.blocksMessenger || pin.emergencyPending) return@synchronized MessengerUnlockResult.Denied
+        if (current.phase == ErasurePhase.Armed && pin.emergencyEnabled) {
+            hardened.withValidReceipt(current.userId) { pin.unlock(pinCode) }?.let { return@synchronized it }
+        }
+        if (pin.verify(pinCode)) MessengerUnlockResult.Unlocked else MessengerUnlockResult.Denied
     }
 
     internal fun permitsSessionAccess(): Boolean = synchronized(disk) {
@@ -68,7 +93,12 @@ internal class MessengerErasure(
             if (phase() != ErasurePhase.Off || pin.emergencyEnabled || pin.emergencyPending || !signingOut.add(namespace))
                 throw MessengerFailure("Turn off Emergency PIN in App Lock and finish any erasure request before signing out.")
         }
-        try { action() } finally { synchronized(disk) { signingOut.remove(namespace) } }
+        try {
+            action()
+            synchronized(disk) {
+                if (!sessions.exists()) closureDraft.clearClosureDraft()
+            }
+        } finally { synchronized(disk) { signingOut.remove(namespace) } }
     }
 
     fun pendingChallenge(action: String): String? = safe {
@@ -87,6 +117,7 @@ internal class MessengerErasure(
         synchronized(enrollment) {
             if (!isValidMessengerEmail(email.trim())) throw MessengerFailure("Enter the email address for this account.")
             val s = owner()
+            if (action == "enroll") requireHardened(s.userId)
             val ticket = synchronized(disk) {
                 if (namespace in signingOut) throw MessengerFailure("Sign-out is in progress.")
                 val current = file.read()
@@ -122,6 +153,7 @@ internal class MessengerErasure(
         synchronized(enrollment) {
             if (!code.matches(Regex("[0-9]{8}"))) throw MessengerFailure("Enter the eight-digit email code.")
             val s = owner()
+            if (action == "enroll") requireHardened(s.userId)
             val previous = synchronized(disk) {
                 val t = file.read()
                 requireOwner(t, s)
@@ -189,11 +221,109 @@ internal class MessengerErasure(
         }
     }
 
+    fun voluntarySetup(userId: String): ErasureTicket? = synchronized(disk) {
+        val session = owner()
+        closureDraft.read().takeIf { it.phase == ErasurePhase.Preparing && it.userId == userId &&
+            it.userId == session.userId && it.deviceId == session.deviceId && it.origin == session.homeserverUrl }
+    }
+
+    fun requestVoluntaryClosure(userId: String, email: String): String = safe {
+        synchronized(enrollment) {
+            if (!isValidMessengerEmail(email.trim())) throw MessengerFailure("Enter your account email.")
+            val session = owner()
+            check(session.userId == userId)
+            val draft = synchronized(disk) {
+                check(namespace !in signingOut && !phase().blocksMessenger && !pin.emergencyPending)
+                voluntarySetup(userId) ?: run {
+                    val random = ByteArray(32).also(SecureRandom()::nextBytes)
+                    val receipt = try {
+                        Base64.encodeToString(random, Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE)
+                    } finally { random.fill(0) }
+                    ErasureTicket(ErasurePhase.Preparing, session.homeserverUrl, receipt, userId, session.deviceId, "close")
+                }
+            }
+            val id = http.post(session.homeserverUrl, "request", JSONObject().put("action", "close").put("email", email.trim()),
+                session.accessToken).getString("challenge_id")
+            check(id.length in 1..256)
+            synchronized(disk) {
+                requireOwner(draft, owner())
+                check(namespace !in signingOut && !phase().blocksMessenger && !pin.emergencyPending)
+                closureDraft.write(draft.copy(challenge = id))
+            }
+            id
+        }
+    }
+
+    fun confirmVoluntaryClosure(userId: String, challenge: String, code: String): Unit = safe {
+        synchronized(enrollment) {
+            val session = owner()
+            val draft = synchronized(disk) {
+                check(namespace !in signingOut && !phase().blocksMessenger && !pin.emergencyPending)
+                val saved = checkNotNull(voluntarySetup(userId))
+                requireOwner(saved, session)
+                check(challenge.isNotEmpty() && challenge == saved.challenge && code.matches(Regex("[0-9]{8}")))
+                saved.copy(submitted = true).also(closureDraft::write)
+            }
+            // Queue only a receipt check. If Android cannot schedule it now, launch repairs the
+            // durable handoff. No worker can submit consent or create a deletion authorization.
+            runCatching { scheduleClosureCheck(true) }
+            try {
+                val body = JSONObject().put("action", "close").put("challenge_id", challenge).put("code", code)
+                    .put("credential", draft.credential)
+                check(http.post(draft.origin, "confirm", body, session.accessToken).getString("state") == "pending")
+                adoptVoluntaryClosure(draft)
+            } catch (error: Exception) {
+                // A lost reply or revoked token can follow a successful commit. The random receipt
+                // can only match this operation once the service has accepted the deletion OTP.
+                if (!reconcileVoluntaryClosure()) throw error
+            }
+        }
+    }
+
+    fun resumeVoluntaryClosureCheck() {
+        if (synchronized(disk) { closureDraft.read().submitted }) scheduleClosureCheck(false)
+    }
+
+    fun reconcileVoluntaryClosure(): Boolean = synchronized(enrollment) {
+        val draft = synchronized(disk) { closureDraft.read() }
+        if (draft.phase == ErasurePhase.Off || !draft.submitted) return@synchronized false
+        try {
+            http.post(draft.origin, "execute", JSONObject().put("credential", draft.credential))
+        } catch (error: ErasureHttpFailure) {
+            if (error.status == 403) return@synchronized false
+            throw error
+        }
+        adoptVoluntaryClosure(draft)
+        true
+    }
+
+    private fun adoptVoluntaryClosure(draft: ErasureTicket) {
+        val needsPurge = synchronized(disk) {
+            if (closureDraft.read() != draft) return@synchronized false
+            val current = sessions.read()
+            val same = try { current?.session?.let { it.userId == draft.userId && it.deviceId == draft.deviceId &&
+                it.homeserverUrl == draft.origin } == true } finally { current?.storeKey?.fill(0) }
+            val primary = file.read()
+            // A sign-out or an intervening account change must never clear another user's local data.
+            if (same && !primary.phase.blocksMessenger && !pin.emergencyPending && namespace in signingOut)
+                throw IOException("Sign-out is in progress.")
+            val adopt = same && !primary.phase.blocksMessenger && !pin.emergencyPending
+            if (adopt) save(ErasureTicket(ErasurePhase.LocalPurgeRequired, draft.origin, draft.credential, voluntary = true))
+            if (adopt || !same || primary.phase.blocksMessenger) closureDraft.clearClosureDraft()
+            adopt
+        }
+        if (needsPurge) try { enqueue(ErasurePhase.LocalPurgeRequired) } catch (_: Exception) { }
+    }
+
+    fun isVoluntaryClosure(): Boolean = synchronized(disk) { file.read().voluntary }
+
     /** The Activity must authenticate the emergency PIN first. No network access occurs here. */
     fun beginErase(): Unit = safe {
         val phase = synchronized(disk) {
             val t = readForOwner()
             if (t.phase == ErasurePhase.Armed) {
+                // This durable PIN decision was already authorized. Completion must survive expiry.
+                check(pin.emergencyPending)
                 // Erasure workers need only the origin and the deletion-only credential.
                 save(ErasureTicket(ErasurePhase.LocalPurgeRequired, t.origin, t.credential))
                 ErasurePhase.LocalPurgeRequired
@@ -212,6 +342,7 @@ internal class MessengerErasure(
         val phase = synchronized(disk) {
             val t = file.read()
             if (t.phase == ErasurePhase.LocalPurgeRequired) {
+                closureDraft.clearClosureDraft()
                 save(t.copy(phase = ErasurePhase.PendingServer))
                 ErasurePhase.PendingServer
             } else {
@@ -256,7 +387,7 @@ internal class MessengerErasure(
             ErasurePhase.NeedsAttention
         }
         synchronized(disk) {
-            if (file.read() == t) save(if (next == ErasurePhase.Completed) ErasureTicket(next) else t.copy(phase = next))
+            if (file.read() == t) save(if (next == ErasurePhase.Completed) ErasureTicket(next, voluntary = t.voluntary) else t.copy(phase = next))
         }
         return true
     }

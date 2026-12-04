@@ -84,18 +84,23 @@ internal object MessengerCallNotifications {
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(EXTRA_TICKET, ticket.nonce)
         val card = PendingIntent.getActivity(context, ID, ring, flags)
-        val caller = Person.Builder().setName("Vellivex caller").build()
+        return incomingCard(context, "Vellivex caller", invite.video, invite.expiresAt, card, decline, answer)
+    }
+
+    fun incomingCard(context: Context, publicTitle: String, video: Boolean, expiresAt: Long,
+        card: PendingIntent, decline: PendingIntent, answer: PendingIntent): Notification {
+        val caller = Person.Builder().setName(publicTitle).build()
         val builder = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_messenger_notification)
             .setContentIntent(card)
-            .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer).setIsVideo(invite.video))
+            .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer).setIsVideo(video))
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setLocalOnly(true)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setTimeoutAfter((invite.expiresAt - System.currentTimeMillis()).coerceIn(1L, CALL_INVITE_LIFETIME + 10_000))
+            .setTimeoutAfter((expiresAt - System.currentTimeMillis()).coerceIn(1L, CALL_INVITE_LIFETIME + 10_000))
         // Android checks full-screen access when the notification is posted. If access is
         // denied it strips this intent and can show a heads-up call with actionable content.
         // Omitting it here can make Android reject this standalone CallStyle entirely.

@@ -146,6 +146,8 @@ class MessengerLocalSynapseTest {
                 assertFalse("The app accepted a plaintext invite", bob.joinRoom(plainRoom))
                 assertFalse("The app opened a plaintext room", bob.openRoom(plainRoom))
                 assertFalse("The server unexpectedly joined Bob to the plaintext room", fixture.isJoined(plainToken, plainRoom, bobUserId))
+                assertTrue("Could not decline a direct invitation without joining", bob.declineInvitation(plainRoom))
+                assertFalse("Decline unexpectedly joined the room", fixture.isJoined(plainToken, plainRoom, bobUserId))
             }
 
             // Plain Matrix HTTP reads show the server event without running any decryption code.

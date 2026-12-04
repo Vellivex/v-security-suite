@@ -12,8 +12,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -96,14 +98,16 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
     var caption by remember { mutableStateOf("") }
+    var sendOnce by remember { mutableStateOf(false) }
+    var onceViewer by remember { mutableStateOf<MessengerAttachment?>(null) }
     var openedId by remember { mutableStateOf<String?>(null) }
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var confirmation by remember { mutableStateOf<MediaRead?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var progress by remember { mutableStateOf<String?>(null) }
     var runningJob by remember { mutableStateOf<Job?>(null) }
-    fun clearDraft() { draft?.bytes?.fill(0); draft = null; caption = "" }
-    fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null }
+    fun clearDraft() { draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false }
+    fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null; onceViewer = null }
     fun clearUi() {
         runningJob?.cancel(); runningJob = null; progress = null
         choosing = false; gifCatalog = false; browsing = null; recording = false; notice = null; confirmation = null
@@ -111,6 +115,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         clearDraft(); clearPreview()
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (onceViewer != null) clearUi() }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearUi() }
     BackHandler(enabled = openedId != null) { clearUi() }
     LaunchedEffect(state.selectedRoom.allowsMediaRead()) {
@@ -141,6 +146,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     }
     fun read(request: MediaRead, approvedMobile: Boolean = false) {
         val attachment = request.event.attachment ?: return
+        if (attachment.viewOnce && (request.export != null || request.event.own || request.event.openedHere)) return
         if (!isMediaWifi(context)) when (mediaPolicy(context)) {
             MobileMediaPolicy.WifiOnly -> { notice = "Connect to Wi-Fi to download this attachment, or change Media and storage in your profile."; return }
             MobileMediaPolicy.Ask -> if (!approvedMobile) { confirmation = request; return }
@@ -148,7 +154,10 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         }
         val destination = request.export
         task(if (destination == null) "Downloading attachment…" else "Saving attachment…") {
-            val bytes = repo.readAttachment(room, request.event.id) ?: throw MessengerFailure("Couldn’t download this attachment. Check your connection and try again.")
+            val bytes = if (attachment.viewOnce) {
+                repo.openViewOnce(room, request.event.id) ?: throw MessengerFailure("View-once media needs a connection. The item may have been opened on another device, expired, or become unavailable.")
+            } else repo.readAttachment(room, request.event.id)
+                ?: throw MessengerFailure("Couldn’t download this attachment. Check your connection and try again.")
             var retained = false
             try {
                 if (bytes.size !in 1..MAX_ATTACHMENT_BYTES) throw MessengerFailure("This attachment exceeds the download limit.")
@@ -171,6 +180,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     }
     fun chooseSave(message: MessengerMessage) {
         val attachment = message.attachment ?: return
+        if (attachment.viewOnce) return
         if (!isMediaWifi(context) && mediaPolicy(context) == MobileMediaPolicy.WifiOnly) {
             notice = "Connect to Wi-Fi to save this attachment, or change Media and storage in your profile."
             return
@@ -233,7 +243,22 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     val selectedSource = browsing
     val pending = draft
     val operation = progress
+    val once = onceViewer
     val pane: (@Composable () -> Unit)? = when {
+        once != null -> { {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(once.name, style = MaterialTheme.typography.titleLarge)
+                previewBytes?.let { MessengerMediaPreview(once, it) }
+                progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                notice?.let { Text(it) }
+                confirmation?.let { request ->
+                    Text("Download using mobile data?")
+                    TextButton(onClick = { confirmation = null; read(request, approvedMobile = true) }) { Text("Download") }
+                }
+                TextButton(onClick = ::clearUi) { Text("Close") }
+            }
+        } }
         choosing -> { {
             BackHandler { choosing = false }
             Column(Modifier.fillMaxSize().testTag("attachment_choices").verticalScroll(rememberScrollState()).padding(16.dp),
@@ -295,15 +320,25 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 Text("Review attachment", style = MaterialTheme.typography.titleLarge)
                 Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
                 MessengerMediaPreview(info, pending.bytes)
-                OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
+                if (info.allowsViewOnce()) {
+                    Row(Modifier.fillMaxWidth().toggleable(value = sendOnce, enabled = progress == null, role = Role.Checkbox,
+                        onValueChange = { sendOnce = it }), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = sendOnce, onCheckedChange = null)
+                        Text("View once", modifier = Modifier.padding(start = 8.dp))
+                    }
+                    if (sendOnce) Text("Each recipient account gets one opening across its devices. Open within 30 days while online. Recipients can still capture a copy.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                if (!sendOnce) OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
                     modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
                 progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
                 TextButton(enabled = state.canSend && progress == null && !state.busy, onClick = {
-                    val text = caption.trim()
+                    val viewOnce = sendOnce
+                    val text = if (viewOnce) "" else caption.trim()
                     task("Sending attachment…") {
                         val payload = pending.bytes.copyOf()
                         try {
-                            if (repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text)) clearDraft()
+                            if (repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text, viewOnce)) clearDraft()
                             else notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
                         } finally { payload.fill(0) }
                     }
@@ -341,8 +376,9 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         selection = selection,
         attach = { clearUi(); choosing = true },
         preview = { event ->
-            if (runningJob?.isActive != true) {
+            if (runningJob?.isActive != true && (event.attachment?.viewOnce != true || (!event.own && !event.openedHere))) {
                 clearUi()
+                onceViewer = event.attachment?.takeIf { it.viewOnce }
                 openedId = event.id
                 read(MediaRead(event))
             }
@@ -367,7 +403,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             if (detail != null) Text(detail)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = ::clearUi) { Text("Close") }
-                if (bytes != null) TextButton(onClick = { chooseSave(event) }) { Text("Save a copy…") }
+                if (bytes != null && event.attachment?.viewOnce != true) TextButton(onClick = { chooseSave(event) }) { Text("Save a copy…") }
                 if (detail != null && bytes == null) TextButton(onClick = {
                     notice = null
                     read(MediaRead(event))

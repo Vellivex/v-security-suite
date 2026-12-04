@@ -7,6 +7,9 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 import json
 import secrets
+from tempfile import TemporaryDirectory
+
+from emergency_membership_fixture import prepare, grant
 import time
 
 
@@ -117,6 +120,12 @@ def main():
     assert status == 200, status
     status, control = http("POST", origin, matrix + "login", {"type": "m.login.token", "token": second_verified["login_token"]})
     assert status == 200, status
+    assert http("POST", origin, "/_synapse/client/vellivex/erasure/request",
+                {"email": email, "action": "enroll"}, session["access_token"])[0] == 403
+    with TemporaryDirectory() as temporary:
+        fixture = Path(temporary) / "issuer"
+        prepare(fixture)
+        grant(options.mailbox_key_file.resolve().parent, email, fixture)
     check_owner_erasure(origin, mailbox, secret, email, session["access_token"])
     assert http("GET", origin, matrix + "account/whoami", bearer=control["access_token"])[0] == 200
     assert http("POST", origin, matrix + "logout", {}, bearer=control["access_token"])[0] == 200

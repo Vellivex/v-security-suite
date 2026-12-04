@@ -1,5 +1,13 @@
 package com.vellivex.messenger
 
+import java.util.UUID
+
+import kotlinx.coroutines.runBlocking
+
+import androidx.compose.ui.test.assertIsNotEnabled
+
+import androidx.test.platform.app.InstrumentationRegistry
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,10 +22,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
@@ -31,6 +43,92 @@ import org.junit.runner.RunWith
 class MessengerChatLayoutTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @Test fun composerRestoresMyTimerAfterTheExplicitUntimedTextAndProtectsOfflineSend() {
+        val fixture = conversation(emptyList())
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val namespace = "timer-${UUID.randomUUID()}"
+        val prefs = MessengerAlertPreferences(context, namespace)
+        val repository = MatrixRepository(context, namespace)
+        val account = requireNotNull(fixture.userId)
+        val room = requireNotNull(fixture.selectedRoomId)
+        val connection = mutableStateOf(MessengerConnection.Synced)
+        val delivered = mutableListOf<ChatExpiry?>()
+        try {
+            assertTrue(prefs.setTextTimer(account, room, ChatTimerChoice(ChatExpiry.Day)))
+            val actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> },
+                timed = { _, duration, _, done -> delivered += duration; done() })
+            compose.setContent {
+                Chat(state = fixture.copy(connection = connection.value), back = {}, send = { _, done -> delivered.add(null); done() },
+                    retry = {}, verify = {}, join = {}, activityRepository = repository, actions = actions)
+            }
+            val timedLabel = "Next text disappears after 24 hours"
+            compose.waitUntil(10_000) { compose.onAllNodesWithText(timedLabel).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(hasSetTextAction()).performTextReplacement("First message")
+            compose.onNodeWithContentDescription("Send message").performClick()
+            compose.onNodeWithText(timedLabel).performClick()
+            compose.onNodeWithText("Off").performClick()
+            compose.onNode(hasSetTextAction()).performTextReplacement("One untimed text")
+            compose.onNodeWithContentDescription("Send message").performClick()
+            compose.onNodeWithText(timedLabel).assertIsDisplayed()
+            compose.onNode(hasSetTextAction()).performTextReplacement("Wait for connection")
+            compose.runOnIdle { connection.value = MessengerConnection.Offline }
+            compose.onNodeWithContentDescription("Send message").assertIsNotEnabled()
+            compose.runOnIdle { connection.value = MessengerConnection.Synced }
+            compose.onNodeWithContentDescription("Send message").performClick()
+            compose.runOnIdle { assertEquals(listOf(ChatExpiry.Day, null, ChatExpiry.Day), delivered) }
+        } finally {
+            runBlocking { repository.close() }
+            prefs.clearForEmergency()
+        }
+    }
+
+    @Test
+    fun inboxSearchFindsGroupNamesAndDirectIdsAndOpensAMatch() {
+        val fixture = conversation(emptyList())
+        val direct = fixture.rooms.single().copy(title = "Casey")
+        val group = direct.copy(id = "!group:example.test", title = "Weekend plans", isGroup = true, peerId = null)
+        var opened: String? = null
+        compose.setContent {
+            Inbox(fixture.copy(rooms = listOf(direct, group)), profile = {}, newChat = {}, nearby = {},
+                open = { opened = it }, refresh = {})
+        }
+        compose.onNodeWithContentDescription("Search chats").performClick()
+        val input = compose.onNode(hasSetTextAction())
+        input.performTextReplacement(" WEEKEND ")
+        compose.onNodeWithText(group.title).assertIsDisplayed()
+        compose.onNodeWithText(direct.title).assertDoesNotExist()
+        input.performTextReplacement("@LAYOUT-PEER")
+        compose.onNodeWithText(group.title).assertDoesNotExist()
+        compose.onNodeWithText(direct.title).performClick()
+        compose.runOnIdle { assertEquals(direct.id, opened) }
+        input.performTextReplacement("missing")
+        compose.onNodeWithText("No matching conversations").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Close conversation search").performClick()
+        compose.onNodeWithText(direct.title).assertIsDisplayed()
+        compose.onNodeWithText(group.title).assertIsDisplayed()
+    }
+
+    @Test
+    fun decliningADirectInvitationRequiresConfirmationAndNeverAcceptsIt() {
+        val seed = conversation(emptyList())
+        val pending = seed.rooms.single().copy(membership = MessengerMembership.Invited, peerVerified = false)
+        var declined: String? = null
+        var accepted = false
+        compose.setContent {
+            Chat(seed.copy(rooms = listOf(pending)), {}, { _, _ -> }, {}, {}, { accepted = true },
+                declineInvitation = { declined = it })
+        }
+        compose.onNodeWithText("Decline invitation").performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertEquals(null, declined) }
+        compose.onNodeWithText("Decline invitation").performClick()
+        compose.onNodeWithText("Decline", substring = false).performClick()
+        compose.runOnIdle {
+            assertEquals(pending.id, declined)
+            assertEquals(false, accepted)
+        }
+    }
 
     @Test
     fun latestReplyRemainsVisibleWhenTheViewportShrinks() {

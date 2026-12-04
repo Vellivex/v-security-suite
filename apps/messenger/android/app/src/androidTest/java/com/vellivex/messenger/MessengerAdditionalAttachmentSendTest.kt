@@ -11,6 +11,7 @@ import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasTestTag
@@ -56,7 +57,7 @@ class MessengerAdditionalAttachmentSendTest {
         check(!lock.enabled && !MessengerSessionStore(context, "default").exists()) { "Fresh synthetic device required" }
         val id = UUID.randomUUID().toString()
         val sender = (context.applicationContext as MessengerApplication).repository
-        val peer = MatrixRepository(context, "media-send-$id")
+        var peer = MatrixRepository(context, "media-send-$id")
         val resolver = context.contentResolver
         val rows = mutableListOf<Uri>()
         val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
@@ -188,6 +189,63 @@ class MessengerAdditionalAttachmentSendTest {
                 delay(1_500) // Capture a decodable note from the emulator's private virtual input.
                 tap("Stop and review")
                 sendAndCheckPeer("Recorded voice note", "Voice note.m4a", MessengerAttachmentKind.Voice)
+                val opened = mutableListOf<String>()
+                for ((pick, name, original) in listOf(Triple("Photo", "$id.png", photo), Triple("Short video", "$id.mp4", video))) {
+                    attach(pick)
+                    tap(name)
+                    tap("View once")
+                    tap("Send attachment")
+                    val kind = if (pick == "Photo") MessengerAttachmentKind.Image else MessengerAttachmentKind.Video
+                    val event = requireNotNull(withTimeoutOrNull(60_000) {
+                        peer.state.first { state -> state.messages.any { it.attachment?.viewOnce == true && it.attachment.kind == kind } }
+                    }).messages.single { it.attachment?.viewOnce == true && it.attachment.kind == kind }
+                    assertFalse(event.attachment!!.name.contains(id))
+                    checkNotNull(withTimeoutOrNull(60_000) { sender.state.first { s -> s.messages.any { it.id == event.id && it.own } } })
+                    assertTrue(sender.openViewOnce(room, event.id) == null)
+                    assertTrue(peer.readAttachment(room, event.id) == null)
+                    assertFalse(peer.forwardMessage(room, event.id, room))
+                    val plaintext = requireNotNull(peer.openViewOnce(room, event.id))
+                    try { assertArrayEquals(original, plaintext) } finally { plaintext.fill(0) }
+                    assertTrue(peer.openViewOnce(room, event.id) == null)
+                    opened += event.id
+                    expectUnlocked("Write a message")
+                }
+                peer.close()
+                peer = MatrixRepository(context, "media-send-$id")
+                assertTrue(peer.restore())
+                checkNotNull(withTimeoutOrNull(60_000) { peer.state.first { s -> s.rooms.any { it.id == room && it.peerVerified } } })
+                assertTrue(peer.openRoom(room))
+                checkNotNull(withTimeoutOrNull(60_000) {
+                    peer.state.first { s -> opened.all { id -> s.messages.any { it.id == id && it.openedHere } } }
+                })
+                for (event in opened) assertTrue(peer.openViewOnce(room, event) == null)
+                // A device whose local receipts are absent must still be refused by the live fixture's account ledger.
+                peer.close()
+                val store = MessengerSessionStore(context, "media-send-$id")
+                val saved = requireNotNull(store.read())
+                try {
+                    val markers = requireNotNull(store.sdkDirectory(saved).listFiles { file -> file.name.startsWith("opened-") })
+                    assertEquals(opened.size, markers.size)
+                    markers.forEach { check(it.delete()) }
+                } finally { saved.storeKey.fill(0) }
+                peer = MatrixRepository(context, "media-send-$id")
+                assertTrue(peer.restore())
+                checkNotNull(withTimeoutOrNull(60_000) { peer.state.first { s -> s.rooms.any { it.id == room && it.peerVerified } } })
+                assertTrue(peer.openRoom(room))
+                checkNotNull(withTimeoutOrNull(60_000) {
+                    peer.state.first { s -> opened.all { id -> s.messages.any { it.id == id && !it.openedHere } } }
+                })
+                for (event in opened) assertTrue(peer.openViewOnce(room, event) == null)
+                assertTrue(peer.sendAttachment(room, "$id.png", "image/png", photo, viewOnce = true))
+                expectUnlocked("Open once")
+                tap("Open once")
+                compose.waitUntil("private photo preview", 60_000) {
+                    compose.onAllNodes(hasContentDescription("View-once photo")).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertFalse(hasTextNode("Save a copy…"))
+                tap("Close")
+                expectUnlocked("Opened")
+                assertFalse(hasTextNode("Open once"))
                 assertTrue(lock.enabled)
             }
         } finally {

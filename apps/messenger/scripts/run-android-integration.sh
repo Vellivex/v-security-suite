@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -86,6 +86,16 @@ trap cleanup EXIT
 python3.12 -m venv "$work_dir/venv"
 python="$work_dir/venv/bin/python"
 "$python" -m pip install -r "$messenger_dir/server/requirements.txt"
+if [[ $# == 1 && $suite == all ]]; then
+  fixture_tool="$messenger_dir/server/tests/emergency_membership_fixture.py"
+  if [[ -n ${MESSENGER_DEBUG_APK_DIR:-} ]]; then
+    fixture_issuer=${MESSENGER_EMERGENCY_FIXTURE_DIR:?Prebuilt full-suite debug APKs require their matching synthetic issuer directory}
+  else
+    fixture_issuer="$work_dir/fixture-issuer"
+    "$python" "$fixture_tool" "$fixture_issuer"
+    export ORG_GRADLE_PROJECT_messengerEmergencyFixturePublic="$fixture_issuer/public"
+  fi
+fi
 if [[ $# == 1 ]]; then
   apk_dir=${MESSENGER_DEBUG_APK_DIR:-}
   if [[ -z $apk_dir ]]; then
@@ -211,6 +221,9 @@ if (( $# >= 3 )); then
     "${adb[@]}" install -t --abi arm64-v8a "$app_apk"
     verify_installed_arm64 "$target_app_version"
   fi
+elif [[ $suite == standard-upgrade ]]; then
+  previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built Alpha20 debug APK}")
+  "${adb[@]}" install -t "$previous_app_apk"
 else
   "${adb[@]}" install -t "$app_apk"
 fi
@@ -327,6 +340,31 @@ run_hardened_tests() {
 }
 
 case "$suite" in
+  standard-ui)
+    run_instrumentation MessengerChatLayoutTest
+    run_instrumentation MessengerNotificationPreferencesTest
+    run_instrumentation MessengerLocationUiTest
+    run_instrumentation MessengerPollUiTest
+    run_instrumentation MessengerAppLockStoreTest
+    run_instrumentation MessengerAppLockFlowTest
+    run_instrumentation MessengerAppLockSettingsFlowTest
+    run_instrumentation MessengerEmergencyUiTest
+    run_instrumentation MessengerErasureTransportTest
+    exit ;;
+  standard-accounts)
+    start_synapse direct
+    run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_key"
+    stop_synapse
+    start_synapse linked-devices
+    run_instrumentation MessengerLinkedDevicesTest -e messengerMailboxKey "$mailbox_key"
+    exit ;;
+  standard-upgrade)
+    start_synapse upgrade
+    run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion 20
+    "${adb[@]}" shell am force-stop "$test_app"
+    "${adb[@]}" install -r -t "$app_apk"
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion 20 -e messengerUpgradeTargetVersion 22
+    exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot
     run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key"
@@ -473,7 +511,10 @@ if [[ $# == 1 && $overall_status == 0 ]]; then
   [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
   [[ "$("${adb[@]}" shell pm clear "$test_app" | tr -d '\r')" == Success ]]
   start_synapse emergency
-  run_instrumentation 'MessengerEmergencyDeviceTest#enrollOwnedFixtureAndSeedChat' \
+  run_instrumentation 'MessengerEmergencyDeviceTest#seedOwnedFixtureChat' \
+    -e messengerEmergencyFixture isolated -e messengerMailboxKey "$mailbox_key"
+  "$python" "$fixture_tool" "$fixture_issuer" --state "$work_dir/emergency" --email erase-owner@example.test
+  run_instrumentation 'MessengerEmergencyDeviceTest#enrollOwnedFixture' \
     -e messengerEmergencyFixture isolated -e messengerMailboxKey "$mailbox_key"
   unset mailbox_key
   "${adb[@]}" reverse --remove tcp:8008

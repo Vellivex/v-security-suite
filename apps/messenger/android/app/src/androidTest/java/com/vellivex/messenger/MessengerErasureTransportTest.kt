@@ -8,7 +8,11 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketException
+import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.Executors
 import org.json.JSONObject
@@ -25,19 +29,46 @@ class MessengerErasureTransportTest {
     private val namespace = "erase-test-${UUID.randomUUID()}"
     private val sessions = MessengerSessionStore(context, namespace)
     private val queued = mutableListOf<ErasurePhase>()
+    private val closureChecks = mutableListOf<Boolean>()
     private val mailbox = "tester@example.test"
     private val file = File(context.noBackupFilesDir, "messenger-erasure-$namespace")
-    private fun journal() = MessengerErasure(context, namespace) { phase, _ -> queued += phase }
-    private fun signIn(origin: String, device: String = "SYNTHETIC") {
+    private val user = "@fixture:example.test"
+    private val normal = "314159"
+    private val emergency = "271828"
+    private val lock = MessengerAppLockStore(context, namespace)
+    private val issuer = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+    private var now = 1000L
+    private fun access() = MessengerHardenedAccess(context, namespace, { now }) { issuer.public.encoded }
+    private fun journal() = MessengerErasure(context, namespace, access(), { replace -> closureChecks += replace }) { phase, _ -> queued += phase }
+
+    private fun receipt(subject: String = user): String {
+        val encode = Base64.getUrlEncoder().withoutPadding()
+        val payload = "${HardenedReceipt.SKU}\n$subject\n$now\n${now + 3600}".encodeToByteArray()
+        val prefix = "VXH1." + encode.encodeToString(payload)
+        val signature = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(issuer.private)
+            update(prefix.encodeToByteArray())
+        }.sign()
+        return prefix + "." + encode.encodeToString(signature)
+    }
+
+    private fun signIn(origin: String, device: String = "SYNTHETIC", entitled: Boolean = true, id: String = user) {
         val s = Session(accessToken = "synthetic-session-only", refreshToken = null,
-            userId = "@fixture:example.test", deviceId = device, homeserverUrl = origin, oauthData = null,
+            userId = id, deviceId = device, homeserverUrl = origin, oauthData = null,
             slidingSyncVersion = SlidingSyncVersion.NATIVE)
         val record = sessions.newSession(s)
-        try { sessions.write(record) } finally { record.storeKey.fill(0) }
+        try {
+            sessions.write(record)
+            File(sessions.sdkDirectory(record), "matrix-sdk-crypto.sqlite3").writeBytes(byteArrayOf(1))
+            if (entitled) assertTrue(access().accept(id, receipt(id)))
+        } finally { record.storeKey.fill(0) }
+        if (!lock.enabled) assertTrue(lock.enroll(normal))
     }
 
     @After fun cleanup() {
         sessions.clear()
+        assertTrue(lock.clearAfterEmergencyHandoff())
+        ErasureTicketFile(context, namespace, closureDraft = true).clearClosureDraft()
         AtomicFile(file).delete()
         KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry("com.vellivex.messenger.erasure.$namespace") }
     }
@@ -58,6 +89,12 @@ class MessengerErasureTransportTest {
         assertFalse(raw.contains("synthetic-session-only"))
         assertFalse(raw.contains(mailbox))
 
+        assertThrows(MessengerFailure::class.java) { client.beginErase() }
+        assertTrue(lock.setEmergencyPin(normal, emergency, emergency))
+        assertEquals(MessengerUnlockResult.Unlocked, client.unlock(normal))
+        assertEquals(MessengerUnlockResult.Emergency, client.unlock(emergency))
+        now += 4000
+        sessions.clear()
         client.beginErase()
         assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
         assertEquals(listOf(ErasurePhase.LocalPurgeRequired), queued)
@@ -127,6 +164,8 @@ class MessengerErasureTransportTest {
                 assertTrue(sessions.exists())
                 assertTrue(privateFixture.isFile)
 
+                assertTrue(lock.setEmergencyPin(normal, emergency, emergency))
+                assertEquals(MessengerUnlockResult.Emergency, client.unlock(emergency))
                 client.beginErase()
                 assertFalse(repo.restore())
                 assertTrue(repo.purgeForEmergency())
@@ -144,6 +183,106 @@ class MessengerErasureTransportTest {
                 assertEquals(ErasurePhase.PendingServer, client.phase())
             } finally { repo.close() }
         }
+    }
+
+    @Test fun freeCannotEnrollAndDormantLegacyPinCannotUnlockEraseOrChangeSettings() = ErasureProbe().use { probe ->
+        signIn(probe.url, entitled = false)
+        val client = journal()
+        assertThrows(MessengerFailure::class.java) { client.beginEnrollment(mailbox) }
+        assertEquals(ErasurePhase.Off, client.phase())
+        assertEquals(MessengerUnlockResult.Unlocked, client.unlock(normal))
+        assertTrue(access().accept(user, receipt()))
+        val challenge = client.beginEnrollment(mailbox)
+        now += 3600
+        assertThrows(MessengerFailure::class.java) { client.finishEnrollment(challenge, "12345678") }
+        assertTrue(access().accept(user, receipt()))
+        client.finishEnrollment(challenge, "12345678")
+        assertTrue(lock.setEmergencyPin(normal, emergency, emergency))
+        probe.hardenedState = "available"
+        assertEquals("available", access().refresh(user).state)
+        assertNull(access().validUntil(user))
+        assertEquals(MessengerUnlockResult.Denied, client.unlock(emergency))
+        assertFalse(lock.setBiometricEnabled(emergency, true))
+        assertEquals(MessengerUnlockResult.Unlocked, client.unlock(normal))
+        assertFalse(lock.emergencyPending)
+        assertTrue(queued.isEmpty())
+        assertEquals(0, probe.submissions)
+        val revoke = client.beginRevocation(mailbox)
+        client.finishRevocation(revoke, "12345678")
+        assertTrue(lock.removeEmergencyPin(normal))
+        assertTrue(lock.disable(normal))
+    }
+
+    @Test fun voluntaryClosureNeedsOnlineConsentAndRecoversALostConfirmationWithoutEmergencyAccess() = ErasureProbe().use { probe ->
+        signIn(probe.url, entitled = false)
+        assertTrue(lock.disable(normal))
+        val client = journal()
+        val challenge = client.requestVoluntaryClosure(user, mailbox)
+        assertFalse(checkNotNull(journal().voluntarySetup(user)).submitted)
+        assertEquals(ErasurePhase.Off, client.phase())
+        assertThrows(MessengerFailure::class.java) { client.confirmVoluntaryClosure(user, challenge, "00000000") }
+        assertEquals(ErasurePhase.Off, client.phase())
+        assertFalse(lock.emergencyPending)
+        assertTrue(queued.isEmpty())
+        probe.loseReply = true
+        journal().confirmVoluntaryClosure(user, challenge, "12345678")
+        assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
+        assertTrue(client.isVoluntaryClosure())
+        sessions.clear()
+        client.localPurgeCompleted()
+        assertTrue(client.submitPending())
+        assertEquals(ErasurePhase.Completed, journal().phase())
+        assertTrue(journal().isVoluntaryClosure())
+        journal().dismissCompleted()
+        assertEquals(ErasurePhase.Off, client.phase())
+    }
+
+    @Test fun lostClosureReplyIsReconciledAfterTheDeviceReconnects() = ErasureProbe().use { probe ->
+        signIn(probe.url, entitled = false)
+        val client = journal()
+        val challenge = client.requestVoluntaryClosure(user, mailbox)
+        client.resumeVoluntaryClosureCheck()
+        assertTrue(closureChecks.isEmpty())
+        probe.loseReply = true
+        probe.executeStatus = 503
+        assertThrows(MessengerFailure::class.java) { client.confirmVoluntaryClosure(user, challenge, "12345678") }
+        assertEquals(listOf(true), closureChecks)
+        assertEquals(ErasurePhase.Off, client.phase())
+        journal().resumeVoluntaryClosureCheck()
+        assertEquals(listOf(true, false), closureChecks)
+        probe.executeStatus = 200
+        assertTrue(journal().reconcileVoluntaryClosure())
+        assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
+        assertTrue(journal().isVoluntaryClosure())
+    }
+
+    @Test fun abandonedVoluntaryRequestCanNeverClearAnotherAccountsPhone() = ErasureProbe().use { probe ->
+        signIn(probe.url, entitled = false)
+        val client = journal()
+        val challenge = client.requestVoluntaryClosure(user, mailbox)
+        assertThrows(MessengerFailure::class.java) { client.confirmVoluntaryClosure(user, challenge, "00000000") }
+        val old = checkNotNull(client.voluntarySetup(user))
+        signIn(probe.url, entitled = false, id = "@other:example.test")
+        probe.credential = old.credential // The first owner's service processed a delayed confirmation.
+        assertTrue(client.reconcileVoluntaryClosure())
+        assertEquals(ErasurePhase.Off, client.phase())
+        assertTrue(queued.isEmpty())
+        assertTrue(sessions.exists())
+    }
+
+    @Test fun expiredOfflineReceiptAndChangedAccountCannotActivateStoredPin() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        val client = journal()
+        client.finishEnrollment(client.beginEnrollment(mailbox), "12345678")
+        assertTrue(lock.setEmergencyPin(normal, emergency, emergency))
+        now += 3600
+        assertEquals(MessengerUnlockResult.Denied, client.unlock(emergency))
+        assertEquals(MessengerUnlockResult.Unlocked, client.unlock(normal))
+        signIn(probe.url, id = "@other:example.test")
+        assertFalse(access().accept("@other:example.test", receipt(user)))
+        assertEquals(MessengerUnlockResult.Denied, client.unlock(emergency))
+        assertFalse(lock.emergencyPending)
+        assertTrue(queued.isEmpty())
     }
 
     @Test fun damagedGrantNeverTriggersErasure() = ErasureProbe().use { probe ->
@@ -168,6 +307,7 @@ private class ErasureProbe : AutoCloseable {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val executor = Executors.newSingleThreadExecutor()
     val url = "http://127.0.0.1:${server.localPort}"
+    @Volatile var hardenedState = "available"
     @Volatile var credential = ""
     @Volatile var executeStatus = 200
     @Volatile var submissions = 0
@@ -193,12 +333,16 @@ private class ErasureProbe : AutoCloseable {
                     var status = 200
                     val reply = JSONObject()
                     if (route != "execute" && headers["authorization"] != "Bearer synthetic-session-only") status = 403
+                    else if (request.startsWith("POST /_synapse/client/vellivex/hardened/status ")) reply.put("state", hardenedState)
                     else when (route) {
                         "request" -> reply.put("challenge_id", "fixture-${body.getString("action")}")
                         "confirm" -> {
-                            val enroll = body.getString("action") == "enroll"
-                            credential = if (enroll) body.getString("credential") else ""
-                            reply.put("state", if (enroll) "armed" else "unarmed")
+                            val action = body.getString("action")
+                            if (body.getString("code") != "12345678") status = 403
+                            else {
+                                credential = if (action == "revoke") "" else body.getString("credential")
+                                reply.put("state", when (action) { "close" -> "pending"; "enroll" -> "armed"; else -> "unarmed" })
+                            }
                             if (loseReply) { status = 503; loseReply = false }
                         }
                         "status" -> reply.put("state", if (credential.isNotEmpty() &&

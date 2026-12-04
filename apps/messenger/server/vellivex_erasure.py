@@ -50,6 +50,18 @@ class AccountErasure:
     def regular_account(info):
         return info is not None and not (info.is_admin or info.is_guest or info.appservice_id or info.user_type)
 
+    async def require_hardened_for_enrollment(self, requester):
+        user = requester.user.to_string()
+        info = await self.api.get_userinfo_by_id(user)
+        if not self.regular_account(info) or info.is_deactivated:
+            raise deny()
+        try:
+            status = await self.api.defer_to_thread(self.module.billing.act, user, "status", info.creation_ts)
+        except Exception:
+            raise SynapseError(503, "Could not verify Hardened access.", Codes.UNKNOWN) from None
+        if status.get("state") != "active":
+            raise deny()
+
     async def request(self, request, body):
         requester = await self.owner(request)
         action = body["action"]
@@ -57,10 +69,12 @@ class AccountErasure:
             email = normalize_email(body["email"])
         except InvalidEmail:
             raise deny() from None
-        if (action not in ("enroll", "revoke") or self.state.localpart_for(email) != requester.user.localpart
+        if (action not in ("enroll", "revoke", "close") or self.state.localpart_for(email) != requester.user.localpart
                 or (self.module.dev and not email.endswith("@example.test"))):
             raise deny()
         address = admit(request, self.module.requests)
+        if action == "enroll":
+            await self.require_hardened_for_enrollment(requester)
         try:
             challenge = await self.api.defer_to_thread(self.state.issue, email, address, action, requester.device_id)
         except RateLimited:
@@ -72,14 +86,19 @@ class AccountErasure:
     async def confirm(self, request, body):
         requester = await self.owner(request)
         action = body["action"]
-        if action not in ("enroll", "revoke") or ("credential" in body) != (action == "enroll"):
+        if action not in ("enroll", "revoke", "close") or ("credential" in body) != (action != "revoke"):
             raise deny()
+        if action == "enroll":
+            await self.require_hardened_for_enrollment(requester)
         result = await self.api.defer_to_thread(
             self.state.confirm_erasure, requester.user.localpart, requester.device_id, action,
             body["challenge_id"], body["code"], body.get("credential"),
         )
         if not result:
             raise deny()
+        if action == "close":
+            # The account request is already durable. The periodic worker retries independently.
+            await self.finish(requester.user.localpart)
         return 200, {"state": result}
 
     async def status(self, request, body):

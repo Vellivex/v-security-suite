@@ -35,6 +35,8 @@ class MessengerRingingActivity : ComponentActivity() {
     private val app get() = application as MessengerApplication
     private var watch: Job? = null
     private var timeout: Job? = null
+    private var reviewOnResume = false
+    private var group by mutableStateOf(false)
     private var video by mutableStateOf(false)
     private var answering by mutableStateOf(false)
 
@@ -55,7 +57,8 @@ class MessengerRingingActivity : ComponentActivity() {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(if (video) "Incoming Vellivex video call" else "Incoming Vellivex voice call",
+                    val mode = if (video) "video" else "voice"
+                    Text(if (group) "Incoming group $mode call" else "Incoming Vellivex $mode call",
                         color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.headlineMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         OutlinedButton(onClick = ::decline, enabled = !answering) { Text("Decline") }
@@ -72,12 +75,35 @@ class MessengerRingingActivity : ComponentActivity() {
         bindCall(intent)
     }
 
-    private fun liveCall(intent: Intent): MessengerCallInvite? {
-        val id = MessengerCallNotifications.ringingCallId(intent) ?: return null
+    override fun onPostResume() {
+        super.onPostResume()
+        if (reviewOnResume) {
+            reviewOnResume = false
+            answer()
+        }
+    }
+
+    private data class Ring(val video: Boolean, val expiresAt: Long, val group: Boolean)
+
+    private fun liveCall(intent: Intent): Ring? {
         if (app.emergency.phase().blocksMessenger || !app.alertPreferences.enabled.value) return null
-        val call = app.repository.incomingCall.value ?: return null
-        return call.takeIf { it.callId == id && it.callee == app.repository.state.value.userId &&
-            it.expiresAt > System.currentTimeMillis() && !app.alertPreferences.isMuted(it.callee, it.roomId) }
+        val state = app.repository.state.value
+        val self = state.userId ?: return null
+        val direct = app.repository.incomingCall.value
+        val id = MessengerCallNotifications.ringingCallId(intent)
+        if (id != null) return direct?.takeIf {
+            it.callId == id && it.callee == self && it.expiresAt > System.currentTimeMillis() &&
+                !app.alertPreferences.isMuted(self, it.roomId)
+        }?.let { Ring(it.video, it.expiresAt, false) }
+
+        val groupId = MessengerGroupCallNotifications.ringingCallId(intent) ?: return null
+        if (direct != null || app.calls.current != null || app.calls.groupCallActive) return null
+        val event = app.repository.incomingGroupCall.value ?: return null
+        val call = event.call
+        if (!event.isInvitation || !call.current() || call.id != groupId || event.sender == self ||
+            call.members.none { it.userId == self } || state.rooms.none(call.binding::matches) ||
+            app.alertPreferences.isMuted(self, call.roomId)) return null
+        return Ring(call.video, call.expiresAt, true)
     }
 
     private fun bindCall(intent: Intent): Boolean {
@@ -88,10 +114,13 @@ class MessengerRingingActivity : ComponentActivity() {
             finish()
             return false
         }
+        group = call.group
         video = call.video
         answering = false
+        reviewOnResume = call.group && MessengerGroupCallNotifications.requestsReview(intent)
         watch = lifecycleScope.launch {
-            combine(app.repository.incomingCall, app.alertPreferences.revision, app.alertPreferences.enabled) { _, _, _ ->
+            combine(app.repository.incomingCall, app.repository.incomingGroupCall, app.repository.state,
+                app.alertPreferences.revision, app.alertPreferences.enabled) { _, _, _, _, _ ->
                 liveCall(intent) != null
             }.collect { if (!it) finish() }
         }
@@ -108,7 +137,12 @@ class MessengerRingingActivity : ComponentActivity() {
         answering = true
         fun openMessenger() {
             if (isFinishing || isDestroyed || intent !== request) return
-            if (liveCall(request) != null) MessengerCallNotifications.answerFromRinging(this, request)?.let(::startActivity)
+            val alert = liveCall(request)
+            if (alert != null) {
+                val next = if (alert.group) MessengerGroupCallNotifications.reviewFromRinging(this, request)
+                    else MessengerCallNotifications.answerFromRinging(this, request)
+                next?.let(::startActivity)
+            }
             finish()
         }
         val keyguard = getSystemService(KeyguardManager::class.java)
@@ -122,7 +156,12 @@ class MessengerRingingActivity : ComponentActivity() {
     }
 
     private fun decline() {
-        if (liveCall(intent) != null) MessengerCallNotifications.declineFromRinging(this, intent)?.let(::startService)
+        val alert = liveCall(intent)
+        if (alert != null) {
+            val next = if (alert.group) MessengerGroupCallNotifications.declineFromRinging(this, intent)
+                else MessengerCallNotifications.declineFromRinging(this, intent)
+            next?.let(::startService)
+        }
         finish()
     }
 }

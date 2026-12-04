@@ -44,6 +44,7 @@ internal class MessengerEmergencySettingsActions(
     val phase: ErasurePhase,
     val challenge: String?,
     val disabling: Boolean,
+    val canEnroll: Boolean,
     val requestCode: suspend (email: String, currentPin: String, disable: Boolean) -> String,
     val arm: suspend (challenge: String, code: String, currentPin: String, emergencyPin: String, confirmation: String) -> Unit,
     val disarm: suspend (challenge: String, code: String, currentPin: String) -> Unit,
@@ -57,7 +58,7 @@ private enum class EmergencyStep { Summary, RequestEnable, RequestDisable, Confi
 internal fun MessengerEmergencySettingsDialog(actions: MessengerEmergencySettingsActions, store: MessengerAppLockStore,
     close: () -> Unit, changed: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var step by remember { mutableStateOf(EmergencyStep.Summary) }
+    var step by remember(actions.canEnroll) { mutableStateOf(EmergencyStep.Summary) }
     var emailedChallenge by remember { mutableStateOf<String?>(null) }
     var email by remember { mutableStateOf("") }
     var regularPin by remember { mutableStateOf("") }
@@ -126,7 +127,9 @@ internal fun MessengerEmergencySettingsDialog(actions: MessengerEmergencySetting
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (!showForm) {
-                    Text(when (actions.phase) {
+                    Text(if (!actions.canEnroll && actions.phase in setOf(ErasurePhase.Armed, ErasurePhase.Preparing))
+                        "The emergency PIN is inactive. Check your Hardened access or remove the existing setup."
+                    else when (actions.phase) {
                         ErasurePhase.Off -> "Emergency deletion is off."
                         ErasurePhase.Preparing -> "Emergency deletion setup is incomplete."
                         ErasurePhase.Armed -> "Emergency deletion is on."
@@ -135,9 +138,9 @@ internal fun MessengerEmergencySettingsDialog(actions: MessengerEmergencySetting
                     EmergencyConsequences()
                     when (actions.phase) {
                         ErasurePhase.Armed -> OutlinedButton(onClick = { begin(true) }, enabled = !busy) { Text("Turn off emergency deletion") }
-                        ErasurePhase.Off -> OutlinedButton(onClick = { begin(false) }, enabled = !busy) { Text("Set up emergency PIN") }
+                        ErasurePhase.Off -> if (actions.canEnroll) OutlinedButton(onClick = { begin(false) }, enabled = !busy) { Text("Set up emergency PIN") }
                         ErasurePhase.Preparing -> {
-                            OutlinedButton(onClick = { begin(false) }, enabled = !busy) { Text("Continue setup") }
+                            if (actions.canEnroll) OutlinedButton(onClick = { begin(false) }, enabled = !busy) { Text("Continue setup") }
                             TextButton(onClick = { move(EmergencyStep.CancelSetup) }, enabled = !busy) { Text("Cancel setup") }
                             TextButton(onClick = { begin(true) }, enabled = !busy) { Text("Turn off with email verification") }
                         }
@@ -228,13 +231,15 @@ internal fun MessengerEmergencySettingsDialog(actions: MessengerEmergencySetting
 
 @Composable
 private fun EmergencyConsequences() {
+    Text("The emergency PIN works offline while this account has a valid Hardened receipt. Open Hardened tools while online to check or renew access.")
     Text("Both PINs stay on this phone. Entering the emergency PIN on the Messenger lock screen immediately starts removing this app’s local messages, session and encryption keys, even offline.")
     Text("Messenger then requests permanent account deactivation, signs out your devices and leaves your rooms. Keep the app installed until the server confirms completion. Uninstalling or clearing app storage first can lose the pending request.")
     Text("Other participants can retain their copies of messages. Once deletion is confirmed, Android can ask you to uninstall Messenger.")
 }
 
 @Composable
-internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> Unit, onUninstall: () -> Unit, message: String? = null) {
+internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> Unit, onUninstall: () -> Unit, message: String? = null,
+    onFinish: (() -> Unit)? = null) {
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -249,11 +254,13 @@ internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> 
                 ErasurePhase.LocalPurgeRequired -> "Messenger is clearing this phone’s conversation data, session and encryption keys. Keep the app installed."
                 ErasurePhase.PendingServer -> "Local Messenger data has been cleared. Messenger will retry the account request when this phone is online. Keep the app installed and its storage intact until confirmation."
                 ErasurePhase.NeedsAttention -> "The server has not confirmed account deletion. Keep Messenger installed and retry."
-                ErasurePhase.Completed -> "The server has confirmed account deactivation. Other participants may retain their copies of messages. Android will ask you to confirm uninstalling this app."
+                ErasurePhase.Completed -> if (onFinish != null) "Your Messenger account is closed and this phone’s Messenger data has been cleared."
+                    else "The server has confirmed account deactivation. Other participants may retain their copies of messages. Android will ask you to confirm uninstalling this app."
                 else -> "Messenger could not confirm the saved deletion status. Keep the app installed and retry."
             })
             message?.let { PinMessage(it) }
-            if (phase == ErasurePhase.Completed) Button(onClick = onUninstall) { Text("Uninstall Messenger") }
+            if (phase == ErasurePhase.Completed && onFinish != null) Button(onClick = onFinish) { Text("Done") }
+            else if (phase == ErasurePhase.Completed) Button(onClick = onUninstall) { Text("Uninstall Messenger") }
             else OutlinedButton(onClick = onRetry) { Text("Retry") }
         }
     }

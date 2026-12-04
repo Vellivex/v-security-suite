@@ -20,6 +20,9 @@ RESEND_DELAY = 60
 MAX_ATTEMPTS = 5
 DAY_SECONDS = 24 * 60 * 60
 MONTH_SECONDS = 31 * DAY_SECONDS
+VIEW_ONCE_DAYS = 30
+VIEW_ONCE_ACCOUNT_LIMIT = 4096
+VIEW_ONCE_TOTAL_LIMIT = 262144
 CHALLENGE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 CODE_PATTERN = re.compile(r"[0-9]{8}\Z")
 LOCAL_PATTERN = re.compile(r"[a-z0-9.!#$%&'*+/=?^_{}|~-]{1,64}\Z")
@@ -178,6 +181,11 @@ class EmailState:
                 CREATE INDEX IF NOT EXISTS challenge_time ON challenges(created_at);
             """)
             db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS view_once_generation (id INTEGER PRIMARY KEY CHECK(id=1), secret BLOB NOT NULL, latest_day INTEGER NOT NULL)")
+            db.execute("INSERT OR IGNORE INTO view_once_generation VALUES(1, ?, ?)", (secrets.token_bytes(32), int(self.now()) // DAY_SECONDS))
+            db.execute("""CREATE TABLE IF NOT EXISTS view_once_receipts
+                       (owner BLOB NOT NULL, claim BLOB NOT NULL, day INTEGER NOT NULL, PRIMARY KEY(owner, claim)) WITHOUT ROWID""")
+            db.execute("CREATE INDEX IF NOT EXISTS view_once_day ON view_once_receipts(day)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(challenges)")}
             if "purpose" not in columns:
                 db.execute("ALTER TABLE challenges ADD COLUMN purpose TEXT NOT NULL DEFAULT 'login'")
@@ -185,6 +193,9 @@ class EmailState:
             db.execute("""CREATE TABLE IF NOT EXISTS erasure_authorizations (
                 localpart TEXT PRIMARY KEY, credential_hash BLOB UNIQUE, state TEXT NOT NULL,
                 confirmation_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0, retries INTEGER NOT NULL DEFAULT 0)""")
+            if "previous_digest" not in {r[1] for r in db.execute("PRAGMA table_info(erasure_authorizations)")}:
+                db.execute("ALTER TABLE erasure_authorizations ADD COLUMN previous_digest BLOB")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS erasure_previous ON erasure_authorizations(previous_digest)")
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_attempts'").fetchone():
                 db.execute("CREATE TABLE mail_attempts (created_at INTEGER NOT NULL)")
                 db.execute("CREATE INDEX mail_attempt_times ON mail_attempts(created_at)")
@@ -208,6 +219,8 @@ class EmailState:
 
     @staticmethod
     def _prune(db, now: int) -> None:
+        db.execute("UPDATE view_once_generation SET latest_day=max(latest_day,?) WHERE id=1", (now // DAY_SECONDS,))
+        db.execute("DELETE FROM view_once_receipts WHERE day<=?", (now // DAY_SECONDS - VIEW_ONCE_DAYS,))
         db.execute("DELETE FROM challenges WHERE created_at <= ?", (now - DAY_SECONDS,))
         db.execute("DELETE FROM mail_attempts WHERE created_at <= ?", (now - MONTH_SECONDS,))
 
@@ -228,7 +241,7 @@ class EmailState:
         return next_expiry + period - now
 
     def issue(self, email: str, client_address: str, purpose="login", device_id=None) -> Challenge:
-        if purpose not in ("login", "enroll", "revoke") or (purpose != "login" and not device_id):
+        if purpose not in ("login", "enroll", "revoke", "close") or (purpose != "login" and not device_id):
             raise ValueError("Invalid challenge purpose")
         now = int(self.now())
         email_bytes = email.encode("ascii")
@@ -321,15 +334,15 @@ class EmailState:
         return hmac.digest(self.identity_secret, b"account-erasure-capability-v1\0" + raw, hashlib.sha256)
 
     def confirm_erasure(self, localpart, device_id, action, challenge, code, credential):
-        if action not in ("enroll", "revoke") or not isinstance(challenge, str) or not CHALLENGE_PATTERN.fullmatch(challenge):
+        if action not in ("enroll", "revoke", "close") or not isinstance(challenge, str) or not CHALLENGE_PATTERN.fullmatch(challenge):
             return None
         if not isinstance(code, str) or not CODE_PATTERN.fullmatch(code):
             return None
-        digest = self.credential_hash(credential) if action == "enroll" else None
-        if action == "enroll" and digest is None:
+        digest = self.credential_hash(credential) if action != "revoke" else None
+        if action != "revoke" and digest is None:
             return None
         device_hash = self._digest("erasure-device-v1", device_id.encode())
-        status = "armed" if action == "enroll" else "unarmed"
+        status = {"enroll": "armed", "revoke": "unarmed", "close": "pending"}[action]
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -356,22 +369,34 @@ class EmailState:
                 "SELECT 1 FROM erasure_authorizations WHERE credential_hash=? AND localpart<>?", (digest, localpart),
             ).fetchone():
                 return None
+            if digest is not None and db.execute(
+                    """SELECT 1 FROM erasure_authorizations WHERE (credential_hash=? OR previous_digest=?)
+                       AND (localpart<>? OR ?='close')""", (digest, digest, localpart, action)).fetchone():
+                return None
+            if action == "close":
+                # A pre-existing emergency grant may have already been triggered offline.
+                db.execute("""UPDATE erasure_authorizations SET previous_digest=credential_hash
+                           WHERE localpart=? AND state='armed'""", (localpart,))
             db.execute("""INSERT INTO erasure_authorizations(localpart, credential_hash, state, confirmation_id)
                           VALUES(?,?,?,?) ON CONFLICT(localpart) DO UPDATE SET
                           credential_hash=excluded.credential_hash, state=excluded.state,
                           confirmation_id=excluded.confirmation_id, retry_at=0""",
                        (localpart, digest, status, challenge))
+            if action == "close":
+                # Never issue a reusable armed grant. Consent commits immediate closure.
+                db.execute("DELETE FROM challenges WHERE localpart=?", (localpart,))
+                return status
             db.execute("UPDATE challenges SET state='used' WHERE id=?", (challenge,))
             # A previous consent code must never undo a later change of mind.
             db.execute("""UPDATE challenges SET state='retired' WHERE localpart=? AND id<>?
-                          AND purpose IN ('enroll','revoke') AND state IN ('ready','pending')""", (localpart, challenge))
+                          AND purpose IN ('enroll','revoke','close') AND state IN ('ready','pending')""", (localpart, challenge))
             return status
 
     def erasure_status(self, localpart, credential=None):
         with closing(self._connect()) as db:
-            row = db.execute("SELECT state, credential_hash FROM erasure_authorizations WHERE localpart=?", (localpart,)).fetchone()
+            row = db.execute("SELECT state, credential_hash, previous_digest FROM erasure_authorizations WHERE localpart=?", (localpart,)).fetchone()
         if row is None or (credential is not None and
-                           (row[1] is None or not hmac.compare_digest(row[1], self.credential_hash(credential) or b""))):
+                           not any(hmac.compare_digest(d, self.credential_hash(credential) or b"") for d in row[1:] if d)):
             return "unarmed"
         return row[0]
 
@@ -380,7 +405,8 @@ class EmailState:
         if digest is None:
             return None
         with closing(self._connect()) as db:
-            return db.execute("SELECT localpart, state FROM erasure_authorizations WHERE credential_hash=?", (digest,)).fetchone()
+            return db.execute("SELECT localpart, state FROM erasure_authorizations WHERE credential_hash=? "
+                              "OR (state IN ('pending','complete') AND previous_digest=?)", (digest, digest)).fetchone()
 
     def request_erasure(self, localpart, credential):
         # Re-check after privilege checks: an intervening revocation or rotation wins.
@@ -410,14 +436,62 @@ class EmailState:
                 SET retry_at=? + min(3600, 60 * (1 << min(retries,6))), retries=min(retries+1,7)
                 WHERE localpart=? AND state='pending' AND retry_at<=?""", (now, localpart, now)).rowcount == 1
 
+    @staticmethod
+    def _view_epoch(secret, day):
+        digest = hmac.digest(secret, b"view-once-epoch-v1\0" + str(day).encode("ascii"), "sha256")
+        return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+    def view_epoch(self):
+        # This database is deliberately excluded from portable backups. The new random
+        # generation after a supported server restore rejects every pre-restore envelope.
+        day = int(self.now()) // DAY_SECONDS
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE view_once_generation SET latest_day=max(latest_day,?) WHERE id=1", (day,))
+            secret, latest = db.execute("SELECT secret,latest_day FROM view_once_generation WHERE id=1").fetchone()
+            if latest != day:
+                raise RuntimeError("View-once time is unavailable")
+            return self._view_epoch(secret, day)
+
+    def _view_owner(self, localpart):
+        return hmac.digest(self.identity_secret, b"view-once-owner-v1\0" + localpart.encode("ascii"), "sha256")
+
+    def claim_view(self, localpart, epoch, token):
+        if not all(isinstance(value, str) and CHALLENGE_PATTERN.fullmatch(value) for value in (epoch, token)):
+            return False
+        today = int(self.now()) // DAY_SECONDS
+        owner = self._view_owner(localpart)
+        claim = hmac.digest(self.identity_secret, b"view-once-claim-v1\0" + owner + token.encode("ascii"), "sha256")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM erasure_authorizations WHERE localpart=? AND state IN ('pending','complete')",
+                          (localpart,)).fetchone():
+                return False
+            secret, latest = db.execute("SELECT secret,latest_day FROM view_once_generation WHERE id=1").fetchone()
+            if today < latest:
+                return False
+            if today > latest:
+                db.execute("UPDATE view_once_generation SET latest_day=? WHERE id=1", (today,))
+            day = next((day for day in range(today, today - VIEW_ONCE_DAYS, -1)
+                        if hmac.compare_digest(epoch, self._view_epoch(secret, day))), None)
+            if day is None:
+                return False
+            db.execute("DELETE FROM view_once_receipts WHERE day<=?", (today - VIEW_ONCE_DAYS,))
+            if db.execute("SELECT COUNT(*) FROM view_once_receipts WHERE owner=?", (owner,)).fetchone()[0] >= VIEW_ONCE_ACCOUNT_LIMIT:
+                return False
+            if db.execute("SELECT COUNT(*) FROM view_once_receipts").fetchone()[0] >= VIEW_ONCE_TOTAL_LIMIT:
+                return False
+            return db.execute("INSERT OR IGNORE INTO view_once_receipts VALUES(?,?,?)", (owner, claim, day)).rowcount == 1
+
     def finish_erasure(self, localpart):
         with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM view_once_receipts WHERE owner=?", (self._view_owner(localpart),))
             db.execute("UPDATE erasure_authorizations SET state='complete', retry_at=0 WHERE localpart=? AND state='pending'", (localpart,))
 
     def export_closures(self):
         with closing(self._connect()) as db:
-            return [[localpart, digest.hex(), status] for localpart, digest, status in db.execute(
-                "SELECT localpart, credential_hash, state FROM erasure_authorizations WHERE state IN ('pending','complete') ORDER BY localpart"
+            return [[localpart, digest.hex(), status] + ([previous.hex()] if previous else [])
+                    for localpart, digest, status, previous in db.execute(
+                "SELECT localpart, credential_hash, state, previous_digest FROM erasure_authorizations WHERE state IN ('pending','complete') ORDER BY localpart"
             )]
 
     def import_closures(self, rows):
@@ -426,11 +500,17 @@ class EmailState:
             raise ValueError("Invalid erasure closure ledger")
         with closing(self._connect()) as db, db:
             for row in rows:
-                if not isinstance(row, list) or len(row) != 3 or not all(isinstance(value, str) for value in row):
+                if not isinstance(row, list) or len(row) not in (3, 4) or not all(isinstance(value, str) for value in row):
                     raise ValueError("Invalid erasure closure record")
-                localpart, digest, status = row
+                localpart, digest, status = row[:3]
+                previous = row[3] if len(row) == 4 else None
                 if (not re.fullmatch(r"vx_[a-f0-9]{32}", localpart) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                        or (previous is not None and (not re.fullmatch(r"[a-f0-9]{64}", previous) or previous == digest))
                         or status not in ("pending", "complete")):
                     raise ValueError("Invalid erasure closure record")
-                db.execute("INSERT INTO erasure_authorizations(localpart, credential_hash, state) VALUES(?,?,?)",
-                           (localpart, bytes.fromhex(digest), status))
+                for value in (digest, previous):
+                    if value and db.execute("SELECT 1 FROM erasure_authorizations WHERE credential_hash=? OR previous_digest=?",
+                                            (bytes.fromhex(value), bytes.fromhex(value))).fetchone():
+                        raise ValueError("Duplicate erasure closure credential")
+                db.execute("INSERT INTO erasure_authorizations(localpart, credential_hash, state, previous_digest) VALUES(?,?,?,?)",
+                           (localpart, bytes.fromhex(digest), status, bytes.fromhex(previous) if previous else None))

@@ -29,8 +29,8 @@ android {
         applicationId = "com.vellivex.messenger"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.1.0-alpha21"
+        versionCode = 22
+        versionName = "0.1.0-alpha22"
         if (universalApk.get()) {
             ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         }
@@ -66,6 +66,10 @@ android {
     // The device interoperability test loads the browser implementation from its original source.
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("../../vault"))
     sourceSets.getByName("androidTest").assets.srcDir(hostedInboxAssetsDir)
+    // Full loopback acceptance builds can pin their own ephemeral issuer. Only its public key is packaged.
+    providers.gradleProperty("messengerEmergencyFixturePublic").orNull?.let {
+        sourceSets.getByName("debug").assets.srcDir(file(it))
+    }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 

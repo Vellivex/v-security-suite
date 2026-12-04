@@ -8,11 +8,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-internal data class EmergencySetupState(val phase: ErasurePhase, val challenge: String? = null, val disabling: Boolean = false)
+internal data class EmergencySetupState(val phase: ErasurePhase, val challenge: String? = null, val disabling: Boolean = false, val hardenedUntil: Long? = null)
 
 internal class EmergencyAccountSettings(private val application: MessengerApplication, private val userId: String) {
     private val coordinator get() = application.emergency
@@ -21,27 +22,31 @@ internal class EmergencyAccountSettings(private val application: MessengerApplic
 
     suspend fun snapshot(): EmergencySetupState = withContext(Dispatchers.IO) {
         val phase = coordinator.phase()
-        if (phase != ErasurePhase.Preparing && phase != ErasurePhase.Armed) return@withContext EmergencySetupState(phase)
+        val expiry = ticket.hardenedUntil(userId)
+        if (phase != ErasurePhase.Preparing && phase != ErasurePhase.Armed) return@withContext EmergencySetupState(phase, hardenedUntil = expiry)
         try {
             val revoke = ticket.pendingChallenge("revoke")
-            EmergencySetupState(phase, revoke ?: ticket.pendingChallenge("enroll"), revoke != null)
+            EmergencySetupState(phase, revoke ?: ticket.pendingChallenge("enroll"), revoke != null, expiry)
         } catch (_: MessengerFailure) {
             EmergencySetupState(ErasurePhase.Unavailable)
         }
     }
 
-    private suspend fun <T> manage(pin: String?, operation: () -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> manage(pin: String?, requiresHardened: Boolean = false, operation: () -> T): T = withContext(Dispatchers.IO) {
         coordinator.operationMutex.withLock {
             val account = application.repository.state.value
             if (account.userId != userId || account.recovery != MessengerRecovery.Ready || !lock.enabled || coordinator.phase().blocksMessenger) {
                 throw MessengerFailure("Open the secured profile for this account to manage emergency deletion.")
+            }
+            if (requiresHardened && ticket.hardenedUntil(userId) == null) {
+                throw MessengerFailure("Check Hardened access in Messenger to set up an emergency PIN.")
             }
             if (pin != null && !lock.verify(pin)) throw MessengerFailure("Could not confirm the ordinary Messenger PIN.")
             operation()
         }
     }
 
-    suspend fun requestCode(email: String, pin: String, disable: Boolean): String = manage(pin) {
+    suspend fun requestCode(email: String, pin: String, disable: Boolean): String = manage(pin, requiresHardened = !disable) {
         if (!ticket.capabilityAvailable()) throw MessengerFailure("The account deletion service is unavailable. Connect to the internet and try again.")
         if (disable) ticket.beginRevocation(email) else {
             if (ticket.phase() == ErasurePhase.Armed) throw MessengerFailure("Turn off the existing registration with email verification, then set it up again.")
@@ -49,7 +54,7 @@ internal class EmergencyAccountSettings(private val application: MessengerApplic
         }
     }
 
-    suspend fun arm(challenge: String, code: String, pin: String, newPin: String, confirmation: String) = manage(pin) {
+    suspend fun arm(challenge: String, code: String, pin: String, newPin: String, confirmation: String) = manage(pin, requiresHardened = true) {
         if (ticket.phase() != ErasurePhase.Preparing || ticket.pendingChallenge("enroll") != challenge) {
             throw MessengerFailure("Request a new email code to finish setup.")
         }
@@ -84,8 +89,14 @@ internal fun emergencySettingsActions(application: MessengerApplication, userId:
     val durableRevision by MessengerErasure.revision.collectAsStateWithLifecycle()
     var localRevision by remember(settings) { mutableIntStateOf(0) }
     var state by remember(settings) { mutableStateOf(EmergencySetupState(ErasurePhase.Unavailable)) }
-    LaunchedEffect(settings, durableRevision, localRevision) { state = settings.snapshot() }
-    return MessengerEmergencySettingsActions(state.phase, state.challenge, state.disabling,
+    LaunchedEffect(settings, durableRevision, localRevision) {
+        do {
+            state = settings.snapshot()
+            val expiry = state.hardenedUntil ?: break
+            delay((expiry * 1000 - System.currentTimeMillis()).coerceIn(1L, 60_000L))
+        } while (true)
+    }
+    return MessengerEmergencySettingsActions(state.phase, state.challenge, state.disabling, canEnroll = state.hardenedUntil != null,
         requestCode = settings::requestCode,
         arm = { challenge, code, pin, emergency, confirmation ->
             try { settings.arm(challenge, code, pin, emergency, confirmation) } finally { localRevision++ }
