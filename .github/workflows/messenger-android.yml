@@ -1,7 +1,7 @@
-name: Messenger Alpha21 Android verification
+name: Messenger Alpha22 Android verification
 on:
   push:
-    branches: [qa/messenger-alpha21-validation]
+    branches: [qa/messenger-alpha22-standard-validation]
 permissions:
   actions: read
   contents: read
@@ -14,7 +14,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     outputs:
-      bundle: ${{ steps.upload.outputs.artifact-id }}
       suites: ${{ steps.plan.outputs.suites }}
     steps:
       - name: Fetch the exact Vellivex source commit
@@ -32,22 +31,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$source_commit"
           test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
           echo "CHECK_SHA=$source_commit" >> "$GITHUB_ENV"
-      - name: Select verified Android cases
+      - name: Select the complete Android release matrix
         id: plan
-        shell: bash
         run: |
-          set -euo pipefail
-          git fetch --depth=1 origin "$GITHUB_SHA"
-          suites=$(git show -s --format='%(trailers:key=Suites,valueonly)' FETCH_HEAD)
-          python3 - "$suites" >> "$GITHUB_OUTPUT" <<'PYTHON'
-          import json, sys
-          allowed = ["call-voice", "call-video", "call-voice-legacy", "call-background", "call-card-denied",
-                     "everyday-groups", "hardened", "nearby", "attachments-extra"]
-          suites = sys.argv[1].split(",") if sys.argv[1] else allowed
-          if len(set(suites)) != len(suites) or not set(suites) <= set(allowed):
-              raise SystemExit("Unknown or duplicate Android case")
-          print("suites=" + json.dumps(suites))
-          PYTHON
+          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
       - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -84,36 +71,28 @@ jobs:
               }
           }
           GROOVY
-      - name: Test and build the Android debug and instrumentation APKs once
-        shell: bash
+      - name: Run debug JVM regressions and Android lint
+        working-directory: apps/messenger/android
         run: |
-          set -euo pipefail
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
-          cd apps/messenger/android
-          ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerProductionServerUrl=https://messenger.vellivex.com :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
-          evidence="$RUNNER_TEMP/test-apks"
-          mkdir -p "$evidence"/{debug,androidTest/debug}
-          cp app/build/outputs/apk/debug/app-x86_64-debug.apk "$evidence/debug/"
-          tests=app/build/outputs/apk/androidTest/debug/app-x86_64-debug-androidTest.apk
-          if [[ ! -f "$tests" ]]; then tests=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk; fi
-          cp "$tests" "$evidence/androidTest/debug/app-x86_64-debug-androidTest.apk"
-          cd "$evidence"
-          printf '%s\n' "$CHECK_SHA" > source-commit.txt
-          sha256sum debug/app-x86_64-debug.apk androidTest/debug/app-x86_64-debug-androidTest.apk | tee SHA256SUMS.txt
-      - name: Share the checked test APKs
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-alpha21-device-input-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/test-apks/
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
+          ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerProductionServerUrl=https://messenger.vellivex.com :app:testDebugUnitTest :app:lintDebug
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          expected = {p.stem for p in Path("app/src/test/java").rglob("*Test.kt")}
+          reports = [ET.parse(p).getroot() for p in Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          executed = {r.attrib["name"].rsplit(".", 1)[-1] for r in reports if int(r.attrib["tests"]) > 0}
+          if not expected or expected - executed:
+              raise SystemExit(f"Missing JVM test classes: {sorted(expected - executed)}")
+          if any(int(r.attrib[key]) for r in reports for key in ("skipped", "errors", "failures")):
+              raise SystemExit("A JVM test did not pass")
+          print(f"Passed {sum(int(r.attrib['tests']) for r in reports)} tests across {len(executed)} classes")
+          PYTHON
   device:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 90
     name: Android 15 / ${{ matrix.suite }}
     strategy:
       fail-fast: false
@@ -135,19 +114,60 @@ jobs:
           test "$(git rev-parse HEAD)" = "$source_commit"
           test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
           echo "CHECK_SHA=$source_commit" >> "$GITHUB_ENV"
-      - name: Retrieve the exact APKs from this run
+      - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.build.outputs.bundle }}
-          path: ${{ runner.temp }}/test-apks
+          github-token: ${{ github.token }}
+          run-id: 47183311034
+          artifact-ids: 15764931049
+          path: ${{ runner.temp }}/messenger-sdk
           merge-multiple: true
           digest-mismatch: error
-      - name: Verify the generated inputs
-        working-directory: ${{ runner.temp }}/test-apks
+      - name: Verify frozen Matrix AAR and configure the Google Cloud Maven Central mirror
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(cat source-commit.txt)" = "$CHECK_SHA"
-          sha256sum -c --strict SHA256SUMS.txt
+          bundle="$RUNNER_TEMP/messenger-sdk"
+          test "$(git rev-parse HEAD)" = "$CHECK_SHA"
+          test "$(git rev-parse HEAD:apps/messenger/sdk)" = "24843707c28a5afec8a0495f7d1d0981aeef1321"
+          test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
+          (cd "$bundle" && sha256sum -c --strict <<< '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar')
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories.maven {
+                  name = 'GoogleMavenCentralMirror'
+                  url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+              }
+          }
+          settingsEvaluated { settings ->
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
+                  repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
+                          repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+                      }
+                  }
+              }
+          }
+          GROOVY
+      - name: Build the previous public source for an in-place debug upgrade
+        if: matrix.suite == 'standard-upgrade'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source20=c49b03deb7aa7f7254245fe2d91f5aba97fc2780
+          git fetch --depth=1 origin "$source20"
+          test "$(git rev-parse FETCH_HEAD)" = "$source20"
+          previous="$RUNNER_TEMP/messenger-alpha20"
+          git worktree add --detach "$previous" "$source20"
+          test "$(git -C "$previous" rev-parse HEAD:apps/messenger/sdk)" = "$(git rev-parse HEAD:apps/messenger/sdk)"
+          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          cd "$previous/apps/messenger/android"
+          ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerProductionServerUrl=https://messenger.vellivex.com :app:assembleDebug
+          apk="$PWD/app/build/outputs/apk/debug/app-x86_64-debug.apk"
+          test -s "$apk"
+          echo "MESSENGER_PREVIOUS_DEBUG_APK=$apk" >> "$GITHUB_ENV"
       - name: Verify the earlier direct call relay
         if: matrix.suite == 'call-voice-legacy'
         shell: bash
@@ -173,11 +193,11 @@ jobs:
             sudo chmod u+rw /dev/kvm
           fi
           case "$CASE_NAME" in
-            call-*|everyday-groups|attachments-extra|hardened)
+            all|call-*|everyday-groups|attachments-extra|hardened)
               sudo apt-get update -qq
               packages=(pulseaudio pulseaudio-utils)
-              if [[ $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
-              if [[ $CASE_NAME == attachments-extra ]]; then packages+=(ffmpeg); fi
+              if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
+              if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra ]]; then packages+=(ffmpeg); fi
               sudo apt-get install -y --no-install-recommends "${packages[@]}" ;;
           esac
       - name: Verify the Android feature with synthetic accounts
@@ -185,54 +205,24 @@ jobs:
         shell: bash
         env:
           CASE_NAME: ${{ matrix.suite }}
-          MESSENGER_DEBUG_APK_DIR: ${{ runner.temp }}/test-apks
+          ORG_GRADLE_PROJECT_matrixSdkAar: ${{ runner.temp }}/messenger-sdk/vellivex-matrix-sdk.aar
+          ORG_GRADLE_PROJECT_messengerProductionServerUrl: https://messenger.vellivex.com
         run: |
           set -euo pipefail
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           export MESSENGER_INTEGRATION_SUITE="$CASE_NAME"
           if [[ $CASE_NAME == call-voice-legacy ]]; then export MESSENGER_INTEGRATION_SUITE=call-voice; fi
-          if [[ $CASE_NAME == attachments-extra ]]; then
-            cat > "$RUNNER_TEMP/summary.awk" <<'AWK'
-          # Only print fixed endpoint categories and HTTP status codes from the isolated server.
-          / Processed request:/ && match($0, / [0-9]+B [1-5][0-9][0-9] "(PUT|POST|GET) [^ ]+ HTTP\/[0-9.]+"/) {
-              split(substr($0, RSTART + 1, RLENGTH - 2), fields, " ")
-              path = fields[4]
-              sub(/\?.*/, "", path)
-              kind = ""
-              if (path ~ /^\/_matrix\/media\/[^/]+\/upload(\/|$)/) kind = "upload"
-              if (path ~ /^\/_matrix\/client\/[^/]+\/rooms\/[^/]+\/send\//) kind = "room-send"
-              if (path ~ /^\/_matrix\/(media|client)\/[^/]+\/(media\/)?download\//) kind = "download"
-              if (kind != "") counts[kind " " fields[2]]++
-          }
-          END {
-              print "Synthetic attachment HTTP response counts"
-              for (bucket in counts) print bucket, counts[bucket]
-          }
-          AWK
-            python3 - <<'PYTHON'
-          from pathlib import Path
-          runner = Path("apps/messenger/scripts/run-android-integration.sh")
-          source = runner.read_text()
-          cleanup = "cleanup() {\n  stop_synapse"
-          assert source.count(cleanup) == 1
-          runner.write_text(source.replace(cleanup, '''cleanup() {
-            local status=$?
-            stop_synapse
-            if [[ $status != 0 && -f "$work_dir/additional-send.log" ]]; then
-              awk -f "$RUNNER_TEMP/summary.awk" "$work_dir/additional-send.log"
-            fi'''))
-          PYTHON
-          fi
           bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
-      - name: Keep the synthetic test report
+      - name: Summarize executed Android test classes
         if: ${{ !cancelled() && steps.instrument.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-alpha21-${{ matrix.suite }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-evidence/*.log
-          if-no-files-found: warn
-          retention-days: 3
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for report in "$RUNNER_TEMP"/messenger-evidence/*.log; do
+            result=$(grep -E '^OK \([1-9][0-9]* tests?\)$' "$report" | tail -1 || true)
+            printf '%s %s\n' "$(basename "$report" .log)" "${result:-No passing instrumentation result}" >> "$GITHUB_STEP_SUMMARY"
+          done
   group-authority:
     needs: build
     if: contains(fromJSON(needs.build.outputs.suites), 'everyday-groups')
@@ -294,6 +284,8 @@ jobs:
           "$python" -m pip install -r apps/messenger/server/requirements.txt
           cd apps/messenger/server
           PYTHONPATH=.:tests "$python" -m unittest discover -s tests -p 'test_group_calls*.py'
+          PYTHONPATH=.:tests "$python" -m unittest discover -s tests -p 'test_erasure_endpoint.py'
+          PYTHONPATH=.:tests "$python" -m unittest discover -s tests -p 'test_email_state.py'
   hardened-host:
     needs: build
     if: contains(fromJSON(needs.build.outputs.suites), 'hardened')
@@ -323,7 +315,7 @@ jobs:
           python3 apps/messenger/android/vguard/test/run.py
           node --test tests/app-access-core.test.mjs
   package:
-    if: github.event.repository.private == false && contains(github.event.head_commit.message, 'Package=universal')
+    if: github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -388,15 +380,88 @@ jobs:
           ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerUniversalApk=true -PmessengerProductionServerUrl=https://messenger.vellivex.com testReleaseUnitTest lintRelease assembleRelease
           test "$(git rev-parse HEAD)" = "$CHECK_SHA"
           unsigned="$PWD/app/build/outputs/apk/release/app-release-unsigned.apk"
-          mkdir "$RUNNER_TEMP/independent"
-          cp "$unsigned" "$RUNNER_TEMP/independent/Vellivex-Messenger-Alpha21-unsigned.apk"
-          cd "$RUNNER_TEMP/independent"
-          printf '%s\n' "$CHECK_SHA" > source-commit.txt
-          sha256sum Vellivex-Messenger-Alpha21-unsigned.apk | tee SHA256SUMS.txt
-      - name: Save the independently built unsigned package and digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-alpha21-independent-universal-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/independent/
-          if-no-files-found: error
-          retention-days: 3
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$unsigned" > "$RUNNER_TEMP/release-badging.txt"
+          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='22' versionName='0.1.0-alpha22'" "$RUNNER_TEMP/release-badging.txt"
+          grep -Fxq "sdkVersion:'26'" "$RUNNER_TEMP/release-badging.txt"
+          grep -Fxq "targetSdkVersion:'36'" "$RUNNER_TEMP/release-badging.txt"
+          grep -Fxq "native-code: 'arm64-v8a' 'x86_64'" "$RUNNER_TEMP/release-badging.txt"
+          if grep -Fq 'application-debuggable' "$RUNNER_TEMP/release-badging.txt"; then exit 1; fi
+          sha256sum "$unsigned" | cut -d' ' -f1 >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$unsigned" <<'PYTHON'
+          import hashlib, os, sys, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              entries = [item for item in archive.infolist() if not item.is_dir()]
+              if len({item.filename for item in entries}) != len(entries):
+                  raise SystemExit("Duplicate APK file name")
+              records = []
+              for item in sorted(entries, key=lambda item: item.filename):
+                  with archive.open(item) as data:
+                      digest = hashlib.file_digest(data, "sha256").hexdigest()
+                  records.append(f"{digest}  {item.filename}\n")
+              payload_digest = hashlib.sha256("".join(records).encode()).hexdigest()
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              summary.write(f"Source {os.environ['CHECK_SHA']}\n\nAPK payload SHA-256 {payload_digest}\n")
+          PYTHON
+      - name: Start the offline release build with a disposable QA signature
+        timeout-minutes: 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+          dir=$(mktemp -d "$RUNNER_TEMP/messenger-release-smoke.XXXXXXXX")
+          export ANDROID_AVD_HOME="$dir/avds"
+          mkdir "$ANDROID_AVD_HOME"
+          cleanup() {
+            if [[ -n ${emulator_pid:-} ]]; then kill "$emulator_pid" 2>/dev/null || true; fi
+            rm -rf -- "$dir"
+          }
+          trap cleanup EXIT
+          openssl rand -hex 32 > "$dir/pass"
+          keytool -genkeypair -keystore "$dir/qa.jks" -storetype PKCS12 -alias temporary-qa -dname 'CN=Temporary Messenger QA' -keyalg RSA -keysize 2048 -validity 1 -storepass:file "$dir/pass" -keypass:file "$dir/pass"
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$apksigner" sign --ks "$dir/qa.jks" --ks-key-alias temporary-qa --ks-pass "file:$dir/pass" --key-pass "file:$dir/pass" --out "$dir/private-qa.apk" apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$apksigner" verify --verbose "$dir/private-qa.apk"
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then sudo chown "$(id -u):$(id -g)" /dev/kvm; sudo chmod u+rw /dev/kvm; fi
+          image='system-images;android-35;default;x86_64'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$image"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n release-smoke -k "$image"
+          "$ANDROID_HOME/emulator/emulator" -avd release-smoke -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$dir/emulator.log" 2>&1 &
+          emulator_pid=$!
+          export ANDROID_SERIAL=emulator-5554
+          timeout 360 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
+          adb root
+          adb wait-for-device
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc wifi disable
+          adb shell svc data disable
+          test "$(adb shell settings get global airplane_mode_on | tr -d '\r')" = 1
+          adb install "$dir/private-qa.apk"
+          app=com.vellivex.messenger.alpha
+          uid=$(adb shell cmd package list packages -U "$app" | tr -d '\r' | sed -n "s/^package:$app uid:\([0-9]*\)$/\1/p")
+          [[ $uid =~ ^[0-9]+$ ]]
+          for table in iptables ip6tables; do
+            adb shell "$table" -I OUTPUT -m owner --uid-owner "$uid" -j REJECT
+            adb shell "$table" -C OUTPUT -m owner --uid-owner "$uid" -j REJECT
+          done
+          adb shell wm size 1080x2400
+          adb shell wm density 320
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb shell am start -W -n "$app/com.vellivex.messenger.MainActivity" | grep -F 'Status: ok'
+          for attempt in {1..30}; do
+            if adb shell uiautomator dump /sdcard/dashboard.xml >/dev/null && adb pull /sdcard/dashboard.xml "$dir/screen.xml" >/dev/null && grep -q 'Nearby text without internet' "$dir/screen.xml"; then break; fi
+            sleep 1
+          done
+          python3 - "$dir/screen.xml" <<'PYTHON'
+          import sys, xml.etree.ElementTree as ET
+          nodes = [n.attrib for n in ET.parse(sys.argv[1]).iter('node') if n.get('package') == 'com.vellivex.messenger.alpha']
+          labels = {n.get(k) for n in nodes for k in ('text', 'content-desc')}
+          assert {'Email address', 'Continue with email', 'Nearby text without internet'} <= labels, 'Release sign-in controls were missing'
+          assert labels.isdisjoint({'Test server settings', 'Server address'}), 'The release exposed a debug server control'
+          assert any(n.get('class') == 'android.widget.EditText' for n in nodes), 'Email input missing'
+          print('Offline release sign-in passed with a disposable signature and the debug controls hidden')
+          PYTHON
