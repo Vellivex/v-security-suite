@@ -16,7 +16,7 @@ def prepare(state, signal_port=7880, tcp_port=7881, udp_port=7882, service_url="
     # Each isolated test owns a new directory, so old running processes never have their key rotated.
     key, secret = secrets.token_urlsafe(18), secrets.token_urlsafe(36)
     def put(name, value):
-        with (state / name).open("x", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+        with open(state / name, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
             output.write(value)
     put("api-key", key)
     put("api-secret", secret)
