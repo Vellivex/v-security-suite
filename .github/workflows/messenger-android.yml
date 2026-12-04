@@ -177,6 +177,7 @@ jobs:
               sudo apt-get update -qq
               packages=(pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
+              if [[ $CASE_NAME == attachments-extra ]]; then packages+=(ffmpeg); fi
               sudo apt-get install -y --no-install-recommends "${packages[@]}" ;;
           esac
       - name: Verify the Android feature with synthetic accounts
