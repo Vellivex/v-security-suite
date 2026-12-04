@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -37,6 +38,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -47,8 +49,11 @@ import org.junit.runner.RunWith
 
 @SdkSuppress(minSdkVersion = 33)
 @RunWith(AndroidJUnit4::class)
+@OptIn(ExperimentalTestApi::class)
 class MessengerIncomingCallTest {
-    @get:Rule val compose = createEmptyComposeRule()
+    // The relay emits from IO. Queue recomposition on the UI test clock so an
+    // incoming dialog cannot be constructed inline on the emitting thread.
+    @get:Rule val compose = createEmptyComposeRule(effectContext = StandardTestDispatcher())
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val app = context.applicationContext as MessengerApplication

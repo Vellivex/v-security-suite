@@ -15,6 +15,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.runAndroidComposeUiTest
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -55,7 +57,12 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
     assertTrue(recipient.openRoom(otherRoom))
     try {
         runAndroidComposeUiTest<MainActivity> {
-            fun awaitText(label: String) = waitUntil(timeoutMillis = 20_000) { onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+            fun awaitText(label: String) = waitUntil("Waiting for $label", 20_000) {
+                onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+            }
+            fun messengerAt(stage: Stage) = runOnUiThread {
+                ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(stage).any { it is MainActivity }
+            }
             runBlocking {
                 val voice = ring(false)
                 try {
@@ -79,6 +86,8 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                 assertTrue(MessengerBackgroundSyncService.start(context))
                 withTimeout(10_000) { MessengerBackgroundSyncService.running.first { it } }
                 assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+                // Background alerts can start at onPause. The PIN gate engages at onStop.
+                waitUntil("Messenger stopped after Home", 12_000) { messengerAt(Stage.STOPPED) }
                 val video = ring(true)
                 try {
                     val notice = withTimeout(20_000) {
@@ -98,6 +107,7 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                     automation.adoptShellPermissionIdentity("android.permission.START_ACTIVITIES_FROM_BACKGROUND")
                     try { notice.contentIntent.send(context, 0, null, null, null, null, options.toBundle()) }
                     finally { automation.dropShellPermissionIdentity() }
+                    waitUntil("Group call notification reopened Messenger", 15_000) { messengerAt(Stage.RESUMED) }
                     awaitText("Messenger is locked")
                     onNodeWithText("Join").assertDoesNotExist()
                     assertNull(recipient.state.value.selectedRoomId)
