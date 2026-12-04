@@ -1,0 +1,107 @@
+// Synthetic voices and camera frames for the private conference capacity test.
+const { Room, RoomEvent, Track, ExternalE2EEKeyProvider } = window.LivekitClient;
+
+class TestPhone {
+    async join(url, token, secret) {
+        this.keyProvider = new ExternalE2EEKeyProvider();
+        this.worker = new Worker('/worker.js');
+        this.room = new Room({
+            adaptiveStream: false,
+            dynacast: false,
+            e2ee: { keyProvider: this.keyProvider, worker: this.worker },
+        });
+        this.sinks = [];
+        this.room.on(RoomEvent.TrackSubscribed, track => {
+            const element = track.attach();
+            element.autoplay = true;
+            element.volume = 0.01;
+            document.body.append(element);
+            this.sinks.push(element);
+        });
+        await this.keyProvider.setKey(Uint8Array.from(secret).buffer);
+        await this.room.setE2EEEnabled(true);
+        await this.room.connect(url, token, { autoSubscribe: false });
+        if (!this.room.localParticipant.isE2EEEnabled) throw Error('E2EE was not enabled');
+    }
+
+    selectSpeakers(videoPeer) {
+        const choose = (publication, participant) => {
+            if (publication.kind === Track.Kind.Audio || participant.identity === videoPeer) {
+                publication.setSubscribed(true);
+            }
+        };
+        this.room.on(RoomEvent.TrackPublished, choose);
+        for (const participant of this.room.remoteParticipants.values()) {
+            for (const publication of participant.trackPublications.values()) choose(publication, participant);
+        }
+    }
+
+    async microphone(index) {
+        this.audio = new AudioContext();
+        await this.audio.resume();
+        this.oscillator = this.audio.createOscillator();
+        this.oscillator.frequency.value = 260 + 13 * index;
+        const gain = this.audio.createGain();
+        gain.gain.value = 0.18;
+        const destination = this.audio.createMediaStreamDestination();
+        this.oscillator.connect(gain).connect(destination);
+        this.oscillator.start();
+        this.microphoneTrack = destination.stream.getAudioTracks()[0];
+        const publication = await this.room.localParticipant.publishTrack(this.microphoneTrack, {
+            source: Track.Source.Microphone, dtx: false, red: false,
+        });
+        if (!publication.isEncrypted) throw Error('Cleartext microphone');
+    }
+
+    async camera(index) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 96;
+        canvas.height = 64;
+        const context = canvas.getContext('2d');
+        let frame = 0;
+        const draw = () => {
+            context.fillStyle = 'hsl(' + ((index * 17 + frame++) % 360) + ' 75% 48%)';
+            context.fillRect(0, 0, canvas.width, canvas.height);
+        };
+        draw();
+        this.drawTimer = setInterval(draw, 200);
+        this.cameraTrack = canvas.captureStream(5).getVideoTracks()[0];
+        const publication = await this.room.localParticipant.publishTrack(this.cameraTrack, {
+            source: Track.Source.Camera, simulcast: false, videoCodec: 'vp8',
+        });
+        if (!publication.isEncrypted) throw Error('Cleartext camera');
+    }
+
+    async decoded() {
+        const speakers = new Set();
+        const cameras = new Set();
+        for (const participant of this.room.remoteParticipants.values()) {
+            for (const pub of participant.trackPublications.values()) {
+                if (!pub.track) continue;
+                if (!pub.isEncrypted || !this.room.isE2EEEnabled) throw Error('Unexpected unencrypted track');
+                const stats = await pub.track.getRTCStatsReport();
+                for (const report of stats?.values() || []) {
+                    if (report.type !== 'inbound-rtp' || !(report.packetsReceived > 0)) continue;
+                    if (report.kind === 'audio' && report.totalAudioEnergy > 0 && report.totalSamplesReceived > 0)
+                        speakers.add(participant.identity);
+                    if (report.kind === 'video' && report.framesDecoded > 0)
+                        cameras.add(participant.identity);
+                }
+            }
+        }
+        return { speakers: [...speakers], cameras: [...cameras] };
+    }
+
+    async hangup() {
+        await this.room?.disconnect();
+        this.oscillator?.stop();
+        this.microphoneTrack?.stop();
+        this.cameraTrack?.stop();
+        clearInterval(this.drawTimer);
+        await this.audio?.close();
+        this.worker?.terminate();
+        for (const element of this.sinks || []) element.remove();
+    }
+}
+
+window.phone = new TestPhone();

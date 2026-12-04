@@ -1,0 +1,41 @@
+name: Messenger encrypted conference capacity
+on:
+  push:
+    branches: [qa/messenger-conference-media-capacity]
+permissions:
+  contents: read
+jobs:
+  twenty:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Prepare pinned WebRTC and SFU fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright@1.65.0 livekit-client@2.23.0
+          echo "LIVEKIT_CLIENT_DIST=$PWD/node_modules/livekit-client/dist" >> "$GITHUB_ENV"
+          chrome_bin="$(command -v google-chrome || true)"
+          if [[ -z "$chrome_bin" ]]; then
+            npx --no-install playwright install chromium
+            chrome_bin="$(node --input-type=module -e 'import {chromium} from "playwright"; console.log(chromium.executablePath())')"
+          fi
+          echo "CHROME_EXECUTABLE=$chrome_bin" >> "$GITHUB_ENV"
+          archive="$RUNNER_TEMP/livekit-1.13.11.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz
+          echo "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/conference-sfu"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/conference-sfu"
+          echo "LIVEKIT_SERVER=$RUNNER_TEMP/conference-sfu/livekit-server" >> "$GITHUB_ENV"
+      - name: Verify twenty encrypted senders, admission, audio and video
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -eu -c '
+            ip link set lo up
+            exec sudo -u "$1" env HOME="$2" PATH="$3" LIVEKIT_SERVER="$4" LIVEKIT_CLIENT_DIST="$5" CHROME_EXECUTABLE="$6" node apps/messenger/pilots/conference/tests/media.mjs
+          ' test "$(id -un)" "$HOME" "$PATH" "$LIVEKIT_SERVER" "$LIVEKIT_CLIENT_DIST" "$CHROME_EXECUTABLE"
