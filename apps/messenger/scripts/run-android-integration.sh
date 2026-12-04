@@ -505,9 +505,9 @@ fi
 if [[ "$(file -b --mime-type "$evidence_dir/$screenshot")" != image/png ]]; then
   overall_status=1
 fi
-if [[ $# == 1 && $overall_status == 0 ]]; then
+if [[ $# == 1 ]]; then
   stop_synapse
-  # This phase owns a new emulator install and a fresh loopback account database.
+  # This phase owns cleared app data and a fresh loopback database. Earlier failures stay recorded.
   [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
   [[ "$("${adb[@]}" shell pm clear "$test_app" | tr -d '\r')" == Success ]]
   start_synapse emergency

@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.webkit.PermissionRequest
 import android.webkit.WebResourceError
@@ -121,28 +122,52 @@ class MessengerHostedToolsTest {
         return JSONTokener(encoded).nextValue().takeUnless { it === JSONObject.NULL }
     }
 
-    private fun firstButton(open: Opened) {
+    private fun tapControl(open: Opened, selector: String) {
+        val web = open.web
+        val target = JSONObject.quote(selector)
+        js(web, "document.querySelector($target).scrollIntoView({block:'center'})")
+        val committed = CountDownLatch(1)
+        compose.runOnUiThread {
+            assertTrue("Tool WebView is visible", web.isShown && web.hasWindowFocus())
+            web.requestFocus()
+            web.postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) = committed.countDown()
+            })
+        }
+        assertTrue("Renderer committed $selector", committed.await(8, TimeUnit.SECONDS))
+        val bounds = js(web, """
+            (() => {
+              const control=document.querySelector($target), rect=control.getBoundingClientRect();
+              const x=rect.left+rect.width/2, y=rect.top+rect.height/2;
+              if (rect.width<=0 || rect.height<=0 || document.elementFromPoint(x,y)!==control) return null;
+              return {x, y, viewportWidth: innerWidth};
+            })()
+        """.trimIndent()) as? JSONObject ?: throw AssertionError("$selector is hidden or covered")
         val point = IntArray(2)
         compose.runOnUiThread {
-            open.web.getLocationOnScreen(point)
-            point[0] += open.web.width / 2
-            point[1] += (24 * open.web.resources.displayMetrics.density).toInt()
+            web.getLocationOnScreen(point)
+            val pixelsPerCssPixel = web.width / bounds.getDouble("viewportWidth")
+            point[0] += (bounds.getDouble("x") * pixelsPerCssPixel).toInt()
+            point[1] += (bounds.getDouble("y") * pixelsPerCssPixel).toInt()
         }
         val started = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(started, SystemClock.uptimeMillis(), action, point[0].toFloat(), point[1].toFloat(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
             try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
         }
     }
 
-    private fun outcome(open: Opened): String {
+    private fun outcome(open: Opened, details: () -> String = { "" }): String {
         val deadline = SystemClock.elapsedRealtime() + 35_000
         while (SystemClock.elapsedRealtime() < deadline) {
             val value = js(open.web, "document.body.dataset.result || null")
             if (value is String) return value
             SystemClock.sleep(80)
         }
-        throw AssertionError("Timed out waiting for ${open.page.url()}")
+        val state = js(open.web, """({origin:location.origin, phase:document.body.dataset.phase || '',
+            ready:document.readyState, visible:document.visibilityState, focused:document.hasFocus()})""")
+        throw AssertionError("Timed out waiting for hosted tool result: $state ${details()}")
     }
 
     @Test fun allHostedEntriesOpenInTheirOwnWorkspaceAndRetainOnlyTheOwnersState() {
@@ -157,7 +182,7 @@ class MessengerHostedToolsTest {
             val doc = "<button onclick='localStorage.setItem($field,${JSONObject.quote(marker)});document.body.dataset.result=localStorage.getItem($field)'>Save local marker</button>"
             var current = open(tool, doc)
             try {
-                firstButton(current)
+                tapControl(current, "button")
                 assertEquals(marker, outcome(current))
                 js(current.web, "location.assign('https://outside.invalid/unavailable')")
                 compose.waitUntil(5_000) { current.blocked.get() }
@@ -266,13 +291,22 @@ class MessengerHostedToolsTest {
             val permitted = tool != HardenedTool.Mail
             val requests = AtomicReference<List<String>>(emptyList())
             val doc = """<button id="capture">Acquire test track</button><script>
-                document.querySelector('#capture').onclick=async()=>{
+                document.querySelector('#capture').onclick=async event=>{
+                  const body=document.body;
+                  if (!event.isTrusted || event.target!==event.currentTarget) {
+                    body.dataset.result='Wrong capture gesture'; return;
+                  }
+                  body.dataset.phase='trusted click, requesting media';
                   try {
                     const s=await navigator.mediaDevices.getUserMedia({$kind:true});
-                    const t=s.getTracks()[0], observed=t.kind+'-'+t.readyState;
-                    s.getTracks().forEach(track=>track.stop());
-                    document.body.dataset.result=observed+'-'+t.readyState;
-                  } catch(e) { document.body.dataset.result=e.name; }
+                    body.dataset.phase='stream acquired';
+                    const tracks=s.getTracks(); let observed;
+                    try {
+                      if (tracks.length!==1) throw Error('Unexpected track count '+tracks.length);
+                      observed=tracks[0].kind+'-'+tracks[0].readyState;
+                    } finally { tracks.forEach(track=>track.stop()); }
+                    body.dataset.result=observed+'-'+tracks[0].readyState;
+                  } catch(e) { body.dataset.result=e.name==='NotAllowedError'?e.name:String(e); }
                 };
             </script>"""
             val open = open(tool, doc, media = { page, request ->
@@ -281,15 +315,16 @@ class MessengerHostedToolsTest {
                 page.finishMedia(request, permitted)
             })
             try {
-                firstButton(open)
+                tapControl(open, "#capture")
+                val result = outcome(open) { "${tool.name}/$kind requested=${requests.get()}" }
                 if (permitted) {
-                    assertEquals(tool.name, "$kind-live-ended", outcome(open))
+                    assertEquals(tool.name, "$kind-live-ended", result)
                     val expected = if (kind == "video") PermissionRequest.RESOURCE_VIDEO_CAPTURE
                         else PermissionRequest.RESOURCE_AUDIO_CAPTURE
                     assertEquals(tool.name, listOf(expected), requests.get())
                     compose.runOnUiThread { assertTrue(open.page.mediaGranted) }
                 } else {
-                    assertEquals("NotAllowedError", outcome(open))
+                    assertEquals("NotAllowedError", result)
                     assertTrue(requests.get().isEmpty())
                 }
             } finally { close(open) }
@@ -327,7 +362,7 @@ class MessengerHostedToolsTest {
                     page.fileChosen(context, row)
                 })
                 try {
-                    firstButton(open)
+                    tapControl(open, "input[type=file]")
                     assertEquals(tool.name, "$mime:" + bytes.joinToString(",") { (it.toInt() and 255).toString() }, outcome(open))
                     assertEquals(tool.name, listOf(allowed), types.get())
                 } finally { close(open) }
