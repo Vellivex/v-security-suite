@@ -1,7 +1,7 @@
 name: Messenger Alpha21 Android verification
 on:
   push:
-    branches: [qa/messenger-alpha21-attachment-diagnostics]
+    branches: [qa/messenger-alpha21-attachment-trace]
 permissions:
   actions: read
   contents: read
@@ -200,6 +200,38 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           export MESSENGER_INTEGRATION_SUITE="$CASE_NAME"
           if [[ $CASE_NAME == call-voice-legacy ]]; then export MESSENGER_INTEGRATION_SUITE=call-voice; fi
+          if [[ $CASE_NAME == attachments-extra ]]; then
+            cat > "$RUNNER_TEMP/summary.awk" <<'AWK'
+          # Only print fixed endpoint categories and HTTP status codes from the isolated server.
+          / Processed request:/ && match($0, / [0-9]+B [1-5][0-9][0-9] "(PUT|POST|GET) [^ ]+ HTTP\/[0-9.]+"/) {
+              split(substr($0, RSTART + 1, RLENGTH - 2), fields, " ")
+              path = fields[4]
+              sub(/\?.*/, "", path)
+              kind = ""
+              if (path ~ /^\/_matrix\/media\/[^/]+\/upload(\/|$)/) kind = "upload"
+              if (path ~ /^\/_matrix\/client\/[^/]+\/rooms\/[^/]+\/send\//) kind = "room-send"
+              if (path ~ /^\/_matrix\/(media|client)\/[^/]+\/(media\/)?download\//) kind = "download"
+              if (kind != "") counts[kind " " fields[2]]++
+          }
+          END {
+              print "Synthetic attachment HTTP response counts"
+              for (bucket in counts) print bucket, counts[bucket]
+          }
+          AWK
+            python3 - <<'PYTHON'
+          from pathlib import Path
+          runner = Path("apps/messenger/scripts/run-android-integration.sh")
+          source = runner.read_text()
+          cleanup = "cleanup() {\n  stop_synapse"
+          assert source.count(cleanup) == 1
+          runner.write_text(source.replace(cleanup, '''cleanup() {
+            local status=$?
+            stop_synapse
+            if [[ $status != 0 && -f "$work_dir/additional-send.log" ]]; then
+              awk -f "$RUNNER_TEMP/summary.awk" "$work_dir/additional-send.log"
+            fi'''))
+          PYTHON
+          fi
           bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
       - name: Keep the synthetic test report
         if: ${{ !cancelled() && steps.instrument.outcome != 'skipped' }}
