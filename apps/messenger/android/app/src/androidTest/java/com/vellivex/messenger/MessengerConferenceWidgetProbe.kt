@@ -26,6 +26,7 @@ import org.json.JSONObject
 internal class MessengerConferenceWidgetProbe(
     private val session: MessengerConferenceSession,
     private val scope: CoroutineScope,
+    private val role: String?,
 ) {
     private val finished = CompletableDeferred<Unit>()
     private val page = MessengerConferencePage(session, true, { !finished.isCompleted }, {
@@ -37,7 +38,7 @@ internal class MessengerConferenceWidgetProbe(
     suspend fun attach(parent: LinearLayout) = withContext(Dispatchers.Main.immediate) {
         web = page.create(parent.context)
         parent.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
-        WebViewCompat.addDocumentStartJavaScript(web, OBSERVE_MEDIA, setOf(CONFERENCE_ORIGIN))
+        WebViewCompat.addDocumentStartJavaScript(web, observeMedia(role), setOf(CONFERENCE_ORIGIN))
         driver = scope.launch {
             try {
                 session.run(page::send) { finished.complete(Unit) }
@@ -129,7 +130,7 @@ internal class MessengerConferenceWidgetProbe(
     }
 
     companion object {
-        private val OBSERVE_MEDIA = """
+        private fun observeMedia(role: String?) = """
             (() => {
                 const pcs = new Set(), captured = new Set(), transforms = new WeakSet();
                 let admitted = false, receivedKey = false, media = false, sampling = false, streak = 0;
@@ -138,7 +139,9 @@ internal class MessengerConferenceWidgetProbe(
                 let context;
                 // These analyser branches have no connection to an output or to the call senders.
                 // The two frequencies identify the generated microphone clip and exclude the default beep.
-                function hasMarker(track) {
+                const sourceTag = ${if (role == "B") "[697,1209]" else "[941,1477]"};
+                const peerTag = ${if (role == "A") "[697,1209]" else "[941,1477]"};
+                function hasMarker(track, tag) {
                     if (!track || track.readyState !== 'live' || context?.state !== 'running') return false;
                     let meter = meters.get(track);
                     if (!meter) {
@@ -152,12 +155,18 @@ internal class MessengerConferenceWidgetProbe(
                         track.addEventListener('ended', () => { source.disconnect(); meters.delete(track); }, {once:true});
                     }
                     meter.analyser.getFloatFrequencyData(meter.bins);
-                    const peak = hz => {
-                        const bin = Math.round(hz * meter.analyser.fftSize / context.sampleRate);
-                        const level = Math.max(meter.bins[bin-1], meter.bins[bin], meter.bins[bin+1]);
-                        return level > -52 && level > Math.max(meter.bins[bin-4], meter.bins[bin+4]) + 10;
-                    };
-                    return peak(941) && peak(1477);
+                    // Natural speech can have peaks at these frequencies. Require the pair to dominate the speech band.
+                    const binAt = hz => Math.round(hz * meter.analyser.fftSize / context.sampleRate);
+                    const [first, second] = tag.map(binAt);
+                    let firstPower = 0, secondPower = 0, totalPower = 0;
+                    for (let i = binAt(250); i <= binAt(4000); i++) {
+                        const power = 10 ** (meter.bins[i] / 10);
+                        totalPower += power;
+                        if (Math.abs(i - first) <= 2) firstPower += power;
+                        if (Math.abs(i - second) <= 2) secondPower += power;
+                    }
+                    return totalPower > 1e-6 && firstPower > 0.20 * totalPower &&
+                        secondPower > 0.20 * totalPower && firstPower + secondPower > 0.88 * totalPower;
                 }
                 addEventListener('click', event => {
                     if (event.isTrusted && event.composedPath().some(node => node.matches?.('[data-testid="lobby_joinCall"]'))) {
@@ -200,7 +209,7 @@ internal class MessengerConferenceWidgetProbe(
                 });
                 const encrypted = d => transforms.has(d) || d.transform != null;
                 const protectedKind = (arr, kind) => arr.some(d => d.track?.kind === kind && encrypted(d));
-                let previousFrames = 0, previousAudio = 0, previousInput = 0;
+                let previousFrames = 0, previousAudio = 0, previousInput = 0, previousBytes = 0;
                 setInterval(async () => {
                     if (sampling || media) return;
                     sampling = true;
@@ -209,13 +218,13 @@ internal class MessengerConferenceWidgetProbe(
                         const senders = active.flatMap(pc => pc.getSenders()), receivers = active.flatMap(pc => pc.getReceivers());
                         for (const sender of senders.filter(d => d.track?.kind === 'audio')) {
                             if (sender.track.enabled && !sender.track.muted) progress.audio_sender_enabled = true;
-                            if (hasMarker(sender.track)) progress.source_marker = true;
+                            if (hasMarker(sender.track, sourceTag)) progress.source_marker = true;
                         }
                         for (const receiver of receivers.filter(d => d.track?.kind === 'audio')) {
                             if (receiver.track.enabled && !receiver.track.muted) progress.audio_receiver_enabled = true;
-                            if (hasMarker(receiver.track)) progress.remote_marker = true;
+                            if (hasMarker(receiver.track, peerTag)) progress.remote_marker = true;
                         }
-                        let audio = 0, frames = 0, input = 0;
+                        let audio = 0, frames = 0, input = 0, bytes = 0;
                         for (const pc of active) {
                             const stats = await pc.getStats();
                             for (const s of stats.values()) {
@@ -225,8 +234,11 @@ internal class MessengerConferenceWidgetProbe(
                                     if (s.type === 'inbound-rtp' && s.packetsReceived > 0) {
                                         progress.received_audio_packets = true;
                                         if (Number.isFinite(s.totalAudioEnergy)) progress.audio_meter_available = true;
+                                        if (Number.isFinite(s.totalSamplesReceived)) progress.audio_samples_available = true;
+                                        if (s.jitterBufferEmittedCount > 0) progress.audio_jitter_emitted = true;
                                         if (s.totalSamplesReceived > (s.concealedSamples || 0)) progress.received_audio_samples = true;
                                         if (s.concealedSamples > 0) progress.received_audio_concealment = true;
+                                        bytes += s.bytesReceived || 0;
                                         audio += s.totalAudioEnergy || 0;
                                     }
                                 } else if (s.kind === 'video' && s.type === 'inbound-rtp' && s.packetsReceived > 0) {
@@ -246,6 +258,8 @@ internal class MessengerConferenceWidgetProbe(
                             protectedKind(senders, kind) && protectedKind(receivers, kind));
                         if (active.length) progress.connected = true;
                         if (input > previousInput) progress.input_audio_energy = true;
+                        if (previousBytes > 0 && bytes > previousBytes) progress.audio_bytes_growing = true;
+                        previousBytes = bytes;
                         previousInput = input;
                         if (audio > previousAudio) progress.decoded_audio = true;
                         if (frames > previousFrames) progress.decoded_video = true;
@@ -253,6 +267,7 @@ internal class MessengerConferenceWidgetProbe(
                         if (protectedMedia) progress.protected_tracks = true;
                         streak = admitted && receivedKey && playing && protectedMedia && progress.playing_audio &&
                             progress.source_marker && progress.received_audio_samples &&
+                            (${role == null} || progress.remote_marker) &&
                             audio > previousAudio && frames > previousFrames ? streak + 1 : 0;
                         previousFrames = frames; previousAudio = audio;
                         media = streak >= 2;

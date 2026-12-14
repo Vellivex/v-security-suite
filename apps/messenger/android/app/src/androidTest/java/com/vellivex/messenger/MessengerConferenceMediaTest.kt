@@ -65,7 +65,17 @@ class MessengerConferenceMediaTest {
         assertTrue("Fixture and Android trust roots differ", fixtureCa.contentEquals(suppliedCa))
         report("conference_bootstrap_stage", 5)
         val label = UUID.randomUUID().toString().take(12)
-        val namespaces = (0 until 4).map { "conference-$label-$it" }
+        val peer = args.getString("messengerConferenceRole")?.let { role ->
+            ConferenceDevicePeer(role, requireNotNull(args.getString("messengerCoordinatorKey")), mailbox) {
+                report("conference_peer_stage", it)
+            }
+        }
+        val indices = when (peer?.role) {
+            "A" -> listOf(0, 2, 3)
+            "B" -> listOf(1)
+            else -> (0 until 4).toList()
+        }
+        val namespaces = indices.map { "conference-$label-$it" }
         val newFixtureClient = {
             // Android's native HTTP client cannot merge custom and system roots.
             // This isolated run trusts only its generated conference CA.
@@ -79,11 +89,10 @@ class MessengerConferenceMediaTest {
             withTimeout(8 * 60_000L) {
                 for ((index, repository) in clients.withIndex()) {
                     report("conference_signin_stage", 1)
-                    val previous = mailbox.challengeIds()
                     report("conference_signin_stage", 2)
-                    checkNotNull(repository.requestCode(origin, "${namespaces[index]}@example.test"))
+                    val challenge = checkNotNull(repository.requestCode(origin, "${namespaces[index]}@example.test"))
                     report("conference_signin_stage", 3)
-                    val code = mailbox.nextCode(previous)
+                    val code = mailbox.mailboxCode(challenge)
                     report("conference_signin_stage", 4)
                     val signedIn = repository.verifyCode(code)
                     if (!signedIn) {
@@ -109,23 +118,28 @@ class MessengerConferenceMediaTest {
                     repository.state.first { it.recovery == MessengerRecovery.Ready }
                     report("conference_signed_in_devices", index + 1)
                 }
-                val roomId = joinVerifiedGroup(clients)
-                val (alice, bob) = clients
-                val service = awaitService(alice, roomId)
+                val roomId = peer?.joinGroup(clients) ?: joinVerifiedGroup(clients)
+                val callers = if (peer == null) clients.take(2) else clients.take(1)
+                val caller = callers.first()
+                val service = awaitService(caller, roomId)
                 assertEquals(origin, service.service.homeserver)
                 assertEquals(sfu, service.service.sfu)
-                if (service.powerEvent != null) {
-                    assertTrue("Creator could not enable group calls", service.mayEnable && alice.enableConference(roomId, service))
+                if (service.powerEvent != null && peer?.role != "B") {
+                    assertTrue("Creator could not enable group calls", service.mayEnable && caller.enableConference(roomId, service))
                 }
+                peer?.barrier("service-enabled")
                 val enabled = ConferenceAvailability(service.service, null, false)
-                for (client in listOf(alice, bob)) {
+                for (client in callers) {
                     withTimeout(35_000) {
                         while (client.conferenceAvailability(roomId) != enabled) delay(250)
                     }
                 }
-                report("conference_service_discovered", 2)
-                exerciseWidgets(context, clients.take(2), namespaces.first(), roomId, enabled.service)
+                report("conference_service_discovered", callers.size)
+                exerciseWidgets(context, callers, namespaces.first(), roomId, enabled.service, peer)
             }
+        } catch (error: Throwable) {
+            runCatching { peer?.failed() }
+            throw error
         } finally {
             withContext(NonCancellable) {
                 for ((index, client) in clients.withIndex()) {
@@ -176,6 +190,7 @@ class MessengerConferenceMediaTest {
 
     private suspend fun exerciseWidgets(
         context: Context, members: List<MatrixRepository>, senderNamespace: String, room: String, service: ConferenceService,
+        peer: ConferenceDevicePeer?,
     ) = coroutineScope {
         val activity = ActivityScenario.launch(ComponentActivity::class.java)
         val sessions = mutableListOf<MessengerConferenceSession>()
@@ -187,17 +202,19 @@ class MessengerConferenceMediaTest {
                 host.setContentView(layout)
             }
             try {
+                if (peer?.role == "B") peer.awaitArrival("first-caller")
                 for (client in members) {
                     val session = client.openConference(room, service, video = true)
                     sessions.add(session)
                     assertEquals("The packaged widget must route the call through WebView audio devices",
                         listOf("controlledAudioDevices=false"),
                         session.url.substringAfter("#?").split('&').filter { it.startsWith("controlledAudioDevices=") })
-                    val probe = MessengerConferenceWidgetProbe(session, this)
+                    val probe = MessengerConferenceWidgetProbe(session, this, peer?.role)
                     probes.add(probe)
                     probe.attach(layout)
                     probe.join()
                     report("conference_widget_join_gestures", probes.size)
+                    if (peer?.role == "A") peer.arrive("first-caller")
                 }
                 withTimeout(110_000) { probes.map { probe -> async { probe.awaitMedia() } }.awaitAll() }
             } finally {
@@ -208,22 +225,26 @@ class MessengerConferenceMediaTest {
                         "received_key", "protected_tracks", "input_audio_energy", "sent_audio_packets",
                         "received_audio_packets", "audio_meter_available", "received_audio_samples", "attached_audio",
                         "playing_audio", "source_marker", "remote_marker", "audio_sender_enabled", "audio_receiver_enabled",
-                        "received_audio_concealment", "decoded_audio", "decoded_video", "playing_video")) {
+                        "received_audio_concealment", "audio_samples_available", "audio_jitter_emitted",
+                        "audio_bytes_growing", "decoded_audio", "decoded_video", "playing_video")) {
                         report("conference_media_$stage", progress.count { it.optBoolean(stage) })
                     }
                 }
             }
+            peer?.barrier("received-media")
             val actor = checkNotNull(members.first().state.value.userId)
             val roster = MessengerCallHttp(context, actor, senderNamespace, group = true).conferenceDevices(room)
             val seats = roster.getJSONArray("devices")
             assertEquals("The SFU should admit only the two participating chat members", 2, seats.length())
             val activeUsers = (0 until seats.length()).map { seats.getJSONArray(it).getString(0) }.toSet()
-            assertEquals(members.map { it.state.value.userId }.toSet(), activeUsers)
-            report("conference_audio_directions", 2)
-            report("conference_video_directions", 2)
-            report("conference_verified_widgets", 2)
+            val expectedUsers = if (peer == null) members.map { it.state.value.userId }.toSet() else setOf(actor, peer.otherCaller)
+            assertEquals(expectedUsers, activeUsers)
+            report("conference_audio_directions", probes.size)
+            report("conference_video_directions", probes.size)
+            report("conference_verified_widgets", probes.size)
+            peer?.barrier("checked-roster")
             withTimeout(40_000) { probes.map { probe -> async { probe.hangUp() } }.awaitAll() }
-            report("conference_hangups", 2)
+            report("conference_hangups", probes.size)
         } finally {
             withContext(NonCancellable) {
                 try { for (probe in probes.asReversed()) probe.close() }

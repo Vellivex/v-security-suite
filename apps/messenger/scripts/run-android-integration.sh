@@ -76,6 +76,8 @@ emulator="$sdk/emulator/emulator"
 
 work_dir=$(mktemp -d)
 emulator_pid=''
+peer_emulator_pid=''
+conference_peer_coordinator_pid=''
 audio_pid=''
 synapse_pid=''
 conference_sfu_pid=''
@@ -90,7 +92,7 @@ stop_synapse() {
 }
 cleanup() {
   local child
-  for child in "$conference_proxy_pid" "$conference_sfu_pid"; do
+  for child in "$conference_proxy_pid" "$conference_sfu_pid" "$conference_peer_coordinator_pid" "$peer_emulator_pid"; do
     if [[ -n $child ]]; then kill "$child" 2>/dev/null || true; fi
   done
   stop_synapse
@@ -164,6 +166,10 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
 emulator_camera=()
+emulator_limits=()
+if [[ $suite == conference-capacity && ${MESSENGER_CONFERENCE_DEVICE_COUNT:-2} == 2 ]]; then
+  emulator_limits=(-memory 2048 -cores 2)
+fi
 if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups || $suite == hardened || $suite == conference-capacity ) ]]; then
   emulator_camera=(-camera-front emulated -camera-back emulated)
 fi
@@ -196,7 +202,7 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
   emulator_audio=(-allow-host-audio)
 fi
 "${adb[0]}" start-server
-"$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader \
+"$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader "${emulator_limits[@]}" \
   -no-window "${emulator_audio[@]}" "${emulator_camera[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
 emulator_pid=$!
 

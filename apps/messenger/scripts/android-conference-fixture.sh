@@ -41,6 +41,7 @@ conference_isolated_device() {
   ' -- "$uid" "$gid" /usr/bin/env -i HOME="$temporary/device-home" PATH="$PATH" LANG=C.UTF-8 \
       ANDROID_HOME="$sdk" JAVA_HOME="${JAVA_HOME:-}" ANDROID_SDK_ROOT="$sdk" \
       MESSENGER_INTEGRATION_SUITE=conference-capacity MESSENGER_CONFERENCE_RUNTIME_DIR="$temporary" \
+      MESSENGER_CONFERENCE_DEVICE_COUNT="${MESSENGER_CONFERENCE_DEVICE_COUNT:-2}" \
       MESSENGER_DEBUG_APK_DIR="$apks" CADDY_BIN="$CADDY_BIN" LIVEKIT_SERVER="$LIVEKIT_SERVER" \
       /bin/bash "$script" "$evidence"
 }
@@ -134,7 +135,7 @@ import sqlite3
 import sys
 
 log, verdict, state = sys.argv[1:]
-progress = {"bootstrap_stage", "signin_stage", "session_saved", "session_readable", "crypto_store",
+progress = {"bootstrap_stage", "signin_stage", "peer_stage", "session_saved", "session_readable", "crypto_store",
             "identity_setup_failed", "native_versions_ok", "native_versions_timeout", "native_tls_rejected",
             "signed_in_devices", "verified_pairs", "joined_room_members",
             "service_discovered", "widget_join_gestures", "verified_widgets", "audio_directions",
@@ -145,10 +146,11 @@ progress.update("media_" + stage for stage in (
     "input_audio_energy", "sent_audio_packets", "received_audio_packets", "audio_meter_available",
     "received_audio_samples", "attached_audio", "playing_audio", "source_marker", "remote_marker",
     "audio_sender_enabled", "audio_receiver_enabled", "received_audio_concealment",
+    "audio_samples_available", "audio_jitter_emitted", "audio_bytes_growing",
     "decoded_audio", "decoded_video", "playing_video"))
 sources = {"MessengerConferenceMediaTest", "MessengerConferenceWidgetProbe", "MessengerLocalSynapseTest",
            "MatrixRepository", "MessengerEmailAuth", "MessengerSessionStore", "MessengerConference",
-           "MessengerConferenceWidget", "MessengerConferenceOlmFixture"}
+           "MessengerConferenceWidget", "MessengerConferenceOlmFixture", "ConferenceDevicePeer"}
 exceptions = {"AssertionError", "IllegalArgumentException", "IllegalStateException", "ClassNotFoundException",
               "NoClassDefFoundError", "SecurityException", "SSLHandshakeException", "SSLPeerUnverifiedException",
               "ConnectException", "SocketTimeoutException", "TimeoutCancellationException", "UnknownHostException",
@@ -198,48 +200,129 @@ if verdict == "FAIL":
 PYTHON
 }
 
-run_conference_device() {
-  start_conference
-  run_instrumentation 'MessengerProductionHttpsTest#nativeClientRejectsAnUntrustedLoopbackCertificate'
-  # Chromium's fake devices bypass the emulator microphone. Feed a tagged
-  # speech clip to the capture implementation used by both debug WebViews.
-  local build_type app_dir speech="$work_dir/conference-speech.wav" clip=cache/conference-speech.wav
-  build_type=$("${adb[@]}" shell getprop ro.build.type | tr -d '\r')
+conference_speech_input() {
+  # The debug WebView's capture implementation reads this tagged speech clip.
+  local serial=$1 low=$2 high=$3 build_type app_dir clip=cache/conference-speech.wav
+  local speech="$work_dir/conference-$serial.wav"
+  local device=("${adb[0]}" -s "$serial")
+  build_type=$("${device[@]}" shell getprop ro.build.type | tr -d '\r')
   [[ $build_type == userdebug || $build_type == eng ]]
-  ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=frequency=941:duration=0.8:sample_rate=48000' \
-    -f lavfi -i 'sine=frequency=1477:duration=0.8:sample_rate=48000' \
+  ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=$low:duration=0.8:sample_rate=48000" \
+    -f lavfi -i "sine=frequency=$high:duration=0.8:sample_rate=48000" \
     -f lavfi -i 'flite=text=Voice check. One two three four five.:voice=slt' \
     -filter_complex '[0:a][1:a]amix=inputs=2:normalize=0[tag];[2:a]aresample=48000[voice];[tag][voice]concat=n=2:v=0:a=1' \
     -ac 1 -ar 48000 -c:a pcm_s16le "$speech"
-  app_dir=$("${adb[@]}" shell run-as "$test_app" pwd | tr -d '\r')
+  app_dir=$("${device[@]}" shell run-as "$test_app" pwd | tr -d '\r')
   [[ $app_dir == "/data/user/0/$test_app" || $app_dir == "/data/data/$test_app" ]]
-  "${adb[@]}" shell -T "run-as $test_app sh -c 'cat > $clip'" <"$speech"
-  "${adb[@]}" exec-out run-as "$test_app" cat "$clip" | cmp -s - "$speech"
+  "${device[@]}" shell run-as "$test_app" mkdir -p cache
+  "${device[@]}" shell -T "run-as $test_app sh -c 'cat > $clip'" <"$speech"
+  "${device[@]}" exec-out run-as "$test_app" cat "$clip" | cmp -s - "$speech"
   printf 'webview-command-line --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=%s/%s\n' "$app_dir" "$clip" |
-    "${adb[@]}" shell -T 'cat > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line'
-  "${adb[@]}" shell am force-stop "$test_app"
-  local log="$work_dir/conference-instrumentation.txt" report="$evidence_dir/conference-device.log"
-  # Instrumentation failures from network or WebView libraries can carry sensitive
-  # request data. Publish only allowlisted numerical summaries and a verdict.
-  if timeout 12m "${adb[@]}" shell am instrument -w -r \
-       -e class com.vellivex.messenger.MessengerConferenceMediaTest \
-       -e disableAnalytics true -e messengerMailboxKey "$mailbox_key" \
-       -e messengerConferenceHomeserver https://localhost:8448 -e messengerConferenceSfu wss://localhost:8449 \
-       -e messengerConferenceCa "$(base64 -w0 "$conference_prepared/conference-tls/issuer.der")" "$runner" 2>&1 \
-       | tr -d '\r' >"$log" && grep -Fqx 'INSTRUMENTATION_STATUS_CODE: 0' "$log" && \
-       grep -Fqx 'INSTRUMENTATION_CODE: -1' "$log" && grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$log" && \
-       ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$log" && \
-       grep -Fqx 'INSTRUMENTATION_STATUS: conference_verified_widgets=2' "$log" && \
-       grep -Fqx 'INSTRUMENTATION_STATUS: conference_audio_directions=2' "$log" && \
-       grep -Fqx 'INSTRUMENTATION_STATUS: conference_video_directions=2' "$log" && \
-       grep -Fqx 'INSTRUMENTATION_STATUS: conference_hangups=2' "$log"; then
-    { conference_diagnostics "$log" PASS "$work_dir/conference-synapse"
-      echo 'PASS Android conference instrumentation on isolated TLS, Synapse and SFU'
-    } | tee "$report"
-  else
-    { conference_diagnostics "$log" FAIL "$work_dir/conference-synapse"
-      echo 'FAIL Android conference instrumentation on isolated TLS, Synapse and SFU'
-    } | tee "$report" >&2
-    return 1
+    "${device[@]}" shell -T 'cat > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line'
+  "${device[@]}" shell am force-stop "$test_app"
+}
+
+start_conference_peer() {
+  local peer=("${adb[0]}" -s emulator-5556) port booted='' deadline=$((SECONDS + 300))
+  printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-conference-peer --package "$system_image"
+  local config="$ANDROID_AVD_HOME/vellivex-conference-peer.avd/config.ini"
+  sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$config"
+  printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$config"
+  "$emulator" -avd vellivex-conference-peer -port 5556 -accel on -gpu swiftshader -cores 2 -memory 2048 \
+    -camera-front emulated -camera-back emulated -no-window -allow-host-audio -no-snapshot -no-boot-anim \
+    >"$work_dir/peer-emulator.log" 2>&1 &
+  peer_emulator_pid=$!
+  while (( SECONDS < deadline )) && kill -0 "$peer_emulator_pid" 2>/dev/null; do
+    booted=$(timeout 5 "${peer[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+    [[ $booted == 1 ]] && break
+    sleep 2
+  done
+  [[ $booted == 1 ]]
+  "${peer[@]}" shell wm dismiss-keyguard
+  "${peer[@]}" shell wm size 720x1280
+  "${peer[@]}" shell wm density 320
+  "${peer[@]}" install -t "$app_apk" >/dev/null
+  "${peer[@]}" install -t "$test_apk" >/dev/null
+  # Each emulator reaches the same private coordinator and media service through its own ADB transport.
+  for port in 8008 8025 8030 8448 8449 7881; do "${peer[@]}" reverse "tcp:$port" "tcp:$port"; done
+  "${adb[@]}" reverse tcp:8030 tcp:8030
+  openssl rand -hex 32 >"$work_dir/conference-peer-key"
+  chmod 600 "$work_dir/conference-peer-key"
+  "$python" "$messenger_dir/scripts/app-to-app-coordinator.py" --key-file "$work_dir/conference-peer-key" \
+    --mailbox-key-file "$work_dir/conference-synapse/mailbox-key" --report "$work_dir/conference-peer-state.json" \
+    >"$work_dir/conference-peer.log" 2>&1 &
+  conference_peer_coordinator_pid=$!
+  for _ in {1..50}; do
+    if [[ -s $work_dir/conference-peer-state.json ]]; then break; fi
+    sleep 0.1
+  done
+  [[ -s $work_dir/conference-peer-state.json ]]
+  kill -0 "$conference_peer_coordinator_pid"
+}
+
+conference_instrument() {
+  local serial=$1 log=$2
+  shift 2
+  timeout 14m "${adb[0]}" -s "$serial" shell am instrument -w -r \
+    -e class com.vellivex.messenger.MessengerConferenceMediaTest \
+    -e disableAnalytics true -e messengerMailboxKey "$mailbox_key" \
+    -e messengerConferenceHomeserver https://localhost:8448 -e messengerConferenceSfu wss://localhost:8449 \
+    -e messengerConferenceCa "$(base64 -w0 "$conference_prepared/conference-tls/issuer.der")" "$@" "$runner" 2>&1 \
+    | tr -d '\r' >"$log"
+}
+
+conference_check_result() {
+  local log=$1 expected=$2 marker
+  grep -Fqx 'INSTRUMENTATION_STATUS_CODE: 0' "$log" &&
+    grep -Fqx 'INSTRUMENTATION_CODE: -1' "$log" &&
+    grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$log" &&
+    ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$log" || return 1
+  for marker in verified_widgets audio_directions video_directions hangups; do
+    grep -Fqx "INSTRUMENTATION_STATUS: conference_$marker=$expected" "$log" || return 1
+  done
+  if [[ $expected == 1 ]]; then
+    for marker in source_marker remote_marker playing_audio received_audio_samples decoded_audio decoded_video; do
+      grep -Fqx "INSTRUMENTATION_STATUS: conference_media_$marker=1" "$log" || return 1
+    done
   fi
+}
+
+run_conference_device() {
+  start_conference
+  run_instrumentation 'MessengerProductionHttpsTest#nativeClientRejectsAnUntrustedLoopbackCertificate'
+  local count=${MESSENGER_CONFERENCE_DEVICE_COUNT:-2} first="$work_dir/conference-first.txt" second="$work_dir/conference-second.txt"
+  local verdict=PASS report="$evidence_dir/conference-device.log" key first_pid second_pid marker
+  [[ $count == 1 || $count == 2 ]]
+  conference_speech_input emulator-5554 941 1477
+  if [[ $count == 2 ]]; then
+    start_conference_peer
+    conference_speech_input emulator-5556 697 1209
+    key=$(<"$work_dir/conference-peer-key")
+    conference_instrument emulator-5554 "$first" -e messengerConferenceRole A -e messengerCoordinatorKey "$key" &
+    first_pid=$!
+    conference_instrument emulator-5556 "$second" -e messengerConferenceRole B -e messengerCoordinatorKey "$key" &
+    second_pid=$!
+    wait "$first_pid" || verdict=FAIL
+    wait "$second_pid" || verdict=FAIL
+    conference_check_result "$first" 1 || verdict=FAIL
+    conference_check_result "$second" 1 || verdict=FAIL
+  else
+    conference_instrument emulator-5554 "$first" || verdict=FAIL
+    conference_check_result "$first" 2 || verdict=FAIL
+  fi
+  {
+    if [[ $count == 2 ]]; then echo 'First Android installation'; fi
+    conference_diagnostics "$first" "$verdict" "$work_dir/conference-synapse"
+    if [[ $count == 2 ]]; then
+      echo 'Second Android installation'
+      conference_diagnostics "$second" "$verdict" "$work_dir/conference-synapse"
+      if [[ $verdict == PASS ]]; then
+        for marker in verified_widgets audio_directions video_directions hangups; do
+          printf 'INSTRUMENTATION_STATUS: conference_%s=2\n' "$marker"
+        done
+      fi
+    fi
+    echo "$verdict Android conference instrumentation on isolated TLS, Synapse and SFU"
+  } | tee "$report"
+  [[ $verdict == PASS ]]
 }

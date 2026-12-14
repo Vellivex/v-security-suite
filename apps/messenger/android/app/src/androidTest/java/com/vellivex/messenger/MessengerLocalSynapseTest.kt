@@ -573,7 +573,7 @@ internal class LocalSynapseFixture(matrixBase: String, mailboxBase: String, priv
         false
     }
 
-    private suspend fun mailboxCode(challenge: String): String {
+    suspend fun mailboxCode(challenge: String): String {
         repeat(20) {
             try {
                 return request(mailbox, "/${segment(challenge)}", bearer = mailboxKey).getString("code")
@@ -587,6 +587,9 @@ internal class LocalSynapseFixture(matrixBase: String, mailboxBase: String, priv
 
     private fun post(base: String, path: String, body: JSONObject, bearer: String? = null): JSONObject =
         request(base, path, body, bearer)
+
+    fun conferencePeerRequest(role: String, path: String, key: String, body: JSONObject? = null): JSONObject =
+        request("http://127.0.0.1:8030", "/v1/$role/$path", body, key)
 
     private fun request(
         base: String,
