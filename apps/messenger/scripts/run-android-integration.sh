@@ -77,7 +77,6 @@ emulator="$sdk/emulator/emulator"
 work_dir=$(mktemp -d)
 emulator_pid=''
 audio_pid=''
-speech_pid=''
 synapse_pid=''
 conference_sfu_pid=''
 conference_proxy_pid=''
@@ -91,7 +90,7 @@ stop_synapse() {
 }
 cleanup() {
   local child
-  for child in "$conference_proxy_pid" "$conference_sfu_pid" "$speech_pid"; do
+  for child in "$conference_proxy_pid" "$conference_sfu_pid"; do
     if [[ -n $child ]]; then kill "$child" 2>/dev/null || true; fi
   done
   stop_synapse
@@ -191,20 +190,9 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
     printf '%s\n' 'The private virtual microphone did not start.' >&2
     exit 1
   fi
-  # Android otherwise supplies silence even when its virtual sound card is enabled.
-  # This PulseAudio server has only null sinks and the generated test tone.
+  # This private server exposes only the fixture's virtual devices.
   pactl set-default-source fixture_input.monitor
   [[ $(pactl get-default-source) == fixture_input.monitor ]]
-  if [[ $suite == conference-capacity ]]; then
-    # Exercise the widget's normal speech processing. A continuous tone can
-    # be removed by the microphone's noise suppression or Opus voice detection.
-    speech_file="$work_dir/conference-speech.wav"
-    ffmpeg -nostdin -loglevel error -f lavfi -i 'flite=text=Voice check. One two three four five.:voice=slt' \
-      -ac 1 -ar 48000 "$speech_file"
-    ffmpeg -nostdin -loglevel error -re -stream_loop -1 -i "$speech_file" \
-      -f pulse -device fixture_input synthetic-voice >"$work_dir/speech-input.log" 2>&1 &
-    speech_pid=$!
-  fi
   emulator_audio=(-allow-host-audio)
 fi
 "${adb[0]}" start-server

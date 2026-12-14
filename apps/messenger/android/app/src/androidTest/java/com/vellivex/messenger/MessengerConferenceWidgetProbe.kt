@@ -134,9 +134,36 @@ internal class MessengerConferenceWidgetProbe(
                 const pcs = new Set(), captured = new Set(), transforms = new WeakSet();
                 let admitted = false, receivedKey = false, media = false, sampling = false, streak = 0;
                 const progress = {observed: true};
+                const meters = new Map();
+                let context;
+                // These analyser branches have no connection to an output or to the call senders.
+                // The two frequencies identify the generated microphone clip and exclude the default beep.
+                function hasMarker(track) {
+                    if (!track || track.readyState !== 'live' || context?.state !== 'running') return false;
+                    let meter = meters.get(track);
+                    if (!meter) {
+                        const source = context.createMediaStreamSource(new MediaStream([track]));
+                        const analyser = context.createAnalyser();
+                        analyser.fftSize = 2048;
+                        analyser.smoothingTimeConstant = 0;
+                        source.connect(analyser);
+                        meter = {source, analyser, bins: new Float32Array(analyser.frequencyBinCount)};
+                        meters.set(track, meter);
+                        track.addEventListener('ended', () => { source.disconnect(); meters.delete(track); }, {once:true});
+                    }
+                    meter.analyser.getFloatFrequencyData(meter.bins);
+                    const peak = hz => {
+                        const bin = Math.round(hz * meter.analyser.fftSize / context.sampleRate);
+                        const level = Math.max(meter.bins[bin-1], meter.bins[bin], meter.bins[bin+1]);
+                        return level > -52 && level > Math.max(meter.bins[bin-4], meter.bins[bin+4]) + 10;
+                    };
+                    return peak(941) && peak(1477);
+                }
                 addEventListener('click', event => {
                     if (event.isTrusted && event.composedPath().some(node => node.matches?.('[data-testid="lobby_joinCall"]'))) {
                         progress.join_clicked = true;
+                        context ??= new AudioContext();
+                        void context.resume().catch(() => {});
                     }
                 }, true);
                 for (const cls of [RTCRtpReceiver, RTCRtpSender]) {
@@ -180,6 +207,14 @@ internal class MessengerConferenceWidgetProbe(
                     try {
                         const active = [...pcs].filter(pc => pc.connectionState === 'connected');
                         const senders = active.flatMap(pc => pc.getSenders()), receivers = active.flatMap(pc => pc.getReceivers());
+                        for (const sender of senders.filter(d => d.track?.kind === 'audio')) {
+                            if (sender.track.enabled && !sender.track.muted) progress.audio_sender_enabled = true;
+                            if (hasMarker(sender.track)) progress.source_marker = true;
+                        }
+                        for (const receiver of receivers.filter(d => d.track?.kind === 'audio')) {
+                            if (receiver.track.enabled && !receiver.track.muted) progress.audio_receiver_enabled = true;
+                            if (hasMarker(receiver.track)) progress.remote_marker = true;
+                        }
                         let audio = 0, frames = 0, input = 0;
                         for (const pc of active) {
                             const stats = await pc.getStats();
@@ -191,6 +226,7 @@ internal class MessengerConferenceWidgetProbe(
                                         progress.received_audio_packets = true;
                                         if (Number.isFinite(s.totalAudioEnergy)) progress.audio_meter_available = true;
                                         if (s.totalSamplesReceived > (s.concealedSamples || 0)) progress.received_audio_samples = true;
+                                        if (s.concealedSamples > 0) progress.received_audio_concealment = true;
                                         audio += s.totalAudioEnergy || 0;
                                     }
                                 } else if (s.kind === 'video' && s.type === 'inbound-rtp' && s.packetsReceived > 0) {
@@ -215,7 +251,8 @@ internal class MessengerConferenceWidgetProbe(
                         if (frames > previousFrames) progress.decoded_video = true;
                         if (playing) progress.playing_video = true;
                         if (protectedMedia) progress.protected_tracks = true;
-                        streak = admitted && receivedKey && playing && protectedMedia &&
+                        streak = admitted && receivedKey && playing && protectedMedia && progress.playing_audio &&
+                            progress.source_marker && progress.received_audio_samples &&
                             audio > previousAudio && frames > previousFrames ? streak + 1 : 0;
                         previousFrames = frames; previousAudio = audio;
                         media = streak >= 2;

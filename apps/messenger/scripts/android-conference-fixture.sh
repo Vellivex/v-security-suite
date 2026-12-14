@@ -143,7 +143,8 @@ progress.update("media_" + stage for stage in (
     "observed", "join_clicked", "token_requested", "token_denied", "admitted", "capture_audio", "capture_video",
     "peer_created", "connected", "key_requested", "received_key", "protected_tracks",
     "input_audio_energy", "sent_audio_packets", "received_audio_packets", "audio_meter_available",
-    "received_audio_samples", "attached_audio", "playing_audio",
+    "received_audio_samples", "attached_audio", "playing_audio", "source_marker", "remote_marker",
+    "audio_sender_enabled", "audio_receiver_enabled", "received_audio_concealment",
     "decoded_audio", "decoded_video", "playing_video"))
 sources = {"MessengerConferenceMediaTest", "MessengerConferenceWidgetProbe", "MessengerLocalSynapseTest",
            "MatrixRepository", "MessengerEmailAuth", "MessengerSessionStore", "MessengerConference",
@@ -200,12 +201,21 @@ PYTHON
 run_conference_device() {
   start_conference
   run_instrumentation 'MessengerProductionHttpsTest#nativeClientRejectsAnUntrustedLoopbackCertificate'
-  # Two independent WebViews on one guest need simultaneous synthetic inputs.
-  # Use Chromium's capture fixture; retain normal OS permission and playback.
-  local build_type
+  # Chromium's fake devices bypass the emulator microphone. Feed a tagged
+  # speech clip to the capture implementation used by both debug WebViews.
+  local build_type app_dir speech="$work_dir/conference-speech.wav" clip=cache/conference-speech.wav
   build_type=$("${adb[@]}" shell getprop ro.build.type | tr -d '\r')
   [[ $build_type == userdebug || $build_type == eng ]]
-  printf '%s\n' 'webview-command-line --use-fake-device-for-media-stream' |
+  ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=frequency=941:duration=0.8:sample_rate=48000' \
+    -f lavfi -i 'sine=frequency=1477:duration=0.8:sample_rate=48000' \
+    -f lavfi -i 'flite=text=Voice check. One two three four five.:voice=slt' \
+    -filter_complex '[0:a][1:a]amix=inputs=2:normalize=0[tag];[2:a]aresample=48000[voice];[tag][voice]concat=n=2:v=0:a=1' \
+    -ac 1 -ar 48000 -c:a pcm_s16le "$speech"
+  app_dir=$("${adb[@]}" shell run-as "$test_app" pwd | tr -d '\r')
+  [[ $app_dir == "/data/user/0/$test_app" || $app_dir == "/data/data/$test_app" ]]
+  "${adb[@]}" shell -T "run-as $test_app sh -c 'cat > $clip'" <"$speech"
+  "${adb[@]}" exec-out run-as "$test_app" cat "$clip" | cmp -s - "$speech"
+  printf 'webview-command-line --use-fake-device-for-media-stream --use-file-for-fake-audio-capture=%s/%s\n' "$app_dir" "$clip" |
     "${adb[@]}" shell -T 'cat > /data/local/tmp/webview-command-line && chmod 644 /data/local/tmp/webview-command-line'
   "${adb[@]}" shell am force-stop "$test_app"
   local log="$work_dir/conference-instrumentation.txt" report="$evidence_dir/conference-device.log"
