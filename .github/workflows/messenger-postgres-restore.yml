@@ -1,0 +1,28 @@
+name: Messenger encrypted PostgreSQL restore
+
+on:
+  push:
+    branches: [qa/messenger-postgres-restore]
+
+permissions: {}
+
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fetch the exact Messenger source from the public repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install age for the encrypted backups
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+      - name: Restore an older database with the current closure receipts
+        run: python3 apps/messenger/server/tests/deploy_smoke.py
