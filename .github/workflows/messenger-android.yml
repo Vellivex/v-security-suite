@@ -1,4 +1,4 @@
-name: Android conference media verification
+name: Android conference speech and group invitation verification
 on:
   push:
     branches: [qa/messenger-android-conference-media-validation]
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [conference-capacity]
+        suite: [conference-capacity, everyday-groups]
     steps:
       - name: Fetch the exact Vellivex source commit
         shell: bash
@@ -121,7 +121,7 @@ jobs:
               sudo apt-get "${apt_sources[@]}" update -qq
               packages=(pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
-              if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra ]]; then packages+=(ffmpeg); fi
+              if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra || $CASE_NAME == conference-capacity ]]; then packages+=(ffmpeg); fi
               sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends "${packages[@]}" ;;
           esac
       - name: Install pinned SFU in runner temp for the Android conference
