@@ -16,7 +16,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONObject
 
 /** Observes actual media and admitted key delivery inside the packaged widget. No payload or token leaves the WebView. */
 internal class MessengerConferenceWidgetProbe(
@@ -92,6 +94,11 @@ internal class MessengerConferenceWidgetProbe(
         }
     }
 
+    suspend fun mediaProgress(): JSONObject = withTimeoutOrNull(2_000) {
+        val raw = javascript("window.vxConferenceMedia?.progress() || ({})")
+        if (raw.startsWith("{")) JSONObject(raw) else null
+    } ?: JSONObject()
+
     suspend fun hangUp() = withTimeout(20_000L) {
         session.requestLeave()
         finished.await()
@@ -111,6 +118,7 @@ internal class MessengerConferenceWidgetProbe(
             (() => {
                 const pcs = new Set(), captured = new Set(), transforms = new WeakSet();
                 let admitted = false, receivedKey = false, media = false, sampling = false, streak = 0;
+                const progress = {observed: true};
                 for (const cls of [RTCRtpReceiver, RTCRtpSender]) {
                     const original = cls.prototype.createEncodedStreams;
                     if (original) cls.prototype.createEncodedStreams = function(...args) {
@@ -133,8 +141,12 @@ internal class MessengerConferenceWidgetProbe(
                 addEventListener('message', e => {
                     if (e.source !== window || e.origin !== location.origin) return;
                     const m = e.data;
-                    if (m?.api === 'fromWidget' && m.action === 'org.matrix.msc4533.rtc_livekit_get_token'
-                        && m.response && !m.response.error) admitted = true;
+                    if (m?.api === 'fromWidget' && m.action === 'org.matrix.msc4533.rtc_livekit_get_token') {
+                        progress.token_requested = true;
+                        if (m.response?.error) progress.token_denied = true;
+                        if (m.response && !m.response.error) admitted = true;
+                    }
+                    if (m?.api === 'fromWidget' && m.action === 'send_to_device' && !m.response) progress.key_requested = true;
                     if (m?.api === 'toWidget' && m.action === 'send_to_device' && !m.response
                         && m.data?.type === 'io.element.call.encryption_keys' && m.data.encrypted === true
                         && m.requestId?.startsWith('vx-proof-')) receivedKey = true;
@@ -143,7 +155,7 @@ internal class MessengerConferenceWidgetProbe(
                 const protectedKind = (arr, kind) => arr.some(d => d.track?.kind === kind && encrypted(d));
                 let previousFrames = 0, previousAudio = 0;
                 setInterval(async () => {
-                    if (sampling || media || !admitted || !receivedKey) return;
+                    if (sampling || media) return;
                     sampling = true;
                     try {
                         const active = [...pcs].filter(pc => pc.connectionState === 'connected');
@@ -160,13 +172,22 @@ internal class MessengerConferenceWidgetProbe(
                             v.readyState >= 2 && v.srcObject?.getVideoTracks().some(t => receivers.some(r => r.track?.id === t.id)));
                         const protectedMedia = ['audio','video'].every(kind =>
                             protectedKind(senders, kind) && protectedKind(receivers, kind));
-                        streak = playing && protectedMedia && audio > previousAudio && frames > previousFrames ? streak + 1 : 0;
+                        if (active.length) progress.connected = true;
+                        if (audio > previousAudio) progress.decoded_audio = true;
+                        if (frames > previousFrames) progress.decoded_video = true;
+                        if (playing) progress.playing_video = true;
+                        if (protectedMedia) progress.protected_tracks = true;
+                        streak = admitted && receivedKey && playing && protectedMedia &&
+                            audio > previousAudio && frames > previousFrames ? streak + 1 : 0;
                         previousFrames = frames; previousAudio = audio;
                         media = streak >= 2;
                     } finally { sampling = false; }
                 }, 750);
                 window.vxConferenceMedia = {
                     received: () => media,
+                    progress: () => ({...progress, admitted, received_key: receivedKey, peer_created: pcs.size > 0,
+                        capture_audio: [...captured].some(t => t.kind === 'audio'),
+                        capture_video: [...captured].some(t => t.kind === 'video')}),
                     released: () => captured.size > 0 && [...captured].every(t => t.readyState === 'ended') &&
                         [...pcs].every(pc => pc.connectionState === 'closed'),
                 };

@@ -195,7 +195,18 @@ class MessengerConferenceMediaTest {
                 probe.join()
                 report("conference_widget_join_gestures", probes.size)
             }
-            withTimeout(110_000) { probes.map { probe -> async { probe.awaitMedia() } }.awaitAll() }
+            try {
+                withTimeout(110_000) { probes.map { probe -> async { probe.awaitMedia() } }.awaitAll() }
+            } finally {
+                withContext(NonCancellable) {
+                    val progress = probes.map { it.mediaProgress() }
+                    for (stage in listOf("observed", "token_requested", "token_denied", "admitted",
+                        "capture_audio", "capture_video", "peer_created", "connected", "key_requested",
+                        "received_key", "protected_tracks", "decoded_audio", "decoded_video", "playing_video")) {
+                        report("conference_media_$stage", progress.count { it.optBoolean(stage) })
+                    }
+                }
+            }
             val actor = checkNotNull(members.first().state.value.userId)
             val roster = MessengerCallHttp(context, actor, senderNamespace, group = true).conferenceDevices(room)
             val seats = roster.getJSONArray("devices")
