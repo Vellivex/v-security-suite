@@ -163,9 +163,18 @@ internal class MessengerConferenceWidgetProbe(
                         let audio = 0, frames = 0;
                         for (const pc of active) {
                             const stats = await pc.getStats();
-                            for (const s of stats.values()) if (s.type === 'inbound-rtp') {
-                                if (s.kind === 'audio' && s.packetsReceived > 0) audio += s.totalAudioEnergy || 0;
-                                if (s.kind === 'video' && s.packetsReceived > 0) frames += s.framesDecoded || 0;
+                            for (const s of stats.values()) {
+                                if (s.kind === 'audio') {
+                                    if (s.type === 'media-source' && s.totalAudioEnergy > 0) progress.input_audio_energy = true;
+                                    if (s.type === 'outbound-rtp' && s.packetsSent > 0) progress.sent_audio_packets = true;
+                                    if (s.type === 'inbound-rtp' && s.packetsReceived > 0) {
+                                        progress.received_audio_packets = true;
+                                        if (Number.isFinite(s.totalAudioEnergy)) progress.audio_meter_available = true;
+                                        audio += s.totalAudioEnergy || 0;
+                                    }
+                                } else if (s.kind === 'video' && s.type === 'inbound-rtp' && s.packetsReceived > 0) {
+                                    frames += s.framesDecoded || 0;
+                                }
                             }
                         }
                         const playing = [...document.querySelectorAll('video')].some(v => v.videoWidth > 0 &&

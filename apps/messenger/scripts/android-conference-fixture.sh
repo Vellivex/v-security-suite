@@ -142,6 +142,7 @@ progress = {"bootstrap_stage", "signin_stage", "session_saved", "session_readabl
 progress.update("media_" + stage for stage in (
     "observed", "token_requested", "token_denied", "admitted", "capture_audio", "capture_video",
     "peer_created", "connected", "key_requested", "received_key", "protected_tracks",
+    "input_audio_energy", "sent_audio_packets", "received_audio_packets", "audio_meter_available",
     "decoded_audio", "decoded_video", "playing_video"))
 sources = {"MessengerConferenceMediaTest", "MessengerConferenceWidgetProbe", "MessengerLocalSynapseTest",
            "MatrixRepository", "MessengerEmailAuth", "MessengerSessionStore", "MessengerConference",

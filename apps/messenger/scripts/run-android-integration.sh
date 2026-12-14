@@ -188,7 +188,11 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
     printf '%s\n' 'The private virtual microphone did not start.' >&2
     exit 1
   fi
-  emulator_audio=()
+  # Android otherwise supplies silence even when its virtual sound card is enabled.
+  # This PulseAudio server has only null sinks and the generated test tone.
+  pactl set-default-source fixture_input.monitor
+  [[ $(pactl get-default-source) == fixture_input.monitor ]]
+  emulator_audio=(-allow-host-audio)
 fi
 "${adb[0]}" start-server
 "$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader \
