@@ -5,6 +5,7 @@ import java.net.URISyntaxException
 import java.io.OutputStream
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import javax.inject.Inject
 
 plugins {
     id("com.android.application")
@@ -18,10 +19,28 @@ val universalApk = providers.gradleProperty("messengerUniversalApk")
     .orElse(false)
 
 // Exercise the actual web clients with local provider fixtures only in the Android test APK.
-val hostedInboxAssetsDir = layout.buildDirectory.dir("generated/assets/hostedInboxAndroidTest")
-val hostedInboxTestAssets = tasks.register<Sync>("prepareHostedInboxTestAssets") {
-    from(rootProject.file("../../../web")) { include("mail-ui.js", "sms-ui.js") }
-    into(hostedInboxAssetsDir)
+abstract class PrepareHostedInboxTestAssets : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val clients: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @get:Inject
+    abstract val fileSystem: FileSystemOperations
+
+    @TaskAction
+    fun copyClients() {
+        fileSystem.sync {
+            from(clients)
+            into(outputDirectory)
+        }
+    }
+}
+
+val hostedInboxTestAssets = tasks.register<PrepareHostedInboxTestAssets>("prepareHostedInboxTestAssets") {
+    clients.from(rootProject.file("../../../web/mail-ui.js"), rootProject.file("../../../web/sms-ui.js"))
 }
 
 android {
@@ -67,15 +86,12 @@ android {
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1") }
     // The device interoperability test loads the browser implementation from its original source.
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("../../vault"))
-    sourceSets.getByName("androidTest").assets.srcDir(hostedInboxAssetsDir)
     // Full loopback acceptance builds can pin their own ephemeral issuer. Only its public key is packaged.
     providers.gradleProperty("messengerEmergencyFixturePublic").orNull?.let {
         sourceSets.getByName("debug").assets.srcDir(file(it))
     }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
-
-tasks.matching { it.name == "mergeDebugAndroidTestAssets" }.configureEach { dependsOn(hostedInboxTestAssets) }
 
 val releaseServerUrl = providers.gradleProperty("messengerProductionServerUrl").orElse("").map { value ->
     val message = "Set -PmessengerProductionServerUrl to the HTTPS origin of the Vellivex messaging service for release builds."
@@ -94,6 +110,11 @@ val releaseServerUrl = providers.gradleProperty("messengerProductionServerUrl").
 }
 
 androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.androidTest?.sources?.assets?.addGeneratedSourceDirectory(
+            hostedInboxTestAssets, PrepareHostedInboxTestAssets::outputDirectory,
+        )
+    }
     onVariants(selector().withBuildType("release")) { variant ->
         checkNotNull(variant.buildConfigFields).put("PRODUCTION_SERVER_URL", releaseServerUrl.map { url ->
             BuildConfigField("String", "\"$url\"", "HTTPS origin for the Vellivex messaging service")
