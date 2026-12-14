@@ -190,6 +190,9 @@ class MessengerConferenceMediaTest {
                 for (client in members) {
                     val session = client.openConference(room, service, video = true)
                     sessions.add(session)
+                    assertEquals("The packaged widget must route the call through WebView audio devices",
+                        listOf("controlledAudioDevices=false"),
+                        session.url.substringAfter("#?").split('&').filter { it.startsWith("controlledAudioDevices=") })
                     val probe = MessengerConferenceWidgetProbe(session, this)
                     probes.add(probe)
                     probe.attach(layout)
