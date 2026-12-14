@@ -74,8 +74,8 @@ class MessengerProductionHttpsTest {
         )
     }
 
-    private suspend fun fetchNativeVersions(origin: String) {
-        ClientBuilder().use { root ->
+    internal suspend fun fetchNativeVersions(origin: String, newBuilder: () -> ClientBuilder = { ClientBuilder() }) {
+        newBuilder().use { root ->
             root.homeserverUrl(origin).use { remote ->
                 remote.inMemoryStore().use { memory ->
                     memory.disableWellKnownLookup(true).use { discovery ->

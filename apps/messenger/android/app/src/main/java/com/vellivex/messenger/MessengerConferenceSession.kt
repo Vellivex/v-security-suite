@@ -243,8 +243,10 @@ internal class MessengerConferenceSession private constructor(
         suspend fun open(client: Client, room: Room, service: ConferenceService, video: Boolean, active: Boolean,
             lease: suspend () -> JSONObject, current: () -> Boolean): MessengerConferenceSession {
             val widgetId = UUID.randomUUID().toString()
+            // Route playback through WebView's audio devices, including Android's current output.
             val config = VirtualElementCallWidgetConfig(intent = if (active) Intent.JOIN_EXISTING else Intent.START_CALL,
-                skipLobby = false, appPrompt = false, confineToRoom = true, hideScreensharing = true)
+                skipLobby = false, appPrompt = false, confineToRoom = true, hideScreensharing = true,
+                controlledAudioDevices = false)
             val settings = newVirtualElementCallWidget(VirtualElementCallWidgetProperties(
                 elementCallUrl = CONFERENCE_ENTRY, widgetId = widgetId, encryption = EncryptionSystem.PerParticipantKeys,
             ), config)

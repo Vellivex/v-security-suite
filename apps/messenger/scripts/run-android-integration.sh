@@ -76,6 +76,8 @@ emulator="$sdk/emulator/emulator"
 
 work_dir=$(mktemp -d)
 emulator_pid=''
+peer_emulator_pid=''
+conference_peer_coordinator_pid=''
 audio_pid=''
 synapse_pid=''
 conference_sfu_pid=''
@@ -90,7 +92,7 @@ stop_synapse() {
 }
 cleanup() {
   local child
-  for child in "$conference_proxy_pid" "$conference_sfu_pid"; do
+  for child in "$conference_proxy_pid" "$conference_sfu_pid" "$conference_peer_coordinator_pid" "$peer_emulator_pid"; do
     if [[ -n $child ]]; then kill "$child" 2>/dev/null || true; fi
   done
   stop_synapse
@@ -164,6 +166,10 @@ printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --packa
 # a separate silent output so the virtual guest can never open the operator's physical microphone.
 emulator_audio=(-no-audio)
 emulator_camera=()
+emulator_limits=()
+if [[ $suite == conference-capacity && ${MESSENGER_CONFERENCE_DEVICE_COUNT:-2} == 2 ]]; then
+  emulator_limits=(-memory 2048 -cores 2)
+fi
 if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups || $suite == hardened || $suite == conference-capacity ) ]]; then
   emulator_camera=(-camera-front emulated -camera-back emulated)
 fi
@@ -174,10 +180,12 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
   export PULSE_RUNTIME_PATH="$work_dir/pulse-runtime" PULSE_STATE_PATH="$work_dir/pulse-state"
   mkdir -m 700 "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
   export PULSE_SERVER="unix:$work_dir/audio.socket" PULSE_SINK=fixture_output PULSE_SOURCE=fixture_input.monitor QEMU_AUDIO_DRV=pa
+  audio_signal=(--load="module-sine sink=fixture_input frequency=660")
+  if [[ $suite == conference-capacity ]]; then audio_signal=(); fi
   pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 \
     --load="module-native-protocol-unix socket=$work_dir/audio.socket auth-anonymous=1" \
     --load="module-null-sink sink_name=fixture_output" --load="module-null-sink sink_name=fixture_input" \
-    --load="module-sine sink=fixture_input frequency=660" >"$work_dir/audio.log" 2>&1 &
+    "${audio_signal[@]}" >"$work_dir/audio.log" 2>&1 &
   audio_pid=$!
   for _ in {1..50}; do
     if pactl info >/dev/null 2>&1; then break; fi
@@ -188,10 +196,13 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
     printf '%s\n' 'The private virtual microphone did not start.' >&2
     exit 1
   fi
-  emulator_audio=()
+  # This private server exposes only the fixture's virtual devices.
+  pactl set-default-source fixture_input.monitor
+  [[ $(pactl get-default-source) == fixture_input.monitor ]]
+  emulator_audio=(-allow-host-audio)
 fi
 "${adb[0]}" start-server
-"$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader \
+"$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader "${emulator_limits[@]}" \
   -no-window "${emulator_audio[@]}" "${emulator_camera[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
 emulator_pid=$!
 
