@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -56,7 +57,8 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
     automation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
     assertTrue(recipient.openRoom(otherRoom))
     try {
-        runAndroidComposeUiTest<MainActivity> {
+        // Group invitations arrive from IO. Apply dialog changes on the UI test clock.
+        runAndroidComposeUiTest<MainActivity>(effectContext = StandardTestDispatcher()) {
             fun awaitText(label: String) = waitUntil("Waiting for $label", 20_000) {
                 onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
             }
