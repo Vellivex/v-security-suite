@@ -1,7 +1,7 @@
-name: Android conference media verification
+name: Android call sync verification
 on:
   push:
-    branches: [qa/messenger-android-conference-media-validation]
+    branches: [qa/messenger-android-call-sync-validation]
 permissions:
   actions: read
   contents: read
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [conference-capacity]
+        suite: [call-voice-legacy, call-voice, call-video]
     steps:
       - name: Fetch the exact Vellivex source commit
         shell: bash
