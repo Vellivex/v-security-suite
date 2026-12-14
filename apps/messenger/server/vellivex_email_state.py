@@ -195,6 +195,8 @@ class EmailState:
             db.execute("""CREATE TABLE IF NOT EXISTS erasure_authorizations (
                 localpart TEXT PRIMARY KEY, credential_hash BLOB UNIQUE, state TEXT NOT NULL,
                 confirmation_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0, retries INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS erasure_restore_queue (
+                localpart TEXT PRIMARY KEY, receipt_state TEXT NOT NULL)""")
             if "previous_digest" not in {r[1] for r in db.execute("PRAGMA table_info(erasure_authorizations)")}:
                 db.execute("ALTER TABLE erasure_authorizations ADD COLUMN previous_digest BLOB")
             if "erase_uploads" not in {r[1] for r in db.execute("PRAGMA table_info(erasure_authorizations)")}:
@@ -439,7 +441,8 @@ class EmailState:
     def pending_erasures(self):
         with closing(self._connect()) as db:
             return [row[0] for row in db.execute("""SELECT localpart FROM erasure_authorizations
-                        WHERE state='pending' AND retry_at<=? ORDER BY retry_at,localpart LIMIT 8""", (int(self.now()),))]
+                        WHERE state='pending' AND retry_at<=? AND localpart NOT IN (SELECT localpart FROM erasure_restore_queue)
+                        ORDER BY retry_at,localpart LIMIT 8""", (int(self.now()),))]
 
     def erases_uploads(self, localpart):
         with closing(self._connect()) as db:
@@ -464,7 +467,8 @@ class EmailState:
             # Spread repeated service failures, while resuming after a crash without a client.
             return db.execute("""UPDATE erasure_authorizations
                 SET retry_at=? + min(3600, 60 * (1 << min(retries,6))), retries=min(retries+1,7)
-                WHERE localpart=? AND state='pending' AND retry_at<=?""", (now, localpart, now)).rowcount == 1
+                WHERE localpart=? AND state='pending' AND retry_at<=?
+                AND localpart NOT IN (SELECT localpart FROM erasure_restore_queue)""", (now, localpart, now)).rowcount == 1
 
     @staticmethod
     def _view_epoch(secret, day):
@@ -521,7 +525,9 @@ class EmailState:
         with closing(self._connect()) as db:
             records = []
             for localpart, digest, status, previous, uploads in db.execute(
-                "SELECT localpart, credential_hash, state, previous_digest, erase_uploads FROM erasure_authorizations WHERE state IN ('pending','complete') ORDER BY localpart"
+                """SELECT a.localpart, a.credential_hash, COALESCE(q.receipt_state,a.state), a.previous_digest, a.erase_uploads
+                   FROM erasure_authorizations AS a LEFT JOIN erasure_restore_queue AS q USING(localpart)
+                   WHERE a.state IN ('pending','complete') ORDER BY a.localpart"""
             ):
                 record = [localpart, digest.hex(), status]
                 if previous or uploads:
@@ -554,7 +560,24 @@ class EmailState:
                     if value and db.execute("SELECT 1 FROM erasure_authorizations WHERE credential_hash=? OR previous_digest=?",
                                             (bytes.fromhex(value), bytes.fromhex(value))).fetchone():
                         raise ValueError("Duplicate erasure closure credential")
-                # The restored media store may predate successful deletion.
+                # The Matrix database and media may both predate a completed receipt.
                 db.execute("INSERT INTO erasure_authorizations(localpart, credential_hash, state, previous_digest, erase_uploads) VALUES(?,?,?,?,?)",
-                           (localpart, bytes.fromhex(digest), "pending" if uploads else status,
+                           (localpart, bytes.fromhex(digest), "pending",
                             bytes.fromhex(previous) if previous else None, uploads))
+                db.execute("INSERT INTO erasure_restore_queue VALUES (?,?)", (localpart, status))
+
+    def restored_closures(self):
+        with closing(self._connect()) as db:
+            return [row[0] for row in db.execute("SELECT localpart FROM erasure_restore_queue ORDER BY localpart LIMIT 16")]
+
+    def finish_restored_closure(self, localpart):
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT receipt_state FROM erasure_restore_queue WHERE localpart=?", (localpart,)).fetchone()
+            if row is None:
+                return
+            db.execute("DELETE FROM view_once_receipts WHERE owner=?", (self._view_owner(localpart),))
+            if db.execute("UPDATE erasure_authorizations SET state=?,retry_at=0,retries=0 WHERE localpart=?",
+                          (row[0], localpart)).rowcount != 1:
+                raise ValueError("Restored closure is missing its authorization")
+            db.execute("DELETE FROM erasure_restore_queue WHERE localpart=?", (localpart,))

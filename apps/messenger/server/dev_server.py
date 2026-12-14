@@ -140,6 +140,10 @@ def main():
         raise SystemExit("The local state directory must have mode 0700")
     conference = json.loads(args.conference_config.read_text()) if args.conference_config else None
     config_path = configure(state, args.port, args.group_call_pilot, conference, args.ultra_erasure_test_account)
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent))
+    if (state / "email.sqlite").exists():
+        subprocess.run([sys.executable, "-m", "vellivex_restore", "--config-path", str(config_path)],
+                       cwd=state, env=env, check=True)
     print(f"Vellivex test homeserver: http://127.0.0.1:{args.port}", flush=True)
     server = None
     if args.mailbox_port is not None:
@@ -151,8 +155,6 @@ def main():
         print(f"Synthetic mailbox token stored at {state / 'mailbox-key'}", flush=True)
 
     command = [sys.executable, "-m", "synapse.app.homeserver", "--config-path", str(config_path)]
-    search_path = str(Path(__file__).resolve().parent)
-    env = dict(os.environ, PYTHONPATH=search_path)
     process = subprocess.Popen(command, cwd=state, env=env)
     signal.signal(signal.SIGTERM, lambda *_: process.terminate())
     try:

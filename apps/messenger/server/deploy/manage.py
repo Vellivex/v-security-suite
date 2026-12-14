@@ -278,6 +278,14 @@ class Stack:
         if (self.state / "restore-in-progress").exists():
             raise ValueError("Complete or recover the interrupted restore before starting")
         self.database()
+        data = self.state / "synapse"
+        if (data / "email.sqlite").exists() and email_state(data).restored_closures():
+            if any(self.service_states(service) - STOPPED_STATES for service in ("synapse", "proxy")):
+                raise ValueError("Stop the restored stack before reconciling account closures")
+            self.compose("run", "--rm", "--no-deps", "--entrypoint", "python", "synapse",
+                         "-m", "vellivex_restore", "--config-path", "/data/homeserver.yaml")
+            if email_state(data).restored_closures():
+                raise ValueError("Restored account closures are still pending")
         self.compose("up", "-d", "--wait")
 
     def stop(self) -> None:
@@ -389,7 +397,7 @@ def pack(source: Path, path: Path) -> None:
             archive.add(source / "synapse" / name, arcname="synapse/" + name)
 
 
-def unpack(path: Path, target: Path) -> None:
+def unpack(path: Path, target: Path, *, selected: set[str] | None = None) -> None:
     with tarfile.open(path) as archive:
         files = set()
         for member in archive:
@@ -407,7 +415,8 @@ def unpack(path: Path, target: Path) -> None:
                     *(PurePosixPath("synapse") / name for name in STABLE_FILES + ("media",))}
         if not required.issubset(files):
             raise ValueError("The backup is missing required entries")
-        archive.extractall(target, filter="data")
+        members = [m for m in archive.getmembers() if m.name in selected] if selected is not None else None
+        archive.extractall(target, members=members, filter="data")
 
 
 def backup(stack: Stack, output: Path, recipient: str) -> None:
@@ -460,9 +469,32 @@ def backup(stack: Stack, output: Path, recipient: str) -> None:
     print(f"Encrypted Messenger backup saved to {output}")
 
 
-def restore(stack: Stack, source: Path, identity: Path) -> None:
+def verified_closure_rows(payload: Path, domain: str, previous: list, identity_key: bytes) -> list:
+    meta = json.loads((payload / "metadata.json").read_text())
+    if (meta.get("format") != FORMAT or meta.get("domain") != domain or meta.get("erasure_closures") != 1
+            or (payload / "synapse" / "identity-secret").read_bytes() != identity_key):
+        raise ValueError("Closure backup does not belong to this Messenger deployment")
+    rows = json.loads((payload / "erasure-closures.json").read_text())
+    for records in (previous, rows):
+        if not isinstance(records, list):
+            raise ValueError("Invalid current closure ledger")
+        for row in records:
+            if not isinstance(row, list) or not 3 <= len(row) <= 5 or not all(isinstance(value, str) for value in row):
+                raise ValueError("Invalid current closure record")
+    by_owner = {row[0]: row for row in rows}
+    for old in previous:
+        newer = by_owner.get(old[0])
+        if (newer is None or newer[:2] != old[:2] or newer[3:] != old[3:]
+                or (old[2] == "complete" and newer[2] != "complete")):
+            raise ValueError("Current closure ledger omits or conflicts with a known receipt")
+    return rows
+
+
+def restore(stack: Stack, source: Path, identity: Path, closures_from: Path | None = None) -> None:
     if any(stack.service_states(service) - STOPPED_STATES for service in ("synapse", "proxy")):
         raise ValueError("Restore only into a freshly initialized and unpublished deployment")
+    if closures_from is None:
+        raise ValueError("Supply the current trusted closure backup with --closures-from before restoring")
     marker = stack.state / "restore-in-progress"
     if marker.exists():
         raise ValueError("Recover the interrupted restore before repeating it")
@@ -499,10 +531,17 @@ def restore(stack: Stack, source: Path, identity: Path) -> None:
                      "Reconcile subscriptions created after this snapshot with the billing provider before reopening checkout.\n")
         for name in STABLE_FILES:
             atomic_write(restored_data / name, (payload / "synapse" / name).read_text(encoding="utf-8"))
-        if has_closures:
-            rows = json.loads(ledger.read_text(encoding="utf-8"))
-            if rows != []:
-                email_state(restored_data).import_closures(rows)
+        rows = json.loads(ledger.read_text(encoding="utf-8")) if has_closures else []
+        current = payload
+        if not closures_from.samefile(source):
+            current_archive = temporary / "closure-backup.tar"
+            subprocess.run(["age", "-d", "-i", str(identity), "-o", str(current_archive), str(closures_from)], check=True)
+            current = temporary / "closure-backup"
+            unpack(current_archive, current, selected={"metadata.json", "erasure-closures.json", "synapse/identity-secret"})
+        rows = verified_closure_rows(current, stack.meta["domain"], rows,
+                                     (payload / "synapse" / "identity-secret").read_bytes())
+        if rows != []:
+            email_state(restored_data).import_closures(rows)
         shutil.rmtree(restored_data / "media")
         shutil.copytree(payload / "synapse" / "media", restored_data / "media")
         homeserver = json.loads(private_read(restored_data / "homeserver.yaml"))
@@ -573,6 +612,7 @@ def main() -> int:
     load = commands.add_parser("restore")
     load.add_argument("source", type=Path)
     load.add_argument("--identity", required=True, type=Path)
+    load.add_argument("--closures-from", type=Path, required=True, help="Trusted encrypted backup containing the current closure receipts")
     options = parser.parse_args()
     os.umask(0o077)
     state = options.state_dir.absolute()
@@ -600,7 +640,7 @@ def main() -> int:
                 case "backup":
                     backup(stack, options.output.absolute(), options.recipient)
                 case "restore":
-                    restore(stack, options.source.absolute(), options.identity.absolute())
+                    restore(stack, options.source.absolute(), options.identity.absolute(), options.closures_from)
     except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError):
             print(f"Required deployment command failed with exit status {error.returncode}.", file=sys.stderr)

@@ -17,7 +17,7 @@ import time
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 sys.path.insert(0, str(DEPLOY))
 
-from manage import STABLE_FILES, Stack, atomic_write, backup, private_read, restore
+from manage import STABLE_FILES, Stack, atomic_write, backup, email_state, private_read, restore
 from vellivex_email_state import EmailState
 
 DOMAIN = "messenger.example.invalid"
@@ -233,6 +233,7 @@ def exercise_restore(temporary):
         ["age-keygen", "-y", str(age_identity)], capture_output=True, text=True, check=True, timeout=15,
     ).stdout.strip()
     archive = temporary / "deployment.age"
+    latest = temporary / "current-closures.age"
     with deployment(temporary, "source") as source:
         source.invite([INVITED_FIXTURE])
         stable_state = exercise(source)
@@ -244,6 +245,11 @@ def exercise_restore(temporary):
         wait_for_proxy()
         with archive.open("rb") as encrypted:
             assert encrypted.readline(64) == b"age-encryption.org/v1\n", "Backup is not an age-encrypted archive"
+        source.compose("stop", "-t", "30", "proxy", "synapse")
+        ledger = email_state(source.state / "synapse")
+        later_owner = ledger.localpart_for("later-closure@example.invalid")
+        ledger.import_closures([[later_owner, "ab"*32, "complete"]])
+        backup(source, latest, recipient)
 
     with deployment(temporary, "destination") as destination:
         data = destination.state / "synapse"
@@ -254,7 +260,7 @@ def exercise_restore(temporary):
         expected_config = json.loads(private_read(data / "homeserver.yaml"))
         expected_config["macaroon_secret_key"] = stable_state["macaroon-secret"].decode().strip()
 
-        restore(destination, archive, age_identity)
+        restore(destination, archive, age_identity, closures_from=latest)
         assert not (destination.state / "restore-in-progress").exists(), "Restore did not complete"
         assert all((data / name).read_bytes() == contents for name, contents in stable_state.items()), (
             "Backup did not restore the signing key, identity key, macaroon secret or invite list"
@@ -266,10 +272,12 @@ def exercise_restore(temporary):
         assert json.loads(private_read(data / "homeserver.yaml")) == expected_config, (
             "Restore changed destination configuration beyond restoring the macaroon secret"
         )
-        assert not list(data.glob("email.sqlite*")), "Restore copied the source OTP database or one of its sidecars"
+        assert email_state(data).restored_closures() == [later_owner], "Missing the later closure receipt"
 
         destination.start()
         wait_for_proxy()
+        assert email_state(data).restored_closures() == [], "The proxy opened with a closure outstanding"
+        assert email_state(data).erasure_status(later_owner) == "complete", "Current closure was lost on recovery"
         assert sql(destination, "SET ROLE messenger; SELECT marker FROM deployment_smoke") == "persisted", (
             "Destination did not recover the source database data"
         )

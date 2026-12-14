@@ -23,7 +23,7 @@ def deny():
 
 
 class AccountErasure:
-    def __init__(self, module):
+    def __init__(self, module, *, offline=False):
         self.module = module
         self.api = module.api
         self.state = module.state
@@ -32,6 +32,8 @@ class AccountErasure:
         # Synapse 1.165.0 has no deactivate operation in ModuleApi. Use the same
         # lifecycle handler as account/deactivate, without any admin access token.
         self.lifecycle = self.api._hs.get_deactivate_account_handler()
+        if offline:
+            return
         for path in ("request", "confirm", "status", "execute"):
             self.api.register_web_resource(BASE + path, ErasureResource(self, path))
         self.api.looping_background_call(self.resume_pending, 60_000, desc="vellivex_finish_account_erasure")
@@ -157,9 +159,7 @@ class AccountErasure:
             # Complete the whole handler on retries: the deactivated flag alone precedes
             # backup purge and room departure processing in Synapse.
             billing = getattr(self.module, "billing", None)
-            await self.lifecycle.deactivate_account(user_id, True, create_requester(user_id), by_admin=False)
-            info = await self.api.get_userinfo_by_id(user_id)
-            if self.regular_account(info) and info.is_deactivated:
+            if await self.deactivate_owner(user_id):
                 if billing is not None:
                     await run(billing.close_account, user_id)
                 if uploads and not await self.remove_owner_uploads(user_id):
@@ -170,6 +170,11 @@ class AccountErasure:
             logger.warning("Account erasure remains pending (%s)", type(error).__name__)
         finally:
             self.inflight.discard(localpart)
+
+    async def deactivate_owner(self, user_id):
+        await self.lifecycle.deactivate_account(user_id, True, create_requester(user_id), by_admin=False)
+        info = await self.api.get_userinfo_by_id(user_id)
+        return self.regular_account(info) and info.is_deactivated
 
     def preview_media_repository(self):
         # The reviewed helper can verify primary local storage only. Additional
@@ -210,6 +215,44 @@ class AccountErasure:
             return False
         _, remaining = await repo.store.get_local_media_by_user_paginate(0, 1, user_id)
         return remaining == 0
+
+    async def reconcile_restored(self):
+        # This process has no listener or periodic jobs. Imported receipts must
+        # complete their local work before a new homeserver can bind a port.
+        run = self.api.defer_to_thread
+        while batch := await run(self.state.restored_closures):
+            for localpart in batch:
+                await self.reconcile_restored_account(localpart)
+                await run(self.state.finish_restored_closure, localpart)
+
+    async def reconcile_restored_account(self, localpart):
+        user_id = self.api.get_qualified_user_id(localpart)
+        uploads = await self.api.defer_to_thread(self.state.erases_uploads, localpart)
+        repo = self.preview_media_repository() if uploads else None
+        info = await self.api.get_userinfo_by_id(user_id)
+        if info is None:
+            # A snapshot can predate this account. Retain its closure binding
+            # and check the restored database for orphaned account records.
+            tables = ["access_tokens", "refresh_tokens", "devices", "e2e_device_keys_json",
+                      "e2e_room_keys_versions", "e2e_room_keys"]
+            if uploads:
+                tables.append("local_media_repository")
+            pool = self.api._hs.get_datastores().main.db_pool
+            for table in tables:
+                value = await pool.simple_select_one_onecol(table, {"user_id": user_id}, "user_id", allow_none=True)
+                if value is not None:
+                    raise RuntimeError("Found restored data without its Messenger account")
+            return
+        if not self.regular_account(info) or not await self.deactivate_owner(user_id):
+            raise RuntimeError("Could not confirm restored account closure")
+        if repo is not None:
+            _, remaining = await repo.store.get_local_media_by_user_paginate(0, 1, user_id)
+            while remaining:
+                await self.remove_owner_uploads(user_id)
+                _, after = await repo.store.get_local_media_by_user_paginate(0, 1, user_id)
+                if after >= remaining:
+                    raise RuntimeError("Could not finish restored upload cleanup")
+                remaining = after
 
     async def resume_pending(self):
         for localpart in await self.api.defer_to_thread(self.state.pending_erasures):
