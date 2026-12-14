@@ -6,7 +6,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,12 +38,12 @@ class MessengerLinkedDevicesTest {
             verifyPair(original, peer, room)
             val oldMessage = "Original session $id"
             assertTrue(peer.sendMessage(oldMessage))
-            original.await { it.messages.any { event -> event.text == oldMessage } }
+            original.await("the original phone to receive the first message") { it.messages.any { event -> event.text == oldMessage } }
             val oldSession = checkNotNull(firstStore.read()).let { it.storeKey.fill(0); it.session }
 
             delay((nextCode - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             fixture.signIn(linked, email)
-            linked.await { it.recovery == MessengerRecovery.KeyRequired }
+            linked.await("the second phone to prompt for the recovery key") { it.recovery == MessengerRecovery.KeyRequired }
             val newSession = checkNotNull(linkedStore.read()).let { it.storeKey.fill(0); it.session }
             assertEquals(oldSession.userId, newSession.userId)
             assertNotEquals(oldSession.deviceId, newSession.deviceId)
@@ -54,20 +54,28 @@ class MessengerLinkedDevicesTest {
             assertFalse(linked.state.value.canSend)
             assertTrue(fixture.isAuthenticated(oldSession.accessToken))
 
-            assertTrue(linked.recoverWithKey(key.concatToString()))
-            linked.await { it.recovery == MessengerRecovery.Ready && it.rooms.any { entry -> entry.id == room } }
+            assertTrue("The second phone could not apply the owner's recovery key", linked.recoverWithKey(key.concatToString()))
+            linked.await("the recovered phone to find the existing room") {
+                it.recovery == MessengerRecovery.Ready && it.rooms.any { entry -> entry.id == room }
+            }
             assertTrue(linked.openRoom(room))
-            linked.await { it.selectedRoom?.peerVerified == true && it.canSend }
+            linked.await("the recovered phone to trust the previously verified peer") { it.selectedRoom?.peerVerified == true && it.canSend }
             assertNull(MessengerHardenedAccess(context, "linked-$id").validUntil(newSession.userId))
             val peerMessage = "For both trusted phones $id"
             assertTrue(peer.sendMessage(peerMessage))
-            for (receiver in listOf(original, linked)) {
-                receiver.await { it.messages.any { event -> event.text == peerMessage && event.delivery == MessengerDelivery.Received } }
+            for ((label, receiver) in listOf("original" to original, "linked" to linked)) {
+                receiver.await("the $label phone to receive the verified peer's message") {
+                    it.messages.any { event -> event.text == peerMessage && event.delivery == MessengerDelivery.Received }
+                }
             }
             assertTrue(original.state.value.messages.any { it.text == oldMessage })
             val linkedMessage = "From linked phone $id"
             assertTrue(linked.sendMessage(linkedMessage))
-            for (receiver in listOf(peer, original)) receiver.await { it.messages.any { event -> event.text == linkedMessage } }
+            for ((label, receiver) in listOf("peer" to peer, "original" to original)) {
+                receiver.await("the $label phone to receive the linked phone's message") {
+                    it.messages.any { event -> event.text == linkedMessage }
+                }
+            }
 
             linked.signOut()
             assertFalse(linkedStore.exists())
@@ -75,7 +83,7 @@ class MessengerLinkedDevicesTest {
             assertTrue(fixture.isAuthenticated(oldSession.accessToken))
             val remaining = "From original phone $id"
             assertTrue(original.sendMessage(remaining))
-            peer.await { it.messages.any { event -> event.text == remaining } }
+            peer.await("the peer to receive a message after the second phone signs out") { it.messages.any { event -> event.text == remaining } }
         } finally {
             key.fill('\u0000')
             wrongKey.fill('\u0000')
@@ -84,6 +92,10 @@ class MessengerLinkedDevicesTest {
         }
     }
 
-    private suspend fun MatrixRepository.await(matches: (MessengerState) -> Boolean) =
-        withTimeout(45_000) { state.first(matches) }
+    private suspend fun MatrixRepository.await(label: String, matches: (MessengerState) -> Boolean) =
+        checkNotNull(withTimeoutOrNull(45_000) { state.first(matches) }) {
+            val current = state.value
+            "Timed out waiting for $label (connection=${current.connection}, recovery=${current.recovery}, " +
+                "rooms=${current.rooms.size}, verified=${current.selectedRoom?.peerVerified}, messages=${current.messages.size})"
+        }
 }

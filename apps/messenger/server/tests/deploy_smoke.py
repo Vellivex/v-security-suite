@@ -18,7 +18,6 @@ DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 sys.path.insert(0, str(DEPLOY))
 
 from manage import STABLE_FILES, Stack, atomic_write, backup, email_state, private_read, restore
-from vellivex_email_state import EmailState
 
 DOMAIN = "messenger.example.invalid"
 SMTP_HOST = "smtp.example.invalid"
@@ -175,17 +174,8 @@ def deployment(temporary, name):
         stack.compose("down", "--volumes", "--remove-orphans", "--timeout", "15", timeout=120)
 
 
-def email_state(stack):
-    data = stack.state / "synapse"
-    return EmailState(
-        data / "email.sqlite",
-        bytes.fromhex(private_read(data / "otp-secret")),
-        bytes.fromhex(private_read(data / "identity-secret")),
-    )
-
-
 def seed_email_challenge(stack):
-    broker = email_state(stack)
+    broker = email_state(stack.state / "synapse")
     challenge = broker.issue(INVITED_FIXTURE, "192.0.2.20")
     # Create a live fixture with the same durable state as an issued code without sending mail.
     broker.set_delivery(challenge.id, True)
@@ -202,7 +192,7 @@ def exercise_public_signup(stack):
     assert sql(stack, "SELECT count(*) FROM users") == "0", "Requesting a code created a user"
     assert request("/_matrix/client/v3/register", body={"username": "unverified"})[0] == 403
 
-    broker = email_state(stack)
+    broker = email_state(stack.state / "synapse")
     challenge = broker.issue("verified-public@example.invalid", "192.0.2.20")
     broker.set_delivery(challenge.id, True)
     payload = {"challenge_id": challenge.id, "code": "11111111" if challenge.code == "00000000" else "00000000"}
@@ -248,7 +238,7 @@ def exercise_restore(temporary):
         source.compose("stop", "-t", "30", "proxy", "synapse")
         ledger = email_state(source.state / "synapse")
         later_owner = ledger.localpart_for("later-closure@example.invalid")
-        ledger.import_closures([[later_owner, "ab"*32, "complete"]])
+        ledger.import_closures([[later_owner, "ab" * 32, "complete"]])
         backup(source, latest, recipient)
 
     with deployment(temporary, "destination") as destination:
@@ -272,12 +262,13 @@ def exercise_restore(temporary):
         assert json.loads(private_read(data / "homeserver.yaml")) == expected_config, (
             "Restore changed destination configuration beyond restoring the macaroon secret"
         )
-        assert email_state(data).restored_closures() == [later_owner], "Missing the later closure receipt"
+        recovered_ledger = email_state(data)
+        assert recovered_ledger.restored_closures() == [later_owner], "Missing the later closure receipt"
 
         destination.start()
         wait_for_proxy()
-        assert email_state(data).restored_closures() == [], "The proxy opened with a closure outstanding"
-        assert email_state(data).erasure_status(later_owner) == "complete", "Current closure was lost on recovery"
+        assert recovered_ledger.restored_closures() == [], "The proxy opened with a closure outstanding"
+        assert recovered_ledger.erasure_status(later_owner) == "complete", "Current closure was lost on recovery"
         assert sql(destination, "SET ROLE messenger; SELECT marker FROM deployment_smoke") == "persisted", (
             "Destination did not recover the source database data"
         )
