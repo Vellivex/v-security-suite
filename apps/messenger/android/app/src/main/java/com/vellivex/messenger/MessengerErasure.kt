@@ -227,22 +227,31 @@ internal class MessengerErasure(
             it.userId == session.userId && it.deviceId == session.deviceId && it.origin == session.homeserverUrl }
     }
 
-    fun requestVoluntaryClosure(userId: String, email: String): String = safe {
+    fun uploadErasurePreview(userId: String): Boolean {
+        val session = owner()
+        check(session.userId == userId)
+        return http.post(session.homeserverUrl, "status", JSONObject(), session.accessToken)
+            .optBoolean("upload_erasure_preview", false)
+    }
+
+    fun requestVoluntaryClosure(userId: String, email: String, removeUploads: Boolean = false): String = safe {
         synchronized(enrollment) {
             if (!isValidMessengerEmail(email.trim())) throw MessengerFailure("Enter your account email.")
             val session = owner()
             check(session.userId == userId)
+            val action = if (removeUploads) "close_with_uploads" else "close"
             val draft = synchronized(disk) {
                 check(namespace !in signingOut && !phase().blocksMessenger && !pin.emergencyPending)
-                voluntarySetup(userId) ?: run {
+                val previous = voluntarySetup(userId)
+                previous?.takeIf { it.action == action } ?: run {
                     val random = ByteArray(32).also(SecureRandom()::nextBytes)
                     val receipt = try {
                         Base64.encodeToString(random, Base64.NO_WRAP or Base64.NO_PADDING or Base64.URL_SAFE)
                     } finally { random.fill(0) }
-                    ErasureTicket(ErasurePhase.Preparing, session.homeserverUrl, receipt, userId, session.deviceId, "close")
+                    ErasureTicket(ErasurePhase.Preparing, session.homeserverUrl, receipt, userId, session.deviceId, action)
                 }
             }
-            val id = http.post(session.homeserverUrl, "request", JSONObject().put("action", "close").put("email", email.trim()),
+            val id = http.post(session.homeserverUrl, "request", JSONObject().put("action", action).put("email", email.trim()),
                 session.accessToken).getString("challenge_id")
             check(id.length in 1..256)
             synchronized(disk) {
@@ -268,7 +277,8 @@ internal class MessengerErasure(
             // durable handoff. No worker can submit consent or create a deletion authorization.
             runCatching { scheduleClosureCheck(true) }
             try {
-                val body = JSONObject().put("action", "close").put("challenge_id", challenge).put("code", code)
+                check(draft.action == "close" || draft.action == "close_with_uploads")
+                val body = JSONObject().put("action", draft.action).put("challenge_id", challenge).put("code", code)
                     .put("credential", draft.credential)
                 check(http.post(draft.origin, "confirm", body, session.accessToken).getString("state") == "pending")
                 adoptVoluntaryClosure(draft)

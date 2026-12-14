@@ -26,7 +26,7 @@ def private_file(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def configure(state: Path, port: int, group_calls=False, conference=None) -> Path:
+def configure(state: Path, port: int, group_calls=False, conference=None, ultra_erasure_accounts=()) -> Path:
     private_file(state / "otp-secret")
     private_file(state / "identity-secret")
     config = {
@@ -59,6 +59,7 @@ def configure(state: Path, port: int, group_calls=False, conference=None) -> Pat
             "module": "vellivex_email_auth.EmailCodeModule",
             "config": {
                 "mode": "dev",
+                "ultra_erasure_test_accounts": list(ultra_erasure_accounts),
                 "database": str(state / "email.sqlite"),
                 "otp_secret_file": str(state / "otp-secret"),
                 "identity_secret_file": str(state / "identity-secret"),
@@ -129,6 +130,8 @@ def main():
     parser.add_argument("--mailbox-port", type=int)
     parser.add_argument("--group-call-pilot", action="store_true", help="Enable the isolated three-person call pilot")
     parser.add_argument("--conference-config", type=Path, help="Isolated local MatrixRTC SFU configuration")
+    parser.add_argument("--ultra-erasure-test-account", action="append", default=[], metavar="EMAIL",
+                        help="Enable the upload erasure preview for a disposable @example.test account")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state_dir.resolve()
@@ -136,7 +139,7 @@ def main():
     if state.stat().st_mode & 0o077:
         raise SystemExit("The local state directory must have mode 0700")
     conference = json.loads(args.conference_config.read_text()) if args.conference_config else None
-    config_path = configure(state, args.port, args.group_call_pilot, conference)
+    config_path = configure(state, args.port, args.group_call_pilot, conference, args.ultra_erasure_test_account)
     print(f"Vellivex test homeserver: http://127.0.0.1:{args.port}", flush=True)
     server = None
     if args.mailbox_port is not None:

@@ -96,7 +96,7 @@ class MessengerEmergencyUiTest {
             compose.onNodeWithText("Uninstall Messenger").assertDoesNotExist()
         }
         compose.runOnIdle { phase = ErasurePhase.Completed }
-        compose.onNodeWithText("Account deletion confirmed").assertExists()
+        compose.onNodeWithText("Account closure confirmed").assertExists()
         compose.onNodeWithText("Uninstall Messenger").performClick()
         compose.runOnIdle { assertEquals(1, uninstallRequests) }
     }

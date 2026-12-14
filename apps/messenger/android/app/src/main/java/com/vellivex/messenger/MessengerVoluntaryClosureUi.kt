@@ -28,6 +28,8 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
     var challenge by remember(userId) { mutableStateOf("") }
     var consent by remember(userId) { mutableStateOf(false) }
     var submitted by remember(userId) { mutableStateOf(false) }
+    var uploadPreview by remember(userId) { mutableStateOf(false) }
+    var removeUploads by remember(userId) { mutableStateOf(false) }
     var busy by remember(userId) { mutableStateOf(true) }
     var error by remember(userId) { mutableStateOf<String?>(null) }
 
@@ -36,9 +38,15 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
             val draft = withContext(Dispatchers.IO) { journal.voluntarySetup(userId) }
             challenge = draft?.challenge.orEmpty()
             submitted = draft?.submitted == true
+            removeUploads = draft?.action == "close_with_uploads"
         } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { error = "Could not load the saved deletion request." }
         finally { busy = false }
+    }
+    LaunchedEffect(userId, journal) {
+        try { uploadPreview = withContext(Dispatchers.IO) { journal.uploadErasurePreview(userId) } }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { uploadPreview = false }
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { code = ""; consent = false }
     fun perform(work: suspend () -> Unit) {
@@ -57,7 +65,14 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
     AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text("Delete Messenger account") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(userId)
-            Text("Deleting this account signs out all its devices, leaves its conversations and removes this phone’s Messenger data. Other participants can keep their copies.")
+            Text("Closing your account signs out its devices and clears Messenger data on this phone. Other phones may still hold local copies. Chat history, server uploads and backups can remain after closure.")
+            if ((uploadPreview || removeUploads) && challenge.isEmpty()) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(removeUploads, onCheckedChange = { removeUploads = it }, enabled = !busy)
+                    Text("Also remove files I uploaded from the test server")
+                }
+            }
+            if (removeUploads) Text("Files you uploaded, including files you shared, will stop downloading from this server. Other people keep their own uploads and saved copies. Backups can retain earlier data.")
             if (challenge.isEmpty()) {
                 OutlinedTextField(email, { email = it.take(254) }, enabled = !busy, label = { Text("Account email") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), singleLine = true)
@@ -69,7 +84,8 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
                     visualTransformation = PasswordVisualTransformation())
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Checkbox(consent, onCheckedChange = { consent = it }, enabled = !busy)
-                    Text("I understand this permanently deletes my Messenger account.")
+                    Text(if (removeUploads) "I agree to close my account and remove my uploads from the test server."
+                        else "I agree to close my Messenger account permanently.")
                 }
                 if (submitted) TextButton(enabled = !busy, onClick = {
                     perform {
@@ -86,7 +102,11 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
             if (challenge.isEmpty()) TextButton(enabled = !busy && isValidMessengerEmail(email.trim()), onClick = {
                 val address = email.trim()
                 perform {
-                    challenge = withContext(Dispatchers.IO) { journal.requestVoluntaryClosure(userId, address) }
+                    val (id, sent) = withContext(Dispatchers.IO) {
+                        journal.requestVoluntaryClosure(userId, address, removeUploads) to (journal.voluntarySetup(userId)?.submitted == true)
+                    }
+                    challenge = id
+                    submitted = sent
                     email = ""
                 }
             }) { Text("Email deletion code") }

@@ -3,17 +3,19 @@
 
 import logging
 import re
+import shutil
 
 from synapse.api.errors import Codes, SynapseError
 from synapse.module_api import DirectServeJsonResource
 from synapse.types import create_requester
 
 from vellivex_email_auth import admit, deliver_challenge, require_fields
-from vellivex_email_state import AccountClosed, AddressBudget, InvalidEmail, RateLimited, normalize_email
+from vellivex_email_state import AccountClosed, AddressBudget, CLOSURE_ACTIONS, ERASURE_ACTIONS, InvalidEmail, RateLimited, normalize_email
 
 BASE = "/_synapse/client/vellivex/erasure/"
 LOCALPART = re.compile(r"vx_[0-9a-f]{32}\Z")
 logger = logging.getLogger(__name__)
+UPLOAD_BATCH = 64
 
 
 def deny():
@@ -62,6 +64,9 @@ class AccountErasure:
         if status.get("state") != "active":
             raise deny()
 
+    def upload_preview(self, localpart):
+        return self.module.dev and localpart in self.module.ultra_erasure_accounts
+
     async def request(self, request, body):
         requester = await self.owner(request)
         action = body["action"]
@@ -69,7 +74,8 @@ class AccountErasure:
             email = normalize_email(body["email"])
         except InvalidEmail:
             raise deny() from None
-        if (action not in ("enroll", "revoke", "close") or self.state.localpart_for(email) != requester.user.localpart
+        if (action not in ERASURE_ACTIONS or self.state.localpart_for(email) != requester.user.localpart
+                or (action == "close_with_uploads" and not self.upload_preview(requester.user.localpart))
                 or (self.module.dev and not email.endswith("@example.test"))):
             raise deny()
         address = admit(request, self.module.requests)
@@ -86,7 +92,8 @@ class AccountErasure:
     async def confirm(self, request, body):
         requester = await self.owner(request)
         action = body["action"]
-        if action not in ("enroll", "revoke", "close") or ("credential" in body) != (action != "revoke"):
+        if (action not in ERASURE_ACTIONS or ("credential" in body) != (action != "revoke")
+                or (action == "close_with_uploads" and not self.upload_preview(requester.user.localpart))):
             raise deny()
         if action == "enroll":
             await self.require_hardened_for_enrollment(requester)
@@ -96,7 +103,7 @@ class AccountErasure:
         )
         if not result:
             raise deny()
-        if action == "close":
+        if action in CLOSURE_ACTIONS:
             # The account request is already durable. The periodic worker retries independently.
             await self.finish(requester.user.localpart)
         return 200, {"state": result}
@@ -106,7 +113,10 @@ class AccountErasure:
         if "credential" in body and self.state.credential_hash(body["credential"]) is None:
             raise deny()
         status = await self.api.defer_to_thread(self.state.erasure_status, requester.user.localpart, body.get("credential"))
-        return 200, {"state": status}
+        response = {"state": status}
+        if self.upload_preview(requester.user.localpart):
+            response["upload_erasure_preview"] = True
+        return 200, response
 
     async def execute(self, request, body):
         run = self.api.defer_to_thread
@@ -139,6 +149,9 @@ class AccountErasure:
             info = await self.api.get_userinfo_by_id(user_id)
             if not self.regular_account(info):
                 return
+            uploads = await run(self.state.erases_uploads, localpart)
+            if uploads:
+                self.preview_media_repository()
             # The client never supplies the subject. It comes from the previously
             # consented record; no login token or administrator credential is retained.
             # Complete the whole handler on retries: the deactivated flag alone precedes
@@ -149,6 +162,8 @@ class AccountErasure:
             if self.regular_account(info) and info.is_deactivated:
                 if billing is not None:
                     await run(billing.close_account, user_id)
+                if uploads and not await self.remove_owner_uploads(user_id):
+                    return
                 await run(self.state.finish_erasure, localpart)
         except Exception as error:
             # No credential, code, request body, email, or exception text in our logs.
@@ -156,9 +171,55 @@ class AccountErasure:
         finally:
             self.inflight.discard(localpart)
 
+    def preview_media_repository(self):
+        # The reviewed helper can verify primary local storage only. Additional
+        # media backends need their own deletion and confirmation mechanisms.
+        if not self.module.dev:
+            raise RuntimeError("Upload erasure preview requires the development server")
+        repo = self.api._hs.get_media_repository()
+        if repo.media_storage.storage_providers or repo.media_storage.local_provider is None:
+            raise RuntimeError("Unsupported media storage for upload erasure")
+        return repo
+
+    async def remove_owner_uploads(self, user_id):
+        info = await self.api.get_userinfo_by_id(user_id)
+        if not self.regular_account(info) or not info.is_deactivated:
+            return False
+        repo = self.preview_media_repository()
+        media, _ = await repo.store.get_local_media_by_user_paginate(0, UPLOAD_BATCH, user_id)
+        if not media:
+            return True
+        # Read the uploader from Synapse. Neither an account nor a media ID is
+        # accepted from the client. Shared-room membership conveys no ownership.
+        if any(item.user_id != user_id or item.url_cache for item in media):
+            raise RuntimeError("Unexpected media ownership or storage")
+        ids = [item.media_id for item in media]
+
+        def remove_thumbnails():
+            for media_id in ids:
+                try:
+                    shutil.rmtree(repo.filepaths.local_media_thumbnail_dir(media_id))
+                except FileNotFoundError:
+                    pass
+
+        # Synapse ignores thumbnail removal errors. Preserve its ownership row
+        # for retry if that directory cannot be cleared.
+        await self.api.defer_to_thread(remove_thumbnails)
+        deleted, _ = await repo.delete_local_media_ids(ids)
+        if set(deleted) != set(ids):
+            return False
+        _, remaining = await repo.store.get_local_media_by_user_paginate(0, 1, user_id)
+        return remaining == 0
+
     async def resume_pending(self):
         for localpart in await self.api.defer_to_thread(self.state.pending_erasures):
             await self.finish(localpart)
+        if self.module.dev:
+            for localpart in await self.api.defer_to_thread(self.state.completed_upload_checks):
+                try:
+                    await self.remove_owner_uploads(self.api.get_qualified_user_id(localpart))
+                except Exception as error:
+                    logger.warning("Upload erasure recheck remains pending (%s)", type(error).__name__)
 
 
 class ErasureResource(DirectServeJsonResource):

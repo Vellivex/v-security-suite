@@ -237,6 +237,22 @@ class MessengerErasureTransportTest {
         assertEquals(ErasurePhase.Off, client.phase())
     }
 
+    @Test fun uploadRemovalNeedsItsOwnChallengeAndKeepsItsScopeAfterReopen() = ErasureProbe().use { probe ->
+        signIn(probe.url, entitled = false)
+        val client = journal()
+        assertFalse(client.uploadErasurePreview(user))
+        probe.uploadPreview = true
+        assertTrue(client.uploadErasurePreview(user))
+        val ordinary = client.requestVoluntaryClosure(user, mailbox)
+        val uploads = client.requestVoluntaryClosure(user, mailbox, removeUploads = true)
+        assertFalse(ordinary == uploads)
+        assertEquals("close_with_uploads", journal().voluntarySetup(user)?.action)
+        assertThrows(MessengerFailure::class.java) { journal().confirmVoluntaryClosure(user, ordinary, "12345678") }
+        journal().confirmVoluntaryClosure(user, uploads, "12345678")
+        assertEquals("close_with_uploads", probe.confirmedAction)
+        assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
+    }
+
     @Test fun lostClosureReplyIsReconciledAfterTheDeviceReconnects() = ErasureProbe().use { probe ->
         signIn(probe.url, entitled = false)
         val client = journal()
@@ -308,6 +324,8 @@ private class ErasureProbe : AutoCloseable {
     private val executor = Executors.newSingleThreadExecutor()
     val url = "http://127.0.0.1:${server.localPort}"
     @Volatile var hardenedState = "available"
+    @Volatile var uploadPreview = false
+    @Volatile var confirmedAction = ""
     @Volatile var credential = ""
     @Volatile var executeStatus = 200
     @Volatile var submissions = 0
@@ -340,13 +358,19 @@ private class ErasureProbe : AutoCloseable {
                             val action = body.getString("action")
                             if (body.getString("code") != "12345678") status = 403
                             else {
+                                confirmedAction = action
                                 credential = if (action == "revoke") "" else body.getString("credential")
-                                reply.put("state", when (action) { "close" -> "pending"; "enroll" -> "armed"; else -> "unarmed" })
+                                reply.put("state", when (action) {
+                                    "close", "close_with_uploads" -> "pending"
+                                    "enroll" -> "armed"
+                                    else -> "unarmed"
+                                })
                             }
                             if (loseReply) { status = 503; loseReply = false }
                         }
                         "status" -> reply.put("state", if (credential.isNotEmpty() &&
                             (!body.has("credential") || body.optString("credential") == credential)) "armed" else "unarmed")
+                            .put("upload_erasure_preview", uploadPreview)
                         "execute" -> {
                             submissions++
                             status = if (body.length() == 1 && body.optString("credential") == credential &&

@@ -43,6 +43,7 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
         )
         self.mailer = Mock()
         self.module = SimpleNamespace(state=self.state, api=self.api, dev=True, mailer=self.mailer,
+                                      ultra_erasure_accounts=set(),
                                       requests=AddressBudget(), verifications=AddressBudget(), invited_localparts=None,
                                       mail_slots=SimpleNamespace(acquire=AsyncMock(), release=Mock()))
         self.module.billing = Mock()
@@ -123,6 +124,98 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.post("confirm", body), (200, {"state": "pending"}))
         self.assertEqual(await self.post("execute", {"credential": receipt}), (200, {"state": "complete"}))
         self.assertFalse(self.accounts[self.mxid(self.other)].is_deactivated)
+
+    async def test_upload_scope_requires_separate_account_device_and_email_consent(self):
+        action = "close_with_uploads"
+        with self.assertRaises(SynapseError):
+            await self.challenge(action)
+        self.module.ultra_erasure_accounts.add(self.localpart)
+        self.assertTrue((await self.post("status", {}))[1]["upload_erasure_preview"])
+        self.assertNotIn("upload_erasure_preview", (await self.post("status", {}, owner=self.other))[1])
+        regular = {**await self.challenge("close"), "credential": self.credential}
+        with self.assertRaises(SynapseError):
+            await self.post("confirm", {**regular, "action": action})
+        request = {**await self.challenge(action), "credential": self.credential}
+        with self.assertRaises(SynapseError):
+            await self.post("confirm", regular)
+        for change in ({"device": "linked"}, {"owner": self.other}):
+            with self.assertRaises(SynapseError):
+                await self.post("confirm", request, **change)
+        self.module.ultra_erasure_accounts.clear()
+        with self.assertRaises(SynapseError):
+            await self.post("confirm", request)
+        self.assertFalse(self.state.erases_uploads(self.localpart))
+        self.lifecycle.deactivate_account.assert_not_awaited()
+
+    async def test_upload_cleanup_retries_and_restores_only_explicit_scope(self):
+        self.module.ultra_erasure_accounts.add(self.localpart)
+        repo = SimpleNamespace(media_storage=SimpleNamespace(storage_providers=[], local_provider=object()))
+        self.api._hs.get_media_repository = lambda: repo
+        self.flow.remove_owner_uploads = AsyncMock(side_effect=[False, True, True])
+        request = {**await self.challenge("close_with_uploads"), "credential": self.credential}
+        self.assertEqual(await self.post("confirm", request), (200, {"state": "pending"}))
+        self.assertEqual(await self.post("execute", {"credential": self.credential}), (202, {"state": "pending"}))
+        self.module.ultra_erasure_accounts.clear()
+        self.now += 61
+        self.assertEqual(await self.post("execute", {"credential": self.credential}), (200, {"state": "complete"}))
+        await self.flow.resume_pending()
+        self.assertEqual([call.args for call in self.flow.remove_owner_uploads.await_args_list],
+                         [(self.mxid(self.localpart),)] * 3)
+        rows = self.state.export_closures()
+        restored = EmailState(Path(self.root) / "restore", b"z"*32, self.state.identity_secret)
+        restored.import_closures(rows)
+        self.assertTrue(restored.erases_uploads(self.localpart))
+        self.assertFalse(restored.erases_uploads(self.other))
+        self.assertEqual(restored.lookup_credential(self.credential), (self.localpart, "pending"))
+
+    async def test_extra_storage_provider_cannot_report_a_successful_local_purge(self):
+        self.module.ultra_erasure_accounts.add(self.localpart)
+        self.api._hs.get_media_repository = lambda: SimpleNamespace(
+            media_storage=SimpleNamespace(storage_providers=[object()], local_provider=object()))
+        payload = {**await self.challenge("close_with_uploads"), "credential": self.credential}
+        await self.post("confirm", payload)
+        self.assertEqual(await self.post("execute", {"credential": self.credential}), (202, {"state": "pending"}))
+        self.lifecycle.deactivate_account.assert_not_awaited()
+
+    async def test_native_media_removal_clears_owner_files_and_thumbnails_only(self):
+        from synapse.media.filepath import MediaFilePaths
+        from synapse.media.media_repository import MediaRepository
+
+        owner, peer = self.mxid(self.localpart), self.mxid(self.other)
+        paths = MediaFilePaths(self.root)
+        rows = {}
+        for media_id, subject in (("abcdnativeOwner", owner), ("efghnativePeer", peer)):
+            rows[media_id] = SimpleNamespace(user_id=subject, media_id=media_id, url_cache=None)
+            path = Path(paths.local_media_filepath(media_id))
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"synthetic upload")
+            thumbs = Path(paths.local_media_thumbnail_dir(media_id))
+            thumbs.mkdir(parents=True)
+            (thumbs / "preview").write_bytes(b"synthetic thumbnail")
+
+        async def page(start, limit, user_id):
+            self.assertEqual(user_id, owner)
+            results = [item for item in rows.values() if item.user_id == user_id]
+            return results[start:start + limit], len(results)
+
+        repo = object.__new__(MediaRepository)
+        repo.server_name = "example.test"
+        repo.filepaths = paths
+        repo.media_storage = SimpleNamespace(storage_providers=[], local_provider=object())
+        repo.store = SimpleNamespace(get_local_media_by_user_paginate=page, delete_url_cache=AsyncMock(),
+                                     delete_url_cache_media=AsyncMock(),
+                                     delete_remote_media=AsyncMock(side_effect=lambda origin, media_id: rows.pop(media_id)))
+        self.api._hs.get_media_repository = lambda: repo
+        self.assertFalse(await self.flow.remove_owner_uploads(owner))
+        self.accounts[owner].is_deactivated = True
+        self.assertTrue(await self.flow.remove_owner_uploads(owner))
+        self.assertTrue(await self.flow.remove_owner_uploads(owner))
+        self.assertEqual(set(rows), {"efghnativePeer"})
+        self.assertFalse(Path(paths.local_media_filepath("abcdnativeOwner")).exists())
+        self.assertFalse(Path(paths.local_media_thumbnail_dir("abcdnativeOwner")).exists())
+        self.assertEqual(Path(paths.local_media_filepath("efghnativePeer")).read_bytes(), b"synthetic upload")
+        self.assertEqual((Path(paths.local_media_thumbnail_dir("efghnativePeer")) / "preview").read_bytes(),
+                         b"synthetic thumbnail")
 
     async def test_voluntary_closure_honours_an_earlier_offline_emergency_receipt_after_restore(self):
         await self.arm()
