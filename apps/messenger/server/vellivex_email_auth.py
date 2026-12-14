@@ -75,6 +75,8 @@ class SmtpMailer:
             "login": ("Your Vellivex Messenger sign-in code", "sign in to Messenger"),
             "enroll": ("Set up Vellivex Messenger account erasure", "enable permanent account erasure from your phone"),
             "close": ("Permanently delete your Vellivex Messenger account", "permanently delete your Messenger account now"),
+            "close_with_uploads": ("Confirm account closure and removal of your Messenger uploads",
+                                   "close this account and remove the files it uploaded from the Messenger media server"),
             "revoke": ("Turn off Vellivex Messenger account erasure", "disable account erasure from your phone"),
         }[challenge.purpose]
         message["Subject"] = subject
@@ -276,6 +278,12 @@ class EmailCodeModule:
                     config["smtp_host"], bounded_int(config, "smtp_port", 465, 65535),
                     normalize_email(config["smtp_sender"]), username, password,
                 )
+            preview = config.get("ultra_erasure_test_accounts", [])
+            if not isinstance(preview, list) or (preview and mode != "dev"):
+                raise ValueError("Upload erasure preview requires disposable development accounts")
+            preview = frozenset(normalize_email(email) for email in preview)
+            if any(not email.endswith("@example.test") for email in preview):
+                raise ValueError("Upload erasure preview requires disposable development accounts")
         except (KeyError, ValueError, OSError, InvalidEmail) as error:
             raise ConfigError("Messenger email configuration or current key file is invalid") from error
         return {
@@ -283,6 +291,7 @@ class EmailCodeModule:
             "mailer": mailer,
             "hardened_billing": config.get("hardened_billing"),
             "invited_emails": invited,
+            "ultra_erasure_test_accounts": preview,
             "state": EmailState(database, otp_secret, identity_secret, **limits),
         }
 
@@ -291,6 +300,8 @@ class EmailCodeModule:
         self.dev = config["dev"]
         self.mailer = config["mailer"]
         self.state = config["state"]
+        self.ultra_erasure_accounts = frozenset(self.state.localpart_for(email)
+                                                for email in config.get("ultra_erasure_test_accounts", ()))
         self.invited_emails = config["invited_emails"]
         self.invited_localparts = (None if self.invited_emails is None else
                                    frozenset(self.state.localpart_for(email) for email in self.invited_emails))

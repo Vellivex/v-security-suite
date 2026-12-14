@@ -234,7 +234,7 @@ private fun EmergencyConsequences() {
     Text("The emergency PIN works offline while this account has a valid Hardened receipt. Open Hardened tools while online to check or renew access.")
     Text("Both PINs stay on this phone. Entering the emergency PIN on the Messenger lock screen immediately starts removing this app’s local messages, session and encryption keys, even offline.")
     Text("Messenger then requests permanent account deactivation, signs out your devices and leaves your rooms. Keep the app installed until the server confirms completion. Uninstalling or clearing app storage first can lose the pending request.")
-    Text("Other participants can retain their copies of messages. Once deletion is confirmed, Android can ask you to uninstall Messenger.")
+    Text("Server uploads, chat history and backups may remain after account closure. Other devices can retain local data, including saved copies. Android asks for confirmation before uninstalling Messenger from this phone.")
 }
 
 @Composable
@@ -247,7 +247,7 @@ internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> 
                 ErasurePhase.LocalPurgeRequired -> "Removing local Messenger data"
                 ErasurePhase.PendingServer -> "Account deletion pending"
                 ErasurePhase.NeedsAttention -> "Account deletion needs attention"
-                ErasurePhase.Completed -> "Account deletion confirmed"
+                ErasurePhase.Completed -> "Account closure confirmed"
                 else -> "Checking deletion status"
             }, style = MaterialTheme.typography.headlineMedium)
             Text(when (phase) {
