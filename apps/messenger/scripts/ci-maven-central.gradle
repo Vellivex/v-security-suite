@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Hosted verification jobs share egress and can exhaust Maven Central's request allowance.
+// Point explicit Maven Central repositories at Google's public Maven Central mirror.
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+def central = 'https://repo.maven.apache.org/maven2'
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def useCentralMirror = { repositories ->
+    repositories.withType(MavenArtifactRepository).all { repository ->
+        if (repository.url?.toString()?.replaceAll('/+$', '') == central) {
+            repository.url = mirror
+        }
+    }
+}
+
+beforeSettings { settings ->
+    useCentralMirror(settings.pluginManagement.repositories)
+    useCentralMirror(settings.dependencyResolutionManagement.repositories)
+}
+
+beforeProject { project ->
+    useCentralMirror(project.buildscript.repositories)
+    useCentralMirror(project.repositories)
+}

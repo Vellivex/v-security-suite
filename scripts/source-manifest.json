@@ -257,6 +257,7 @@
   "apps/messenger/scripts/app-to-app-coordinator.py",
   "apps/messenger/scripts/check-emergency-uninstall.py",
   "apps/messenger/scripts/check-nearby-relay-vault.mjs",
+  "apps/messenger/scripts/ci-maven-central.gradle",
   "apps/messenger/scripts/generate-reaction-gifs.py",
   "apps/messenger/scripts/live-app-to-app-coordinator.py",
   "apps/messenger/scripts/live-input-envelope.mjs",
