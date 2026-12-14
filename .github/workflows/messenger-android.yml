@@ -195,11 +195,14 @@ jobs:
           fi
           case "$CASE_NAME" in
             all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
-              sudo apt-get update -qq
+              ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+              test -s "$ubuntu_sources"
+              apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+              sudo apt-get "${apt_sources[@]}" update -qq
               packages=(pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
               if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra ]]; then packages+=(ffmpeg); fi
-              sudo apt-get install -y --no-install-recommends "${packages[@]}" ;;
+              sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends "${packages[@]}" ;;
           esac
       - name: Install pinned SFU in runner temp for the Android conference
         if: matrix.suite == 'conference-capacity'
