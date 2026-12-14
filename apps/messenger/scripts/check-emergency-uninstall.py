@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
+CLOSURE_CONFIRMED = "Account closure confirmed"
+
 
 def wait_for(read, label, seconds):
     deadline = time.monotonic() + seconds
@@ -48,7 +50,7 @@ def main():
         if "Account deletion pending" not in labels:
             return False
         assert labels.isdisjoint({"Messages", "Uninstall Messenger", "Messenger is locked",
-                                  "Continue with email", "Account deletion confirmed"})
+                                  "Continue with email", CLOSURE_CONFIRMED})
         return True
 
     def open_app():
@@ -131,7 +133,7 @@ def main():
 
     shell("am", "start", "-W", "-n", f"{package}/com.vellivex.messenger.MainActivity")
     choose(False)
-    wait_for(lambda: any(node.get("package") == package and node.get("text") == "Account deletion confirmed"
+    wait_for(lambda: any(node.get("package") == package and node.get("text") == CLOSURE_CONFIRMED
                          for node in nodes()), "completed Messenger screen after cancelling uninstall", 40)
     assert shell("pm", "path", package).startswith("package:")
     print("PASS Android cancellation preserved Messenger", flush=True)
