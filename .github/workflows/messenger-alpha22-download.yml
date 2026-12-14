@@ -1,0 +1,119 @@
+name: Publish the signed Messenger Alpha22 download
+on:
+  push:
+    branches: [release/messenger-alpha22-download]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: messenger-public-alpha22
+  cancel-in-progress: false
+env:
+  PRODUCT_COMMIT: ca6beae2777ea75383e802fcf869e88c8ab3bf15
+  APK: Vellivex-Messenger-0.1.0-alpha22-universal.apk
+  SIGNED_SHA: 7eac4d18b42ee43f0d750a93c235f555d95a31886e083e45d22d80386f6d17de
+  SIGNER: 3aac05cadcd0cb90dff2474118586d537ce45cf177f237aa90a84a6ed3400df2
+  TAG: messenger-v0.1.0-alpha22
+jobs:
+  verify:
+    if: github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/release/messenger-alpha22-download'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      asset_id: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - name: Fetch the release instructions
+        run: |
+          git init --quiet .
+          git fetch --quiet --depth=1 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+      - name: Retrieve the tested universal release build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: Vellivex/v-security-suite
+          run-id: 49332327738
+          artifact-ids: 16782927316
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: build
+      - name: Reassemble and verify the offline-signed installer
+        run: |
+          set -euo pipefail
+          unsigned=build/app-release-unsigned.apk
+          echo "b8d097768378db0f661bbea98bc4eaa6a569ab368c72a3212a5bddc5f03967c3  $unsigned" | sha256sum -c -
+          base64 --decode .github/messenger-release/alpha22-public-delta.txt > "$RUNNER_TEMP/public-delta.zst"
+          zstd -q -d --long=28 --patch-from="$unsigned" "$RUNNER_TEMP/public-delta.zst" -o "$APK"
+          echo "$SIGNED_SHA  $APK" | sha256sum -c -
+          test "$(stat -c %s "$APK")" = 128207918
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/new-cert"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/new-cert"
+          grep -F 'v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/new-cert"
+          grep -F 'v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/new-cert"
+          "$tools/zipalign" -c -P 16 4 "$APK"
+          "$tools/aapt" dump badging "$APK" > "$RUNNER_TEMP/badging"
+          grep -F "name='com.vellivex.messenger.alpha' versionCode='22' versionName='0.1.0-alpha22'" "$RUNNER_TEMP/badging"
+      - name: Check an in-place update from the public Alpha14 installer
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -A 'Vellivex Android update verification' \
+            https://www.vellivex.com/downloads/Vellivex-Messenger-0.1.0-alpha14-universal.apk -o "$RUNNER_TEMP/old.apk"
+          echo "5cb07e4a4b6c01ec5a44fdc7a9f0a7ade7ab3006d084efb59adb18ee6fb9558b  $RUNNER_TEMP/old.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$RUNNER_TEMP/old.apk" > "$RUNNER_TEMP/old-cert"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/old-cert"
+          bash .github/messenger-release/verify-installed-upgrade.sh "$RUNNER_TEMP/old.apk" "$APK"
+      - name: Retain the exact verified installer for publication
+        id: retain
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-messenger-alpha22-${{ github.run_attempt }}
+          path: ${{ env.APK }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Retrieve the verified installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.verify.outputs.asset_id }}
+          digest-mismatch: error
+          merge-multiple: true
+      - name: Publish the signed prerelease to the official repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Vellivex/v-security-suite
+        run: |
+          set -euo pipefail
+          echo "$SIGNED_SHA  $APK" | sha256sum -c -
+          if ! gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            printf '%s\n' 'Android 8 or later. Open the APK on a phone with Vellivex Messenger installed and choose Update to keep your installation.' '' \
+              'Alpha22 includes Standard App Lock and encrypted account recovery. The signed update was tested from the publicly distributed Alpha14 APK on Android 15.' '' \
+              "APK SHA-256: \`$SIGNED_SHA\`" > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --target "$PRODUCT_COMMIT" --prerelease --draft --title 'Vellivex Messenger Alpha22 for Android' --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          target=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
+          test "$target" = "$PRODUCT_COMMIT"
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          if ! grep -Fxq "$APK" <<< "$assets"; then
+            test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+            gh release upload "$TAG" "$APK"
+          fi
+          mkdir "$RUNNER_TEMP/redownload"
+          gh release download "$TAG" --pattern "$APK" --dir "$RUNNER_TEMP/redownload"
+          echo "$SIGNED_SHA  $RUNNER_TEMP/redownload/$APK" | sha256sum -c -
+          if test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true; then
+            gh release edit "$TAG" --draft=false --prerelease
+          fi
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$PRODUCT_COMMIT"
