@@ -7,8 +7,10 @@ from pathlib import Path
 import secrets
 
 
-def prepare(state, signal_port=7880, tcp_port=7881, udp_port=7882, service_url="https://localhost:8448",
+def prepare(state, signal_port=7880, tcp_port=0, udp_port=7882, service_url="https://localhost:8448",
             sfu_url="wss://localhost:8449"):
+    if tcp_port:
+        raise ValueError("LiveKit 1.13 binds ICE TCP on all interfaces. Use UDP for the loopback fixture.")
     state = Path(state).resolve()
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if state.stat().st_mode & 0o077:
@@ -22,6 +24,8 @@ def prepare(state, signal_port=7880, tcp_port=7881, udp_port=7882, service_url="
     put("api-secret", secret)
     config = {"port": signal_port, "bind_addresses": ["127.0.0.1"], "keys": {key: secret},
               "rtc": {"node_ip": "127.0.0.1", "use_external_ip": False, "enable_loopback_candidate": True,
+                      # LiveKit sends public STUN to clients when this list is absent or empty.
+                      "stun_servers": ["localhost:3478"],
                       "tcp_port": tcp_port, "udp_port": udp_port, "ips": {"includes": ["127.0.0.1/32"]}},
               "turn": {"enabled": False}, "room": {"auto_create": False, "max_participants": 20},
               "logging": {"level": "error"}}
@@ -36,7 +40,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path)
     parser.add_argument("--port", type=int, default=7880)
-    parser.add_argument("--tcp-port", type=int, default=7881)
+    parser.add_argument("--tcp-port", type=int, choices=[0], default=0)
     parser.add_argument("--udp-port", type=int, default=7882)
     args = parser.parse_args()
     prepare(args.state, args.port, args.tcp_port, args.udp_port)
