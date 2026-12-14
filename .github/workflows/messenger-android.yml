@@ -1,4 +1,4 @@
-name: Android call sync verification
+name: Android group invitation verification
 on:
   push:
     branches: [qa/messenger-android-call-sync-validation]
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [call-voice-legacy, call-voice, call-video]
+        suite: [everyday-groups]
     steps:
       - name: Fetch the exact Vellivex source commit
         shell: bash
