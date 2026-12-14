@@ -142,6 +142,13 @@ if [[ $# == 1 ]]; then
   fi
   test -s "$app_apk"
   test -s "$test_apk"
+  if [[ $suite == all ]]; then
+    issuer_asset=messenger-hardened-issuer.spki.b64
+    if ! unzip -p "$app_apk" "assets/$issuer_asset" | cmp -s - "$fixture_issuer/public/$issuer_asset"; then
+      echo 'The debug APK does not contain the Hardened issuer for this emergency test run.' >&2
+      exit 1
+    fi
+  fi
 fi
 
 if [[ $suite == conference-capacity && -z $conference_prepared ]]; then

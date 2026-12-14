@@ -16,6 +16,9 @@ from vellivex_email_state import EmailState
 from vellivex_hardened_pilot import GrandfatheredAccounts, ISSUER, pin, signing_key
 
 
+ANDROID_ISSUER = "messenger-hardened-issuer.spki.b64"
+
+
 def prepare(directory):
     directory.mkdir(mode=0o700)
     public = directory / "public"
@@ -25,10 +28,13 @@ def prepare(directory):
     with os.fdopen(fd, "wb") as out:
         out.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                     serialization.NoEncryption()))
-    (public / "messenger-hardened-issuer.spki.b64").write_text(pin(key) + "\n")
+    (public / ANDROID_ISSUER).write_text(pin(key) + "\n", encoding="ascii")
 
 
 def grant(state, email, fixture):
+    expected_pin = (fixture / "public" / ANDROID_ISSUER).read_text(encoding="ascii").strip()
+    if pin(signing_key(fixture)) != expected_pin:
+        raise ValueError("The fixture signing key does not match the Android test issuer.")
     config = json.loads((state / "homeserver.yaml").read_text())
     assert config["server_name"] == "vellivex-dev.local" and email.endswith("@example.test")
     assert config["listeners"][0]["bind_addresses"] == ["127.0.0.1"]
@@ -49,6 +55,8 @@ def grant(state, email, fixture):
         if not (state / ISSUER).exists():
             shutil.copy2(fixture / ISSUER, state / ISSUER)
         key = signing_key(state)
+        if pin(key) != expected_pin:
+            raise ValueError("The fixture server uses a different Hardened issuer from the Android test app.")
         cohort.initialize([row], secrets.token_hex(32), 1, key)
 
 

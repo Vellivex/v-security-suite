@@ -310,6 +310,7 @@
   "apps/messenger/server/tests/test_call_relay_live.py",
   "apps/messenger/server/tests/test_deploy.py",
   "apps/messenger/server/tests/test_email_state.py",
+  "apps/messenger/server/tests/test_emergency_membership_fixture.py",
   "apps/messenger/server/tests/test_erasure_endpoint.py",
   "apps/messenger/server/tests/test_group_calls.py",
   "apps/messenger/server/tests/test_group_calls_live.py",
