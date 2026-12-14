@@ -114,3 +114,9 @@ The original-signed APK contains 113,264,430 bytes and has SHA-256 `5cb07e4a4b6c
 | `alpha14-download-guide.patch` | `e5f46eca527e4ddc0214820fb207d56633d40e53efe4a609a290e6a52a6a2182` | `9a001b1d09b158e04d54e09310bf9dac6709bc7d27b74153721a84cf36fb755a` |
 
 Reverse the guide patch to recover the standalone route, then reverse the download patch to recover the preceding release. Both reverse operations reproduce the recorded module hashes.
+
+## Alpha22 public Android download
+
+The [Vellivex release page](https://www.vellivex.com/blog/messenger-alpha22-android-download) contains a QR code for the [official signed APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha22/Vellivex-Messenger-0.1.0-alpha22-universal.apk). It contains 128,207,918 bytes and has SHA-256 `7eac4d18b42ee43f0d750a93c235f555d95a31886e083e45d22d80386f6d17de`. The [Android 15 upgrade check](https://github.com/Vellivex/v-security-suite/actions/runs/49346415551) installed the public Alpha14, applied Alpha22 in place and started the updated app.
+
+`alpha22-public-download.patch` updates the homepage and Android setup guide in the Alpha14 production module. It points both download buttons at the verified release, updates the checksum and identifies the Hardened entitlement on the emergency PIN instructions. Apply the patch to the current production module after checking its context, preserving the other modules and bindings from that deployment. Reverse the same patch to restore the previous guide.

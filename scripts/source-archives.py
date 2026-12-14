@@ -46,6 +46,7 @@ messenger_text_files = {
     messenger_root + 'website/alpha13-download-guide.patch',
     messenger_root + 'website/alpha14-pinned-download.patch',
     messenger_root + 'website/alpha14-download-guide.patch',
+    messenger_root + 'website/alpha22-public-download.patch',
 }
 public_executables = public_hooks | {gradle_launcher}
 private_suffixes = {'.pem', '.key', '.der', '.pfx', '.p12', '.jks', '.keystore', '.pass', '.sqlite', '.sqlite3', '.db', '.db3'}
