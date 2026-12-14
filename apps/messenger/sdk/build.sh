@@ -173,6 +173,16 @@ def assemble(inputs, output):
     notices.mkdir(parents=True, exist_ok=True)
     shutil.copy2(inputs.resolve() / next(iter(PINS['targets'])) / 'LICENSE', notices / 'MATRIX-SDK-APACHE-2.0.txt')
     (notices / 'VELLIVEX-SDK-PROVENANCE.json').write_text(json.dumps(reports, indent=2, sort_keys=True) + '\n')
+    # buildSrc resolves its Kotlin plugin classpath independently of the root project.
+    # Fetch Kotlin's published dependencies directly from Maven Central.
+    with (distribution / 'buildSrc/settings.gradle.kts').open('x', encoding='utf-8') as settings:
+        settings.write('''pluginManagement {
+    repositories {
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+''')
     gradle = distribution / 'gradlew'
     gradle.chmod(0o755)
     run([gradle, '--no-daemon', ':sdk:sdk-android:assembleRelease'], cwd=distribution)
