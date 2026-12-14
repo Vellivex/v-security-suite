@@ -186,21 +186,21 @@ class MessengerConferenceMediaTest {
                 layout = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
                 host.setContentView(layout)
             }
-            for (client in members) {
-                val session = client.openConference(room, service, video = true)
-                sessions.add(session)
-                val probe = MessengerConferenceWidgetProbe(session, this)
-                probes.add(probe)
-                probe.attach(layout)
-                probe.join()
-                report("conference_widget_join_gestures", probes.size)
-            }
             try {
+                for (client in members) {
+                    val session = client.openConference(room, service, video = true)
+                    sessions.add(session)
+                    val probe = MessengerConferenceWidgetProbe(session, this)
+                    probes.add(probe)
+                    probe.attach(layout)
+                    probe.join()
+                    report("conference_widget_join_gestures", probes.size)
+                }
                 withTimeout(110_000) { probes.map { probe -> async { probe.awaitMedia() } }.awaitAll() }
             } finally {
                 withContext(NonCancellable) {
                     val progress = probes.map { it.mediaProgress() }
-                    for (stage in listOf("observed", "token_requested", "token_denied", "admitted",
+                    for (stage in listOf("observed", "join_clicked", "token_requested", "token_denied", "admitted",
                         "capture_audio", "capture_video", "peer_created", "connected", "key_requested",
                         "received_key", "protected_tracks", "input_audio_energy", "sent_audio_packets",
                         "received_audio_packets", "audio_meter_available", "decoded_audio", "decoded_video", "playing_video")) {

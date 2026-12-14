@@ -1,9 +1,11 @@
 package com.vellivex.messenger
 
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.widget.LinearLayout
 import android.webkit.WebView
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.webkit.WebViewCompat
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CompletableDeferred
@@ -63,27 +65,39 @@ internal class MessengerConferenceWidgetProbe(
             const r = b.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
             return b.contains(document.elementFromPoint(x, y)) ? [x,y,innerWidth] : null;
         })()"""
-        var tapped = false
-        while (!tapped) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        while (javascript("window.vxConferenceMedia?.progress().join_clicked === true") != "true") {
             check(!finished.isCompleted) { "Conference ended before the join gesture" }
             val raw = javascript(button)
             if (raw.startsWith("[")) {
                 val coords = JSONArray(raw)
-                withContext(Dispatchers.Main.immediate) {
+                val point = withContext(Dispatchers.Main.immediate) {
+                    web.requestFocus()
+                    suspendCancellableCoroutine<Unit> { continuation ->
+                        web.postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+                            override fun onComplete(requestId: Long) {
+                                if (continuation.isActive) continuation.resume(Unit)
+                            }
+                        })
+                    }
+                    val location = IntArray(2).also { web.getLocationOnScreen(it) }
                     val scale = web.width / coords.getDouble(2)
-                    val x = (scale * coords.getDouble(0)).toFloat()
-                    val y = (scale * coords.getDouble(1)).toFloat()
+                    Pair((location[0] + scale * coords.getDouble(0)).toFloat(),
+                        (location[1] + scale * coords.getDouble(1)).toFloat())
+                }
+                withContext(Dispatchers.IO) {
                     val start = SystemClock.uptimeMillis()
                     fun touch(action: Int) {
-                        val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x, y, 0)
-                        try { web.dispatchTouchEvent(event) } finally { event.recycle() }
+                        val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, point.first, point.second, 0)
+                        event.source = InputDevice.SOURCE_TOUCHSCREEN
+                        try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
                     }
                     touch(MotionEvent.ACTION_DOWN)
                     delay(45)
                     touch(MotionEvent.ACTION_UP)
                 }
-                tapped = true
-            } else delay(200)
+            }
+            delay(300)
         }
     }
 
@@ -95,6 +109,7 @@ internal class MessengerConferenceWidgetProbe(
     }
 
     suspend fun mediaProgress(): JSONObject = withTimeoutOrNull(2_000) {
+        if (!::web.isInitialized) return@withTimeoutOrNull null
         val raw = javascript("window.vxConferenceMedia?.progress() || ({})")
         if (raw.startsWith("{")) JSONObject(raw) else null
     } ?: JSONObject()
@@ -119,6 +134,11 @@ internal class MessengerConferenceWidgetProbe(
                 const pcs = new Set(), captured = new Set(), transforms = new WeakSet();
                 let admitted = false, receivedKey = false, media = false, sampling = false, streak = 0;
                 const progress = {observed: true};
+                addEventListener('click', event => {
+                    if (event.isTrusted && event.composedPath().some(node => node.matches?.('[data-testid="lobby_joinCall"]'))) {
+                        progress.join_clicked = true;
+                    }
+                }, true);
                 for (const cls of [RTCRtpReceiver, RTCRtpSender]) {
                     const original = cls.prototype.createEncodedStreams;
                     if (original) cls.prototype.createEncodedStreams = function(...args) {
