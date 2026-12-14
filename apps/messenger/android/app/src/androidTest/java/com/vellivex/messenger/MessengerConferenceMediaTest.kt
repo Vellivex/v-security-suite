@@ -66,11 +66,14 @@ class MessengerConferenceMediaTest {
         report("conference_bootstrap_stage", 5)
         val label = UUID.randomUUID().toString().take(12)
         val namespaces = (0 until 4).map { "conference-$label-$it" }
-        val clients = namespaces.map { namespace ->
-            MatrixRepository(context, namespace) {
-                ClientBuilder().use { it.addRootCertificates(listOf(fixtureCa)) }
+        val newFixtureClient = {
+            // Android's native HTTP client cannot merge custom and system roots.
+            // This isolated run trusts only its generated conference CA.
+            ClientBuilder().use { builder ->
+                builder.addRootCertificates(listOf(fixtureCa)).use { it.disableBuiltInRootCertificates() }
             }
         }
+        val clients = namespaces.map { namespace -> MatrixRepository(context, namespace, newFixtureClient) }
         report("conference_bootstrap_stage", 6)
         try {
             withTimeout(8 * 60_000L) {
@@ -97,7 +100,7 @@ class MessengerConferenceMediaTest {
                         } finally {
                             saved?.storeKey?.fill(0)
                         }
-                        checkNativeTransport(origin, fixtureCa)
+                        checkNativeTransport(origin, newFixtureClient)
                     }
                     assertTrue("Isolated native device sign-in failed", signedIn)
                     report("conference_signin_stage", 5)
@@ -215,13 +218,11 @@ class MessengerConferenceMediaTest {
         }
     }
 
-    private suspend fun checkNativeTransport(origin: String, fixtureCa: ByteArray) {
+    private suspend fun checkNativeTransport(origin: String, newFixtureClient: () -> ClientBuilder) {
         // This independent native request uses the same disposable root and no account or session.
         val connected = try {
             withTimeout(20_000) {
-                MessengerProductionHttpsTest().fetchNativeVersions(origin) {
-                    ClientBuilder().use { it.addRootCertificates(listOf(fixtureCa)) }
-                }
+                MessengerProductionHttpsTest().fetchNativeVersions(origin, newFixtureClient)
             }
             true
         } catch (_: TimeoutCancellationException) {
