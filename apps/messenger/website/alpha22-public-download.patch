@@ -1,0 +1,40 @@
+--- a/phone-shop.mjs
++++ b/phone-shop.mjs
+@@ -291,9 +291,9 @@
+ }
+ function messengerDownloadButton() {
+-  return `<a class="messenger-download" href="/downloads/${candidateAlpha14.key}">Download Alpha14 APK</a>`;
++  return `<a class="messenger-download" href="https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha22/Vellivex-Messenger-0.1.0-alpha22-universal.apk">Download Alpha22 APK</a>`;
+ }
+ function messengerHero(downloadAvailable) {
+   return `<section id="vellivex-messenger-hero" class="wrap" aria-labelledby="vellivex-messenger-title">
+-    <p class="messenger-platform">Alpha14 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha22 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h2 id="vellivex-messenger-title">Vellivex Messenger</h2>
+     <p class="messenger-description">End-to-end encrypted messaging for private conversations and invite-only groups.</p>
+@@ -393,9 +393,9 @@
+ function messengerSetup(downloadAvailable) {
+   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+-    <meta name="description" content="Install or update Vellivex Messenger Alpha14 on Android. Set up App Lock, message notifications and invite-only encrypted group chats.">
++    <meta name="description" content="Install or update Vellivex Messenger Alpha22 on Android. Set up App Lock, message notifications and invite-only encrypted group chats.">
+     <title>Vellivex Messenger Android setup</title><link rel="canonical" href="${CANONICAL_ORIGIN}${MESSENGER_SETUP_PATH}">
+     <link rel="stylesheet" href="/phones-promotion.css"></head><body class="messenger-setup">
+     <main class="messenger-setup-content"><a class="messenger-guide-link" href="/">← Vellivex</a>
+-    <p class="messenger-platform">Alpha14 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
++    <p class="messenger-platform">Alpha22 · Android 8.0+ (ARM64 or x86-64) · For invited testers</p>
+     <h1>Set up Vellivex Messenger</h1>
+     <p>Use the email address for your test and an ARM64 or x86-64 device running Android 8.0 or later.</p>
+@@ -407,5 +407,5 @@
+     <p>Alpha09 reached the sign-in screen on a Pixel 7 running Android 13. In Alpha11 tests on two Android 15 emulators, a message from either device showed a generic alert in the notification shade and on the locked screen. Alert behaviour on your phone can vary with Android settings. An independent security review is pending.</p>
+     ${downloadAvailable ? messengerDownloadButton() : '<p>The APK download is currently unavailable.</p>'}
+-    <details><summary>Verify the Alpha14 download</summary><p>The universal APK contains ${candidateAlpha14.bytes.toLocaleString("en-US")} bytes. Its SHA-256 is <code>${candidateAlpha14.sha256}</code>.</p><p><a href="https://github.com/Vellivex/v-security-suite/pull/77">Review the Alpha14 source on GitHub</a>.</p></details>
++    <details><summary>Verify the Alpha22 download</summary><p>The universal APK contains 128,207,918 bytes. Its SHA-256 is <code>7eac4d18b42ee43f0d750a93c235f555d95a31886e083e45d22d80386f6d17de</code>.</p><p><a href="https://github.com/Vellivex/v-security-suite/tree/ca6beae2777ea75383e802fcf869e88c8ab3bf15">Review the Alpha22 source on GitHub</a>. <a href="/blog/messenger-alpha22-android-download">Release notes and download QR code</a>.</p></details>
+     <p><strong>Message history warning:</strong> In this alpha, recovery may not restore any earlier messages, including messages from contacts still using the same phone.</p>
+     <h2>Install and sign in</h2>
+@@ -429,5 +429,5 @@
+     <p>Once App Lock is on, Messenger asks you to unlock it when you return to the app. On a supported phone, you can also enable <strong>Biometric unlock</strong> in App Lock settings after setting up your PIN.</p>
+     <h2>Set up an emergency PIN</h2>
+-    <p>Emergency deletion is optional. To enable it, sign in, finish setting up account recovery and turn on App Lock. While online, open <strong>Your profile → App Lock → Emergency deletion</strong> and tap <strong>Set up emergency PIN</strong>. Confirm your ordinary Messenger PIN, verify the fresh code sent to your account email and choose a different six-digit emergency PIN. Before using it, you can choose <strong>Turn off emergency deletion</strong> with your ordinary PIN and a fresh email code.</p>
++    <p>Emergency deletion is optional and requires Hardened access. To enable it, sign in, finish setting up account recovery and turn on App Lock. While online, open <strong>Your profile → App Lock → Emergency deletion</strong> and tap <strong>Set up emergency PIN</strong>. Confirm your ordinary Messenger PIN, verify the fresh code sent to your account email and choose a different six-digit emergency PIN. Before using it, you can choose <strong>Turn off emergency deletion</strong> with your ordinary PIN and a fresh email code.</p>
+     <p><strong>Entering the emergency PIN on the Messenger lock screen starts permanent deletion immediately.</strong> Messenger clears its chats, session and keys from this phone, even offline. The app keeps a protected request to close the enrolled Messenger account and retries when it can connect. Keep Messenger installed and keep its app data until it confirms account closure. If you force-stop the app, reopen it to resume delivery.</p>
+     <p>After the server confirms deactivation, Android asks whether to uninstall Messenger the next time the app is open. You decide whether to uninstall. Other people may retain copies of messages, and historical server backups can remain.</p>
