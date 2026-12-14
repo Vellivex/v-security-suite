@@ -13,7 +13,9 @@ import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -27,6 +29,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.matrix.rustcomponents.sdk.ClientBuilder
+import org.matrix.rustcomponents.sdk.ClientException
 
 /** Dedicated disposable TLS fixture. The two real widgets enter a four-user
  * encrypted group via the same repository, MatrixRTC driver and SFU as Messenger. */
@@ -79,7 +82,24 @@ class MessengerConferenceMediaTest {
                     report("conference_signin_stage", 3)
                     val code = mailbox.nextCode(previous)
                     report("conference_signin_stage", 4)
-                    assertTrue("Isolated native device sign-in failed", repository.verifyCode(code))
+                    val signedIn = repository.verifyCode(code)
+                    if (!signedIn) {
+                        val state = repository.state.value
+                        val store = MessengerSessionStore(context, namespaces[index])
+                        val saved = runCatching { store.read() }.getOrNull()
+                        try {
+                            report("conference_session_saved", if (state.hasSavedSession) 1 else 0)
+                            report("conference_session_readable", if (saved != null) 1 else 0)
+                            report("conference_crypto_store", if (saved != null && store.hasSdkStore(saved)) 1 else 0)
+                            val identityFailed = state.error ==
+                                "Could not finish encryption setup. Your session is saved. Reconnect and restore it."
+                            report("conference_identity_setup_failed", if (identityFailed) 1 else 0)
+                        } finally {
+                            saved?.storeKey?.fill(0)
+                        }
+                        checkNativeTransport(origin, fixtureCa)
+                    }
+                    assertTrue("Isolated native device sign-in failed", signedIn)
                     report("conference_signin_stage", 5)
                     mailbox.createRecoveryFor(repository).fill('\u0000')
                     report("conference_signin_stage", 6)
@@ -193,6 +213,31 @@ class MessengerConferenceMediaTest {
                 }
             }
         }
+    }
+
+    private suspend fun checkNativeTransport(origin: String, fixtureCa: ByteArray) {
+        // This independent native request uses the same disposable root and no account or session.
+        val connected = try {
+            withTimeout(20_000) {
+                MessengerProductionHttpsTest().fetchNativeVersions(origin) {
+                    ClientBuilder().use { it.addRootCertificates(listOf(fixtureCa)) }
+                }
+            }
+            true
+        } catch (_: TimeoutCancellationException) {
+            report("conference_native_versions_timeout", 1)
+            false
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: ClientException.Generic) {
+            val detail = error.msg + " " + error.details.orEmpty()
+            val tls = Regex("certificate|certpath|unknown.?issuer|unknown.?ca|trust anchor", RegexOption.IGNORE_CASE)
+            report("conference_native_tls_rejected", if (tls.containsMatchIn(detail)) 1 else 0)
+            false
+        } catch (_: Exception) {
+            false
+        }
+        report("conference_native_versions_ok", if (connected) 1 else 0)
     }
 
     private fun report(name: String, value: Int) {

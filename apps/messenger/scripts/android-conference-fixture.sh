@@ -134,7 +134,9 @@ import sqlite3
 import sys
 
 log, verdict, state = sys.argv[1:]
-progress = {"bootstrap_stage", "signin_stage", "signed_in_devices", "verified_pairs", "joined_room_members",
+progress = {"bootstrap_stage", "signin_stage", "session_saved", "session_readable", "crypto_store",
+            "identity_setup_failed", "native_versions_ok", "native_versions_timeout", "native_tls_rejected",
+            "signed_in_devices", "verified_pairs", "joined_room_members",
             "service_discovered", "widget_join_gestures", "verified_widgets", "audio_directions",
             "video_directions", "hangups"}
 sources = {"MessengerConferenceMediaTest", "MessengerConferenceWidgetProbe", "MessengerLocalSynapseTest",
@@ -170,7 +172,11 @@ with open(log, errors="replace") as records:
 if verdict == "FAIL":
     # Counts distinguish transport failure from incomplete SDK sign-in. No row
     # contents, usernames, codes or request details are read from either database.
-    for db, table, name in [("email.sqlite", "challenges", "otp_requests"), ("homeserver.sqlite", "devices", "devices")]:
+    for db, table, name in [("email.sqlite", "challenges", "otp_requests"),
+                            ("homeserver.sqlite", "devices", "devices"),
+                            ("homeserver.sqlite", "access_tokens", "sessions"),
+                            ("homeserver.sqlite", "e2e_device_keys_json", "device_keys"),
+                            ("homeserver.sqlite", "e2e_cross_signing_keys", "identity_keys")]:
         database = Path(state, db)
         try:
             connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
