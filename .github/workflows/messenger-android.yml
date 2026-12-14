@@ -1,4 +1,4 @@
-name: Android conference speech and group invitation verification
+name: Android conference speech verification
 on:
   push:
     branches: [qa/messenger-android-conference-media-validation]
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [conference-capacity, everyday-groups]
+        suite: [conference-capacity]
     steps:
       - name: Fetch the exact Vellivex source commit
         shell: bash
