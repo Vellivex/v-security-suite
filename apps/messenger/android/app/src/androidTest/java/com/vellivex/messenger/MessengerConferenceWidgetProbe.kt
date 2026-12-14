@@ -173,23 +173,24 @@ internal class MessengerConferenceWidgetProbe(
                 });
                 const encrypted = d => transforms.has(d) || d.transform != null;
                 const protectedKind = (arr, kind) => arr.some(d => d.track?.kind === kind && encrypted(d));
-                let previousFrames = 0, previousAudio = 0;
+                let previousFrames = 0, previousAudio = 0, previousInput = 0;
                 setInterval(async () => {
                     if (sampling || media) return;
                     sampling = true;
                     try {
                         const active = [...pcs].filter(pc => pc.connectionState === 'connected');
                         const senders = active.flatMap(pc => pc.getSenders()), receivers = active.flatMap(pc => pc.getReceivers());
-                        let audio = 0, frames = 0;
+                        let audio = 0, frames = 0, input = 0;
                         for (const pc of active) {
                             const stats = await pc.getStats();
                             for (const s of stats.values()) {
                                 if (s.kind === 'audio') {
-                                    if (s.type === 'media-source' && s.totalAudioEnergy > 0) progress.input_audio_energy = true;
+                                    if (s.type === 'media-source') input += s.totalAudioEnergy || 0;
                                     if (s.type === 'outbound-rtp' && s.packetsSent > 0) progress.sent_audio_packets = true;
                                     if (s.type === 'inbound-rtp' && s.packetsReceived > 0) {
                                         progress.received_audio_packets = true;
                                         if (Number.isFinite(s.totalAudioEnergy)) progress.audio_meter_available = true;
+                                        if (s.totalSamplesReceived > (s.concealedSamples || 0)) progress.received_audio_samples = true;
                                         audio += s.totalAudioEnergy || 0;
                                     }
                                 } else if (s.kind === 'video' && s.type === 'inbound-rtp' && s.packetsReceived > 0) {
@@ -199,9 +200,17 @@ internal class MessengerConferenceWidgetProbe(
                         }
                         const playing = [...document.querySelectorAll('video')].some(v => v.videoWidth > 0 &&
                             v.readyState >= 2 && v.srcObject?.getVideoTracks().some(t => receivers.some(r => r.track?.id === t.id)));
+                        for (const el of document.querySelectorAll('audio')) {
+                            if (el.srcObject?.getAudioTracks().some(t => receivers.some(r => r.track?.id === t.id))) {
+                                progress.attached_audio = true;
+                                if (!el.paused && !el.muted && el.volume > 0 && el.readyState >= 2) progress.playing_audio = true;
+                            }
+                        }
                         const protectedMedia = ['audio','video'].every(kind =>
                             protectedKind(senders, kind) && protectedKind(receivers, kind));
                         if (active.length) progress.connected = true;
+                        if (input > previousInput) progress.input_audio_energy = true;
+                        previousInput = input;
                         if (audio > previousAudio) progress.decoded_audio = true;
                         if (frames > previousFrames) progress.decoded_video = true;
                         if (playing) progress.playing_video = true;

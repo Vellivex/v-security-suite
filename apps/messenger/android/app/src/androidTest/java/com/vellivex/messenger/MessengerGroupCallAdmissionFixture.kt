@@ -72,7 +72,12 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                     assertEquals(otherRoom, recipient.state.value.selectedRoomId)
                     assertEquals("Receiving an invitation took a media seat", 403, status(voice))
                     onNodeWithText("Decline").performClick()
-                    withTimeout(10_000) { while (status(voice) != 404) delay(250) }
+                    withTimeout(10_000) {
+                        while (status(voice) != 404) {
+                            mainClock.advanceTimeBy(250)
+                            delay(250)
+                        }
+                    }
                     assertEquals(otherRoom, recipient.state.value.selectedRoomId)
                 } finally { withContext(Dispatchers.IO) { runCatching { relay.end(voice.id) } } }
 
@@ -86,7 +91,7 @@ internal suspend fun exerciseGroupCallAdmission(context: Context, caller: Matrix
                 awaitText("Messages")
                 assertTrue(lock.enroll(pin))
                 assertTrue(MessengerBackgroundSyncService.start(context))
-                withTimeout(10_000) { MessengerBackgroundSyncService.running.first { it } }
+                waitUntil("Group background service started", 10_000) { MessengerBackgroundSyncService.running.value }
                 assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
                 // Background alerts can start at onPause. The PIN gate engages at onStop.
                 waitUntil("Messenger stopped after Home", 12_000) { messengerAt(Stage.STOPPED) }

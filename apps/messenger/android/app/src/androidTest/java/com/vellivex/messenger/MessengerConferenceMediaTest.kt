@@ -203,7 +203,8 @@ class MessengerConferenceMediaTest {
                     for (stage in listOf("observed", "join_clicked", "token_requested", "token_denied", "admitted",
                         "capture_audio", "capture_video", "peer_created", "connected", "key_requested",
                         "received_key", "protected_tracks", "input_audio_energy", "sent_audio_packets",
-                        "received_audio_packets", "audio_meter_available", "decoded_audio", "decoded_video", "playing_video")) {
+                        "received_audio_packets", "audio_meter_available", "received_audio_samples", "attached_audio",
+                        "playing_audio", "decoded_audio", "decoded_video", "playing_video")) {
                         report("conference_media_$stage", progress.count { it.optBoolean(stage) })
                     }
                 }

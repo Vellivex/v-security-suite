@@ -77,6 +77,7 @@ emulator="$sdk/emulator/emulator"
 work_dir=$(mktemp -d)
 emulator_pid=''
 audio_pid=''
+speech_pid=''
 synapse_pid=''
 conference_sfu_pid=''
 conference_proxy_pid=''
@@ -90,7 +91,7 @@ stop_synapse() {
 }
 cleanup() {
   local child
-  for child in "$conference_proxy_pid" "$conference_sfu_pid"; do
+  for child in "$conference_proxy_pid" "$conference_sfu_pid" "$speech_pid"; do
     if [[ -n $child ]]; then kill "$child" 2>/dev/null || true; fi
   done
   stop_synapse
@@ -174,10 +175,12 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
   export PULSE_RUNTIME_PATH="$work_dir/pulse-runtime" PULSE_STATE_PATH="$work_dir/pulse-state"
   mkdir -m 700 "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
   export PULSE_SERVER="unix:$work_dir/audio.socket" PULSE_SINK=fixture_output PULSE_SOURCE=fixture_input.monitor QEMU_AUDIO_DRV=pa
+  audio_signal=(--load="module-sine sink=fixture_input frequency=660")
+  if [[ $suite == conference-capacity ]]; then audio_signal=(); fi
   pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 \
     --load="module-native-protocol-unix socket=$work_dir/audio.socket auth-anonymous=1" \
     --load="module-null-sink sink_name=fixture_output" --load="module-null-sink sink_name=fixture_input" \
-    --load="module-sine sink=fixture_input frequency=660" >"$work_dir/audio.log" 2>&1 &
+    "${audio_signal[@]}" >"$work_dir/audio.log" 2>&1 &
   audio_pid=$!
   for _ in {1..50}; do
     if pactl info >/dev/null 2>&1; then break; fi
@@ -192,6 +195,16 @@ if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == cal
   # This PulseAudio server has only null sinks and the generated test tone.
   pactl set-default-source fixture_input.monitor
   [[ $(pactl get-default-source) == fixture_input.monitor ]]
+  if [[ $suite == conference-capacity ]]; then
+    # Exercise the widget's normal speech processing. A continuous tone can
+    # be removed by the microphone's noise suppression or Opus voice detection.
+    speech_file="$work_dir/conference-speech.wav"
+    ffmpeg -nostdin -loglevel error -f lavfi -i 'flite=text=Voice check. One two three four five.:voice=slt' \
+      -ac 1 -ar 48000 "$speech_file"
+    ffmpeg -nostdin -loglevel error -re -stream_loop -1 -i "$speech_file" \
+      -f pulse -device fixture_input synthetic-voice >"$work_dir/speech-input.log" 2>&1 &
+    speech_pid=$!
+  fi
   emulator_audio=(-allow-host-audio)
 fi
 "${adb[0]}" start-server
