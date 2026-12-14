@@ -1210,11 +1210,15 @@ class MatrixRepository internal constructor(
                     }
                     c.verification.setDelegate(verificationDelegate(c))
                     c.syncObserver = sync.state(object : SyncServiceStateObserver {
+                        @Volatile private var latestState = SyncServiceState.IDLE
+
                         override fun onUpdate(state: SyncServiceState) {
+                            // IO jobs may acquire the gate in a different order from the SDK callbacks.
+                            latestState = state
                             scope.launch {
                                 gate.withLock {
                                     if (connection !== c) return@withLock
-                                    val phase = when (state) {
+                                    val phase = when (latestState) {
                                         SyncServiceState.RUNNING -> MessengerConnection.Synced
                                         SyncServiceState.IDLE -> MessengerConnection.Syncing
                                         SyncServiceState.OFFLINE, SyncServiceState.ERROR, SyncServiceState.TERMINATED ->
