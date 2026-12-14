@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from synapse.api.errors import SynapseError
 from synapse.types import create_requester
 
-from vellivex_email_auth import VerifyCode
+from synapse.module_api.errors import ConfigError
+from vellivex_email_auth import EmailCodeModule, VerifyCode
 from vellivex_email_state import AccountClosed, AddressBudget, EmailState
 from vellivex_erasure import AccountErasure, ErasureResource
 
@@ -320,11 +321,42 @@ class ErasureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(login.code, json.dumps(backup))
         replacement = EmailState(Path(self.root) / "replacement", b"z"*32, self.state.identity_secret)
         replacement.import_closures(backup)
+        self.assertEqual(replacement.lookup_credential(self.credential), (self.localpart, "pending"))
+        with self.assertRaisesRegex(ConfigError, "reconcil|Reconcile"):
+            EmailCodeModule({"state": replacement}, self.api)
+        restored_flow = AccountErasure(SimpleNamespace(api=self.api, state=replacement, dev=True), offline=True)
+        self.lifecycle.deactivate_account.side_effect = RuntimeError("temporary recovery failure")
+        with self.assertRaises(RuntimeError):
+            await restored_flow.reconcile_restored()
+        self.assertEqual(replacement.restored_closures(), [self.localpart])
+        self.assertEqual(replacement.export_closures(), backup)
+        self.lifecycle.deactivate_account.side_effect = self.deactivate
+        await restored_flow.reconcile_restored()
         self.assertEqual(replacement.lookup_credential(self.credential), (self.localpart, "complete"))
+        self.assertEqual(replacement.restored_closures(), [])
+        self.assertFalse(self.accounts[self.mxid(self.other)].is_deactivated)
         with self.assertRaises(AccountClosed):
             replacement.issue(self.email,"192.0.2.18")
         with sqlite3.connect(replacement.database) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM challenges").fetchone(), (0,))
+
+    async def test_recovery_handles_multiple_batches_of_accounts_created_after_the_snapshot(self):
+        restored = EmailState(Path(self.root) / "restored", b"z"*32, self.state.identity_secret)
+        rows = [[restored.localpart_for(f"later-{n}@example.test"), secrets.token_hex(32), "complete"] for n in range(19)]
+        restored.import_closures(rows)
+        self.assertFalse(restored.pending_erasures())
+        pool = SimpleNamespace(simple_select_one_onecol=AsyncMock(return_value=None))
+        self.api._hs.get_datastores = lambda: SimpleNamespace(main=SimpleNamespace(db_pool=pool))
+        flow = AccountErasure(SimpleNamespace(api=self.api, state=restored, dev=True), offline=True)
+        pool.simple_select_one_onecol.return_value = "unreconciled"
+        with self.assertRaisesRegex(RuntimeError, "restored data"):
+            await flow.reconcile_restored()
+        self.assertTrue(restored.restored_closures())
+        pool.simple_select_one_onecol.return_value = None
+        await flow.reconcile_restored()
+        self.assertFalse(restored.restored_closures())
+        self.assertEqual(sorted(restored.export_closures()), sorted(rows))
+        self.lifecycle.deactivate_account.assert_not_awaited()
 
     async def test_backup_omits_armed_grants_and_rejects_untrusted_fields(self):
         await self.arm()

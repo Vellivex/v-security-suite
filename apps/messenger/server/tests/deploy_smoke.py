@@ -17,8 +17,7 @@ import time
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 sys.path.insert(0, str(DEPLOY))
 
-from manage import STABLE_FILES, Stack, atomic_write, backup, private_read, restore
-from vellivex_email_state import EmailState
+from manage import STABLE_FILES, Stack, atomic_write, backup, email_state, private_read, restore
 
 DOMAIN = "messenger.example.invalid"
 SMTP_HOST = "smtp.example.invalid"
@@ -175,17 +174,8 @@ def deployment(temporary, name):
         stack.compose("down", "--volumes", "--remove-orphans", "--timeout", "15", timeout=120)
 
 
-def email_state(stack):
-    data = stack.state / "synapse"
-    return EmailState(
-        data / "email.sqlite",
-        bytes.fromhex(private_read(data / "otp-secret")),
-        bytes.fromhex(private_read(data / "identity-secret")),
-    )
-
-
 def seed_email_challenge(stack):
-    broker = email_state(stack)
+    broker = email_state(stack.state / "synapse")
     challenge = broker.issue(INVITED_FIXTURE, "192.0.2.20")
     # Create a live fixture with the same durable state as an issued code without sending mail.
     broker.set_delivery(challenge.id, True)
@@ -202,7 +192,7 @@ def exercise_public_signup(stack):
     assert sql(stack, "SELECT count(*) FROM users") == "0", "Requesting a code created a user"
     assert request("/_matrix/client/v3/register", body={"username": "unverified"})[0] == 403
 
-    broker = email_state(stack)
+    broker = email_state(stack.state / "synapse")
     challenge = broker.issue("verified-public@example.invalid", "192.0.2.20")
     broker.set_delivery(challenge.id, True)
     payload = {"challenge_id": challenge.id, "code": "11111111" if challenge.code == "00000000" else "00000000"}
@@ -233,6 +223,7 @@ def exercise_restore(temporary):
         ["age-keygen", "-y", str(age_identity)], capture_output=True, text=True, check=True, timeout=15,
     ).stdout.strip()
     archive = temporary / "deployment.age"
+    latest = temporary / "current-closures.age"
     with deployment(temporary, "source") as source:
         source.invite([INVITED_FIXTURE])
         stable_state = exercise(source)
@@ -244,6 +235,11 @@ def exercise_restore(temporary):
         wait_for_proxy()
         with archive.open("rb") as encrypted:
             assert encrypted.readline(64) == b"age-encryption.org/v1\n", "Backup is not an age-encrypted archive"
+        source.compose("stop", "-t", "30", "proxy", "synapse")
+        ledger = email_state(source.state / "synapse")
+        later_owner = ledger.localpart_for("later-closure@example.invalid")
+        ledger.import_closures([[later_owner, "ab" * 32, "complete"]])
+        backup(source, latest, recipient)
 
     with deployment(temporary, "destination") as destination:
         data = destination.state / "synapse"
@@ -254,7 +250,7 @@ def exercise_restore(temporary):
         expected_config = json.loads(private_read(data / "homeserver.yaml"))
         expected_config["macaroon_secret_key"] = stable_state["macaroon-secret"].decode().strip()
 
-        restore(destination, archive, age_identity)
+        restore(destination, archive, age_identity, closures_from=latest)
         assert not (destination.state / "restore-in-progress").exists(), "Restore did not complete"
         assert all((data / name).read_bytes() == contents for name, contents in stable_state.items()), (
             "Backup did not restore the signing key, identity key, macaroon secret or invite list"
@@ -266,10 +262,13 @@ def exercise_restore(temporary):
         assert json.loads(private_read(data / "homeserver.yaml")) == expected_config, (
             "Restore changed destination configuration beyond restoring the macaroon secret"
         )
-        assert not list(data.glob("email.sqlite*")), "Restore copied the source OTP database or one of its sidecars"
+        recovered_ledger = email_state(data)
+        assert recovered_ledger.restored_closures() == [later_owner], "Missing the later closure receipt"
 
         destination.start()
         wait_for_proxy()
+        assert recovered_ledger.restored_closures() == [], "The proxy opened with a closure outstanding"
+        assert recovered_ledger.erasure_status(later_owner) == "complete", "Current closure was lost on recovery"
         assert sql(destination, "SET ROLE messenger; SELECT marker FROM deployment_smoke") == "persisted", (
             "Destination did not recover the source database data"
         )

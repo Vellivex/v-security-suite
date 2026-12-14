@@ -2,6 +2,7 @@ package com.vellivex.messenger
 
 import android.util.AtomicFile
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -15,6 +16,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -23,8 +25,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
+@OptIn(ExperimentalTestApi::class)
 class MessengerAppLockSettingsFlowTest {
-    @get:Rule val compose = createAndroidComposeRule<FragmentActivity>()
+    // Lock state arrives from the IO dispatcher and updates the dialog on the UI test clock.
+    @get:Rule val compose = createAndroidComposeRule<FragmentActivity>(effectContext = StandardTestDispatcher())
 
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val namespace = "settings-${UUID.randomUUID()}"

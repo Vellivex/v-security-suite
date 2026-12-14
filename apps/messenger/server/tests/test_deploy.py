@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 
 from manage import (
     FORMAT, OWNER_EMAIL, STABLE_FILES, Stack, backup, email_state, fsync_path, initialize, pack,
-    private_read, proxy_config, restore, unpack,
+    private_read, proxy_config, restore, unpack, verified_closure_rows,
 )
 
 
@@ -164,6 +164,11 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(source, "running", return_value=True), patch.object(source, "service_states", return_value=set()), \
                 patch.object(source, "compose", side_effect=dump), patch("manage.subprocess.run", side_effect=age):
             backup(source, archive, "age1synthetic")
+            later = state.localpart_for("closed-later@example.test")
+            later_receipt = [later, "02"*32, "complete", "", "uploads-v1"]
+            state.import_closures([later_receipt])
+            newer_backup = self.root / "later.age"
+            backup(source, newer_backup, "age1synthetic")
         dest = self.root / "destination"
         initialize(dest, options)
         target = Stack(dest)
@@ -173,7 +178,7 @@ class DeploymentTests(unittest.TestCase):
             return SimpleNamespace(stdout=b"0")
         with patch.object(target, "database"), patch.object(target, "service_states", return_value=set()), \
                 patch.object(target, "compose", side_effect=load), patch("manage.subprocess.run", side_effect=age):
-            restore(target, archive, self.root / "unused-identity")
+            restore(target, archive, self.root / "unused-identity", closures_from=newer_backup)
         for name in ("hardened.sqlite", "media-budget.sqlite", "hardened-grandfather.sqlite"):
             snapshot = dest / "synapse" / name
             with sqlite3.connect(snapshot) as fixture:
@@ -181,11 +186,37 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
         self.assertTrue((dest / "synapse" / "hardened-restore-review").is_file())
         recovered = email_state(dest / "synapse")
-        self.assertEqual(sorted(recovered.export_closures()), sorted(rows))
+        self.assertEqual(sorted(recovered.export_closures()), sorted([*rows, later_receipt]))
         self.assertIsNone(recovered.lookup_credential(credential))
         self.assertIsNone(recovered.consume(code.id, code.code))
-        self.assertEqual(recovered.erasure_status(completed), "complete")
-        self.assertEqual(recovered.pending_erasures(), [pending])
+        self.assertEqual(recovered.erasure_status(completed), "pending")
+        self.assertEqual(set(recovered.restored_closures()), {completed, pending, later})
+        with patch.object(target, "database"), patch.object(target, "service_states", return_value=set()), \
+                patch.object(target, "compose") as launch:
+            with self.assertRaisesRegex(ValueError, "closures are still pending"):
+                target.start()
+            self.assertEqual(launch.call_count, 1)
+            self.assertIn("vellivex_restore", launch.call_args.args)
+            for subject in recovered.restored_closures():
+                recovered.finish_restored_closure(subject)
+            self.assertEqual(recovered.erasure_status(completed), "complete")
+            self.assertEqual(recovered.pending_erasures(), [pending])
+            target.start()
+            self.assertEqual(launch.call_args.args, ("up", "-d", "--wait"))
+
+    def test_supplemental_closures_must_match_the_server_identity_and_known_receipts(self):
+        (self.root / "synapse").mkdir()
+        (self.root / "synapse" / "identity-secret").write_bytes(b"fixture identity")
+        (self.root / "metadata.json").write_text(json.dumps({"format": FORMAT, "domain": "example.test", "erasure_closures": 1}))
+        receipt = ["vx_" + "a"*32, "ab"*32, "complete"]
+        ledger = self.root / "erasure-closures.json"
+        ledger.write_text(json.dumps([receipt]))
+        with self.assertRaisesRegex(ValueError, "deployment"):
+            verified_closure_rows(self.root, "example.test", [], b"different identity")
+        for rows in ([], [[receipt[0], "cd"*32, "complete"]], [[*receipt[:2], "pending"]]):
+            ledger.write_text(json.dumps(rows))
+            with self.assertRaisesRegex(ValueError, "omits or conflicts"):
+                verified_closure_rows(self.root, "example.test", [receipt], b"fixture identity")
 
     def test_restore_rejects_path_traversal_and_symlinks_before_extraction(self):
         for filename, kind in (("synapse/media/../../escape", tarfile.REGTYPE),
@@ -238,6 +269,10 @@ class DeploymentTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "unpublished deployment"):
                             restore(stack, self.root / "unread-backup", self.root / "unused-identity")
         self.assertFalse((state / "restore-in-progress").exists())
+        with patch.object(stack, "service_states", return_value=set()), patch.object(stack, "database") as database:
+            with self.assertRaisesRegex(ValueError, "current trusted closure backup"):
+                restore(stack, self.root / "unread-backup", self.root / "unused-identity")
+            database.assert_not_called()
 
     def restore_fixture(self):
         state, options = self.initialize_state()
@@ -245,7 +280,8 @@ class DeploymentTests(unittest.TestCase):
         source = self.root / "source"
         synapse = source / "synapse"
         (synapse / "media").mkdir(parents=True)
-        (source / "metadata.json").write_text(json.dumps({"format": FORMAT, "domain": options.domain}))
+        (source / "metadata.json").write_text(json.dumps({"format": FORMAT, "domain": options.domain, "erasure_closures": 1}))
+        (source / "erasure-closures.json").write_text("[]")
         (source / "messenger.dump").write_bytes(b"synthetic-db")
         for name in STABLE_FILES:
             (synapse / name).write_text("restored " + name + "\n")
@@ -286,7 +322,7 @@ class DeploymentTests(unittest.TestCase):
 
         with patch("manage.os.rename", side_effect=fail_install):
             with self.assertRaisesRegex(OSError, "directory installation failure"):
-                restore(stack, archive, self.root / "unused-identity")
+                restore(stack, archive, self.root / "unused-identity", closures_from=archive)
         self.assertTrue(any("pg_restore" in invocation.args for invocation in command.call_args_list))
         self.assertEqual(private_read(stack.state / "synapse-before-restore/identity-secret"), identity)
         self.assertTrue((stack.state / "restore-in-progress").is_file())
@@ -305,6 +341,6 @@ class DeploymentTests(unittest.TestCase):
 
         with patch("manage.fsync_path", side_effect=fail_marker_sync):
             with self.assertRaisesRegex(OSError, "marker fsync failure"):
-                restore(stack, archive, self.root / "unused-identity")
+                restore(stack, archive, self.root / "unused-identity", closures_from=archive)
         self.assertFalse(any("pg_restore" in invocation.args for invocation in command.call_args_list))
         self.assertTrue((stack.state / "synapse/identity-secret").is_file())

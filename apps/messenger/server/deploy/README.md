@@ -71,12 +71,14 @@ Install age on the host to encrypt backups. Keep the age identity separately. A 
 To restore, initialize a fresh state directory on an unpublished host with the same Matrix name and its current SMTP credentials. Run restore before start. The command checks the archive, server name, empty target database and fresh OTP state. Running, restarting or paused services block restore. The SQL import is transactional; the staged files and interruption guard are flushed to disk before import, and the installed directories are flushed before the guard is cleared.
 
     python3 "$messenger_tool" --state-dir "$messenger_state" restore /path/to/backup.age \
-      --identity /path/to/private-age-identity
+      --identity /path/to/private-age-identity --closures-from /path/to/current-backup.age
     python3 "$messenger_tool" --state-dir "$messenger_state" check
 
 If restore is interrupted, `restore-in-progress` blocks startup. The original destination files may be retained in `synapse-before-restore`. Keep both while checking the database, restored server keys and destination credentials; do not remove the guard just to start the service. Resolve the interrupted state on the unpublished host before exposing it.
 
-Backups include a separate erasure ledger for pending and completed account closures, containing pseudonymous Matrix account names, keyed credential digests and closure states. After restore, pending closures can resume and completed requests can return their original receipt. Restoring discards armed erasure credentials. Users who still want an emergency code for an open account must re-enrol with a fresh email code. Check any newer account closures against their trusted receipts before reopening a snapshot taken before those closures. Historical backups and copies already held by other devices follow their own retention.
+Supply a trusted backup that covers closures through the recovery date. If the original deployment is available, take a fresh backup there first. Use the same file for both arguments when restoring that current backup. An older data snapshot can be paired with a newer closure backup. The server verifies the deployment identity and checks that every closure already recorded in the data snapshot is present in the supplied ledger. A backup can only account for closures it contains.
+
+On start, a recovery process applies those receipts with the Messenger listener closed. It revokes restored sessions and keys, and verifies account-owned media removal for receipts with that scope in the disposable preview. A failed recovery keeps the listener closed and retains the outstanding work for retry. Earlier encrypted archives retain their contents. Restoring discards armed erasure credentials. Users who want an emergency code for an open account can enrol again.
 
 Use trusted backups made by this deployment. A snapshot may predate Matrix session revocations. Verify session state and restore results before reopening the public endpoint. Server backups cannot replace the separately saved Android recovery key. That key restores the account’s encryption keys; in this alpha, it may not restore any earlier messages. Recovered messages still need to pass the app’s normal sender and verified-device checks. Run backups on the owner's chosen schedule.
 

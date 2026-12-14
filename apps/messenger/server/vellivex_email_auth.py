@@ -296,6 +296,8 @@ class EmailCodeModule:
         }
 
     def __init__(self, config: dict, api: ModuleApi):
+        if config["state"].restored_closures():
+            raise ConfigError("Reconcile restored Messenger closures offline before starting Synapse")
         self.api = api
         self.dev = config["dev"]
         self.mailer = config["mailer"]
