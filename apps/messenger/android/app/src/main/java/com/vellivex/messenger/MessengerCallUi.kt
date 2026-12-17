@@ -44,6 +44,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -157,18 +158,21 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             })
     } else if (outgoing != null && foreground && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null) {
         var discover by remember(outgoing.callId) { mutableStateOf(false) }
+        var retry by remember(outgoing.callId) { mutableStateOf(0) }
+        val relay = checkCallRelay(self, relayOnly, retry)
         AlertDialog(onDismissRequest = clearOutgoing,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(if (outgoing.video) "Start video call?" else "Start voice call?") },
             text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Call ${outgoing.callee}?")
-                if (relayOnly) CallRelayNotice()
+                Text(if (outgoing.video) "Calling turns on your microphone and camera." else "Calling turns on your microphone.")
+                if (relayOnly) CallRelayNotice(relay) { retry++ }
                 else {
                     Text("Each phone may see the other’s network address.")
                     CallNetworkDiscovery(discover) { discover = it }
                 }
             } },
-            confirmButton = { TextButton(onClick = {
+            confirmButton = { TextButton(enabled = !relayOnly || relay == true, onClick = {
                 clearOutgoing()
                 begin(outgoing, discover)
             }) { Text("Call") } },
@@ -178,10 +182,47 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     if (active != null && active.self == self && foreground) MessengerCallDialog(active)
 }
 
+// Only keep a boolean in the open dialog. The call must still fetch and enforce its own configuration.
 @Composable
-internal fun CallRelayNotice() {
-    Text("Relay only. The Vellivex relay sees your network address. The call stops if no relay is available.",
+internal fun checkCallRelay(self: String, enabled: Boolean, retry: Int): Boolean? {
+    if (!enabled) return null
+    val app = LocalContext.current.applicationContext
+    var offered by remember(self, retry) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(self, retry) {
+        offered = withContext(Dispatchers.IO) { MessengerCallRelay(app, self).mediaRelay() != null }
+    }
+    return offered
+}
+
+internal fun relayCheckText(offered: Boolean?) = when (offered) {
+    true -> "Relay settings available. The connection is checked during the call."
+    false -> "No usable relay settings. Relay-only calls cannot start."
+    null -> "Checking relay settings…"
+}
+
+@Composable
+internal fun CallRelayNotice(offered: Boolean?, retry: () -> Unit) {
+    Text("Relay only. The relay sees your network address. There is no fallback to a direct connection.",
         style = MaterialTheme.typography.bodySmall)
+    Text(relayCheckText(offered), style = MaterialTheme.typography.bodySmall)
+    if (offered == false) TextButton(onClick = retry) { Text("Check relay again") }
+}
+
+internal fun callTimeLabel(start: Long, now: Long): String {
+    val seconds = (now - start).coerceAtLeast(0) / 1000
+    return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
+}
+
+@Composable
+internal fun CallTimer(start: Long) {
+    var now by remember(start) { mutableStateOf(android.os.SystemClock.elapsedRealtime()) }
+    LaunchedEffect(start) {
+        while (true) {
+            delay(1000)
+            now = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+    Text(callTimeLabel(start, now), style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -198,6 +239,8 @@ private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) 
 @Composable
 private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean, relayOnly: Boolean, onDiscovery: (Boolean) -> Unit,
     message: String?, answer: () -> Unit, decline: () -> Unit) {
+    var retry by remember(invite.callId) { mutableStateOf(0) }
+    val relay = checkCallRelay(invite.callee, relayOnly, retry)
     AlertDialog(onDismissRequest = decline, modifier = Modifier.testTag("incoming_call"),
         properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(if (invite.video) "Incoming video call" else "Incoming voice call") },
@@ -205,7 +248,8 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(callerName?.takeIf { it.isNotBlank() } ?: invite.caller, style = MaterialTheme.typography.titleLarge)
             if (!callerName.isNullOrBlank() && callerName != invite.caller) Text(invite.caller, style = MaterialTheme.typography.bodyMedium)
-            if (relayOnly) CallRelayNotice()
+            Text(if (invite.video) "Answering turns on your microphone and camera." else "Answering turns on your microphone.")
+            if (relayOnly) CallRelayNotice(relay) { retry++ }
             else {
                 Text("Direct calls can reveal your network address to this verified contact.",
                     style = MaterialTheme.typography.bodySmall)
@@ -213,7 +257,7 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
             }
             message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } },
-        confirmButton = { Button(onClick = answer, modifier = Modifier.testTag("incoming_call_answer")) {
+        confirmButton = { Button(enabled = !relayOnly || relay == true, onClick = answer, modifier = Modifier.testTag("incoming_call_answer")) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Call, contentDescription = null)
                 Text("Answer")
@@ -241,6 +285,8 @@ private fun MessengerCallDialog(call: MessengerActiveCall) {
                 }
                 if (call.invite.video && call.camera) TextButton(onClick = call::switchCamera) { Text("Flip") }
             }
+            call.connectedAt?.let { CallTimer(it) }
+            if (call.connected && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput(call.output) { call.connected }
             if (call.connected) CallGestures(call.browser.events, listOf(call.peer), call.browser::gesture)
         } },
         confirmButton = { TextButton(onClick = call::end) { Text("End call") } },

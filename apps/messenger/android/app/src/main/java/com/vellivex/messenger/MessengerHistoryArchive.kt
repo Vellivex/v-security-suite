@@ -116,7 +116,10 @@ internal class HistoryWriter(output: OutputStream, private val owner: String, co
     override fun close() = stream.close()
 }
 
-internal class HistoryIndex(val rows: List<HistoryLine>, val counts: HistoryCount)
+internal class HistoryIndex(
+    val rows: List<HistoryLine>, val counts: HistoryCount,
+    val owner: String, val storeId: String?,
+)
 
 /** Consume the complete authenticated stream before exposing even the first row. No plaintext scratch files. */
 internal fun readHistoryIndex(file: File, owner: String, code: String, checkActive: () -> Unit = {}): HistoryIndex {
@@ -169,7 +172,7 @@ internal fun readHistoryIndex(file: File, owner: String, code: String, checkActi
                 require(rows.isNotEmpty() && data.readInt() == rows.size && data.readInt() == media)
                 val unavailable = data.readInt()
                 require(unavailable >= 0 && data.read() == -1)
-                return HistoryIndex(rows, HistoryCount(rows.size, media, unavailable))
+                return HistoryIndex(rows, HistoryCount(rows.size, media, unavailable), owner, file.parentFile?.name)
             }
         }
     } finally { scratch.fill(0) }

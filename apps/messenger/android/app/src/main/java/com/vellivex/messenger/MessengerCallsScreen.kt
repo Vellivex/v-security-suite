@@ -2,7 +2,12 @@ package com.vellivex.messenger
 
 import android.content.Intent
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -32,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,7 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
@@ -80,17 +88,37 @@ internal fun MessengerCallsButton(state: MessengerState, open: (String) -> Unit,
 }
 
 @Composable
+private fun rememberCallServices(owner: String, online: Boolean, refresh: Int): CallServices? {
+    if (!online) return null
+    val app = LocalContext.current.applicationContext
+    var services by remember(owner, refresh) { mutableStateOf<CallServices?>(null) }
+    LaunchedEffect(owner, refresh) {
+        services = withContext(Dispatchers.IO) { MessengerGroupCallTransport(app, owner).options() }
+    }
+    return services
+}
+
+@Composable
 private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (String) -> Unit,
     newGroup: () -> Unit, direct: (MessengerCallInvite) -> Unit, follow: (MessengerCallLink) -> Unit, close: () -> Unit) {
-    val context = LocalContext.current
-    val app = context.applicationContext as MessengerApplication
+    val app = LocalContext.current.applicationContext as MessengerApplication
     val settings = app.alertPreferences
     val recents = app.calls.recents
     var relayOnly by remember { mutableStateOf(settings.relayOnly) }
     var warning by remember { mutableStateOf<String?>(null) }
     var pasting by remember { mutableStateOf(false) }
     var paste by remember { mutableStateOf("") }
+    var scanning by remember { mutableStateOf(false) }
+    var reading by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var inviteTo by remember { mutableStateOf<String?>(null) }
+    val online = state.connection == MessengerConnection.Synced
+    var refresh by remember(owner) { mutableStateOf(0) }
+    val web = remember(refresh) { runCatching { conferenceWebViewSupported() }.getOrDefault(false) }
+    val services = rememberCallServices(owner, online, refresh)
+    val checkingRelay = online && (relayOnly || refresh > 0)
+    val relay = checkCallRelay(owner, checkingRelay, refresh)
+    var sharing by remember(owner) { mutableStateOf<MessengerRoom?>(null) }
     val shortcuts = recents.recent(owner)
     val rooms = remember(state.rooms, shortcuts) {
         state.rooms.filter { it.permitsCallLink() }.sortedWith(compareByDescending<MessengerRoom> { it.hasConferenceCall }
@@ -117,6 +145,19 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                         Text("Hide your IP address from the other phones on future direct and three-person calls. The relay sees it. Calls stop if the relay is unavailable. Larger conferences already use a conference server.",
                             style = MaterialTheme.typography.bodySmall)
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(when {
+                                !online -> "Offline"
+                                services == null -> "Checking group calls…"
+                                services == CallServices.Both && web -> "Group service offers up to $CONFERENCE_LIMIT callers."
+                                services == CallServices.Both -> CallOption.Unsupported.description
+                                services == CallServices.Three -> "Three-person calls only for groups."
+                                else -> "Could not check group calling."
+                            }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            TextButton(enabled = online && services != null && (!checkingRelay || relay != null),
+                                onClick = { refresh++ }) { Text("Check call services") }
+                        }
+                        if (checkingRelay) Text(relayCheckText(relay), style = MaterialTheme.typography.bodySmall)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Remember calls while open", Modifier.weight(1f))
                             Switch(checked = recents.enabled(owner), onCheckedChange = { recents.setEnabled(owner, it) },
                                 modifier = Modifier.semantics { contentDescription = "Remember calls while open" })
@@ -130,15 +171,20 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                         if (pasting) {
                             OutlinedTextField(value = paste, onValueChange = { paste = it.take(180) }, singleLine = true,
                                 label = { Text("Paste a Vellivex call link") }, modifier = Modifier.fillMaxWidth())
-                            Button(onClick = {
-                                val link = MessengerCallLink.parse(paste.trim())
-                                if (link == null) warning = "Check the call link." else follow(link)
-                            }) { Text("Review link") }
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                Button(enabled = !reading, onClick = {
+                                    val link = MessengerCallLink.parse(paste.trim())
+                                    if (link == null) warning = "Check the call link." else follow(link)
+                                }) { Text("Review link") }
+                                TextButton(enabled = !reading, onClick = { paste = ""; warning = null; scanning = true }) {
+                                    Text(if (reading) "Reading…" else "Scan call QR code")
+                                }
+                            }
                         }
                         warning?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         HorizontalDivider()
                         Text("Verified conversations", style = MaterialTheme.typography.titleMedium)
-                        Text("Call links work for 24 hours with existing verified members. They never add contacts or turn on your microphone.",
+                        Text("Choose a link expiry of 15 minutes to 24 hours. Only existing verified members can use a link. Opening it keeps your microphone and camera off.",
                             style = MaterialTheme.typography.bodySmall)
                         if (rooms.isEmpty()) Text("Verify a contact in Messages to make your first call.")
                     }
@@ -147,30 +193,21 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                             Text(room.title, style = MaterialTheme.typography.titleMedium)
                             if (room.hasConferenceCall) Text("Call in progress", color = MaterialTheme.colorScheme.primary)
                             else if (room.id in shortcuts) Text("Recent", color = MaterialTheme.colorScheme.primary)
-                            Text(if (room.isGroup) "${room.members.size} people · up to 20 on a call" else room.peerId.orEmpty(),
+                            val option = callOption(room, online, services, web, relayOnly, relay)
+                            Text(if (room.isGroup) "${room.members.size} people" else room.peerId.orEmpty(),
                                 style = MaterialTheme.typography.bodySmall)
+                            if (option != CallOption.Private) Text(option.description, style = MaterialTheme.typography.bodySmall)
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 val peer = room.peerId
                                 if (room.isGroup || peer == null) {
-                                    TextButton(onClick = { open(room.id) }) { Text("Call options") }
+                                    TextButton(onClick = { open(room.id) }) { Text(if (option.mayShare) "Call options" else "Open chat") }
                                 } else {
                                     for (video in listOf(false, true)) TextButton(
-                                        enabled = state.connection == MessengerConnection.Synced,
+                                        enabled = option.mayShare,
                                         onClick = { direct(newMessengerCallInvite(room.id, owner, peer, video)) }
                                     ) { Text(if (video) "Video" else "Voice") }
                                 }
-                                TextButton(onClick = {
-                                    val current = app.repository.state.value
-                                    val allowed = current.rooms.singleOrNull { it.id == room.id && it.permitsCallLink() }
-                                    if (current.userId != owner || current.recovery != MessengerRecovery.Ready ||
-                                        current.connection != MessengerConnection.Synced || allowed != room) {
-                                        warning = "Reconnect and check this conversation first."
-                                    } else try {
-                                        val share = Intent(Intent.ACTION_SEND).setType("text/plain")
-                                            .putExtra(Intent.EXTRA_TEXT, MessengerCallLink.create(room))
-                                        context.startActivity(Intent.createChooser(share, "Share private call link"))
-                                    } catch (_: RuntimeException) { warning = "Could not open the share menu." }
-                                }, enabled = state.connection == MessengerConnection.Synced) { Text("Share call link") }
+                                TextButton(onClick = { sharing = room }, enabled = option.mayShare) { Text("Share call link") }
                             }
                             if (room.isGroup && room.canInvite) TextButton(onClick = { inviteTo = room.id }) {
                                 Text("Invite members first")
@@ -182,8 +219,89 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
             }
         }
     }
+    if (scanning) Dialog(onDismissRequest = { scanning = false },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)) {
+        Surface(shape = MaterialTheme.shapes.large) {
+            MessengerCamera(onCapture = { frame ->
+                if (!scanning || reading) frame.bytes.fill(0) else {
+                    scanning = false
+                    reading = true
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        val link = try {
+                            withContext(Dispatchers.Default) {
+                                try {
+                                    val bitmap = editorBitmap(frame.bytes)
+                                    try { readContactQr(bitmap)?.let { MessengerCallLink.parse(it) } }
+                                    finally { bitmap.recycle() }
+                                } catch (_: IllegalArgumentException) { null }
+                                catch (_: java.io.IOException) { null }
+                            }
+                        } finally { frame.bytes.fill(0); reading = false }
+                        if (link == null) warning = "Could not read a Vellivex call code." else follow(link)
+                    }
+                }
+            }, scanOnly = true, cancel = { scanning = false })
+        }
+    }
+    sharing?.let { selected ->
+        val current = rooms.singleOrNull { it.id == selected.id }
+        if (current == null || !callOption(current, online, services, web, relayOnly, relay).mayShare) {
+            LaunchedEffect(selected) { sharing = null; warning = "Check this conversation and your connection first." }
+        } else ShareCallLink(selected, current, owner) { sharing = null }
+    }
     val inviting = rooms.singleOrNull { it.id == inviteTo && it.canInvite }
     if (inviting != null) GroupLinkDialog(inviting, state, app.repository) { inviteTo = null }
+}
+
+@Composable
+private fun ShareCallLink(selected: MessengerRoom, current: MessengerRoom, owner: String, close: () -> Unit) {
+    val context = LocalContext.current
+    val app = context.applicationContext as MessengerApplication
+    var duration by remember(selected) { mutableStateOf(CallLinkDuration.Short) }
+    var showCode by remember(selected, duration) { mutableStateOf(false) }
+    var warning by remember(selected, duration) { mutableStateOf<String?>(null) }
+    // Freeze group membership when the chooser opens. Never silently retarget a displayed code.
+    val url = remember(selected, duration) { runCatching { MessengerCallLink.create(selected, duration = duration) }.getOrNull() }
+    val link = remember(url) { url?.let { MessengerCallLink.parse(it) } }
+    var expired by remember(link) { mutableStateOf(false) }
+    LaunchedEffect(link) {
+        if (link != null) delay((link.expiry - System.currentTimeMillis()).coerceIn(0L, duration.millis))
+        expired = true
+    }
+    val usable = !expired && link?.resolve(listOf(current)) != null && selected.peerId == current.peerId
+    AlertDialog(onDismissRequest = close, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text("Private call link") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(current.title, style = MaterialTheme.typography.titleMedium)
+            Text("Only verified members can use this link. Its lifetime starts now. Changing the duration creates a fresh link and leaves earlier links valid until they expire.")
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (choice in CallLinkDuration.entries) FilterChip(selected = duration == choice,
+                    onClick = { duration = choice }, label = { Text(choice.caption) })
+            }
+            if (!usable) Text("Link expired or membership changed. Close and check the chat.")
+            else {
+                TextButton(onClick = { showCode = !showCode }) { Text(if (showCode) "Hide QR code" else "Show QR code") }
+                if (showCode && url != null) {
+                    Text("On the other phone, choose Calls, Open call link, then Scan call QR code.")
+                    val code = remember(url) { runCatching { renderContactCode(url).asImageBitmap() }.getOrNull() }
+                    if (code != null) Image(code, "Private call QR code", Modifier.fillMaxWidth().height(190.dp))
+                    else Text("Cannot display the code. Share the link instead.")
+                }
+            }
+            warning?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        } },
+        confirmButton = { Button(enabled = usable, onClick = {
+            val state = app.repository.state.value
+            if (state.userId != owner || state.recovery != MessengerRecovery.Ready ||
+                state.connection != MessengerConnection.Synced || link?.resolve(state.rooms) != current || url == null) {
+                warning = "Check the conversation and make a fresh link."
+            } else try {
+                val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
+                context.startActivity(Intent.createChooser(share, "Share private call link"))
+                close()
+            } catch (_: RuntimeException) { warning = "Could not open the share menu." }
+        }) { Text("Share") } },
+        dismissButton = { TextButton(onClick = close) { Text("Close") } })
 }
 
 @Composable
@@ -210,6 +328,14 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
     }
     val room = state.rooms.singleOrNull { it.id == found && it.permitsCallLink() }
     val online = state.connection == MessengerConnection.Synced
+    var retry by remember(link) { mutableStateOf(0) }
+    val inspect = room != null && online && !expired && !looking
+    val services = rememberCallServices(owner, inspect && room?.isGroup == true, retry)
+    val web = remember(retry) { runCatching { conferenceWebViewSupported() }.getOrDefault(false) }
+    val relayOnly = app.alertPreferences.relayOnly
+    val privateCall = room != null && (!room.isGroup || room.members.size == 3 && !room.hasConferenceCall)
+    val offered = checkCallRelay(owner, inspect && privateCall && relayOnly, retry)
+    val option = room?.let { callOption(it, online, services, web, relayOnly, offered) }
     fun close() { gesture.link = null }
     fun use(video: Boolean?) {
         val current = app.repository.state.value
@@ -226,7 +352,7 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
     AlertDialog(onDismissRequest = ::close, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("Private call link") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
                     expired -> Text("This call link has expired. Ask for a new link.")
                     !online -> Text("Connect to Messenger to check the call link.")
@@ -234,14 +360,17 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
                     room == null -> Text("No matching verified conversation. Check your group membership or ask for a new link.")
                     else -> {
                         Text(room.title, style = MaterialTheme.typography.titleMedium)
-                        Text(if (room.isGroup) "Review the group and choose voice or video in the chat." else room.peerId.orEmpty())
+                        if (room.isGroup) Text("${room.members.size} members") else Text(room.peerId.orEmpty())
+                        if (option != null) Text(option.description)
+                        if (option == CallOption.NoService || option == CallOption.NoConference ||
+                            option == CallOption.RelayUnavailable) TextButton(onClick = { retry++ }) { Text("Check again") }
                         Text("The link alone cannot verify who shared it or start a call.")
                     }
                 }
             }
         },
         confirmButton = {
-            if (!expired && online && room != null && !looking) {
+            if (inspect && option?.mayShare == true) {
                 if (room.isGroup) Button(onClick = { use(null) }) { Text("Open call options") }
                 else Row {
                     TextButton(onClick = { use(false) }) { Text("Voice call") }

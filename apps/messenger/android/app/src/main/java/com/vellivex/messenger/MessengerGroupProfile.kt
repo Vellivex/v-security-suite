@@ -137,3 +137,69 @@ internal class GroupProfileSync {
         recent.remove(room)
     }
 }
+
+// The homeserver still learns membership, who updates their display name and an event ID.
+// Existing plaintext labels are read for migration only. Never send one as member state.
+internal const val GROUP_LABEL_FIELD = "com.vellivex.group_label.v1"
+private const val LABEL_NOTICE = "Group label updated"
+private const val LABEL_PREFIX = "com.vellivex.label.v1/"
+
+internal fun groupLabelPointer(eventId: String): String {
+    require(profileEventId.matches(eventId))
+    return LABEL_PREFIX + eventId
+}
+
+internal fun groupLabelReference(display: String?): String? =
+    display?.takeIf { it.startsWith(LABEL_PREFIX) }?.removePrefix(LABEL_PREFIX)?.takeIf(profileEventId::matches)
+
+internal fun groupLabelContent(room: String, owner: String, label: String): JSONObject {
+    require(label.isNotEmpty() && safeGroupLabel(label))
+    return JSONObject().put("msgtype", "m.notice").put("body", LABEL_NOTICE)
+        .put(GROUP_LABEL_FIELD, JSONObject().put("room", room).put("owner", owner).put("label", label))
+}
+
+// Only resolve after a strictly authenticated, unedited SDK event from this member.
+internal data class GroupLabelKey(val room: String, val owner: String, val event: String) {
+    init { require(profileEventId.matches(event)) }
+
+    fun read(content: JSONObject): String? {
+        if (content.opt("msgtype") != "m.notice" || content.opt("body") != LABEL_NOTICE ||
+            content.keys().asSequence().any { it !in setOf("body", "msgtype", GROUP_LABEL_FIELD, "m.mentions") }) return null
+        val details = content.optJSONObject(GROUP_LABEL_FIELD) ?: return null
+        if (details.length() != 3 || details.opt("room") != room || details.opt("owner") != owner) return null
+        return (details.opt("label") as? String)?.takeIf { it.isNotEmpty() && safeGroupLabel(it) }
+    }
+}
+
+// Session memory only. Resolve one pointer at a time in the open group. A missing event
+// or an unreadable key never forces a whole roster to be fetched again on every sync.
+internal class GroupLabelCache {
+    private val entries = linkedMapOf<GroupLabelKey, String>()
+    private val retries = mutableMapOf<GroupLabelKey, Long>()
+    private var pending: GroupLabelKey? = null
+
+    fun known(key: GroupLabelKey): String? = entries[key]
+
+    fun begin(key: GroupLabelKey, now: Long): Boolean {
+        if (pending != null || known(key) != null || now < (retries[key] ?: 0L)) return false
+        retries.entries.removeAll { it.value <= now }
+        retries[key] = now + 60_000L
+        pending = key
+        return true
+    }
+
+    fun remember(key: GroupLabelKey, value: String) {
+        require(value.isNotEmpty() && safeGroupLabel(value))
+        entries.keys.removeAll { it.room == key.room && it.owner == key.owner }
+        if (entries.size >= 500) entries.remove(entries.keys.first())
+        entries[key] = value
+        retries.remove(key)
+    }
+
+    fun finish() { pending = null }
+
+    fun forget(room: String) {
+        entries.keys.removeAll { it.room == room }
+        retries.keys.removeAll { it.room == room }
+    }
+}

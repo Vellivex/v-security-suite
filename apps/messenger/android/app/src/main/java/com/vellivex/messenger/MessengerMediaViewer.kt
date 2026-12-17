@@ -46,6 +46,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -352,6 +354,13 @@ private class AttachmentPlayer(context: Context, bytes: ByteArray, private val t
     private fun releaseFocus() {
         try { manager?.abandonAudioFocusRequest(focus) } catch (_: RuntimeException) { }
     }
+    fun seek(target: Int) {
+        if (closed || !ready) return
+        try {
+            val end = media.duration.toLong().coerceAtLeast(1L)
+            media.seekTo(target.toLong().coerceIn(0L, end - 1), MediaPlayer.SEEK_CLOSEST)
+        } catch (_: RuntimeException) { fail() }
+    }
     fun position(): Int = if (ready && !closed) try { media.currentPosition } catch (_: IllegalStateException) { 0 } else 0
     fun close() {
         if (closed) return
@@ -376,7 +385,8 @@ private fun AttachmentPlayback(bytes: ByteArray, tracks: MediaTracks) {
     LifecycleResumeEffect(player) { onPauseOrDispose { player.pause() } }
     if (player.failed) { Text("Playback is unavailable on this phone."); return }
     var elapsed by remember(player) { mutableStateOf(0) }
-    LaunchedEffect(player.playing) {
+    var seekTarget by remember(player) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(player.playing, player) {
         elapsed = player.position()
         while (player.playing) { delay(350); elapsed = player.position() }
     }
@@ -389,9 +399,19 @@ private fun AttachmentPlayback(bytes: ByteArray, tracks: MediaTracks) {
                 override fun surfaceDestroyed(holder: SurfaceHolder) { player.pause(); player.display(null) }
             })
         } }, modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).aspectRatio(tracks.width.toFloat() / tracks.height))
+        androidx.compose.material3.Slider(
+            value = (seekTarget ?: elapsed).toFloat(), enabled = player.ready,
+            valueRange = 0f..tracks.durationMillis.coerceAtLeast(1L).toFloat(),
+            onValueChange = { seekTarget = it.toInt() },
+            onValueChangeFinished = {
+                seekTarget?.let { player.seek(it); elapsed = it }
+                seekTarget = null
+            },
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Playback position" }
+        )
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             TextButton(onClick = player::toggle, enabled = player.ready) { Text(if (player.playing) "Pause" else "Play") }
-            Text("${playbackTime(elapsed.toLong())} / ${playbackTime(tracks.durationMillis)}")
+            Text("${playbackTime((seekTarget ?: elapsed).toLong())} / ${playbackTime(tracks.durationMillis)}")
             if (tracks.width == 0) TextButton(onClick = player::cycleSpeed, enabled = player.ready) {
                 Text(if (player.speed == 1.5f) "1.5×" else "${player.speed.toInt()}×")
             }

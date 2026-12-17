@@ -10,12 +10,61 @@ internal data class GroupCallDevice(val user:String,val device:String,val public
 }
 internal data class GroupCallLease(val binding:MessengerGroupCallBinding,val devices:Map<String,GroupCallDevice>)
 
+/** An advertisement never grants entry. The room, SDK and current membership are checked on join. */
+internal enum class CallServices(val trio: Boolean, val conference: Boolean) {
+    Unreachable(false, false),
+    Three(true, false),
+    Both(true, true);
+
+    companion object {
+        fun advertised(result: JSONObject, origin: String): CallServices {
+            if (result.opt("version") != 1 || result.opt("maxMembers") != 3) return Unreachable
+            val conference = result.optJSONObject("conference") ?: return Three
+            return if (ConferenceService.parse(conference, origin) != null) Both else Three
+        }
+    }
+}
+
+internal enum class CallOption(val description: String, val mayShare: Boolean = false) {
+    Offline("Connect to check this call."),
+    Checking("Checking call options…"),
+    Private("Private call", true),
+    Three("Three-person call", true),
+    Group("Conference service offers up to $CONFERENCE_LIMIT callers. Check your group permissions in chat.", true),
+    NotAllowed("Check membership and posting permissions first."),
+    NoService("Could not confirm group calling. Check services and try again."),
+    NoConference("This server supports three-person calls only. Use a verified group of three."),
+    Unsupported("Update Android System WebView to use conferences."),
+    RelayUnavailable("Relay unavailable. Relay-only calls stay disabled."),
+}
+
+internal fun callOption(room: MessengerRoom, online: Boolean, services: CallServices?, webConference: Boolean,
+    relayOnly: Boolean, relayOffered: Boolean?): CallOption {
+    if (!online) return CallOption.Offline
+    if (!room.permitsCallLink()) return CallOption.NotAllowed
+    val trio = room.isGroup && room.members.size == 3 && !room.hasConferenceCall
+    if ((!room.isGroup || trio) && !room.canPost) return CallOption.NotAllowed
+    if (room.isGroup) {
+        if (services == null) return CallOption.Checking
+        if (!services.trio) return CallOption.NoService
+        if (!trio) return when {
+            !services.conference -> CallOption.NoConference
+            !webConference -> CallOption.Unsupported
+            else -> CallOption.Group
+        }
+    }
+    if (relayOnly && relayOffered != true) {
+        return if (relayOffered == null) CallOption.Checking else CallOption.RelayUnavailable
+    }
+    return if (trio) CallOption.Three else CallOption.Private
+}
+
 internal class MessengerGroupCallTransport(context:Context,private val self:String,namespace:String="default") {
     private val http=MessengerCallHttp(context,self,namespace,group=true)
-    fun available():Boolean=runCatching {
-        val result=http.post("capabilities",JSONObject())
-        result.getInt("version")==1 && result.getInt("maxMembers")==3
-    }.getOrDefault(false)
+    fun options(): CallServices = try {
+        http.groupOptions()
+    } catch (_: Exception) { CallServices.Unreachable }
+    fun available(): Boolean = options().trio
     private val incoming = GroupInvitationProbe(http::post)
     fun invitationOpen(call: MessengerGroupCall) = incoming.isOpen(call)
     fun decline(call: MessengerGroupCall) = incoming.decline(call)

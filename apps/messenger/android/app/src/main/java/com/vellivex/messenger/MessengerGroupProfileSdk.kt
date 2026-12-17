@@ -71,10 +71,25 @@ internal suspend fun Room.profileSource(snapshot: MessengerRoom, self: String, e
 
 internal suspend fun Room.fetchGroupProfile(source: GroupProfileSource): GroupProfile? {
     val id = source.reference ?: return null
-    suspend fun read(timeline: Timeline): GroupProfile? {
+    return fetchCreatorNotice(id, source.creator, "group-details") { content, _ ->
+        authenticatedGroupProfile(source, id, source.creator, content)
+    }
+}
+
+internal suspend fun Room.fetchGroupNotice(id: String, sender: String): JSONObject? =
+    fetchCreatorNotice(id, sender, "member-label") { content, _ -> content }
+
+internal suspend fun Room.fetchSharedTimer(roomId: String, id: String, creator: String): SharedTextTimer? =
+    fetchCreatorNotice(id, creator, "text-timer") { content, timestamp ->
+        readSharedTimer(roomId, id, timestamp, content)
+    }
+
+private suspend fun <T: Any> Room.fetchCreatorNotice(id: String, creator: String, label: String,
+    parse: (JSONObject, Long) -> T?): T? {
+    suspend fun read(timeline: Timeline): T? {
         val event = timeline.getEventTimelineItemByEventId(id)
         try {
-            if (!event.isRemote || event.sender != source.creator ||
+            if (!event.isRemote || event.sender != creator ||
                 (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId != id ||
                 !canRenderStrictTimelineText(true, event.lazyProvider.getShields(true))) return null
             val kind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message ?: return null
@@ -82,7 +97,7 @@ internal suspend fun Room.fetchGroupProfile(source: GroupProfileSource): GroupPr
             val debug = event.lazyProvider.debugInfo()
             if (debug.latestEditJson != null) return null
             val content = JSONObject(debug.originalJson ?: return null).optJSONObject("content") ?: return null
-            return authenticatedGroupProfile(source, id, event.sender, content)
+            return parse(content, event.timestamp.toLong())
         } finally { event.destroy() }
     }
 
@@ -90,7 +105,7 @@ internal suspend fun Room.fetchGroupProfile(source: GroupProfileSource): GroupPr
     // be far outside the live window. Focus on it without tracking or sending read receipts.
     try { timeline().use { read(it) }?.let { return it } } catch (_: ClientException) { }
     val target = TimelineFocus.Event(id, 1u, TimelineEventFocusThreadMode.Automatic(false))
-    val configuration = TimelineConfiguration(target, TimelineFilter.All, "group-details", DateDividerMode.DAILY,
+    val configuration = TimelineConfiguration(target, TimelineFilter.All, label, DateDividerMode.DAILY,
         TimelineReadReceiptTracking.DISABLED, false)
     return timelineWithConfiguration(configuration).use { read(it) }
 }

@@ -6,6 +6,12 @@ import java.util.Base64
 
 private const val CALL_LINK_PREFIX = "https://www.vellivex.com/invite#call/"
 internal const val CALL_LINK_LIFETIME = 24 * 60 * 60 * 1000L
+internal enum class CallLinkDuration(val caption: String, val millis: Long) {
+    Short("15 minutes", 15 * 60_000L),
+    Hour("1 hour", 60 * 60_000L),
+    Day("24 hours", CALL_LINK_LIFETIME),
+}
+
 private val callLinkParts = Regex("""([0-9]{13})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})""")
 private val callLinkEncoding = Base64.getUrlEncoder().withoutPadding()
 
@@ -21,7 +27,7 @@ internal class MessengerCallLink private constructor(
             room.permitsCallLink() && locator(room, expiry, nonce) == reference
         }
     }
-    fun current(now: Long) = expiry > now && expiry - now <= CALL_LINK_LIFETIME + 60_000
+    fun current(now: Long) = now >= 0L && expiry > now && expiry - now <= CALL_LINK_LIFETIME + 60_000
     override fun toString() = "MessengerCallLink(private)"
 
     companion object {
@@ -38,9 +44,11 @@ internal class MessengerCallLink private constructor(
             return MessengerCallLink(whenText.toLong(), nonce, reference)
         }
 
-        fun create(room: MessengerRoom, now: Long = System.currentTimeMillis()): String {
+        fun create(room: MessengerRoom, now: Long = System.currentTimeMillis(),
+            duration: CallLinkDuration = CallLinkDuration.Day): String {
             require(room.permitsCallLink())
-            val expiry = now + CALL_LINK_LIFETIME
+            require(now in 1_000_000_000_000L..(9_999_999_999_999L - duration.millis))
+            val expiry = now + duration.millis
             val nonce = callLinkEncoding.encodeToString(ByteArray(16).also(SecureRandom()::nextBytes))
             return "$CALL_LINK_PREFIX$expiry.$nonce.${locator(room, expiry, nonce)}"
         }
@@ -66,9 +74,11 @@ internal class MessengerCallLink private constructor(
 
 internal fun MessengerRoom.permitsCallLink(): Boolean {
     if (!id.startsWith('!') || id.length !in 2..255 || membership != MessengerMembership.Joined ||
-        !encrypted || !peerVerified) return false
+        !encrypted || !peerVerified || contactKeyChanged || selfNotes) return false
     if (!isGroup) return peerId != null && peerId.startsWith('@')
     return canReadHistory && members.size in 2..GROUP_MAX_MEMBERS &&
-        members.all { it.verified && it.membership == MessengerMembership.Joined } &&
+        members.all { it.verified && it.membership == MessengerMembership.Joined &&
+            it.membershipEvent?.let { id -> id.startsWith('$') && id.length in 2..255 } == true } &&
+        members.distinctBy { it.membershipEvent }.size == members.size &&
         members.distinctBy { it.userId }.size == members.size
 }

@@ -21,11 +21,51 @@ internal fun isOrdinaryDeliveryText(content: JSONObject): Boolean {
     }
 }
 
-internal fun verifiedDeliveryPeer(room: MessengerRoom, own: String, sender: String): Boolean =
-    own.isNotBlank() && sender.isNotBlank() && sender != own && !room.isGroup && room.peerId == sender &&
-        room.encrypted && room.peerVerified && room.membership == MessengerMembership.Joined
+// A receipt covers an authenticated encrypted event, never a fetch from the media server.
+// Match only the standard envelopes the app emits. Reject future controls and unusual metadata.
+internal fun isOrdinaryDeliveryMedia(content: JSONObject, server: String): Boolean {
+    val type = content.opt("msgtype") as? String ?: return false
+    if (type !in setOf("m.image", "m.video", "m.audio", "m.file")) return false
+    val ordinary = setOf("msgtype", "body", "info", "filename", "file", "m.mentions")
+    val voice = type == "m.audio" && content.has("org.matrix.msc3245.voice")
+    val allowed = if (voice) ordinary + setOf("org.matrix.msc3245.voice", "org.matrix.msc1767.audio") else ordinary
+    if (content.keys().asSequence().any { it !in allowed }) return false
+    val body = content.opt("body") as? String ?: return false
+    val name = content.opt("filename") as? String ?: return false
+    if (name.isBlank() || name.length > 120 || body.isBlank() || body.length > 1024 ||
+        body.encodeToByteArray().size > 1024 || messengerTransferName(body) != null) return false
+    val info = content.optJSONObject("info") ?: return false
+    if (info.keys().asSequence().any { it !in setOf("size", "mimetype", "duration") }) return false
+    val mime = info.opt("mimetype") as? String ?: return false
+    val size = info.opt("size")
+    if (size !is Long && size !is Int) return false
+    val duration = info.opt("duration")
+    if (info.has("duration") && duration !is Long && duration !is Int) return false
+    val meta = try {
+        attachmentMetadata(name, mime, (size as Number).toLong(), voice, (duration as? Number)?.toLong())
+    } catch (_: IllegalArgumentException) { return false }
+    if (meta.name != name || meta.mimeType != mime || mediaMessageType(meta.kind) != type ||
+        (info.has("duration") && meta.durationMillis == null)) return false
+    if (voice) {
+        val audio = content.optJSONObject("org.matrix.msc1767.audio") ?: return false
+        if (content.optJSONObject("org.matrix.msc3245.voice")?.length() != 0 || audio.length() != 2 ||
+            audio.opt("duration") != duration || audio.optJSONArray("waveform")?.length() != 0) return false
+    }
+    val file = content.optJSONObject("file") ?: return false
+    if (file.keys().asSequence().any { it !in setOf("url", "key", "iv", "hashes", "v") } ||
+        file.optJSONObject("hashes")?.length() != 1 || file.optJSONObject("key")?.length() != 5) return false
+    return MatrixMediaFile.parse(file, server) != null
+}
 
-internal data class DeliveryCandidate(val room: String, val peer: String, val event: String, val at: Long) {
+internal fun verifiedDeliveryPeer(room: MessengerRoom, own: String, sender: String): Boolean =
+    own.isNotBlank() && sender.isNotBlank() && sender != own && !room.isGroup && !room.selfNotes && room.peerId == sender &&
+        room.encrypted && room.peerVerified && !room.contactKeyChanged && room.membership == MessengerMembership.Joined
+
+internal data class DeliveryCandidate(val room: String, val peer: String, val event: String, val at: Long,
+    val attachment: Boolean = false, val revision: ContactKeyRevision? = null) {
+    fun matchesKey(info: MessengerRoom): Boolean = room == info.id && peer == info.peerId && revision != null &&
+        revision == info.contactKeyRevision && !info.contactKeyChanged
+
     fun current(since: Long, now: Long = System.currentTimeMillis()): Boolean =
         since > 0 && now >= since && at >= since && at in (now - DELIVERY_AGE)..(now + 30_000L) &&
             isDeliveredEventId(event)
@@ -74,6 +114,7 @@ internal fun deliveryTargets(content: JSONObject): Set<String>? {
 }
 
 internal fun MessengerMessage.canShowDeviceDelivery(): Boolean =
-    own && delivery == MessengerDelivery.Sent && isDeliveredEventId(id) && text.isNotBlank() &&
-        attachment == null && poll == null && location == null && expiresAt == null && !forwarded &&
-        !callRecord && !edited && replyToId == null
+    own && delivery == MessengerDelivery.Sent && isDeliveredEventId(id) &&
+        (if (attachment != null) !attachment.viewOnce else text.isNotBlank() && messengerTransferName(text) == null) &&
+        poll == null && location == null && expiresAt == null && !forwarded && groupRequest == null &&
+        !callRecord && callInvite == null && groupCallEvent == null && !edited && replyToId == null

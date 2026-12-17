@@ -55,7 +55,7 @@ import kotlinx.coroutines.withContext
 /** Results always belong to the current visible timeline. No saved-state query or plaintext cache. */
 @Composable
 internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions, list: LazyListState,
-    viewport: IntSize, close: (String?) -> Unit): String? {
+    viewport: IntSize, messages: List<ChatTimelineItem>, close: (String?) -> Unit): String? {
     val focus = remember { FocusRequester() }
     val keyboard = LocalFocusManager.current
     var query by remember { mutableStateOf("") }
@@ -66,19 +66,18 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
     var more by remember { mutableStateOf(true) }
     var revision by remember { mutableIntStateOf(0) }
     var selectedId by remember(query, filter) { mutableStateOf<String?>(null) }
-    val messages = state.messages
-    var matches by remember(query, filter, messages) { mutableStateOf<List<MessengerMessage>?>(null) }
+    var matches by remember(query, filter, messages) { mutableStateOf<List<ChatTimelineItem>?>(null) }
     val searching = query.isNotBlank() || filter != ChatSearchFilter.All
     LaunchedEffect(Unit) { focus.requestFocus() }
     LaunchedEffect(query, filter, messages) {
         val needle = query
         val scope = filter
         matches = withContext(Dispatchers.Default) {
-            searchChatMessages(messages, needle, scope) { ensureActive() }
+            searchChatTimeline(messages, state.userId, needle, scope) { ensureActive() }
         }
     }
     val hits = matches.orEmpty()
-    val current = chatMatchIndex(hits, selectedId)
+    val current = if (hits.isEmpty()) -1 else hits.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
     val target = hits.getOrNull(current)?.id
     val index = if (target == null) -1 else messages.indexOfFirst { it.id == target }
     LaunchedEffect(target, index, viewport, revision) {
@@ -149,10 +148,18 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
                 items(hits, key = { it.id }) { msg ->
                     TextButton(onClick = { select(msg.id) }) {
                         Column(Modifier.fillMaxWidth()) {
-                            val sender = if (msg.own) "You" else msg.sender
+                            val sender = when (msg) {
+                                is ChatTimelineItem.Live -> if (msg.message.own) "You" else msg.message.sender
+                                is ChatTimelineItem.Restored -> "Restored · " + msg.line.sender
+                            }
                             Text(sender + " · " + date.format(Date(msg.timestampMillis)), maxLines = 1,
                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
-                            Text(replySummary(msg), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val summary = when (msg) {
+                                is ChatTimelineItem.Live -> replySummary(msg.message)
+                                is ChatTimelineItem.Restored -> parseChatDisplay(msg.line.body).text
+                                    .ifBlank { msg.line.attachment?.name.orEmpty() }
+                            }
+                            Text(summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

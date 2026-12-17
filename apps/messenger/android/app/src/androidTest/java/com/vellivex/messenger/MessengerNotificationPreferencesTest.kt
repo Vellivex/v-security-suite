@@ -212,4 +212,29 @@ class MessengerNotificationPreferencesTest {
             assertFalse(notification.extras.containsKey(Notification.EXTRA_MESSAGES))
         }
     }
+
+    @Test fun olderTextConsentNeverOptsInAttachmentsAndSignOutClearsBoth() {
+        val prefs = reopenPrefs()
+        val other = "!elsewhere:example.test"
+        assertTrue(prefs.setChatSharing(account, room, ChatSharing(delivery = true)))
+        assertEquals(0L, prefs.deliverySince(account, room, attachment = true))
+        val filesOnly = ChatSharing(attachmentDelivery = true)
+        assertTrue(prefs.setChatSharing(account, other, filesOnly))
+        val since = prefs.deliverySince(account, other, attachment = true)
+        assertTrue(since > 0L)
+        assertEquals(filesOnly, reopenPrefs().chatSharing(account, other))
+        assertEquals(0L, prefs.deliverySince(account, other))
+        assertEquals(0L, prefs.deliverySince("@someone:example.test", other, attachment = true))
+        assertFalse(raw.all.keys.any { it.contains(account) || it.contains(other) })
+        assertTrue(prefs.setChatSharing(account, other, filesOnly.copy(read = true)))
+        assertEquals(since, prefs.deliverySince(account, other, attachment = true))
+        assertTrue(prefs.setChatSharing(account, other, ChatSharing()))
+        assertEquals(0L, prefs.deliverySince(account, other, attachment = true))
+        assertTrue(prefs.setChatSharing(account, other, filesOnly))
+        assertTrue(prefs.clearForSignOut())
+        assertEquals(0L, prefs.deliverySince(account, other, attachment = true))
+        assertTrue(prefs.setChatSharing(account, other, filesOnly))
+        assertTrue(prefs.clearForEmergency())
+        assertEquals(0L, prefs.deliverySince(account, other, attachment = true))
+    }
 }

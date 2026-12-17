@@ -10,7 +10,7 @@ import java.net.URLEncoder
 private const val GROUP_ADMIN = 50
 private const val ENCRYPTED_EVENT = "m.room.encrypted"
 
-internal enum class GroupEdit { Promote, Demote, Remove, AdminPosting, EveryonePosting, Description, Title, Label }
+internal enum class GroupEdit { Promote, Demote, Remove, AdminPosting, EveryonePosting, AdminInvites, CreatorInvites, Description, Title, Label }
 
 internal data class GroupChange(val action: GroupEdit, val member: String = "", val text: String = "",
     val replaceUnavailable: Boolean = false)
@@ -23,16 +23,12 @@ internal fun safeGroupDescription(value: String): Boolean =
 private const val GROUP_LABEL_PREFIX = "Vellivex label · "
 
 internal fun safeGroupLabel(value: String): Boolean = value.length <= 32 && value == value.trim() &&
+    value.encodeToByteArray().decodeToString() == value &&
     value.none { it == '@' || it == ':' } && safeGroupDescription(value) &&
     value.lowercase() !in setOf("admin", "owner", "creator", "administrator", "verified")
 
 internal fun groupLabelFromDisplay(value: String?): String? = value?.takeIf { it.startsWith(GROUP_LABEL_PREFIX) }
     ?.removePrefix(GROUP_LABEL_PREFIX)?.takeIf { it.isNotBlank() && safeGroupLabel(it) }
-
-internal fun groupLabelDisplay(label: String): String? {
-    require(safeGroupLabel(label))
-    return if (label.isEmpty()) null else GROUP_LABEL_PREFIX + label
-}
 
 // Matrix v12 creators are implicit and must never be written to the users map.
 // Earlier room versions continue to enforce the creator's actual power level.
@@ -42,6 +38,8 @@ internal class GroupPermissions(private val power: JSONObject, private val creat
     private val ordinary = power.optInt("users_default", 0)
     private fun level(id: String) = if (id in creators) Int.MAX_VALUE else users.optInt(id, ordinary)
     private val posting = events.optInt(ENCRYPTED_EVENT, power.optInt("events_default", 0))
+    private val invitation = power.optInt("invite", 0)
+    val adminInvites get() = invitation == GROUP_ADMIN
     val restricted get() = posting > ordinary
     fun mayPost(id: String) = level(id) >= posting
     fun isAdmin(id: String) = level(id) >= GROUP_ADMIN
@@ -54,9 +52,14 @@ internal class GroupPermissions(private val power: JSONObject, private val creat
 
     fun allows(actor: String, change: GroupChange, members: List<MessengerGroupMember>): Boolean {
         if (members.none { it.userId == actor && it.membership == MessengerMembership.Joined }) return false
-        if (change.action == GroupEdit.Label) return change.member == actor && members.all { it.verified } && safeGroupLabel(change.text)
+        if (change.action == GroupEdit.Label) return change.member == actor && members.all { it.verified } &&
+            safeGroupLabel(change.text) && (change.text.isEmpty() || mayPost(actor) &&
+                members.count { it.membership == MessengerMembership.Joined } >= 2)
         if (!isAdmin(actor)) return false
         when (change.action) {
+            GroupEdit.AdminInvites, GroupEdit.CreatorInvites -> return isOwner(actor) &&
+                ordinary == 0 && invitation in setOf(GROUP_ADMIN, 100) && (change.action == GroupEdit.AdminInvites) != adminInvites &&
+                (change.action == GroupEdit.CreatorInvites || members.all { it.verified })
             GroupEdit.AdminPosting, GroupEdit.EveryonePosting -> return isOwner(actor) && ordinary == 0 &&
                 power.optInt("events_default", 0) == 0 && posting in setOf(0, GROUP_ADMIN) &&
                 (change.action == GroupEdit.AdminPosting) != restricted
@@ -84,7 +87,8 @@ internal class GroupPermissions(private val power: JSONObject, private val creat
         val copy = JSONObject(power.toString())
         return when (change.action) {
             GroupEdit.Promote -> copy.put("users", JSONObject(users.toString()).put(change.member, GROUP_ADMIN))
-                .put("invite", GROUP_ADMIN)
+            GroupEdit.AdminInvites -> copy.put("invite", GROUP_ADMIN)
+            GroupEdit.CreatorInvites -> copy.put("invite", 100)
             GroupEdit.Demote -> copy.put("users", JSONObject(users.toString()).apply { remove(change.member) })
             GroupEdit.AdminPosting, GroupEdit.EveryonePosting -> copy.put("events",
                 JSONObject(events.toString()).put(ENCRYPTED_EVENT, if (change.action == GroupEdit.AdminPosting) GROUP_ADMIN else 0))
@@ -95,7 +99,9 @@ internal class GroupPermissions(private val power: JSONObject, private val creat
 
 internal data class GroupDetails(val roomId: String, val actor: String, val roles: GroupPermissions,
     val revision: String, val description: String, val members: List<MessengerGroupMember>,
-    val profile: GroupProfileSource? = null, val title: String = "") {
+    val profile: GroupProfileSource? = null, val title: String = "",
+    val ownLabelReference: String? = null, val ownMembership: String? = null,
+    val hasLocalLink: Boolean = false) {
     val unavailable get() = title.isEmpty() && profile?.reference != null
 
     // A creator with a new membership must explicitly supply a replacement. Never

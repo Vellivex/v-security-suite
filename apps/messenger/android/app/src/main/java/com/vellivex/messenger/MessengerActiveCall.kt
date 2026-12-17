@@ -76,6 +76,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var stage by mutableStateOf(if (caller) "Opening call…" else "Answering…")
         private set
+    val output = CallAudioSelection()
+    var connectedAt by mutableStateOf<Long?>(null)
+        private set
     var connected by mutableStateOf(false)
         private set
     var muted by mutableStateOf(false)
@@ -92,6 +95,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         connected = value == "connected"
         if (connected && !established) {
             established = true
+            connectedAt = SystemClock.elapsedRealtime()
             app.calls.recents.connected(self, invite.roomId)
         }
         stage = when (value) {
@@ -168,6 +172,8 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private fun finish(message: String) {
         if (completed) return
         completed = true
+        connected = false
+        if (android.os.Build.VERSION.SDK_INT >= 31) output.clear(app.getSystemService(android.media.AudioManager::class.java))
         scope.cancel()
         browser.close()
         if (relayStarted) finishRelay(relay, invite.callId)

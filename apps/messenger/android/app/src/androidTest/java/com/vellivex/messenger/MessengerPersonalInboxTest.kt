@@ -30,6 +30,20 @@ class MessengerPersonalInboxTest {
             assertTrue(state.canSend && item.selfNotes && item.encrypted)
             assertFalse(item.isGroup || item.canInvite)
             assertNull(item.peerId)
+            val owner = requireNotNull(state.userId)
+            val mine = Sticker(MY_STICKERS, "Take care", 0)
+            val initial = requireNotNull(client.readStickers(owner))
+            val saved = initial.save(null, mine).toggle(mine)
+            assertTrue(client.saveStickers(owner, initial, saved))
+            assertEquals(saved, client.readStickers(owner))
+            assertFalse(client.saveStickers(owner, initial, StickerBook()))
+            assertEquals(saved, client.readStickers(owner))
+            val text = "A link https://news.example/reading"
+            val preview = SitePreview("https://news.example/reading", "Read today", "A note for later")
+            assertTrue(client.sendWithPreview(owner, item, text, preview))
+            withTimeout(60_000) {
+                client.state.first { s -> s.messages.any { it.text == text && it.sitePreview == preview } }
+            }
             assertTrue(client.sendMessage("Personal note $id"))
             withTimeout(60_000) { client.state.first { s -> s.messages.any { it.text == "Personal note $id" } } }
             client.closeRoom()

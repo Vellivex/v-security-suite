@@ -143,6 +143,20 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return AtomicFile(File(File(directory, storeId), "$kind-v1.gcm"))
     }
 
+    fun loadStickers(storeId: String): StickerBook =
+        readRecord(storeId, "stickers") { StickerBook.decode(it) } ?: StickerBook()
+
+    fun saveStickers(storeId: String, value: StickerBook) =
+        writeRecord(storeId, "stickers", value.encode())
+
+    fun loadComparisons(storeId: String): ComparedContactCodes =
+        readRecord(storeId, "contact-comparisons") { ComparedContactCodes.decode(it) } ?: ComparedContactCodes()
+
+    fun saveComparisons(storeId: String, records: ComparedContactCodes) {
+        writeRecord(storeId, "contact-comparisons", records.encode())
+        check(records.sameRecords(loadComparisons(storeId)))
+    }
+
     fun loadInbox(storeId: String): PersonalInbox =
         readRecord(storeId, "inbox") { PersonalInbox.parse(it) } ?: PersonalInbox()
 

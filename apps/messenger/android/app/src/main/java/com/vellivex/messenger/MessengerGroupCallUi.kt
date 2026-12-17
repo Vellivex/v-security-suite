@@ -62,9 +62,11 @@ internal fun MessengerGroupCallControls(state: MessengerState, start: (Boolean) 
         room.members.any { !it.verified || it.membership != MessengerMembership.Joined || it.membershipEvent == null }) return
     val context = LocalContext.current
     val relay = remember(self) { MessengerGroupCallTransport(context.applicationContext, self) }
-    var available by remember(room.id, self) { mutableStateOf(false) }
-    LaunchedEffect(room.id, relay) { available = withContext(Dispatchers.IO) { relay.available() } }
-    if (available) Row {
+    var retry by remember(room.id, self) { mutableStateOf(0) }
+    var available by remember(room.id, self, retry) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(room.id, relay, retry) { available = withContext(Dispatchers.IO) { relay.available() } }
+    if (available == false) TextButton(onClick = { retry++ }) { Text("Group calls unavailable · Retry") }
+    if (available == true) Row {
         TextButton(onClick = { start(false) }) { Text("Group voice call") }
         TextButton(onClick = { start(true) }) { Text("Group video call") }
     }
@@ -140,6 +142,8 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         val invite = request.invitation
         val mode = if (request.video) "video" else "voice"
         var discover by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
+        var retry by remember(invite?.call?.id, request.room.id) { mutableStateOf(0) }
+        val offered = checkCallRelay(self, relayOnly, retry)
         fun dismiss() {
             if (invite != null) scope.launch { repository.declineGroupCall(invite.call.id) }
             clearOutgoing()
@@ -151,7 +155,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                 if (invite != null) Text("Calling from ${invite.sender}")
                 Text(request.room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
                 Text("${if (request.video) "Your microphone and camera turn on" else "Your microphone turns on"} once all three people accept. Keep the group chat open.")
-                if (relayOnly) CallRelayNotice() else {
+                if (relayOnly) CallRelayNotice(offered) { retry++ } else {
                     Text("Each phone can see the other phones’ network addresses.")
                     Row(Modifier.fillMaxWidth().toggleable(discover, role = Role.Checkbox) { discover = it },
                         verticalAlignment = Alignment.CenterVertically) {
@@ -160,7 +164,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                     }
                     if (discover) Text("Cloudflare sees your IP address for discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.")
                 }
-            } }, confirmButton = { Button(onClick = {
+            } }, confirmButton = { Button(enabled = !relayOnly || offered == true, onClick = {
                 if (foreground && unlocked()) {
                     clearOutgoing()
                     val consent = GroupCallConsent(request, discover, relayOnly)
@@ -186,6 +190,7 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
     val video = consent.request.video
     var stage by remember(consent) { mutableStateOf("Checking the three verified members…") }
     var completed by remember(consent) { mutableStateOf(false) }
+    var connectedAt by remember(consent) { mutableStateOf<Long?>(null) }
     var started by remember(consent) { mutableStateOf(false) }
     var muted by remember(consent) { mutableStateOf(false) }
     var camera by remember(consent) { mutableStateOf(video) }
@@ -196,7 +201,10 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
         }
     }
     val browser = remember(consent) { MessengerGroupCallWebView(video, { connection ->
-        if (connection == "connected") recents.connected(self, room.id)
+        if (connection == "connected" && connectedAt == null) {
+            connectedAt = android.os.SystemClock.elapsedRealtime()
+            recents.connected(self, room.id)
+        }
         started = true
         stage = if (connection == "connected") "Connected to both members" else "Connecting the three phones…"
     }, { finish("The group call ended. Check the phone permissions and try the same Wi-Fi network.") }) }
@@ -234,6 +242,8 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
                 }
                 if (camera) TextButton(onClick = { browser.command("switchCamera") }) { Text("Flip") }
             }
+            connectedAt?.let { CallTimer(it) }
+            if (started && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput { !completed }
             if (started) CallGestures(browser.events, room.members.map { it.userId }.filter { it != self }.sorted()) {
                 browser.command("gesture", JSONObject().put("value", it))
             }

@@ -198,6 +198,15 @@ internal class MessengerCallHttp(context: Context, private val self: String, nam
         return request("$service/$route", body)
     }
 
+    fun groupOptions(): CallServices {
+        check(group)
+        val saved = store.read() ?: return CallServices.Unreachable
+        saved.storeKey.fill(0)
+        if (saved.session.userId != self) return CallServices.Unreachable
+        val origin = auth.checkedBaseUrl(saved.session.homeserverUrl)
+        return CallServices.advertised(post("capabilities", JSONObject()), origin)
+    }
+
     fun enableConference(roomId: String, expectedPowerEvent: String): JSONObject {
         check(group)
         return request("conference/v1/enable", JSONObject().put("room", roomId).put("expectedPowerEvent", expectedPowerEvent))

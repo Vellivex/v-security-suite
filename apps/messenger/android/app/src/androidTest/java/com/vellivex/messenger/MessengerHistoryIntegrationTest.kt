@@ -72,11 +72,21 @@ class MessengerHistoryIntegrationTest {
             val local = target.historyFile(owner)
             saved.copyTo(local)
             val reopened = target.transferHistory(context.contentResolver, HistorySelection(owner, HistoryAction.Reopen), historyCode) {}
-            val rows = requireNotNull(reopened.history).rows
+            val localIndex = requireNotNull(reopened.history)
+            val rows = localIndex.rows
             assertTrue(rows.all { target.historyAllowed(owner, it) })
+            val chat = target.state.value.rooms.single { it.id == room }
+            val policy = requireNotNull(target.safetyPolicy(owner))
+            val eligible = localIndex.chatRows(owner, target.historyStoreId(owner), chat, policy)
+            val restored = chatTimeline(emptyList(), eligible)
+            assertTrue(restored.all { it is ChatTimelineItem.Restored })
+            assertTrue(searchChatTimeline(restored, owner, regular, ChatSearchFilter.All).isNotEmpty())
+            assertTrue(searchChatTimeline(restored, owner, timed, ChatSearchFilter.All).isEmpty())
+            assertEquals(1, searchChatTimeline(restored, owner, "sample.txt", ChatSearchFilter.Files).size)
             assertArrayEquals(attachment, target.historyPreview(owner, historyCode, rows.single { it.attachment != null }))
             assertNull(target.state.value.selectedRoomId)
             target.signOut()
+            assertTrue(localIndex.chatRows(owner, target.historyStoreId(owner), chat, policy).isEmpty())
             assertFalse(local.exists())
             assertTrue(saved.exists())
         } finally {

@@ -56,6 +56,26 @@ class MessengerDeviceDeliverySynapseTest {
             assertFalse(message.id in counts)
             assertNull(receiver.state.value.selectedRoomId)
             assertEquals(ChatSharing(delivery = true), receiver.chatSharing(receiverId, room))
+
+            assertTrue(receiver.openRoom(room))
+            assertTrue(receiver.setChatSharing(receiverId, room, ChatSharing(attachmentDelivery = true)))
+            receiver.closeRoom()
+            kotlinx.coroutines.delay(5_200)
+            assertTrue(sender.sendAttachment(room, "fixture.txt", "text/plain", "sample".encodeToByteArray()))
+            val delivered = withTimeout(60_000) {
+                sender.state.first { s -> s.messages.any { it.attachment?.name == "fixture.txt" && it.deviceDelivered } }
+            }.messages.single { it.attachment?.name == "fixture.txt" }
+            assertNull(receiver.state.value.selectedRoomId)
+            assertFalse(delivered.id in sender.updateChatActivity(ChatVisit(senderId, room), null, false, observe).readCounts)
+
+            val contact = checkNotNull(sender.state.value.selectedRoom)
+            val copy = ProfileCopy(name = "Test $run")
+            assertTrue(sender.savePersonalInbox(senderId, PersonalInbox(name = "Test $run", about = "Excluded")))
+            assertFalse(sender.sendProfileUpdate(senderId, contact, ProfileCopy(about = "Stale")))
+            assertTrue(sender.sendProfileUpdate(senderId, contact, copy))
+            assertTrue(receiver.openRoom(room))
+            withTimeout(60_000) { receiver.state.first { s -> s.messages.any { it.text == copy.label(senderId) } } }
+            assertFalse(receiver.state.value.messages.any { it.text.contains("Excluded") })
         } finally {
             clients.forEachIndexed { index, client ->
                 client.close()

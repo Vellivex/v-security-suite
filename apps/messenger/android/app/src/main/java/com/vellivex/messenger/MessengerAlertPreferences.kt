@@ -135,23 +135,27 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     @Synchronized fun chatSharing(account: String, room: String): ChatSharing = try {
         val id = token(account, room, false)
         if (id == null) ChatSharing() else ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false),
-            store.getLong("delivery_$id", 0L) > 0L)
+            store.getLong("delivery_$id", 0L) > 0L, store.getLong("delivery_file_$id", 0L) > 0L)
     } catch (_: Exception) { ChatSharing() }
 
-    @Synchronized fun deliverySince(account: String, room: String): Long = try {
-        token(account, room, false)?.let { store.getLong("delivery_$it", 0L) } ?: 0L
+    @Synchronized fun deliverySince(account: String, room: String, attachment: Boolean = false): Long = try {
+        val prefix = if (attachment) "delivery_file_" else "delivery_"
+        token(account, room, false)?.let { store.getLong(prefix + it, 0L) } ?: 0L
     } catch (_: Exception) { 0L }
 
     @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing): Boolean {
         if (account.isBlank() || room.isBlank()) return false
         return try {
-            val any = setting.read || setting.typing || setting.delivery
+            val any = setting.read || setting.typing || setting.delivery || setting.attachmentDelivery
             val id = token(account, room, any) ?: return !any
             val edit = store.edit()
             if (setting.read) edit.putBoolean("read_$id", true) else edit.remove("read_$id")
             if (setting.typing) edit.putBoolean("typing_$id", true) else edit.remove("typing_$id")
             if (!setting.delivery) edit.remove("delivery_$id")
             else if (!store.contains("delivery_$id")) edit.putLong("delivery_$id", System.currentTimeMillis())
+            // Earlier releases only offered text delivery. Never infer consent for attachments from it.
+            if (!setting.attachmentDelivery) edit.remove("delivery_file_$id")
+            else if (!store.contains("delivery_file_$id")) edit.putLong("delivery_file_$id", System.currentTimeMillis())
             edit.commit()
         } catch (_: Exception) { false }
     }

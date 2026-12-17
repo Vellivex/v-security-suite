@@ -89,3 +89,43 @@ internal fun visibleInboxRooms(rooms: List<MessengerRoom>, view: InboxView, ids:
         }
         inView && (query.isBlank() || room.title.contains(query.trim(), true) || room.peerId?.contains(query.trim(), true) == true)
     }
+
+internal const val PROFILE_SHARE_FIELD = "com.vellivex.profile.v1"
+
+// Each share is a one-off copy. Store neither the selection nor the recipient list.
+internal class ProfileCopy(
+    private val name: String = "",
+    private val about: String = "",
+    val photo: String = "",
+) {
+    fun matchesSaved(source: PersonalInbox): Boolean =
+        (name.isNotBlank() || about.isNotBlank() || photo.isNotBlank()) &&
+            name.length <= 50 && about.length <= 140 && photo.length <= 256 * 1024 &&
+            (name.isEmpty() || name == source.name) &&
+            (about.isEmpty() || about == source.about) &&
+            (photo.isEmpty() || photo == source.avatar)
+
+    fun label(owner: String): String = buildList {
+        add("Profile update")
+        add(owner)
+        if (name.isNotBlank()) add("Name · $name")
+        if (about.isNotBlank()) add("About · $about")
+    }.joinToString("\n")
+
+    fun photoBytes(): ByteArray {
+        require(photo.length in 8..(256 * 1024))
+        val bytes = Base64.getDecoder().decode(photo)
+        require(bytes.size >= 4 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte() &&
+            bytes[bytes.size - 2] == 0xff.toByte() && bytes.last() == 0xd9.toByte())
+        return bytes
+    }
+}
+
+internal fun MessengerRoom.mayShareProfile(owner: String): Boolean =
+    owner.isNotBlank() && !isGroup && !selfNotes && !peerId.isNullOrBlank() && peerId != owner &&
+        membership == MessengerMembership.Joined && encrypted && peerVerified && canPost &&
+        !contactKeyChanged && contactKeyRevision != null
+
+internal fun MessengerRoom.sameProfileRecipient(owner: String, current: MessengerRoom?): Boolean =
+    mayShareProfile(owner) && current != null && current.mayShareProfile(owner) &&
+        id == current.id && peerId == current.peerId && contactKeyRevision == current.contactKeyRevision

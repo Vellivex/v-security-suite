@@ -19,13 +19,14 @@ internal data class ScheduledText(
     val expiry: ChatExpiry?,
     val defaultDuration: Long,
     val status: OutboxStatus = OutboxStatus.Pending,
+    val sharedTimerId: String? = null,
 ) {
     override fun toString() = "ScheduledText(redacted)"
 
-    fun action(now: Long, sameAudience: Boolean, timer: Long?): ScheduleAction = when {
+    fun action(now: Long, sameAudience: Boolean, timer: Long?, sharedId: String? = null): ScheduleAction = when {
         status != OutboxStatus.Pending -> ScheduleAction.Stop
         now < whenMillis -> ScheduleAction.Wait
-        now - whenMillis >= SCHEDULE_MAX_AGE || !sameAudience || timer != defaultDuration -> ScheduleAction.Hold
+        now - whenMillis >= SCHEDULE_MAX_AGE || !sameAudience || timer != defaultDuration || sharedId != sharedTimerId -> ScheduleAction.Hold
         else -> ScheduleAction.Send
     }
 }
@@ -39,7 +40,7 @@ internal fun packScheduled(items: List<ScheduledText>): ByteArray {
         rows.put(JSONObject().put("id", item.id.toString()).put("room", item.room)
             .put("time", item.whenMillis).put("text", item.body).put("audience", item.audience)
             .put("expiry", item.expiry?.millis ?: 0L).put("default", item.defaultDuration)
-            .put("status", item.status.name))
+            .put("status", item.status.name).put("sharedTimerId", item.sharedTimerId))
     }
     return rows.toString().encodeToByteArray()
 }
@@ -58,7 +59,8 @@ internal fun unpackScheduled(bytes: ByteArray): List<ScheduledText> {
             row.getString("audience").also { require(it.isNotBlank()) },
             if (millis == 0L) null else requireNotNull(ChatExpiry.fromMillis(millis)),
             row.getLong("default"),
-            OutboxStatus.valueOf(row.getString("status")))
+            OutboxStatus.valueOf(row.getString("status")),
+            (row.opt("sharedTimerId") as? String)?.also { require(validPollEventId(it)) })
     }
 }
 

@@ -34,6 +34,7 @@ internal class SharedContent(
     val text: String,
     val streams: List<Uri>,
     val received: Long = SystemClock.elapsedRealtime(),
+    val pageTitle: String? = null,
 ) {
     fun stillCurrent(now: Long) = now - received in 0..SHARE_LIFETIME
     fun remainingMillis() = (SHARE_LIFETIME - (SystemClock.elapsedRealtime() - received)).coerceIn(0L, SHARE_LIFETIME)
@@ -85,7 +86,10 @@ private fun parseShare(context: Context, intent: Intent): SharedContent? {
     val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
         ?: clip?.takeIf { it.itemCount == 1 && items.isEmpty() }?.getItemAt(0)?.text
     val text = checkedShareText(sharedText?.toString().orEmpty(), items.size) ?: return null
-    return SharedContent(text, items)
+    val title = if (items.isEmpty() && localSiteUri(text) != null)
+        (intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: intent.getCharSequenceExtra(Intent.EXTRA_TITLE)?.toString())
+            ?.takeIf { validPreviewLine(it, 112) } else null
+    return SharedContent(text, items, pageTitle = title)
 }
 
 internal class MessengerShares {
@@ -150,7 +154,7 @@ internal fun ShareRecipientDialog(shares: MessengerShares, state: MessengerState
 }
 
 @Composable
-internal fun SharedTextReview(shares: MessengerShares, state: MessengerState, hasDraft: Boolean, useDraft: (String) -> Unit) {
+internal fun SharedTextReview(shares: MessengerShares, state: MessengerState, hasDraft: Boolean, useDraft: (String, String?) -> Unit) {
     val route = shares.routed ?: return
     if (route.content.streams.isNotEmpty() || !route.matches(state.userId, state.selectedRoomId, SystemClock.elapsedRealtime())) return
     AlertDialog(onDismissRequest = { shares.routed = null }, title = { Text("Review shared text") },
@@ -161,7 +165,7 @@ internal fun SharedTextReview(shares: MessengerShares, state: MessengerState, ha
         } }, confirmButton = { TextButton(enabled = state.canSend && !state.busy, onClick = {
             if (shares.routed === route && route.matches(state.userId, state.selectedRoomId, SystemClock.elapsedRealtime())) {
                 shares.routed = null
-                useDraft(route.content.text)
+                useDraft(route.content.text, route.content.pageTitle)
             }
         }) { Text("Use as draft") } },
         dismissButton = { TextButton(onClick = { shares.routed = null }) { Text("Discard") } })

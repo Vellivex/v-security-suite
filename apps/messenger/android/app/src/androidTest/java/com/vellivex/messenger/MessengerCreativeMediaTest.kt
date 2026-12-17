@@ -46,6 +46,19 @@ class MessengerCreativeMediaTest {
         }
     }
 
+    @Test fun customStickerLabelsStayOutOfFilenames() {
+        val mine = Sticker(MY_STICKERS, "Café / Tuesday", 5)
+        for (animate in listOf(false, true)) {
+            val file = stickerDraft(mine, animate)
+            try {
+                assertEquals(if (animate) "Sticker.gif" else "Sticker.png", file.name)
+                val frame = BitmapFactory.decodeByteArray(file.bytes, 0, file.bytes.size)
+                assertNotNull(frame)
+                frame?.recycle()
+            } finally { file.bytes.fill(0) }
+        }
+    }
+
     @Test fun multipleFilesAreReviewedOneAtATimeUntilReset() {
         val contents = SharedContent("caption", listOf(Uri.parse("content://photos/one"), Uri.parse("content://photos/two")))
         val state = MessengerPickerState()

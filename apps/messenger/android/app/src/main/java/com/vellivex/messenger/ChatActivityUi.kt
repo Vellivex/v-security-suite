@@ -122,7 +122,11 @@ internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharin
                     Checkbox(setting.delivery, { update(setting.copy(delivery = it)) }, enabled = !busy)
                     Text("Confirm delivery of new direct texts")
                 }
-                Text("Send encrypted confirmations when this phone receives ordinary texts, even in the background. This can reveal when you’re online. Reading stays separate.")
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(setting.attachmentDelivery, { update(setting.copy(attachmentDelivery = it)) }, enabled = !busy)
+                    Text("Confirm delivery of new attachments")
+                }
+                Text("Encrypted confirmations tell your contact when this phone receives a message, even in the background. This can reveal when you’re online. For photos, files and voice notes this confirms message arrival only. It says nothing about downloads, viewing or playback. View-once media is excluded.")
             }
             if (failed) Text("Could not save your settings. Try again.", Modifier.padding(top = 8.dp))
         } }, confirmButton = { TextButton(onClick = close, enabled = !busy) { Text("Done") } })

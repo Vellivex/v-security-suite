@@ -204,7 +204,7 @@ class MessengerGroupSynapseTest {
                 assertFalse("Plaintext appeared in the server event", raw.toString().contains(sample))
             }
 
-            checkGroupLeaveAndRejoin(clients, group, run, originalBinding)
+            checkGroupLeaveAndRejoin(clients, group, run, originalBinding, fixture, auditToken)
             // Reopen the two verified, non-default SDK stores for a real Olm conference-key exchange.
             alice.close()
             carol.close()
@@ -317,6 +317,7 @@ class MessengerGroupSynapseTest {
 
     private suspend fun checkGroupLeaveAndRejoin(
         clients: List<MatrixRepository>, group: String, run: String, originalBinding: MessengerGroupCallBinding,
+        fixture: LocalSynapseFixture, auditToken: String,
     ) {
         val (alice, bob, carol) = clients
         val carolHistory = alice.state.value.messages.single { it.sender == carol.userId && it.text == "Synthetic group message $run 2" }
@@ -415,9 +416,24 @@ class MessengerGroupSynapseTest {
         val unavailable = checkNotNull(alice.groupDetails(group))
         assertTrue(unavailable.unavailable)
         assertEquals(original.profile?.reference, unavailable.profile?.reference)
+        val memberEvent = fixture.readEvent(auditToken, group, checkNotNull(unavailable.ownMembership))
+        assertEquals("m.room.member", memberEvent.getString("type"))
+        val display = memberEvent.getJSONObject("content").getString("displayname")
+        val labelRef = checkNotNull(groupLabelReference(display))
+        assertEquals(unavailable.ownLabelReference, labelRef)
+        assertFalse(display.contains("Host"))
+        val labelEvent = fixture.readEvent(auditToken, group, labelRef)
+        assertEquals("m.room.encrypted", labelEvent.getString("type"))
+        assertEquals(alice.userId, labelEvent.getString("sender"))
+        assertFalse(labelEvent.toString().contains(GROUP_LABEL_FIELD))
+        bob.await("another member decrypts the label") { state ->
+            state.selectedRoom?.members?.any { it.userId == alice.userId && it.label == "Host" } == true
+        }
+        assertFalse(bob.state.value.messages.any { it.text == "Group label updated" || it.id == labelRef })
+        assertFalse(alice.editGroup(original, GroupChange(GroupEdit.Label, alice.userId, "Stale")))
         val rename = GroupChange(GroupEdit.Title, text = "New group $run")
         assertFalse(alice.editGroup(unavailable, rename))
-        paceSynapseWrites(labelAt)
+        paceSynapseWrites(labelAt, writes = 2)
         assertTrue(alice.editGroup(unavailable, rename.copy(replaceUnavailable = true)))
         for (client in clients) {
             client.await("explicit replacement") { it.rooms.any { room -> room.id == group && room.title == rename.text } }

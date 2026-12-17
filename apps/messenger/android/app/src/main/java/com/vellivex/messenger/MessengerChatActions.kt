@@ -154,15 +154,22 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
 
 @Composable
 internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
-    select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false) {
+    select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false, shared: Boolean = false, editable: Boolean = true,
+    sharedStatus: String? = null) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
         title = { Text(when {
+            shared -> "Shared text timer"
             incoming -> "Timer for incoming texts"
             forConversation -> "Default timer for my texts"
             else -> "Timer for next text"
         }) },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            if (incoming) {
+            if (shared) {
+                sharedStatus?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
+                Text("The conversation creator sets a limit for new texts and replies on updated phones. A shorter personal timer still applies. Existing messages, attachments and V Cipher packages stay unchanged.")
+                Text("The timer starts when the server receives a text. Each updated phone hides it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
+                if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
+            } else if (incoming) {
                 Text("Hide new texts and replies from this contact on this phone. Time starts when the server receives a text. The earlier timer wins. Changing this setting keeps previous deadlines.")
                 Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
             } else {
@@ -170,15 +177,38 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
             }
             if (selected != null && selected !in ChatExpiry.entries) Text("Current timer · ${selected.label}")
-            for (duration in listOf(null) + ChatExpiry.entries) TextButton(enabled = !saving,
+            if (editable) for (duration in listOf(null) + ChatExpiry.entries) TextButton(enabled = !saving,
                 onClick = { select(ChatTimerChoice(duration)) }) {
                 Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
             }
             if (inherit != null) TextButton(onClick = inherit) { Text("Use conversation default") }
-            if (!incoming) Text("Use an updated Messenger app on each phone for the new timer lengths.")
-            CustomChatTimer(saving, select)
+            if (!incoming && !shared) Text("Use an updated Messenger app on each phone for the new timer lengths.")
+            if (editable) CustomChatTimer(saving, select)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } }, confirmButton = { TextButton(enabled = !saving, onClick = close) { Text("Close") } })
+}
+
+@Composable
+internal fun SharedTimerDialog(repository: MatrixRepository, account: String, room: MessengerRoom, close: () -> Unit) {
+    val current = ChatExpiry.fromMillis(room.sharedTextMillis)
+    var saving by remember(account, room.id) { mutableStateOf(false) }
+    var error by remember(account, room.id) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val status = when {
+        room.sharedTimerUnavailable -> "Timer unconfirmed. The creator can set it again for everyone."
+        else -> "Shared timer · " + (current?.label ?: "Off")
+    }
+    ChatExpiryDialog(current, true, saving, error, select = { choice ->
+        if (!saving) {
+            saving = true
+            scope.launch {
+                try {
+                    if (repository.setSharedTimer(account, room.id, choice)) close()
+                    else error = "Couldn’t confirm the new setting. Reconnect and check again."
+                } finally { saving = false }
+            }
+        }
+    }, inherit = null, close = close, shared = true, editable = room.canSetSharedTimer, sharedStatus = status)
 }
 
 @Composable

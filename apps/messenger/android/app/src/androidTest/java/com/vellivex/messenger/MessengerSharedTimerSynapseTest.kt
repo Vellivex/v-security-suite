@@ -1,0 +1,72 @@
+package com.vellivex.messenger
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.UUID
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class MessengerSharedTimerSynapseTest {
+    @Test fun creatorControlsBothDirectionsAndDisablingDoesNotRestoreTimedTexts() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString().take(12)
+        val ownerKey = "creator-$suffix"
+        val writerKey = "writer-$suffix"
+        val owner = MatrixRepository(context, ownerKey)
+        val writer = MatrixRepository(context, writerKey)
+        try {
+            for ((client, key) in listOf(owner to ownerKey, writer to writerKey)) {
+                fixture.signIn(client, "$key@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+            }
+            val room = directRoom(owner, writer)
+            verifyPair(owner, writer, room)
+            val creator = requireNotNull(owner.state.value.userId)
+            val member = requireNotNull(writer.state.value.userId)
+            val duration = requireNotNull(ChatExpiry.fromMillis(20_000L))
+            assertFalse(writer.setSharedTimer(member, room, ChatTimerChoice(duration)))
+            assertTrue(owner.setSharedTimer(creator, room, ChatTimerChoice(duration)))
+            withTimeout(40_000) {
+                do {
+                    writer.refreshSharedTimer(member, room)
+                    delay(250)
+                } while (writer.state.value.selectedRoom?.sharedTextMillis != duration.millis)
+            }
+            assertTrue(writer.sendMessage("Temporary reply target"))
+            val target = withTimeout(20_000) {
+                owner.state.first { it.messages.any { m -> m.text == "Temporary reply target" } }
+                    .messages.single { it.text == "Temporary reply target" }
+            }
+            assertEquals(target.timestampMillis + duration.millis, target.expiresAt)
+            assertFalse(target.eligibleForHistory())
+            assertTrue(owner.sendReply(room, target.id, "Timed reply"))
+            val reply = withTimeout(20_000) {
+                writer.state.first { it.messages.any { m -> m.text == "Timed reply" } }
+                    .messages.single { it.text == "Timed reply" }
+            }
+            assertEquals(reply.timestampMillis + duration.millis, reply.expiresAt)
+            assertTrue(owner.setSharedTimer(creator, room, ChatTimerChoice(null)))
+            withTimeout(35_000) {
+                for (client in listOf(owner, writer)) {
+                    client.state.first { it.messages.none { m -> m.id == target.id || m.id == reply.id } }
+                }
+            }
+            assertTrue(writer.sendMessage("Persistent message"))
+            withTimeout(30_000) {
+                owner.state.first { it.messages.any { m -> m.text == "Persistent message" && m.expiresAt == null } }
+            }
+        } finally {
+            owner.close()
+            writer.close()
+            MessengerSessionStore(context, ownerKey).clear()
+            MessengerSessionStore(context, writerKey).clear()
+        }
+    }
+}

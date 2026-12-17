@@ -33,6 +33,7 @@ import androidx.core.graphics.createBitmap
 import androidx.core.graphics.set
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -72,11 +73,15 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
     val change = pending?.takeIf { !paused || it.action == GroupEdit.Remove || it.action == GroupEdit.Demote }
     if (current != null && change != null) {
         val descriptionOfChange = when (change.action) {
-            GroupEdit.Label -> "This replaces your display name in this group. Group members and the messaging server can see it. A change may interrupt a group call." +
+            GroupEdit.Label -> (if (change.text.isEmpty()) "Clear this label?" else "Share this encrypted label with current group members?") +
+                " The server sees membership and a display name change. Earlier public labels may remain in history. This can interrupt group calls." +
                 if (current.profile?.creator == current.actor) " You may need to enter the group name and description again." else ""
-            GroupEdit.Promote -> "Make ${change.member} an admin? Admins can invite verified contacts, remove ordinary members and have Matrix moderation permissions."
+            GroupEdit.Promote -> "Make ${change.member} an admin? Admins can remove ordinary members and have Matrix moderation permissions." +
+                if (current.roles.adminInvites) " They can also invite verified contacts." else " Invitation permissions will stay unchanged."
             GroupEdit.Demote -> "Remove admin permissions from ${change.member}? They will stay in the group."
             GroupEdit.Remove -> "Remove ${change.member} from ${room.title}? They can keep earlier messages. They will need a new invitation to return."
+            GroupEdit.AdminInvites -> "Allow admins to invite verified contacts and approve requests? Their existing unexpired links may work again."
+            GroupEdit.CreatorInvites -> "Require creator-level permission for invitations and link approvals? Existing invitations stay valid."
             GroupEdit.AdminPosting -> "Allow only admins and the creator to post messages and reactions? This also restricts encrypted call invitations."
             GroupEdit.EveryonePosting -> "Allow all verified members to post messages again?"
             GroupEdit.Title, GroupEdit.Description -> when {
@@ -115,11 +120,24 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                     if (labelEdit) {
                         OutlinedTextField(memberLabel, { memberLabel = it.take(32) }, label = { Text("My group label") },
                             isError = !safeGroupLabel(memberLabel.trim()), modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        Text("Optional. Visible to the group and messaging server.", style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { pending = GroupChange(GroupEdit.Label, actor, memberLabel.trim()) },
-                            enabled = safeGroupLabel(memberLabel.trim()) &&
-                                memberLabel.trim() != current.members.single { it.userId == actor }.label.orEmpty()) {
-                            Text(if (memberLabel.isBlank()) "Clear label" else "Save label")
+                        val previous = current.members.single { it.userId == actor }.label
+                        val legacy = previous != null && current.ownLabelReference == null
+                        val candidate = GroupChange(GroupEdit.Label, actor, memberLabel.trim())
+                        val canClear = previous != null || current.ownLabelReference != null
+                        Text(when {
+                            legacy -> "Your old label is visible to the server. Save it again to encrypt this update."
+                            !room.canPost || !room.peerVerified -> "New labels require posting permission and another verified member."
+                            else -> "Encrypted for current members. People who join later may need you to share it again."
+                        }, style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { pending = candidate },
+                            enabled = current.ownMembership != null && roles.allows(actor, candidate, current.members) &&
+                                if (candidate.text.isEmpty()) canClear else room.canPost && room.peerVerified) {
+                            Text(when {
+                                candidate.text.isEmpty() -> "Clear label"
+                                legacy -> "Encrypt label"
+                                previous == candidate.text -> "Share label again"
+                                else -> "Save label"
+                            })
                         }
                     } else TextButton(onClick = { labelEdit = true }) { Text("Edit my group label") }
                 }
@@ -154,8 +172,12 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                 if (!paused && roles.allows(actor, toggle, current.members)) OutlinedButton(onClick = { pending = toggle }) {
                     Text(if (roles.restricted) "Allow everyone to post" else "Only admins can post")
                 }
-                if (roles.isAdmin(actor)) OutlinedButton(onClick = { showLink = true }) {
-                    Text(if (paused) "Manage existing link" else "Group link and QR code")
+                val invites = GroupChange(if (roles.adminInvites) GroupEdit.CreatorInvites else GroupEdit.AdminInvites)
+                if (!paused && roles.allows(actor, invites, current.members)) OutlinedButton(onClick = { pending = invites }) {
+                    Text(if (roles.adminInvites) "Restrict invites to creator level" else "Allow admins to invite")
+                }
+                if (roles.isAdmin(actor) || current.hasLocalLink) OutlinedButton(onClick = { showLink = true }) {
+                    Text(if (paused || !room.canInvite) "Manage existing link" else "Group link and QR code")
                 }
                 HorizontalDivider()
                 for (member in current.members) {
@@ -188,21 +210,47 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
 internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, repository: MatrixRepository, close: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var link by remember(room.id, state.userId) { mutableStateOf("") }
+    var active by remember(room.id, state.userId) { mutableStateOf(GroupLinkStatus()) }
+    val link = active.url
+    var reset by remember(room.id, state.userId) { mutableStateOf<GroupLinkAction?>(null) }
     var notice by remember(room.id) { mutableStateOf("Loading…") }
     var ready by remember(room.id) { mutableStateOf(false) }
     suspend fun update(action: GroupLinkAction) {
         ready = false
-        val next = repository.manageGroupLink(room.id, action)
-        if (next != null) link = next
+        val next = repository.groupLinkStatus(room.id, action)
+        active = next ?: GroupLinkStatus()
         notice = when {
             next == null -> "Could not update this link. Check your group permissions."
-            link.isEmpty() -> "No active link on this phone."
-            else -> "The link expires seven days after creation. Signing out or disabling it stops new approvals."
+            next.expires == 0L -> "No active link on this phone."
+            else -> (if (next.once) "One approval only. " else "Multiple approvals. ") +
+                "Expires " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(next.expires)) +
+                ". Signing out or disabling it stops new approvals."
         }
         ready = true
     }
-    LaunchedEffect(room.id, state.userId) { update(GroupLinkAction.Read) }
+    LaunchedEffect(room.id, state.userId, room.canInvite, state.connection) { update(GroupLinkAction.Read) }
+    LaunchedEffect(active.expires) {
+        val ending = active.expires
+        if (ending > 0L) {
+            delay((ending - System.currentTimeMillis()).coerceAtLeast(1L))
+            if (active.expires == ending) {
+                active = GroupLinkStatus()
+                notice = "This link has expired."
+                reset = null
+            }
+        }
+    }
+    val replacement = reset
+    if (replacement != null) {
+        AlertDialog(onDismissRequest = { reset = null }, title = { Text("Replace group link?") },
+            text = { Text("The old link and outstanding requests made with it will stop working. Invitations already sent remain valid.") },
+            confirmButton = { TextButton(enabled = ready && room.canInvite && !state.busy, onClick = {
+                reset = null
+                scope.launch { update(replacement) }
+            }) { Text("Replace link") } },
+            dismissButton = { TextButton(onClick = { reset = null }) { Text("Cancel") } })
+        return
+    }
     AlertDialog(onDismissRequest = close, title = { Text("Group invitation link") }, text = {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -222,12 +270,22 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
                     context.startActivity(Intent.createChooser(share, "Share invitation link"))
                 }) { Text("Share link") }
             }
-            if (link.isNotEmpty()) {
+            if (active.expires > 0L) {
                 TextButton(enabled = ready && !state.busy, onClick = { scope.launch { update(GroupLinkAction.Revoke) } }) {
                     Text("Disable this link")
                 }
-            } else OutlinedButton(enabled = ready && room.canInvite && !state.busy,
-                onClick = { scope.launch { update(GroupLinkAction.Create) } }) { Text("Create link") }
+            }
+            if (room.canInvite) {
+                for (mode in listOf(GroupLinkAction.CreateOnce, GroupLinkAction.Create)) {
+                    OutlinedButton(enabled = ready && !state.busy && state.connection == MessengerConnection.Synced,
+                        onClick = {
+                            if (active.expires > 0L) reset = mode else scope.launch { update(mode) }
+                        }) {
+                        Text((if (active.expires > 0L) "Replace with " else "Create ") +
+                            if (mode == GroupLinkAction.CreateOnce) "single-approval link" else "reusable link")
+                    }
+                }
+            }
             Text(notice, style = MaterialTheme.typography.bodySmall)
             if (!room.canInvite) Text("Check membership, permissions and available space before sending more invitations.")
         }
@@ -291,7 +349,8 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
         }
     }
     AlertDialog(onDismissRequest = { if (!waiting) review = null }, title = { Text("Review group request") },
-        text = { Text("Invite ${current.applicant} to ${current.title}? New encrypted names are shared after joining and verification. Accepting reserves a place until they respond.") },
+        text = { Text("Invite ${current.applicant} to ${current.title}? New encrypted names are shared after joining and verification. Accepting reserves a place until they respond." +
+            if (current.link.once) " This uses up the link even if delivery fails. Declining keeps it available." else "") },
         confirmButton = { TextButton(enabled = !waiting, onClick = { decide(true) }) { Text("Approve and invite") } },
         dismissButton = { TextButton(enabled = !waiting, onClick = { decide(false) }) { Text("Decline request") } })
 }

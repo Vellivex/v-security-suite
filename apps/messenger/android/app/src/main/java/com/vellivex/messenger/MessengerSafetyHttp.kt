@@ -19,6 +19,14 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
     private val matrix = "/_matrix/client/v3"
     private val devices = "/_synapse/client/vellivex/devices"
 
+    fun checkContactCode(peer: String): MessengerContactCode {
+        require(peer != session.userId && matrixUserId(peer) == peer &&
+            peer.substringAfter(':') == session.userId.substringAfter(':'))
+        val query = JSONObject().put("device_keys", JSONObject()
+            .put(session.userId, org.json.JSONArray()).put(peer, org.json.JSONArray()))
+        return directoryContactCode(session.userId, peer, request("$matrix/keys/query", "POST", query))
+    }
+
     fun list(): List<SafetyDevice> {
         val values = request("$matrix/devices", "GET").getJSONArray("devices")
         return (0 until values.length()).map { index ->
@@ -53,6 +61,14 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
             },
             put = { list, body -> request(path(list), "PUT", body, accountData = true) },
         )
+    }
+
+    // Sliding sync can omit custom state on a fresh install. Ask for the full event so
+    // that a state write by someone other than the creator cannot select an older notice.
+    fun sharedTimerEvent(room: String): JSONObject? {
+        val id = URLEncoder.encode(room, "UTF-8").replace("+", "%20")
+        return try { request("$matrix/rooms/$id/state/$SHARED_TIMER_STATE?format=event", "GET", accountData = true) }
+        catch (_: MissingAccountEvent) { null }
     }
 
     private class MissingAccountEvent : Exception()

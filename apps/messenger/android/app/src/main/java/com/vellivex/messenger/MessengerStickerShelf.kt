@@ -25,19 +25,28 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
 import kotlin.math.cos
 import kotlin.math.sin
 
-internal class Sticker(val pack: String, val label: String, val design: Int)
+internal data class Sticker(val pack: String, val label: String, val design: Int) {
+    override fun toString() = "Sticker()"
+}
 internal val chatStickers = listOf(
     "Replies" to listOf("Got it", "On my way", "Yep!", "Nope", "All good", "Thanks", "Be right back", "Sounds good"),
     "Feelings" to listOf("Love this", "Hugs", "Wow!", "Miss you", "Oops", "Sorry", "So funny", "Thinking of you"),
@@ -108,25 +117,90 @@ internal fun stickerDraft(sticker: Sticker, animated: Boolean): MessengerMediaDr
                 drawBadge(sticker, bitmap, frame * Math.PI / 5)
                 bitmap.getPixels(pixels, 0, edge, 0, 0, edge, edge)
             }
-            MessengerMediaDraft("${sticker.label}.gif", "image/gif", bytes)
+            MessengerMediaDraft("${if (sticker.pack == MY_STICKERS) "Sticker" else sticker.label}.gif", "image/gif", bytes)
         } else {
             drawBadge(sticker, bitmap)
             val bytes = ByteArrayOutputStream().use {
                 check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
                 it.toByteArray()
             }
-            MessengerMediaDraft("${sticker.label}.png", "image/png", bytes)
+            MessengerMediaDraft("${if (sticker.pack == MY_STICKERS) "Sticker" else sticker.label}.png", "image/png", bytes)
         }
     } finally { bitmap.recycle() }
 }
 
 @Composable
-internal fun MessengerStickerShelf(selected: (Sticker, Boolean) -> Unit, close: () -> Unit) {
-    var pack by remember { mutableStateOf("All") }
-    var query by remember { mutableStateOf("") }
-    var animated by remember { mutableStateOf(false) }
-    val choices = chatStickers.filter { (pack == "All" || it.pack == pack) && it.label.contains(query.trim(), true) }
+private fun BadgePreview(sticker: Sticker, modifier: Modifier) {
+    val preview = remember(sticker) {
+        Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888).also { drawBadge(sticker, it) }.asImageBitmap()
+    }
+    Image(preview, sticker.label, modifier = modifier)
+}
+
+@Composable
+private fun EditSticker(book: StickerBook, original: Sticker?, busy: Boolean, error: Boolean,
+    save: (StickerBook) -> Unit, close: () -> Unit) {
+    var label by remember(original) { mutableStateOf(original?.label.orEmpty()) }
+    var design by remember(original) { mutableStateOf(original?.design ?: 0) }
+    var removing by remember(original) { mutableStateOf(false) }
+    val sticker = Sticker(MY_STICKERS, label.trim(), design)
+    val allowed = validStickerText(sticker.label) && (sticker == original || sticker !in book.mine)
+    AlertDialog(onDismissRequest = { if (!busy) close() },
+        title = { Text(if (removing) "Remove sticker?" else if (original == null) "Create sticker" else "Edit sticker") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+            BadgePreview(if (validStickerText(sticker.label)) sticker else sticker.copy(label = "Your text"),
+                Modifier.fillMaxWidth(0.5f))
+            if (!removing) {
+                OutlinedTextField(label, { if (it.length <= 24) label = it }, label = { Text("Sticker text") },
+                    singleLine = true, enabled = !busy, isError = label.isNotBlank() && !allowed)
+                if (sticker != original && sticker in book.mine) Text("You already have this sticker.")
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    TextButton(enabled = !busy, onClick = { design = (design + chatStickers.lastIndex) % chatStickers.size }) { Text("Previous") }
+                    TextButton(enabled = !busy, onClick = { design = (design + 1) % chatStickers.size }) { Text("Next design") }
+                }
+                if (original != null) TextButton(enabled = !busy, onClick = { removing = true }) { Text("Remove from phone") }
+                Text("Private to this phone until you send a copy. Signing out clears your sticker collection.")
+            } else Text("Sent copies stay in chats.")
+            if (error) Text("Unable to save. Reopen Stickers and try again.")
+        } },
+        confirmButton = { TextButton(enabled = !busy && (removing || allowed), onClick = {
+            save(if (removing) book.remove(requireNotNull(original)) else book.save(original, sticker))
+        }) { Text(if (removing) "Remove" else "Save sticker") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Cancel") } })
+}
+
+@Composable
+internal fun MessengerStickerShelf(repo: MatrixRepository, owner: String, selected: (Sticker, Boolean) -> Unit, close: () -> Unit) {
+    var book by remember(owner) { mutableStateOf<StickerBook?>(null) }
+    var failed by remember(owner) { mutableStateOf(false) }
+    var busy by remember(owner) { mutableStateOf(false) }
+    var editing by remember(owner) { mutableStateOf(false) }
+    var previous by remember(owner) { mutableStateOf<Sticker?>(null) }
+    var pack by remember(owner) { mutableStateOf("All") }
+    var query by remember(owner) { mutableStateOf("") }
+    var animated by remember(owner) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(owner, repo) {
+        book = repo.readStickers(owner)
+        failed = book == null
+    }
+    val current = book ?: StickerBook()
+    fun update(next: StickerBook) {
+        if (busy || book == null) return
+        busy = true
+        scope.launch {
+            try {
+                failed = !repo.saveStickers(owner, current, next)
+                if (!failed) {
+                    book = next
+                    if (editing) { query = ""; pack = MY_STICKERS; editing = false; previous = null }
+                }
+            } finally { busy = false }
+        }
+    }
+    val choices = current.choices(pack, query)
     BackHandler(onBack = close)
+    if (editing) EditSticker(current, previous, busy, failed, ::update) { editing = false; previous = null }
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = close) { Text("Back") }
@@ -136,18 +210,32 @@ internal fun MessengerStickerShelf(selected: (Sticker, Boolean) -> Unit, close: 
         OutlinedTextField(query, { query = it.take(80) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
             label = { Text("Search offline stickers") })
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            for (category in listOf("All") + chatStickers.map { it.pack }.distinct()) TextButton(onClick = { pack = category }) {
-                Text(if (category == pack) "✓ $category" else category)
+            TextButton(enabled = book != null && !busy && current.mine.size < MAX_USER_STICKERS,
+                onClick = { previous = null; editing = true }) { Text("+ Create") }
+            for (category in listOf("All", SAVED_STICKERS, MY_STICKERS) + chatStickers.map { it.pack }.distinct()) {
+                TextButton(onClick = { pack = category }) { Text(if (category == pack) "✓ $category" else category) }
             }
         }
-        if (choices.isEmpty()) Text("No stickers found. Try another word or pack.")
+        if (failed) Text("Couldn’t access saved stickers. Reopen Stickers to try again.")
+        if (choices.isEmpty()) Text(if (pack == SAVED_STICKERS) "Choose a star to add a favourite."
+            else "No stickers found. Try another word or pack.")
         LazyVerticalGrid(columns = GridCells.Adaptive(110.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(choices, key = { it.design }) { sticker ->
-                val preview = remember(sticker) {
-                    Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888).also { drawBadge(sticker, it) }.asImageBitmap()
+            items(choices, key = { if (it.pack == MY_STICKERS) chatStickers.size + current.mine.indexOf(it) else it.design }) { sticker ->
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    BadgePreview(sticker, Modifier.fillMaxWidth().clickable(enabled = !busy) { selected(sticker, animated) })
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        val starred = sticker in current.favourites
+                        TextButton(enabled = !busy && book != null, onClick = { update(current.toggle(sticker)) },
+                            modifier = Modifier.semantics { contentDescription = if (starred) "Unstar ${sticker.label}" else "Star ${sticker.label}" }) {
+                            Text(if (starred) "★" else "☆")
+                        }
+                        if (sticker.pack == MY_STICKERS) TextButton(enabled = !busy, onClick = {
+                            previous = sticker
+                            editing = true
+                        }) { Text("Edit") }
+                    }
                 }
-                Image(preview, sticker.label, modifier = Modifier.fillMaxWidth().clickable { selected(sticker, animated) })
             }
         }
     }

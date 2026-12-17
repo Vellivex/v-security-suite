@@ -22,7 +22,7 @@ class MessengerGroupAdminTest {
         assertFalse(role().allows(owner, give, users.map { if (it.userId == pat) it.copy(membership = MessengerMembership.Invited) else it }))
         val elevated = role().updated(owner, give, users)
         assertEquals(100, power.getInt("invite"))
-        assertEquals(50, elevated.getInt("invite"))
+        assertEquals("Promotions preserve invitation policy", 100, elevated.getInt("invite"))
         assertFalse(elevated.getJSONObject("users").has(owner))
         assertEquals(0, elevated.getJSONObject("events").getInt("org.matrix.msc3401.call.member"))
         assertEquals(1, elevated.getJSONObject("unrelated").getInt("key"))
@@ -63,12 +63,80 @@ class MessengerGroupAdminTest {
         assertTrue(role().allows(lee, change, users))
         assertFalse(role().allows(owner, change, users))
         assertFalse(role().isAdmin(lee))
-        assertNull(groupLabelDisplay(""))
-        assertEquals("Team secretary", groupLabelFromDisplay(groupLabelDisplay(change.text)))
+        assertEquals("Team secretary", groupLabelFromDisplay("Vellivex label · Team secretary"))
+        val restricted = role(role().updated(owner, GroupChange(GroupEdit.AdminPosting), users))
+        assertFalse(restricted.allows(lee, change, users))
+        assertTrue(restricted.allows(lee, change.copy(text = ""), users))
+        assertFalse(role().allows(lee, change, users.takeLast(1)))
+        assertFalse(role().allows(lee, change, users.map { if (it.userId == pat) it.copy(verified = false) else it }))
         assertNull(groupLabelFromDisplay("An ordinary Matrix display name"))
         listOf("@other:test", "Admin", "verified", "Line\nBreak", "x".repeat(33), "hidden\u202e").forEach {
             assertFalse(safeGroupLabel(it))
         }
+    }
+
+    @Test fun creatorsCanDelegateInvitationApprovalsWithoutChangingConferenceOrPostingRules() {
+        val enable = GroupChange(GroupEdit.AdminInvites)
+        val disable = GroupChange(GroupEdit.CreatorInvites)
+        assertFalse(role().allows(owner, disable, users))
+        assertFalse(role().allows(owner, enable, users.map { if (it.userId == pat) it.copy(verified = false) else it }))
+        val permitted = role().updated(owner, enable, users)
+        assertEquals(50, permitted.getInt("invite"))
+        val promoted = role(permitted).updated(owner, GroupChange(GroupEdit.Promote, pat), users)
+        assertEquals(50, promoted.getInt("invite"))
+        assertFalse(role(promoted).allows(pat, disable, users))
+        val locked = role(promoted).updated(owner, disable, users)
+        assertTrue(role(locked).isAdmin(pat))
+        assertFalse(role(locked).adminInvites)
+        assertEquals(100, locked.getInt("invite"))
+        assertEquals(0, locked.getJSONObject("events").getInt("org.matrix.msc3401.call.member"))
+        assertTrue(role(locked).mayPost(lee))
+        assertFalse(role(JSONObject(power.toString()).put("invite", 77)).allows(owner, enable, users))
+    }
+
+    @Test fun groupLabelsAreBoundToRoomSenderAndOpaquePointer() {
+        val room = "!private:chat.test"
+        val id = "\$one_2-S"
+        val pointer = groupLabelPointer(id)
+        assertEquals(id, groupLabelReference(pointer))
+        assertNull(groupLabelFromDisplay(pointer))
+        assertFalse(pointer.contains("Host"))
+        assertNull(groupLabelReference(pointer + "/Host"))
+        assertNull(groupLabelReference("Vellivex label · Host"))
+        assertNull(groupLabelReference(null))
+        val key = GroupLabelKey(room, pat, id)
+        val content = groupLabelContent(room, pat, "Host")
+        assertEquals("Host", key.read(content))
+        assertNull(key.copy(owner = lee).read(content))
+        assertNull(key.copy(room = "!other:chat.test").read(content))
+        for (extra in listOf("m.new_content", "m.relates_to", "com.vellivex.forwarded", GROUP_PROFILE_FIELD)) {
+            assertNull(key.read(JSONObject(content.toString()).put(extra, JSONObject())))
+        }
+        for (bad in listOf("", "admin", "@forged", "bad\uD800", "X".repeat(33))) {
+            content.getJSONObject(GROUP_LABEL_FIELD).put("label", bad)
+            assertNull(key.read(content))
+        }
+    }
+
+    @Test fun groupLabelCacheNeverReusesAnOldReferenceOrAnotherMembersLabel() {
+        val labels = GroupLabelCache()
+        val key = GroupLabelKey("!group:chat.test", lee, "\$source")
+        val other = key.copy(owner = owner)
+        assertTrue(labels.begin(key, 1))
+        assertFalse(labels.begin(other, 1))
+        labels.finish()
+        assertFalse(labels.begin(key, 2))
+        assertTrue(labels.begin(key, 61_000))
+        labels.remember(key, "Producer")
+        labels.finish()
+        assertNull(labels.known(other))
+        assertEquals("Producer", labels.known(key))
+        val newer = key.copy(event = "\$new")
+        assertNull(labels.known(newer))
+        labels.remember(newer, "Director")
+        assertNull(labels.known(key))
+        labels.forget(key.room)
+        assertNull(labels.known(newer))
     }
 
     @Test fun groupLinkIsOpaqueCanonicalAndCarriesNoRoomInformation() {
@@ -86,6 +154,8 @@ class MessengerGroupAdminTest {
         assertNull(readGroupRequest(link.request().put("com.vellivex.forwarded", true)))
         assertNull(readGroupRequest(link.request().put("m.relates_to", JSONObject())))
         assertNull(readGroupRequest(link.request().put("m.new_content", JSONObject())))
+        assertNull(readGroupRequest(link.request().put("formatted_body", "Injected")))
+        assertNull(readGroupRequest(link.request().put(GROUP_LABEL_FIELD, JSONObject())))
         assertNull(readGroupRequest(link.request().put(GROUP_REQUEST_FIELD, "x".repeat(33))))
     }
 
@@ -108,6 +178,35 @@ class MessengerGroupAdminTest {
             store.revoke(group)
             assertNull(store.current(group, 3200))
             assertTrue(root.listFiles().orEmpty().none { it.name.contains(group) || it.name.contains("request") })
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun approvalsRespectRotationExpiryAndSingleUseAcrossRestart() {
+        val root = Files.createTempDirectory("group-links").toFile()
+        try {
+            val group = "!private:chat.test"
+            val store = GroupLinkStore(root)
+            store.issue(group, 2000, once = true)
+            val first = checkNotNull(store.active(group, 2100))
+            assertTrue(first.once)
+            assertFalse(first.toString().contains(first.code))
+            assertFalse(store.claim("!other:chat.test", first, 2200))
+            assertFalse(store.claim(group, first, first.expires))
+            assertFalse(store.claim(group, first.copy(once = false), 2200))
+            assertTrue(store.decide("declined"))
+            assertEquals(first, GroupLinkStore(root).active(group, 2300))
+            assertTrue(store.claim(group, first, 2400))
+            assertFalse(GroupLinkStore(root).claim(group, first, 2500))
+            store.issue(group, 3000)
+            val reusable = checkNotNull(store.active(group, 3100))
+            assertFalse(reusable.once)
+            assertTrue(store.claim(group, reusable, 3200))
+            assertTrue(store.claim(group, reusable, 3300))
+            store.issue(group, 4000, once = true)
+            assertFalse(store.claim(group, reusable, 4100))
+            val latest = checkNotNull(store.active(group, 4200))
+            store.revoke(group)
+            assertFalse(store.claim(group, latest, 4300))
         } finally { root.deleteRecursively() }
     }
 

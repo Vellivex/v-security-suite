@@ -34,6 +34,8 @@ class MessengerDeviceDeliveryTest {
         assertFalse(verifiedDeliveryPeer(room.copy(peerId = null), own, peer))
         assertFalse(verifiedDeliveryPeer(room.copy(encrypted = false), own, peer))
         assertFalse(verifiedDeliveryPeer(room.copy(peerVerified = false), own, peer))
+        assertFalse(verifiedDeliveryPeer(room.copy(contactKeyChanged = true), own, peer))
+        assertFalse(verifiedDeliveryPeer(room.copy(selfNotes = true), own, peer))
         assertFalse(verifiedDeliveryPeer(room.copy(membership = MessengerMembership.Invited), own, peer))
     }
 
@@ -90,5 +92,57 @@ class MessengerDeviceDeliveryTest {
         assertEquals(MessengerDelivery.Sent, confirmed.delivery)
         assertTrue(readCounts(listOf(confirmed), emptyList()).isEmpty())
         assertNull(visibleReadTarget(listOf(confirmed), setOf(confirmed.id)))
+    }
+
+    @Test fun mediaConsentIsIndependentAndOnlyOrdinaryLocalEncryptedEnvelopesQualify() {
+        assertFalse(ChatSharing(delivery = true, read = true, typing = true).attachmentDelivery)
+        assertFalse(ChatSharing(attachmentDelivery = true).delivery)
+        val file = MatrixMediaUpload.seal(byteArrayOf(1, 2, 3)).fileAt("mxc://example.test/blob")
+        val examples = listOf(attachmentMetadata("photo.jpg", "image/jpeg", 3, false, null),
+            attachmentMetadata("clip.mp4", "video/mp4", 3, false, 420),
+            attachmentMetadata("document.txt", "text/plain", 3, false, null),
+            attachmentMetadata("voice.ogg", "audio/ogg", 3, true, 420))
+        for (meta in examples) {
+            fun packet() = mediaContent(meta, "", file)
+            fun accepted(content: JSONObject) = isOrdinaryDeliveryMedia(content, "example.test")
+            assertTrue(meta.name, accepted(packet()))
+            assertFalse(isOrdinaryDeliveryMedia(packet(), "elsewhere.test"))
+            for (key in listOf(VIEW_ONCE_FIELD, EXPIRY_FIELD, PROFILE_SHARE_FIELD, DEVICE_DELIVERY_FIELD,
+                "com.vellivex.forwarded", "m.relates_to", "m.new_content", "arbitrary.future.control")) {
+                assertFalse(key, accepted(packet().put(key, true)))
+            }
+            assertFalse(accepted(packet().put("msgtype", "m.text")))
+            assertFalse(accepted(packet().put("file", JSONObject())))
+            assertFalse(accepted(packet().apply { getJSONObject("info").put("size", "3") }))
+            assertFalse(accepted(packet().apply { getJSONObject("info").put("size", 0) }))
+            assertFalse(accepted(packet().apply { getJSONObject("info").put("expiry", 5000) }))
+            val message = MessengerMessage(id, own, "", 1, true, MessengerDelivery.Sent, meta)
+            assertTrue(message.canShowDeviceDelivery())
+            assertFalse(message.copy(attachment = meta.copy(viewOnce = true)).canShowDeviceDelivery())
+            assertFalse(message.copy(forwarded = true).canShowDeviceDelivery())
+            assertFalse(message.copy(expiresAt = 300L).canShowDeviceDelivery())
+        }
+        assertFalse(isOrdinaryDeliveryText(JSONObject(text.toString()).put(PROFILE_SHARE_FIELD, true)))
+    }
+
+    @Test fun queuedConfirmationIsDroppedWhenTheVerifiedKeyChanges() {
+        val target = room.copy(contactKeyRevision = ContactKeyRevision("original"))
+        val pending = DeliveryCandidate(room.id, peer, id, 1_000, attachment = true, revision = target.contactKeyRevision)
+        assertTrue(pending.matchesKey(target))
+        assertFalse(pending.matchesKey(room))
+        assertFalse(pending.copy(revision = null).matchesKey(room))
+        assertFalse(pending.matchesKey(target.copy(contactKeyRevision = ContactKeyRevision("other"))))
+        assertFalse(pending.matchesKey(target.copy(contactKeyChanged = true)))
+        assertFalse(pending.matchesKey(target.copy(id = "another")))
+    }
+
+    @Test fun voiceAndFileSubfieldsCannotCarryFutureControls() {
+        val voice = attachmentMetadata("note.ogg", "audio/ogg", 3, true, 100)
+        fun packet() = mediaContent(voice, "", MatrixMediaUpload.seal(byteArrayOf(1, 2, 3)).fileAt("mxc://example.test/note"))
+        for (key in listOf("file", "org.matrix.msc1767.audio", "org.matrix.msc3245.voice")) {
+            val altered = packet().apply { getJSONObject(key).put("control", true) }
+            assertFalse(isOrdinaryDeliveryMedia(altered, "example.test"))
+        }
+        assertTrue(isOrdinaryDeliveryMedia(JSONObject(packet().toString()), "example.test"))
     }
 }

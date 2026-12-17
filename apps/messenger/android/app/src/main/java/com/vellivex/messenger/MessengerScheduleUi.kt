@@ -72,7 +72,7 @@ internal fun ScheduledMessagesDialog(
                 OutlinedTextField(time, { if (it.length <= 5) time = it }, label = { Text("Time (HH:mm)") },
                     singleLine = true, enabled = !processing, modifier = Modifier.fillMaxWidth())
                 Text(if (instant != null) dayTime.format(instant.atZone(zone)) else "Enter a valid, unambiguous local date and time.")
-                Text("This phone must be online. Android may delay delivery. The message is held if recipients, verification or the default timer change, or it is a day late.",
+                Text("This phone must be online. Android may delay delivery. The message is held if recipients, verification or either timer change, if the shared timer can’t be checked, or if delivery is a day late.",
                     style = MaterialTheme.typography.bodySmall)
             } else {
                 Text("To schedule a new text, write it in a verified conversation first. Replies and tool packages cannot be scheduled.")

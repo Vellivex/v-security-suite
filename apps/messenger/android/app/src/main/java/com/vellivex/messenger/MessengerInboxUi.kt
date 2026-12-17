@@ -27,6 +27,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -228,6 +230,11 @@ internal fun LocalProfileButton(inbox: InboxController) {
     OutlinedButton(onClick = { name = local.name; about = local.about; photo = local.avatar; open = true }) {
         Text(if (local.name.isBlank()) "Edit profile" else "Edit profile · " + local.name)
     }
+    var sharing by remember(inbox.owner) { mutableStateOf(false) }
+    if (local.name.isNotBlank() || local.about.isNotBlank() || local.avatar.isNotBlank()) {
+        OutlinedButton(onClick = { sharing = true }) { Text("Share profile update") }
+        if (sharing) ShareProfileDialog(inbox, null) { sharing = false }
+    }
     if (open) AlertDialog(onDismissRequest = { open = false }, title = { Text("Edit profile") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (avatar != null) Image(avatar, "Preview", Modifier.size(80.dp).clip(CircleShape))
@@ -238,7 +245,7 @@ internal fun LocalProfileButton(inbox: InboxController) {
             if (error) Text("Could not read that image.")
             OutlinedTextField(name, { name = it.take(50) }, label = { Text("Display name") }, singleLine = true)
             OutlinedTextField(about, { about = it.take(140) }, label = { Text("About") })
-            Text("Stored on this phone. Choose Share my profile in a verified chat to send a copy.", style = MaterialTheme.typography.bodySmall)
+            Text("Saved on this phone. After saving, choose Share profile update to send a copy to verified contacts.", style = MaterialTheme.typography.bodySmall)
             if (inbox.failure) Text("Could not save. Please try again.")
         }
     }, confirmButton = { TextButton(onClick = {
@@ -249,27 +256,93 @@ internal fun LocalProfileButton(inbox: InboxController) {
 }
 
 @Composable
-internal fun ShareProfileDialog(inbox: InboxController, room: MessengerRoom, close: () -> Unit) {
+private fun ProfileChoice(label: String, checked: Boolean, enabled: Boolean, select: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled) { select(!checked) },
+        verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked, onCheckedChange = select, enabled = enabled)
+        Text(label)
+    }
+}
+
+@Composable
+internal fun ShareProfileDialog(inbox: InboxController, room: MessengerRoom?, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val settings = inbox.value ?: return
-    val label = listOf(settings.name, settings.about, inbox.owner).filter { it.isNotBlank() }.joinToString("\n")
-    var busy by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    AlertDialog(onDismissRequest = close, title = { Text("Share with " + room.title + "?") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text(label)
-            if (settings.avatar.isNotEmpty()) Text("Includes your profile photo.")
-            Text("This sends an encrypted copy that the recipient can save.")
-            if (failed) Text("Could not share your profile.")
+    val owner = inbox.owner
+    val state by inbox.repository.state.collectAsStateWithLifecycle()
+    val saved = inbox.value ?: return
+    // Capture the approved view. A new account, profile or contact key must never inherit approval.
+    val source = remember(owner, room?.id) { saved }
+    val direct = remember(owner, room?.id) { room }
+    val contacts = state.rooms.filter { it.mayShareProfile(owner) }.distinctBy { it.peerId }
+    var selected by remember(owner, room?.id) { mutableStateOf(listOfNotNull(direct)) }
+    var name by remember { mutableStateOf(false) }
+    var about by remember { mutableStateOf(false) }
+    var photo by remember { mutableStateOf(false) }
+    var job by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var result by remember { mutableStateOf<String?>(null) }
+    val update = ProfileCopy(if (name) source.name else "", if (about) source.about else "",
+        if (photo) source.avatar else "")
+    val current = selected.all { chosen ->
+        chosen.sameProfileRecipient(owner, state.rooms.firstOrNull { it.id == chosen.id })
+    }
+    val ready = state.userId == owner && state.connection == MessengerConnection.Synced &&
+        state.recovery == MessengerRecovery.Ready && current && selected.size in 1..10 &&
+        selected.distinctBy { it.peerId }.size == selected.size &&
+        update.matchesSaved(saved) && update.label(owner).encodeToByteArray().size <= 1024
+    LifecycleResumeEffect(Unit) {
+        onPauseOrDispose { job?.cancel(); close() }
+    }
+    AlertDialog(onDismissRequest = { job?.cancel(); close() }, title = { Text("Share profile update") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (result != null) Text(result.orEmpty())
+            else if (job != null) Text("Sending separate encrypted copies…")
+            else {
+                Text("Choose what to include with your ID, $owner. Recipients can keep this copy. Future changes stay on this phone.")
+                if (source.name.isNotBlank()) ProfileChoice("Name · " + source.name, name, true) { name = it }
+                if (source.about.isNotBlank()) ProfileChoice("About · " + source.about, about, true) { about = it }
+                if (source.avatar.isNotEmpty()) {
+                    ProfileChoice("Profile photo", photo, true) { photo = it }
+                    if (photo) remember(source.avatar) {
+                        runCatching {
+                            val bytes = update.photoBytes()
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                        }.getOrNull()
+                    }?.let { Image(it, "Photo to send", Modifier.size(72.dp).clip(CircleShape)) }
+                }
+                if (source.name.isBlank() && source.about.isBlank() && source.avatar.isEmpty())
+                    Text("Save a name, About or photo in your profile first.")
+                HorizontalDivider()
+                if (direct != null) Text("Send a copy to " + direct.peerId)
+                else {
+                    Text("Verified contacts · choose up to 10")
+                    if (contacts.isEmpty()) Text("A joined, verified direct conversation is required.")
+                    for (contact in contacts) {
+                        val checked = selected.any { it.peerId == contact.peerId }
+                        ProfileChoice(contact.title + "\n" + contact.peerId, checked, checked || selected.size < 10) { value ->
+                            selected = if (value) selected + contact else selected.filterNot { it.peerId == contact.peerId }
+                        }
+                    }
+                }
+                if (!current) Text("A contact changed or is unavailable. Close and check the conversation first.")
+                else if (state.connection != MessengerConnection.Synced) Text("Reconnect to share your profile.")
+                else if ((name || about || photo) && !update.matchesSaved(saved)) Text("Check your saved profile and reopen.")
+            }
         }
-    }, confirmButton = { TextButton(enabled = !busy && label.encodeToByteArray().size <= 1024, onClick = {
-        busy = true
-        scope.launch {
-            val ok = if (settings.avatar.isEmpty()) inbox.repository.sendProfileText(inbox.owner, room, label)
-            else inbox.repository.sendAttachment(room.id, "profile.jpg", "image/jpeg",
-                Base64.decode(settings.avatar, Base64.NO_WRAP), caption = label, expectedPeer = room.peerId, expectedOwner = inbox.owner)
-            busy = false
-            if (ok) close() else failed = true
+    }, confirmButton = {
+        if (result != null) TextButton(onClick = close) { Text("Done") }
+        else TextButton(enabled = job == null && ready, onClick = {
+            val audience = selected.toList()
+            job = scope.launch {
+                val unconfirmed = audience.filterNot { inbox.repository.sendProfileUpdate(owner, it, update) }
+                result = if (unconfirmed.isEmpty()) {
+                    if (audience.size == 1) "Sent to one verified contact." else "Sent to ${audience.size} verified contacts."
+                } else "Check these chats before trying again. Sending could not be confirmed for\n" +
+                        unconfirmed.joinToString("\n") { it.peerId.orEmpty() }
+            }
+        }) { Text(if (direct != null) "Send copy" else "Send to ${selected.size}") }
+    }, dismissButton = {
+        if (result == null) TextButton(onClick = { job?.cancel(); close() }) {
+            Text(if (job == null) "Cancel" else "Stop remaining")
         }
-    }) { Text("Send copy") } }, dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
+    })
 }

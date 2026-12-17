@@ -291,7 +291,7 @@ internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly:
                 TextButton(onClick = { error = null }) { Text("Retry") }
             }
             hasCamera && scanOnly -> {
-                Text("Centre the other phone’s contact QR code. The image stays in memory for this check.")
+                Text("Centre the QR code on the other phone. The image stays in memory for this check.")
                 Button(enabled = lens.ready, onClick = lens::photo) { Text("Scan code") }
             }
             hasCamera -> {

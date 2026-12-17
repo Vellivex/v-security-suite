@@ -69,6 +69,10 @@ data class MessengerRoom(
     val canPost: Boolean = true,
     val contactKeyChanged: Boolean = false,
     val contactKeyRevision: ContactKeyRevision? = null,
+    val sharedTextMillis: Long = 0L,
+    val sharedTimerUnavailable: Boolean = false,
+    val canSetSharedTimer: Boolean = false,
+    val contactComparison: ContactComparison = ContactComparison.None,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
@@ -110,6 +114,7 @@ data class MessengerMessage(
     val openedHere: Boolean = false,
     val groupRequest: MessengerGroupRequest? = null,
     val pinOrder: Int = -1,
+    val sitePreview: SitePreview? = null,
 ) {
     val messagePinned: Boolean get() = pinOrder >= 0
 }
@@ -146,7 +151,7 @@ data class MessengerState(
     val selectedRoom: MessengerRoom? get() = rooms.firstOrNull { it.id == selectedRoomId }
     val canSend: Boolean
         get() = recovery == MessengerRecovery.Ready && selectedRoom?.let {
-            it.membership == MessengerMembership.Joined && it.encrypted && it.peerVerified && it.canPost &&
+            it.membership == MessengerMembership.Joined && it.encrypted && it.peerVerified && !it.contactComparison.requiresCheck && it.canPost &&
                 (!it.isGroup || (connection == MessengerConnection.Synced &&
                     it.members.any { member -> member.userId != userId && member.membership == MessengerMembership.Joined }))
         } == true

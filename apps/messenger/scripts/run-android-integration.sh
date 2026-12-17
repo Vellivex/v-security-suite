@@ -277,7 +277,7 @@ if (( $# >= 3 )); then
   fi
 elif [[ $suite == standard-upgrade ]]; then
   upgrade_source=${MESSENGER_UPGRADE_SOURCE:-22}
-  [[ $upgrade_source == 22 || $upgrade_source == 23 ]] || exit 2
+  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 ]] || exit 2
   previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built previous debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
 else
@@ -420,7 +420,7 @@ case "$suite" in
   standard-accounts)
     # Record each class independently. A single failure must not hide results from other accounts.
     results=0
-    for suite_class in MessengerLocalSynapseTest MessengerSafetyTest MessengerIncomingTimerTest MessengerPersonalInboxTest \
+    for suite_class in MessengerLocalSynapseTest MessengerSafetyTest MessengerIncomingTimerTest MessengerSharedTimerSynapseTest MessengerPersonalInboxTest \
       MessengerDeviceDeliverySynapseTest MessengerHistoryIntegrationTest MessengerLinkedDevicesTest; do
       start_synapse "$suite_class"
       run_instrumentation "$suite_class" -e messengerMailboxKey "$mailbox_key" || results=1
@@ -432,7 +432,7 @@ case "$suite" in
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 24
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 25
     exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot

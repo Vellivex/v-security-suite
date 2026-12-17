@@ -58,4 +58,41 @@ class MessengerInboxTest {
         assertFalse(safe(invite=1uL))
         assertFalse(safe(bot=1uL))
     }
+
+    @Test fun profileCopiesOnlyIncludeSelectedSavedFields() {
+        val owner = "@owner:example.test"
+        val image = java.util.Base64.getEncoder().encodeToString(byteArrayOf(-1, -40, 0, -1, -39))
+        val profile = PersonalInbox(name = "One", about = "Private", avatar = image,
+            folders = mapOf("Work" to setOf("a")))
+        assertFalse(ProfileCopy().matchesSaved(profile))
+        val copy = ProfileCopy(name = "One")
+        assertTrue(copy.matchesSaved(profile))
+        assertEquals("Profile update\n$owner\nName · One", copy.label(owner))
+        assertEquals("", copy.photo)
+        assertFalse(copy.matchesSaved(profile.copy(name = "New")))
+        assertFalse(ProfileCopy(about = "Something else").matchesSaved(profile))
+        val photo = ProfileCopy(photo = image)
+        assertTrue(photo.matchesSaved(profile))
+        assertEquals("Profile update\n$owner", photo.label(owner))
+        assertFalse(photo.matchesSaved(profile.copy(avatar = "")))
+        assertArrayEquals(byteArrayOf(-1, -40, 0, -1, -39), photo.photoBytes())
+        assertTrue(runCatching { ProfileCopy(photo = "YWJjZGVm").photoBytes() }.isFailure)
+        assertFalse(ProfileCopy(about = "Private").toString().contains("Private"))
+    }
+
+    @Test fun profileAuthorisationBindsRoomPeerAndKeyRegardlessOfTitle() {
+        val owner = "@owner:example.test"
+        val target = a.copy(contactKeyRevision = ContactKeyRevision("key"))
+        assertTrue(target.sameProfileRecipient(owner, target.copy(title = "New title", contactKeyRevision = ContactKeyRevision("key"))))
+        assertFalse(target.sameProfileRecipient(owner, null))
+        for (changed in listOf(target.copy(id = "other"), target.copy(peerId = owner),
+            target.copy(isGroup = true), target.copy(selfNotes = true), target.copy(peerId = "@other:test"),
+            target.copy(peerId = null), target.copy(encrypted = false), target.copy(peerVerified = false),
+            target.copy(canPost = false), target.copy(membership = MessengerMembership.Invited),
+            target.copy(contactKeyChanged = true), target.copy(contactKeyRevision = null),
+            target.copy(contactKeyRevision = ContactKeyRevision("replacement")))) {
+            assertFalse(target.sameProfileRecipient(owner, changed))
+            assertFalse(changed.sameProfileRecipient(owner, target))
+        }
+    }
 }

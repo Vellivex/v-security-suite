@@ -2,6 +2,7 @@ package com.vellivex.messenger
 
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONObject
 
 class MessengerCallLinksTest {
     private val now = 1_800_000_000_000L
@@ -53,6 +54,93 @@ class MessengerCallLinksTest {
             group.copy(members = members.dropLast(1) + members.last().copy(membership = MessengerMembership.Invited)))) {
             assertNull(link.resolve(listOf(other), now))
         }
+    }
+
+    @Test fun shortLinksExpireAtTheExactChosenBoundary() {
+        for ((duration, lifetime) in mapOf(CallLinkDuration.Short to 900_000L,
+            CallLinkDuration.Hour to 3_600_000L, CallLinkDuration.Day to 86_400_000L)) {
+            val link = requireNotNull(MessengerCallLink.parse(MessengerCallLink.create(group, now, duration)))
+            assertEquals(now + lifetime, link.expiry)
+            assertEquals(group, link.resolve(listOf(group), now + lifetime - 1))
+            assertNull(link.resolve(listOf(group), now + lifetime))
+        }
+        assertThrows(IllegalArgumentException::class.java) { MessengerCallLink.create(group, Long.MAX_VALUE) }
+        assertFalse(direct.copy(contactKeyChanged = true).permitsCallLink())
+        assertFalse(direct.copy(selfNotes = true).permitsCallLink())
+    }
+
+    @Test fun eachLinkFitsTheCameraLimitAndRoundTripsThroughTheQrCodec() {
+        for (duration in CallLinkDuration.entries) {
+            val url = MessengerCallLink.create(group, now, duration)
+            val bits = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 512, 512)
+            val pixels = IntArray(bits.width * bits.height) { i ->
+                if (bits[i % bits.width, i / bits.width]) 0xff000000.toInt() else 0xffffffff.toInt()
+            }
+            val source = com.google.zxing.RGBLuminanceSource(bits.width, bits.height, pixels)
+            val bitmap = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+            val captured = com.google.zxing.qrcode.QRCodeReader().decode(bitmap).text
+            assertTrue(captured.length <= 128)
+            assertEquals(group, MessengerCallLink.parse(captured)?.resolve(listOf(group), now))
+        }
+    }
+
+    @Test fun groupLinksRequireUniqueMembershipEventsAndFailAfterARejoin() {
+        val fourth = MessengerGroupMember("@four:example.test", MessengerMembership.Joined, true, "$" + "four")
+        val larger = group.copy(members = members + fourth)
+        val link = requireNotNull(MessengerCallLink.parse(MessengerCallLink.create(larger, now)))
+        assertEquals(larger, link.resolve(listOf(larger), now))
+        for (revision in listOf(null, "", "malformed", members.first().membershipEvent, "$" + "new")) {
+            val changed = larger.copy(members = members + fourth.copy(membershipEvent = revision))
+            assertNull(link.resolve(listOf(changed), now))
+            if (revision != "$" + "new") assertFalse(changed.permitsCallLink())
+        }
+    }
+
+    @Test fun serviceCheckWillNotOfferAnUnconfiguredOrInsecureConference() {
+        val origin = "https://example.test"
+        val response = JSONObject().put("version", 1).put("maxMembers", 3)
+        assertEquals(CallServices.Three, CallServices.advertised(response, origin))
+        val conference = JSONObject().put("protocol", "matrixrtc").put("serviceUrl", origin)
+            .put("sfuUrl", "wss://voice.example.test").put("maxParticipants", 20)
+        response.put("conference", conference)
+        assertEquals(CallServices.Both, CallServices.advertised(response, origin))
+        assertEquals(CallServices.Three, CallServices.advertised(response, "https://other.test"))
+        conference.put("maxParticipants", 21)
+        assertEquals(CallServices.Three, CallServices.advertised(response, origin))
+        conference.put("maxParticipants", 20).put("sfuUrl", "ws://voice.example.test")
+        assertEquals(CallServices.Three, CallServices.advertised(response, origin))
+        assertEquals(CallServices.Unreachable, CallServices.advertised(response.put("maxMembers", "3"), origin))
+    }
+
+    @Test fun optionsRespectTheRelayPreferenceOfflineStateAndCurrentGroupSize() {
+        fun check(room: MessengerRoom, service: CallServices? = CallServices.Three, web: Boolean = true,
+            required: Boolean = false, offered: Boolean? = null, online: Boolean = true) =
+            callOption(room, online, service, web, required, offered)
+        val larger = group.copy(members = members + MessengerGroupMember("@four:example.test",
+            MessengerMembership.Joined, true, "$" + "four"))
+        assertEquals(CallOption.Offline, check(direct, online = false))
+        assertEquals(CallOption.Private, check(direct, CallServices.Unreachable))
+        assertEquals(CallOption.NotAllowed, check(group.copy(canPost = false)))
+        assertEquals(CallOption.Checking, check(group, null))
+        assertEquals(CallOption.NoService, check(group, CallServices.Unreachable))
+        assertEquals(CallOption.Three, check(group))
+        for (room in listOf(direct, group)) {
+            assertFalse(check(room, required = true).mayShare)
+            assertEquals(CallOption.RelayUnavailable, check(room, required = true, offered = false))
+            assertTrue(check(room, required = true, offered = true).mayShare)
+        }
+        assertEquals(CallOption.NoConference, check(larger))
+        assertEquals(CallOption.NoConference, check(group.copy(hasConferenceCall = true)))
+        assertEquals(CallOption.Unsupported, check(larger, CallServices.Both, web = false))
+        assertEquals(CallOption.Group, check(larger, CallServices.Both, required = true, offered = false))
+        assertEquals(20, CONFERENCE_LIMIT)
+    }
+
+    @Test fun elapsedTimeUsesTheOriginalConnectionAndDoesNotWrapAtOneHour() {
+        assertEquals("0:00", callTimeLabel(1000, 900))
+        assertEquals("0:09", callTimeLabel(1000, 10_999))
+        assertEquals("1:00", callTimeLabel(1000, 61_000))
+        assertEquals("60:01", callTimeLabel(1000, 3_602_000))
     }
 
     @Test fun recentShortcutsAreOptInBoundedAndResetOnLock() {

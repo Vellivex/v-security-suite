@@ -386,7 +386,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             }, close = { editing = false })
         } }
         stickers -> { {
-            MessengerStickerShelf(selected = { sticker, animated ->
+            MessengerStickerShelf(repo, owner, selected = { sticker, animated ->
                 stickers = false
                 task("Creating sticker…") {
                     val next = withContext(Dispatchers.Default) { stickerDraft(sticker, animated) }

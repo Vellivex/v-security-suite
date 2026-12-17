@@ -4,7 +4,7 @@ Messenger is an Android source alpha for one-to-one and private group text conve
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
 
-See [Alpha23 for Android](docs/alpha23-android.md) for the Standard changes, limitations and combined test. The production website can still offer an earlier version.
+See [Alpha 25 for Android](docs/alpha25-android.md) for the latest Standard changes, limitations and combined checks. The production website can still offer an earlier version.
 
 ## Everyday messages and media
 
@@ -14,7 +14,7 @@ Use the magnifying glass in **Messages** to find a conversation by name or Velli
 
 The message menu includes **Reply**, **React**, **Edit** for your own delivered text, and **Forward** to another verified conversation. Forwarded attachments are re-encrypted for the destination. Open **Conversation options → Search conversation** to find a sender, filename or text. Choose **Search earlier messages** to load more of the conversation.
 
-Set **Default timer for my texts** in a conversation to apply a timer to future outgoing texts and replies from this device. Use **Timer for next text** for a one-message override, including sending an untimed text. Choose a preset or a custom interval from one second to four weeks. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
+Set **Default timer for my texts** in a conversation to apply a timer to future outgoing texts and replies from this device. Use **Timer for next text** for a one-message override, including sending an untimed text where the shared timer permits it. In Alpha 25 the conversation creator can set a **Shared text timer**. The shorter applicable duration wins on updated clients. Choose a preset or a custom interval from one second to four weeks. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
 
 Open **Attach → Search built-in GIFs** for ten searchable animations that work without an external GIF service. **GIF** still lets you pick a file from the phone. With an updated homeserver, Messenger accepts attachments up to 12 MiB and videos up to five minutes within that size. Previous pilot servers retain their existing 5 MiB limit.
 
@@ -26,7 +26,7 @@ Use **Share current location** to preview a single location and confirm which co
 
 Start a new conversation, choose **New group**, enter a name and select 2–99 verified contacts. Standard groups support 100 people in total, including the creator. Pending invitations reserve a place until the person declines or the invitation is withdrawn. Open the member list to see who has joined and how many places are used. The creator can invite more verified contacts from the same service. Groups above 32 people need an updated Messenger app for every participant and a homeserver configured for larger groups.
 
-Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. Alpha24 stores new group names and descriptions inside encrypted messages. A generic title is shown until the creator syncs with verified members. The service can still see membership, member labels, earlier room metadata and the reference to the encrypted details. New members receive messages sent after joining.
+Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. New group names, descriptions and member labels travel inside encrypted messages. A generic title is shown until the creator syncs with verified members. The service can still see membership, earlier public labels and metadata, and references to the encrypted details. New members receive messages sent after joining.
 
 In a verified group, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option. The poll creator can close voting.
 

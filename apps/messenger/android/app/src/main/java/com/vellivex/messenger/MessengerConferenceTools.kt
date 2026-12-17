@@ -75,7 +75,7 @@ internal fun ConferenceTools(
                 if (available()) session.media.toggle(camera = true)
             }) { Text(if (current.video) "Camera off" else "Camera on") }
         }
-        if (Build.VERSION.SDK_INT >= 31) ConferenceAudioOutput(available)
+        if (Build.VERSION.SDK_INT >= 31) CallAudioOutput(available = available)
     }
     if (state.participants.size > 1) {
         val raised = self in state.hands
@@ -122,41 +122,62 @@ private fun routeName(device: AudioDeviceInfo): String = when (device.type) {
     else -> "Audio device"
 }
 
+// Direct calls can outlive their dialog. Their foreground service owns the route until hang-up.
+internal class CallAudioSelection {
+    var selected by mutableStateOf(false)
+        private set
+
+    @RequiresApi(31)
+    fun select(manager: AudioManager, device: AudioDeviceInfo): Boolean = runCatching {
+        val current = manager.availableCommunicationDevices.firstOrNull { it.id == device.id && it.type == device.type }
+        (current != null && manager.setCommunicationDevice(current)).also { if (it) selected = true }
+    }.getOrDefault(false)
+
+    @RequiresApi(31)
+    fun clear(manager: AudioManager?): Boolean = runCatching {
+        if (selected) requireNotNull(manager).clearCommunicationDevice()
+        selected = false
+    }.isSuccess
+}
+
 /** Only routes this app's communications audio. Never change the system microphone or save a route. */
 @RequiresApi(31)
 @Composable
-private fun ConferenceAudioOutput(available: () -> Boolean) {
+internal fun CallAudioOutput(persistent: CallAudioSelection? = null, available: () -> Boolean) {
     val manager = LocalContext.current.getSystemService(AudioManager::class.java) ?: return
     var open by remember { mutableStateOf(false) }
-    var selected by remember { mutableStateOf(false) }
+    val route = persistent ?: remember { CallAudioSelection() }
     var failed by remember { mutableStateOf(false) }
-    DisposableEffect(manager) {
-        onDispose { if (selected) runCatching { manager.clearCommunicationDevice() } }
+    DisposableEffect(manager, route) {
+        onDispose { if (persistent == null) route.clear(manager) }
     }
     TextButton(onClick = { failed = false; open = true }) { Text("Audio output") }
     if (!open) return
-    val devices = runCatching { manager.availableCommunicationDevices }.getOrDefault(emptyList())
-    val active = runCatching { manager.communicationDevice?.id }.getOrNull()
+    var devices by remember(manager) { mutableStateOf(emptyList<AudioDeviceInfo>()) }
+    var active by remember(manager) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(manager) {
+        while (true) {
+            devices = runCatching { manager.availableCommunicationDevices }.getOrDefault(emptyList())
+            active = runCatching { manager.communicationDevice?.id }.getOrNull()
+            kotlinx.coroutines.delay(1_000)
+        }
+    }
     AlertDialog(onDismissRequest = { open = false },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text("Audio output") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (devices.isEmpty() || failed) Text("This output is unavailable. Check your connected devices.")
-                if (selected) TextButton(onClick = {
+                if (route.selected) TextButton(onClick = {
                     if (available()) {
-                        failed = runCatching { manager.clearCommunicationDevice() }.isFailure
-                        if (!failed) { selected = false; open = false }
+                        failed = !route.clear(manager)
+                        if (!failed) open = false
                     }
                 }) { Text("Use system default") }
                 for (device in devices) {
                     TextButton(onClick = {
                         if (available()) {
-                            val ok = runCatching {
-                                manager.availableCommunicationDevices.any { it.id == device.id } &&
-                                    manager.setCommunicationDevice(device)
-                            }.getOrDefault(false)
-                            if (ok) { selected = true; open = false } else failed = true
+                            if (route.select(manager, device)) open = false else failed = true
                         }
                     }) { Text(routeName(device) + if (device.id == active) " · Current" else "") }
                 }

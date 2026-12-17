@@ -23,6 +23,7 @@ import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -34,7 +35,14 @@ internal fun MessengerHistoryEntry(
     val documents = picker.documents
     val returned = documents.result
     val owner = state.userId
+    val access = LocalChatArchive.current
     var selection by remember(owner, state.recovery) { mutableStateOf<HistorySelection?>(null) }
+    LaunchedEffect(access, access?.requested) {
+        if (owner != null && access?.requested == true) {
+            access.requested = false
+            selection = HistorySelection(owner, HistoryAction.Reopen)
+        }
+    }
     LaunchedEffect(returned, owner, state.recovery) {
         if (owner == null && !state.hasSavedSession) {
             documents.result = null
@@ -46,7 +54,7 @@ internal fun MessengerHistoryEntry(
         }
     }
     if (owner != null && state.recovery == MessengerRecovery.Ready && (requested || selection != null)) {
-        key(owner, selection) {
+        key(owner, selection, access) {
             EncryptedHistoryPanel(owner, state, repository, picker, selection,
                 openLocal = { selection = HistorySelection(owner, HistoryAction.Reopen) },
                 close = { selection = null; onClose() })
@@ -76,6 +84,10 @@ private fun EncryptedHistoryPanel(
         else key.length == 64 && key.all { it in '0'..'9' || it in 'a'..'f' }
     val result = completed
     val history = result?.history
+    val access = LocalChatArchive.current
+    if (history != null) androidx.lifecycle.compose.LifecycleResumeEffect(history) {
+        onPauseOrDispose { completed = null; input = "" }
+    }
     fun select(action: HistoryAction, item: HistoryLine? = null) {
         try { picker.launch(owner, action, item) }
         catch (_: Exception) { error = "Unable to open Android’s file picker." }
@@ -92,9 +104,11 @@ private fun EncryptedHistoryPanel(
         progress = "Preparing encrypted history…"
         scope.launch {
             try {
+                if (request.action == HistoryAction.Import) access?.unlocked = null
                 completed = repository.transferHistory(context.contentResolver, request, key) { message ->
                     scope.launch { progress = message }
                 }
+                if (completed?.history != null) access?.available = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -138,6 +152,9 @@ private fun EncryptedHistoryPanel(
                         Text("Restoring replaces the previous local archive after verification. It leaves current conversations unchanged.")
                         OutlinedButton(onClick = { select(HistoryAction.Import) }) { Text("Restore from file") }
                         if (local) {
+                            if (access?.unlocked != null) TextButton(onClick = { access.unlocked = null }) {
+                                Text("Hide restored messages in all chats")
+                            }
                             Button(onClick = openLocal) { Text("Read restored history") }
                             if (!remove) TextButton(onClick = { remove = true }) { Text("Remove restored copy") }
                             else {
@@ -145,8 +162,9 @@ private fun EncryptedHistoryPanel(
                                 OutlinedButton(onClick = {
                                     scope.launch {
                                         try {
+                                            access?.unlocked = null
                                             val deleted = withContext(Dispatchers.IO) { repository.historyFile(owner).delete() }
-                                            if (deleted) { local = false; remove = false } else error = "Could not remove the local archive."
+                                            if (deleted) { local = false; remove = false; access?.available = false } else error = "Could not remove the local archive."
                                         } catch (cancelled: CancellationException) { throw cancelled }
                                         catch (_: Exception) { error = "Could not remove the local archive." }
                                     }
@@ -156,8 +174,17 @@ private fun EncryptedHistoryPanel(
                         }
                     }
                     selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, close)
-                    history != null -> HistoryBrowser(owner, state, repository, key, history,
-                        save = { select(HistoryAction.SaveAttachment, it) })
+                    history != null -> {
+                        if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {
+                            Text("Show local copies alongside live messages until you leave the app. Sender details come from the backup. Nothing is sent to other people.")
+                            Button(onClick = {
+                                access.unlocked = UnlockedHistory(history, key)
+                                close()
+                            }) { Text("Show in verified chats") }
+                        }
+                        HistoryBrowser(owner, state, repository, key, history,
+                            save = { select(HistoryAction.SaveAttachment, it) })
+                    }
                     result != null -> {
                         if (exporting) {
                             Text("Backup saved and verified", style = MaterialTheme.typography.titleMedium)
@@ -208,16 +235,22 @@ private fun ColumnScope.HistoryBrowser(
     var query by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<HistoryLine?>(null) }
     val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
-    val rows = remember(history, state.rooms, query) {
-        history.rows.filter { row ->
-            repository.historyAllowed(owner, row) && (query.isEmpty() ||
-                row.title.contains(query, true) || row.sender.contains(query, true) ||
-                row.body.contains(query, true) || row.attachment?.name?.contains(query, true) == true)
-        }.sortedByDescending { it.time }
+    val status by repository.blockSync.collectAsState()
+    var filtered by remember(history, state.rooms, query, status) { mutableStateOf<List<HistoryLine>?>(null) }
+    LaunchedEffect(history, state.rooms, query, status) {
+        val needle = query.trim()
+        filtered = withContext(Dispatchers.Default) {
+            history.rows.filter { row ->
+                ensureActive()
+                repository.historyAllowed(owner, row) && (row.title.contains(needle, true) || row.matchesHistory(needle))
+            }.sortedByDescending { it.time }
+        }
     }
-    Text("Read-only history · " + rows.size + " of " + history.rows.size + " messages")
+    val rows = filtered.orEmpty()
+    if (filtered == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+    else Text("Read-only history · " + rows.size + " of " + history.rows.size + " messages")
     if (history.counts.unavailable > 0) Text("Media messages unavailable at backup time: " + history.counts.unavailable)
-    if (rows.isEmpty() && query.isEmpty()) Text("Sync your chats and verify your contacts to see eligible messages.")
+    if (filtered != null && rows.isEmpty() && query.isEmpty()) Text("Sync your chats and verify your contacts to see eligible messages.")
     val row = selected
     if (row != null && row in rows && row.attachment != null && repository.historyAllowed(owner, row)) {
         val attachment = row.attachment

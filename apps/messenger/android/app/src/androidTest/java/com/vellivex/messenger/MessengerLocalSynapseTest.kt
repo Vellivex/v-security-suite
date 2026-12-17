@@ -91,6 +91,10 @@ class MessengerLocalSynapseTest {
             val rendered = renderContactCode(rightCode.qr)
             val decoded = try { readContactQr(rendered) } finally { rendered.recycle() }
             assertEquals(ContactCodeResult.Match, leftCode.check(decoded, alice.contactCode(aliceUserId, roomId, bobUserId)))
+            assertFalse(bob.rememberContactComparison(bobUserId, roomId, aliceUserId, leftCode))
+            assertTrue(bob.rememberContactComparison(bobUserId, roomId, aliceUserId, rightCode))
+            assertEquals(ContactComparison.Same, bob.state.value.selectedRoom?.contactComparison)
+            assertFalse("Saving a contact code must never approve SAS", bob.state.value.canSend)
             assertFalse("Comparing a contact code must never approve SAS", alice.state.value.canSend)
             assertTrue(alice.contactCode(aliceUserId, roomId, aliceUserId) == null)
 
@@ -127,6 +131,9 @@ class MessengerLocalSynapseTest {
                 }
             }
             assertTrue("The restored session could not reopen the encrypted room", bob.openRoom(roomId))
+            awaitState(bob, "Bob's saved contact comparison") {
+                it.selectedRoom?.contactComparison == ContactComparison.Same
+            }
             val received = awaitState(bob, "Bob's decrypted offline event") { state ->
                 state.messages.any { it.text == offlineMessage && it.delivery == MessengerDelivery.Received }
             }.messages.single { it.text == offlineMessage }

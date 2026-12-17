@@ -37,13 +37,43 @@ import kotlinx.coroutines.delay
 
 internal const val MAX_RECORDED_VOICE_MILLIS = 590_000
 
+// The recorder's media duration excludes paused intervals. Use only elapsed
+// realtime here so changing the phone's clock cannot extend a recording.
+internal class VoiceTimeline(private var mark: Long) {
+    private var recorded = 0L
+    var paused = false
+        private set
+    fun duration(now: Long) = recorded + if (paused) 0L else (now - mark).coerceAtLeast(0L)
+    fun pause(now: Long) {
+        check(!paused)
+        recorded = duration(now)
+        paused = true
+    }
+    fun resume(now: Long) {
+        check(paused)
+        mark = now
+        paused = false
+    }
+}
+
 // Keep the encoder's descriptor open but unlink its file immediately. Android can reclaim
 // it even if the process is killed before the recorder gets a lifecycle callback.
 private class VoiceCapture(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private var stream: RandomAccessFile? = null
-    var startedAt = 0L
-        private set
+    private lateinit var clock: VoiceTimeline
+    fun elapsed() = clock.duration(SystemClock.elapsedRealtime())
+    fun togglePause(): Boolean {
+        val active = checkNotNull(recorder)
+        if (clock.paused) {
+            active.resume()
+            clock.resume(SystemClock.elapsedRealtime())
+        } else {
+            active.pause()
+            clock.pause(SystemClock.elapsedRealtime())
+        }
+        return clock.paused
+    }
 
     fun start() {
         val dir = File(context.cacheDir, "messenger-voice-drafts")
@@ -65,14 +95,14 @@ private class VoiceCapture(private val context: Context) {
             active.setOutputFile(checkNotNull(stream).fd)
             active.prepare()
             active.start()
-            startedAt = SystemClock.elapsedRealtime()
+            clock = VoiceTimeline(SystemClock.elapsedRealtime())
         } catch (e: Exception) { close(); throw e } finally { if (temp.exists()) temp.delete() }
     }
 
     fun finish(): MessengerMediaDraft {
         val active = checkNotNull(recorder)
         val source = checkNotNull(stream)
-        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        val elapsed = elapsed()
         try {
             try { active.stop() } catch (e: RuntimeException) { if (elapsed < MAX_RECORDED_VOICE_MILLIS) throw e }
             val size = source.length()
@@ -99,6 +129,7 @@ internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, clos
     requestPermission: () -> Unit, permissionDenied: Boolean) {
     val context = LocalContext.current
     var recording by remember { mutableStateOf<VoiceCapture?>(null) }
+    var paused by remember(recording) { mutableStateOf(false) }
     var seconds by remember { mutableLongStateOf(0L) }
     val allowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     var error by remember { mutableStateOf<String?>(if (permissionDenied && !allowed) "Allow microphone access in Android to record a voice note." else null) }
@@ -113,7 +144,7 @@ internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, clos
     LaunchedEffect(recording) {
         val capture = recording ?: return@LaunchedEffect
         while (recording === capture) {
-            seconds = (SystemClock.elapsedRealtime() - capture.startedAt) / 1000
+            seconds = capture.elapsed() / 1000
             if (seconds * 1000 >= MAX_RECORDED_VOICE_MILLIS) { finish(); break }
             delay(200)
         }
@@ -123,7 +154,20 @@ internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, clos
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Voice note", style = MaterialTheme.typography.titleLarge)
         Text(error ?: if (recording == null) "Record up to 9 minutes 50 seconds. You can review your note before sending."
-            else "Recording · ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}")
+            else "${if (paused) "Paused" else "Recording"} · ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}")
+        recording?.let { capture ->
+            TextButton(onClick = {
+                if (recording === capture) try {
+                    paused = capture.togglePause()
+                    seconds = capture.elapsed() / 1000
+                } catch (_: RuntimeException) {
+                    // If pause failed, never leave the microphone running behind a paused indicator.
+                    capture.close()
+                    recording = null
+                    error = "The microphone stopped. Please try recording again."
+                }
+            }) { Text(if (paused) "Resume recording" else "Pause recording") }
+        }
         TextButton(onClick = {
             error = null
             if (recording != null) finish()

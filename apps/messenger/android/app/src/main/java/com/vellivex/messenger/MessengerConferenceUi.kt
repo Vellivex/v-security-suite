@@ -52,8 +52,11 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
     foreground: Boolean, onStatus: (String) -> Unit) {
     val context = LocalContext.current
     val calls = (context.applicationContext as MessengerApplication).calls
-    val supported = remember { conferenceWebViewSupported() }
-    if (!supported) return
+    val supported = remember { runCatching { conferenceWebViewSupported() }.getOrDefault(false) }
+    if (!supported) {
+        TextButton(onClick = { onStatus(CallOption.Unsupported.description) }) { Text("Conference unavailable") }
+        return
+    }
     var offer by remember { mutableStateOf<ConferenceAvailability?>(null) }
     var enable by remember { mutableStateOf(false) }
     var checking by remember { mutableStateOf(false) }
@@ -76,13 +79,22 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
         if (choice != null && granted(choice.video)) approved = choice
         else onStatus("Allow microphone access for a voice call and camera access for video.")
     }
-    LaunchedEffect(repository, room.id, room.canPublishConferenceMembership, room.hasConferenceCall, foreground) {
-        if (foreground) offer = try {
+    var retry by remember { mutableStateOf(0) }
+    var unavailable by remember(retry) { mutableStateOf(false) }
+    LaunchedEffect(repository, room.id, room.canPublishConferenceMembership, room.hasConferenceCall, foreground, retry) {
+        if (!foreground) return@LaunchedEffect
+        unavailable = false
+        offer = try {
             repository.conferenceAvailability(room.id)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) { null }
+        unavailable = offer == null
     }
+    if (unavailable) TextButton(onClick = {
+        onStatus("Check the group’s permissions and conference service. A verified group of three can call separately.")
+        retry++
+    }) { Text("Conference unavailable · Retry") }
     val capability = offer ?: return
     val endpoint = capability.service
     if (capability.powerEvent != null) {

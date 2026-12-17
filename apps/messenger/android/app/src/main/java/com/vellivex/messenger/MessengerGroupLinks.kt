@@ -21,7 +21,16 @@ data class MessengerGroupRequest(internal val code: String) {
     override fun toString() = "Group invitation request"
 }
 
-internal data class GroupReview(val roomId: String, val title: String, val applicant: String, val eventId: String, val actor: String)
+internal data class GroupReview(val roomId: String, val title: String, val applicant: String, val eventId: String,
+    val actor: String, val link: ActiveGroupLink)
+
+internal data class ActiveGroupLink(val code: String, val expires: Long, val once: Boolean) {
+    override fun toString() = "ActiveGroupLink"
+}
+
+internal data class GroupLinkStatus(val url: String = "", val expires: Long = 0L, val once: Boolean = false) {
+    override fun toString() = "GroupLinkStatus"
+}
 
 internal class GroupLink(val owner: String, val code: String) {
     init { require(matrixUserId(owner) == owner && owner.startsWith('@') && codePattern.matches(code)) }
@@ -43,7 +52,7 @@ internal fun parseGroupLink(input: String): GroupLink? {
 
 internal fun readGroupRequest(content: JSONObject): String? {
     if (content.optString("msgtype") != "m.text" || content.optString("body") != GROUP_REQUEST_BODY ||
-        content.has("m.relates_to") || content.has("m.new_content") || content.has("com.vellivex.forwarded")) return null
+        content.keys().asSequence().any { it !in setOf("msgtype", "body", GROUP_REQUEST_FIELD, "m.mentions") }) return null
     return (content.opt(GROUP_REQUEST_FIELD) as? String)?.takeIf(codePattern::matches)
 }
 
@@ -55,23 +64,36 @@ internal class GroupLinkStore(private val directory: File) {
         return File(directory, scope + linkEncoder.encodeToString(hash))
     }
 
-    fun current(room: String, now: Long = System.currentTimeMillis()): String? {
+    fun current(room: String, now: Long = System.currentTimeMillis()): String? = active(room, now)?.code
+
+    fun active(room: String, now: Long = System.currentTimeMillis()): ActiveGroupLink? {
         val path = file("group-link-", room)
         if (!path.isFile || path.length() !in 34L..64L) return null
-        val raw = path.readText()
-        val expiry = raw.substringBefore(' ').toLongOrNull() ?: return null
-        if (expiry <= now || expiry - now > LINK_LIFETIME) return null
-        return raw.substringAfter(' ').takeIf(codePattern::matches)
+        // Accept the prior two-field format as a reusable link until its original expiry.
+        val fields = path.readText().split(' ')
+        if (fields.size != 2 && !(fields.size == 3 && fields[2] == "once")) return null
+        val expiry = fields[0].toLongOrNull() ?: return null
+        if (now < 0L || expiry <= now || expiry - now > LINK_LIFETIME || !codePattern.matches(fields[1])) return null
+        return ActiveGroupLink(fields[1], expiry, fields.size == 3)
     }
 
-    fun issue(room: String, now: Long = System.currentTimeMillis()): String {
+    fun issue(room: String, now: Long = System.currentTimeMillis(), once: Boolean = false): String {
         val code = linkEncoder.encodeToString(ByteArray(24).also(SecureRandom()::nextBytes))
         val next = File.createTempFile("issuing-", ".tmp", directory)
         try {
-            next.outputStream().use { it.write("${now + LINK_LIFETIME} $code".encodeToByteArray()); it.fd.sync() }
+            val suffix = if (once) " once" else ""
+            next.outputStream().use { it.write("${now + LINK_LIFETIME} $code$suffix".encodeToByteArray()); it.fd.sync() }
             Files.move(next.toPath(), file("group-link-", room).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { next.delete() }
         return code
+    }
+
+    // Serialized by the repository gate. Consume before attempting the network write,
+    // so an ambiguous response or app restart cannot turn one approval into two.
+    fun claim(room: String, expected: ActiveGroupLink, now: Long = System.currentTimeMillis()): Boolean {
+        if (active(room, now) != expected) return false
+        if (expected.once) Files.delete(file("group-link-", room).toPath())
+        return true
     }
 
     fun revoke(room: String) { Files.deleteIfExists(file("group-link-", room).toPath()) }
@@ -100,4 +122,4 @@ internal fun JSONObject.addGroupMentions(room: MessengerRoom, text: String): JSO
     return this
 }
 
-internal enum class GroupLinkAction { Read, Create, Revoke }
+internal enum class GroupLinkAction { Read, Create, CreateOnce, Revoke }

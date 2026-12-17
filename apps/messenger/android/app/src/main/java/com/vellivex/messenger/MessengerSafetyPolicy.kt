@@ -23,6 +23,7 @@ internal data class MessengerSafetyPolicy(
     val hidden: Map<String, Set<String>> = emptyMap(),
     val accountBlocks: AccountBlocks? = null,
     val incomingTimers: IncomingTimers = IncomingTimers(),
+    val sharedTimers: Map<String, SharedTextTimer> = emptyMap(),
 ) {
     // A remote unblock never removes a separate phone-only rule.
     val blocked = phoneUsers + accountBlocks?.users.orEmpty()
@@ -33,8 +34,10 @@ internal data class MessengerSafetyPolicy(
         else copy(phoneUsers = if (block) phoneUsers + id else phoneUsers - id)
 
     fun allows(room: String, sender: String, eventId: String, timestamp: Long) =
-        sender !in blocked && room !in blockedGroups && timestamp > (clearedThrough[room] ?: Long.MIN_VALUE) &&
-            eventId !in hidden[room].orEmpty()
+        sender !in blocked && room !in blockedGroups && !deleted(room, eventId, timestamp)
+
+    fun deleted(room: String, eventId: String, timestamp: Long): Boolean =
+        timestamp <= (clearedThrough[room] ?: Long.MIN_VALUE) || eventId in hidden[room].orEmpty()
 
     fun visibleRoom(room: MessengerRoom): MessengerRoom? {
         if (room.id in blockedGroups || room.peerId in blocked) return null
@@ -72,6 +75,7 @@ internal data class MessengerSafetyPolicy(
                 }
             }
             .put("groups", JSONArray(phoneGroups.toList())).put("times", times)
+            .put("sharedTimers", packSharedTimers(sharedTimers))
             .put("hidden", markers).put("incomingTimers", incomingTimers.encode()).toString().encodeToByteArray()
     }
 
@@ -91,6 +95,7 @@ internal data class MessengerSafetyPolicy(
                     AccountBlocks(ids(it.getJSONArray("users")), ids(it.getJSONArray("rooms")))
                 } else null,
                 incomingTimers = IncomingTimers.decode(json),
+                sharedTimers = unpackSharedTimers(json),
             )
         }
     }

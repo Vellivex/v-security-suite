@@ -66,6 +66,7 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
     val peer = room.peerId ?: return
     var current by remember { mutableStateOf<MessengerContactCode?>(null) }
     var working by remember { mutableStateOf(true) }
+    var confirming by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<ContactCodeResult?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
@@ -73,13 +74,14 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
     LaunchedEffect(attempt) {
         working = true
         status = null
+        confirming = false
         current = repository.contactCode(account, room.id, peer)
         working = false
     }
     LifecycleResumeEffect(Unit) {
         onPauseOrDispose {
             // Keep Android's camera permission prompt usable, but never carry a result through a lock.
-            if (status != null || working) close()
+            if (status != null || working || confirming) close()
         }
     }
     // Do not let a stale result linger on an unattended screen.
@@ -120,6 +122,12 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                 Text(peer, style = MaterialTheme.typography.bodySmall)
                 if (working) Text("Checking both keys…")
                 else if (code != null) {
+                    when (room.contactComparison) {
+                        ContactComparison.Changed -> Text("This code has changed. Check with your contact in person before replacing the saved code.",
+                            color = MaterialTheme.colorScheme.error)
+                        ContactComparison.Same -> Text("Matches the comparison saved on this phone.")
+                        else -> Unit
+                    }
                     val bitmap = remember(code) { renderContactCode(code.qr).asImageBitmap() }
                     Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
                     Text(code.display, fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 21.sp)
@@ -134,7 +142,32 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                             else MaterialTheme.colorScheme.onSurface)
                     Text("This compares the two account keys. It never changes who you trust. Use Verify contact to approve a new identity.",
                         style = MaterialTheme.typography.bodySmall)
-                    Button(onClick = { scanning = true; status = null }) { Text("Scan their code") }
+                    if (!confirming) {
+                        Button(onClick = { scanning = true; status = null }) { Text("Scan their code") }
+                        if (room.contactComparison != ContactComparison.Same &&
+                            (status == null || status == ContactCodeResult.Match)) {
+                            TextButton(onClick = { confirming = true }) {
+                                Text(if (status == ContactCodeResult.Match) "Save this comparison" else "I compared all four lines")
+                            }
+                        }
+                        TextButton(onClick = { attempt++ }) { Text("Check again") }
+                    } else {
+                        Text("Save only if the codes match. This phone will keep the comparison until sign-out and ask the server for both public keys when you open this chat online. If they change or the check fails, sending pauses.",
+                            style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = {
+                            working = true
+                            scope.launch {
+                                if (repository.rememberContactComparison(account, room.id, peer, code)) close()
+                                else {
+                                    current = null
+                                    status = ContactCodeResult.Stale
+                                    confirming = false
+                                    working = false
+                                }
+                            }
+                        }) { Text("Codes match, remember on this phone") }
+                        TextButton(onClick = { confirming = false }) { Text("Cancel") }
+                    }
                 } else {
                     Text(if (status == ContactCodeResult.Stale) "The keys changed or could not be checked. Compare both phones again."
                         else "Both keys are required. Check the connection and try again.")
