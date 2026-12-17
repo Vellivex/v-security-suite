@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock|call-lock-compact|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -447,6 +447,21 @@ case "$suite" in
     run_instrumentation MessengerRelayCustodyTest
     node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}"
     exit ;;
+  call-lock|call-lock-compact)
+    [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || exit 1
+    if [[ $suite == call-lock-compact ]]; then
+      "${adb[@]}" shell wm size 720x1280
+      "${adb[@]}" shell wm density 320
+    fi
+    "${adb[@]}" shell wm size
+    "${adb[@]}" shell wm density
+    result=0
+    for mode in call-background call-card call-card-denied; do
+      echo "Exercising $mode"
+      run_incoming_call "$mode" || result=1
+    done
+    run_instrumentation 'MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer' || result=1
+    exit "$result" ;;
   call-voice|call-video|call-background|call-card|call-card-denied)
     result=0
     if [[ $suite == call-voice ]]; then
