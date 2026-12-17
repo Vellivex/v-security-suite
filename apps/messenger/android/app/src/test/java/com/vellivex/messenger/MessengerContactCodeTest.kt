@@ -13,6 +13,36 @@ class MessengerContactCodeTest {
     private val a = MessengerContactCode.from(alice, key(0), bob, key(1))
     private val b = MessengerContactCode.from(bob, key(1), alice, key(0))
 
+    @Test fun onlyAnUnavailableSavedCheckCanRecoverAfterOpeningDuringRestore() {
+        val transient = ContactComparison.Unavailable
+        val room = MessengerRoom("room", "Title", bob, MessengerMembership.Joined, true, false,
+            contactComparison = transient)
+        fun eligible(snapshot: MessengerRoom = room, hold: ContactComparison? = transient) =
+            snapshot.retrySavedComparison("room", true, true, hold, false)
+        assertFalse(room.retrySavedComparison("room", false, true, transient, false))
+        assertTrue(eligible())
+        assertFalse(room.retrySavedComparison(null, true, true, transient, false))
+        assertFalse(room.retrySavedComparison("other", true, true, transient, false))
+        assertFalse(room.retrySavedComparison("room", true, false, transient, false))
+        assertFalse(room.retrySavedComparison("room", true, true, transient, true))
+        for (other in ContactComparison.entries.filterNot { it == transient }) {
+            assertFalse(eligible(hold = other))
+            assertFalse(eligible(room.copy(contactComparison = other)))
+        }
+        assertFalse(eligible(hold = null))
+        assertFalse(eligible(room.copy(contactKeyChanged = true)))
+        assertFalse(eligible(room.copy(encrypted = false)))
+        assertFalse(eligible(room.copy(isGroup = true)))
+        assertFalse(eligible(room.copy(selfNotes = true)))
+        assertFalse(eligible(room.copy(peerId = null)))
+        assertFalse(eligible(room.copy(membership = MessengerMembership.Invited)))
+        val saved = ComparedContactCodes().remember(bob, a, a)
+        assertEquals(transient, saved.compare(bob, a, transient))
+        assertEquals(ContactComparison.Same, saved.compare(bob, a))
+        val changed = MessengerContactCode.from(alice, key(0), bob, key(3))
+        assertEquals(ContactComparison.Changed, saved.compare(bob, changed))
+    }
+
     @Test fun replacingEvenAnUnverifiedKeyInvalidatesTheDisplayedCode() {
         val original = ContactKeyRevision(key(2))
         val same = ContactKeyRevision(key(2))

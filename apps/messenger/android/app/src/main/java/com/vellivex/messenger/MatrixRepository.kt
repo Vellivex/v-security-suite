@@ -1498,7 +1498,8 @@ class MatrixRepository internal constructor(
     private suspend fun queryContactCode(c: Connection, peer: String): MessengerContactCode? {
         var reason = ContactComparison.Unavailable
         // A cancelled refresh must not leave the previous success in force.
-        if (comparisons(c)?.contains(peer) == true) c.comparisonHolds[peer] = reason
+        if (comparisons(c)?.contains(peer) == true && c.comparisonHolds[peer] != ContactComparison.Disagreement)
+            c.comparisonHolds[peer] = reason
         val checked = try {
             withTimeoutOrNull(E2EE_SETUP_TIMEOUT_MS) {
                 val before = sdkContactCode(c, peer, true) ?: return@withTimeoutOrNull null
@@ -1916,12 +1917,38 @@ class MatrixRepository internal constructor(
         }
     }
 
+    // A restored room may be opened before RUNNING or before both identities
+    // have arrived. Recheck only that room during normal refresh. The operation
+    // gate serialises this with account, block, manual verification and room edits.
+    private suspend fun recoverSelectedComparison(c: Connection, room: Room, snapshot: MessengerRoom): MessengerRoom? {
+        val peer = snapshot.peerId ?: return snapshot
+        if (c.comparisonHolds[peer] != ContactComparison.Unavailable) return snapshot
+        val screen = state.value
+        if (closed || connection !== c || screen.userId != c.client.userId() ||
+            screen.recovery != MessengerRecovery.Ready || !erasure.permitsSessionAccess() ||
+            !snapshot.retrySavedComparison(screen.selectedRoomId, screen.connection == MessengerConnection.Synced,
+                comparisons(c)?.contains(peer) == true, c.comparisonHolds[peer], peer in c.safety.policy.blocked)
+        ) return snapshot
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < c.comparisonRetryAt || !hasJoinedPair(room)) return snapshot
+        // A failed read retains the hold. Delays also apply when a service is unavailable.
+        c.comparisonRetryAt = now + 10_000L
+        val checked = queryContactCode(c, peer)
+        if (checked == null) c.comparisonRetryAt = android.os.SystemClock.elapsedRealtime() + 10_000L
+        else c.comparisonRetryAt = 0L
+        // Rebuild from the authenticated SDK state even on failure. A successful
+        // directory read cannot replace a saved fingerprint or grant SDK trust.
+        return roomSnapshot(c, room)?.takeIf { sameRoomRoster(snapshot, it) }
+    }
+
     private suspend fun refresh(c: Connection, strictHistory: Boolean = false) {
         val all = c.client.rooms()
         val visible = try {
             all.mapNotNull { room ->
                 try {
-                    roomSnapshot(c, room)?.let { snapshot -> withGroupTitle(c, room, snapshot) }
+                    roomSnapshot(c, room)?.let { snapshot ->
+                        if (strictHistory) snapshot else recoverSelectedComparison(c, room, snapshot)
+                    }?.let { snapshot -> withGroupTitle(c, room, snapshot) }
                 } catch (error: ClientException) {
                     // A transient room failure must never replace a good automatic backup with a partial one.
                     if (strictHistory) throw error
@@ -3788,6 +3815,7 @@ class MatrixRepository internal constructor(
         var pendingNames: Map<String, String>? = null
         var comparisons: ComparedContactCodes? = null
         val comparisonHolds = mutableMapOf<String, ContactComparison>()
+        var comparisonRetryAt = 0L
         val notifiedEvents = linkedSetOf<String>()
         val groupCallOrigins = linkedMapOf<String, GroupCallOrigin>()
         var syncedRoomIds: Set<String>? = null

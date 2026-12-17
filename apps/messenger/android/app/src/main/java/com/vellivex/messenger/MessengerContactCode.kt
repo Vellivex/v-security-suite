@@ -85,6 +85,14 @@ enum class ContactComparison {
     val requiresCheck: Boolean get() = this == Changed || this == Unavailable || this == Disagreement
 }
 
+// Only a transient failure on the open direct chat may recover automatically.
+// An observed key change or disagreement requires a manual comparison.
+internal fun MessengerRoom.retrySavedComparison(
+    selected: String?, online: Boolean, saved: Boolean, held: ContactComparison?, blocked: Boolean,
+): Boolean = id == selected && online && saved && !blocked && peerId != null && !isGroup && !selfNotes &&
+    membership == MessengerMembership.Joined && encrypted && !contactKeyChanged &&
+    contactComparison == ContactComparison.Unavailable && held == ContactComparison.Unavailable
+
 internal class ComparedContactCodes private constructor(private val records: Map<String, String>) {
     constructor() : this(emptyMap())
 
