@@ -10,7 +10,7 @@ import java.net.URLEncoder
 private const val GROUP_ADMIN = 50
 private const val ENCRYPTED_EVENT = "m.room.encrypted"
 
-internal enum class GroupEdit { Promote, Demote, Remove, AdminPosting, EveryonePosting, AdminInvites, CreatorInvites, Description, Title, Label }
+internal enum class GroupEdit { Promote, Demote, Remove, AdminPosting, EveryonePosting, AdminInvites, CreatorInvites, Description, Title, Label, HideOldName }
 
 internal data class GroupChange(val action: GroupEdit, val member: String = "", val text: String = "",
     val replaceUnavailable: Boolean = false)
@@ -63,6 +63,8 @@ internal class GroupPermissions(private val power: JSONObject, private val creat
             GroupEdit.AdminPosting, GroupEdit.EveryonePosting -> return isOwner(actor) && ordinary == 0 &&
                 power.optInt("events_default", 0) == 0 && posting in setOf(0, GROUP_ADMIN) &&
                 (change.action == GroupEdit.AdminPosting) != restricted
+            GroupEdit.HideOldName -> return isOwner(actor) && members.all { it.verified } &&
+                change.text.isEmpty() && change.member.isEmpty()
             GroupEdit.Description, GroupEdit.Title -> return isOwner(actor) && members.all { it.verified } &&
                 if (change.action == GroupEdit.Title) validPrivateGroupName(change.text) else safeGroupDescription(change.text)
             else -> Unit
@@ -113,6 +115,7 @@ internal data class GroupDetails(val roomId: String, val actor: String, val role
         return when (change.action) {
             GroupEdit.Title -> title.isNotEmpty() || source.initial || unavailable
             GroupEdit.Description -> title.isNotEmpty()
+            GroupEdit.HideOldName -> source.nameStillPublic && validPrivateGroupName(title)
             else -> false
         }
     }
@@ -130,7 +133,7 @@ internal class GroupAdminHttp(origin: String, private val session: Session, room
 
     fun apply(details: GroupDetails, change: GroupChange, power: JSONObject) {
         val actor = details.actor
-        require(change.action != GroupEdit.Title && change.action != GroupEdit.Description)
+        require(change.action !in setOf(GroupEdit.Title, GroupEdit.Description, GroupEdit.HideOldName))
         require(session.userId == actor && details.roles.allows(actor, change, details.members))
         val path = "state/m.room.power_levels"
         // Avoid overwriting a newer permission edit while waiting for local SDK sync.
@@ -144,7 +147,7 @@ internal class GroupAdminHttp(origin: String, private val session: Session, room
         when (change.action) {
             GroupEdit.Label -> error("Group labels are updated by the active member through the SDK.")
             GroupEdit.Remove -> request("kick", "POST", JSONObject().put("user_id", change.member))
-            GroupEdit.Title, GroupEdit.Description -> error("Group details require encrypted SDK events.")
+            GroupEdit.Title, GroupEdit.Description, GroupEdit.HideOldName -> error("Group details require encrypted SDK events.")
             else -> request(path, "PUT", details.roles.updated(actor, change, details.members))
         }
     }

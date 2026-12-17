@@ -560,10 +560,12 @@ private fun RestoreBackgroundAlerts(model: MessengerViewModel) {
     val state by model.repository.state.collectAsStateWithLifecycle()
     val settings = (context.applicationContext as MessengerApplication).alertPreferences
     val requested by settings.enabled.collectAsStateWithLifecycle()
-    val ready = state.recovery == MessengerRecovery.Ready
-    LifecycleResumeEffect(requested, ready) {
-        if (requested && ready && !MessengerBackgroundSyncService.running.value) {
-            MessengerBackgroundSyncService.start(context)
+    // A saved session may still need its network when the app is reopened after a
+    // reboot or an app update. Do not turn alerts back on if the user opted out.
+    val restorable = state.needsSessionRestore || state.recovery == MessengerRecovery.Ready
+    LifecycleResumeEffect(requested, restorable) {
+        if (requested && restorable && !MessengerBackgroundSyncService.running.value) {
+            MessengerBackgroundSyncService.resumeIfEnabled(context)
         }
         onPauseOrDispose {}
     }
@@ -1416,8 +1418,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(when (room.contactComparison) {
-                    ContactComparison.Changed -> "Your saved code no longer matches. Compare both phones in person."
-                    ContactComparison.Disagreement -> "This phone and the server disagree about the keys. Reconnect and check again."
+                    ContactComparison.Changed -> "A saved contact code changed. Compare both phones in person."
+                    ContactComparison.Disagreement -> "This phone and the server reported different keys. Compare both phones again."
                     else -> "Could not check the saved contact code. Reconnect and check again."
                 } + " Sending is paused.", modifier = Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
@@ -1785,7 +1787,7 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, re
                     color = Muted, fontSize = 12.sp)
                 val alertStatus = when {
                     !alertsRequested -> "Background alerts are off"
-                    !alertsAllowed -> "Android is blocking message notifications"
+                    !alertsAllowed -> "Android is blocking message and call alerts"
                     alertsRunning -> "Background alerts are on"
                     else -> "Background alerts are paused"
                 }

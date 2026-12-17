@@ -16,6 +16,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -29,7 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,7 +53,16 @@ class MessengerBackgroundSyncService : Service() {
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
     private val reconnect = Channel<Unit>(Channel.CONFLATED)
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { reconnect.trySend(Unit) }
+        private var lastUsable: Network? = null
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (capabilities.permitsInternet()) {
+                if (network != lastUsable) reconnect.trySend(Unit)
+                lastUsable = network
+            } else if (network == lastUsable) lastUsable = null
+        }
+        override fun onLost(network: Network) {
+            if (lastUsable == network) lastUsable = null
+        }
     }
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -71,13 +81,24 @@ class MessengerBackgroundSyncService : Service() {
         }
         if (intent?.action == MessengerGroupCallNotifications.DECLINE) {
             val id = MessengerGroupCallNotifications.takeDecline(intent)
-            if (foreground && id != null) scope.launch { repository.declineGroupCall(id) }
+            if (foreground && id != null) scope.launch {
+                val state = repository.state.value
+                val self = state.userId ?: return@launch
+                val event = repository.incomingGroupCall.value ?: return@launch
+                if (event.call.id == id && repository.incomingCall.value == null &&
+                    state.allowsRinging(event, System.currentTimeMillis()) && canRing(self, event.call.roomId))
+                    repository.declineGroupCall(id)
+            }
             if (!foreground) stopSelf()
             return if (foreground) START_STICKY else START_NOT_STICKY
         }
         if (intent?.action == MessengerCallNotifications.ACTION_DECLINE) {
             val callId = MessengerCallNotifications.declineRequest(intent)
-            if (foreground && callId != null) scope.launch { repository.declineIncomingCall(callId) }
+            if (foreground && callId != null) scope.launch {
+                val invite = repository.incomingCall.value ?: return@launch
+                if (invite.callId == callId && repository.state.value.allowsRinging(invite, System.currentTimeMillis()) &&
+                    canRing(invite.callee, invite.roomId)) repository.declineIncomingCall(callId)
+            }
             if (!foreground) stopSelf()
             return if (foreground) START_STICKY else START_NOT_STICKY
         }
@@ -122,37 +143,41 @@ class MessengerBackgroundSyncService : Service() {
             }
         }
         scope.launch {
-            combine(repository.incomingCall, appVisible, messenger.alertPreferences.revision) { call, visible, _ ->
-                val canRing = call != null && messenger.calls.current == null && !messenger.calls.groupCallActive &&
-                    call.callee == repository.state.value.userId &&
-                    call.expiresAt > System.currentTimeMillis() && !visible && messenger.alertPreferences.enabled.value &&
-                    !messenger.emergency.phase().blocksMessenger && !messenger.alertPreferences.isMuted(call.callee, call.roomId) &&
-                    channelEnabled(notifications, MessengerCallNotifications.CHANNEL)
-                if (canRing) call else null
-            }.distinctUntilChanged().collect { call ->
-                if (call == null) {
+            combine(repository.incomingCall, appVisible, messenger.alertPreferences.revision,
+                repository.state) { call, visible, _, current ->
+                if (call != null && current.allowsRinging(call, System.currentTimeMillis()) &&
+                    canRing(call.callee, call.roomId)) call to visible else null
+            }.distinctUntilChanged().collect { pending ->
+                if (pending == null || pending.second) {
                     if (postedCall != null) notifications.cancel(MessengerCallNotifications.ID)
                     postedCall = null
-                    // Keep a just-tapped Answer ticket valid until the activity receives its intent.
-                    if (repository.incomingCall.value == null) MessengerCallNotifications.invalidate()
+                    // Opening the foreground activity must not invalidate a just-tapped Answer.
+                    if (pending == null) MessengerCallNotifications.invalidate()
+                    else MessengerCallNotifications.retainOnly(pending.first)
                 } else {
+                    val call = pending.first
                     postNotification(MessengerCallNotifications.ID, MessengerCallNotifications.notification(this@MessengerBackgroundSyncService, call))
                     postedCall = call.callId
                 }
             }
         }
         scope.launch {
-            combine(repository.incomingGroupCall, repository.incomingCall, appVisible, messenger.alertPreferences.revision) { event, direct, visible, _ ->
-                event?.takeIf { !visible && direct == null && messenger.calls.current == null && !messenger.calls.groupCallActive &&
-                    messenger.alertPreferences.enabled.value && !messenger.emergency.phase().blocksMessenger && it.call.current() &&
-                    repository.state.value.userId?.let { self -> !messenger.alertPreferences.isMuted(self, it.call.roomId) } == true &&
-                    channelEnabled(notifications, MessengerCallNotifications.CHANNEL) }
-            }.distinctUntilChanged().collect { event ->
-                if (event == null) {
+            combine(repository.incomingGroupCall, repository.incomingCall, appVisible, messenger.alertPreferences.revision,
+                repository.state) { event, direct, visible, _, current ->
+                val self = current.userId
+                if (self != null && direct == null && event != null &&
+                    current.allowsRinging(event, System.currentTimeMillis()) && canRing(self, event.call.roomId))
+                    Triple(event.call, self, visible) else null
+            }.distinctUntilChanged().collect { pending ->
+                if (pending == null || pending.third) {
                     notifications.cancel(MessengerGroupCallNotifications.ID)
-                    if (repository.incomingGroupCall.value == null) MessengerGroupCallNotifications.invalidate()
-                } else postNotification(MessengerGroupCallNotifications.ID,
-                    MessengerGroupCallNotifications.notification(this@MessengerBackgroundSyncService, event.call))
+                    if (pending == null) MessengerGroupCallNotifications.invalidate()
+                    else MessengerGroupCallNotifications.retainOnly(pending.first, pending.second)
+                } else {
+                    val (call, self) = pending
+                    postNotification(MessengerGroupCallNotifications.ID,
+                        MessengerGroupCallNotifications.notification(this@MessengerBackgroundSyncService, call, self))
+                }
             }
         }
         scope.launch {
@@ -182,35 +207,63 @@ class MessengerBackgroundSyncService : Service() {
         return START_STICKY
     }
 
+    private fun canRing(account: String, room: String): Boolean =
+        messenger.calls.current == null && !messenger.calls.groupCallActive &&
+            messenger.alertPreferences.enabled.value && !messenger.emergency.phase().blocksMessenger &&
+            !messenger.alertPreferences.isMuted(account, room) &&
+            channelEnabled(notifications, MessengerCallNotifications.CHANNEL)
+
+    private fun NetworkCapabilities.permitsInternet(): Boolean =
+        hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            !hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+
+    private fun restoreState(): AlertRestoreState {
+        val state = repository.state.value
+        if (!foreground || !state.hasSavedSession || !messenger.alertPreferences.enabled.value ||
+            messenger.emergency.phase().blocksMessenger || !notificationsAllowed(this)) return AlertRestoreState.Stop
+        if (state.userId != null) return AlertRestoreState.Ready
+        if (state.busy) return AlertRestoreState.Busy
+        // Do not depend on Android's connectivity probe. It can be disabled by the user.
+        val online = try {
+            val manager = connectivity
+            manager == null || manager.activeNetwork?.let { manager.getNetworkCapabilities(it)?.permitsInternet() } == true
+        } catch (_: SecurityException) { true }
+        return if (online) AlertRestoreState.Try else AlertRestoreState.Offline
+    }
+
     private fun restoreWhenConnected() {
-        scope.launch {
-            for (signal in reconnect) {
-                for (pause in listOf(0L, 5_000L, 20_000L)) {
-                    if (pause > 0) delay(pause)
-                    val state = repository.state.value
-                    if (state.userId != null) return@launch
-                    if (!state.hasSavedSession || !messenger.alertPreferences.enabled.value ||
-                        messenger.emergency.phase().blocksMessenger || !notificationsAllowed(this@MessengerBackgroundSyncService)) {
-                        stopSelf()
-                        return@launch
-                    }
-                    if (repository.restore()) return@launch
-                }
-                // Another network transition retries restoration without polling throughout an outage.
-            }
-        }
         try {
             connectivity?.registerDefaultNetworkCallback(networkCallback)
             listensForNetwork = connectivity != null
         } catch (_: RuntimeException) {
-            // One restore attempt series is still possible when network callbacks are unavailable.
+            // A bounded timer still handles recovery when callbacks are unavailable.
         }
-        reconnect.trySend(Unit)
+        scope.launch {
+            try {
+                val restored = restoreAlertSession(::restoreState, repository::restore) { timeout ->
+                    withTimeoutOrNull(timeout) { reconnect.receiveCatching().getOrNull() } != null
+                }
+                if (!restored) stopSelf()
+            } finally {
+                // Once a session is open, the Matrix SDK owns subsequent connectivity changes.
+                releaseNetworkListener()
+            }
+        }
+    }
+
+    private fun releaseNetworkListener() {
+        if (!listensForNetwork) return
+        listensForNetwork = false
+        try {
+            connectivity?.unregisterNetworkCallback(networkCallback)
+        } catch (_: IllegalArgumentException) {
+            // The OS has already dropped this registration.
+        }
     }
 
     override fun onDestroy() {
         if (listensForScreenOff) unregisterReceiver(screenOff)
-        if (listensForNetwork) connectivity?.unregisterNetworkCallback(networkCallback)
+        releaseNetworkListener()
         reconnect.close()
         scope.cancel()
         clearLastMessage()
@@ -383,7 +436,7 @@ class MessengerBackgroundSyncService : Service() {
             }
         }
 
-        private fun channelEnabled(manager: NotificationManager, channel: String): Boolean =
+        internal fun channelEnabled(manager: NotificationManager, channel: String): Boolean =
             manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
 
         private fun notificationsAllowed(context: Context): Boolean {

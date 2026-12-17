@@ -85,6 +85,15 @@ enum class ContactComparison {
     val requiresCheck: Boolean get() = this == Changed || this == Unavailable || this == Disagreement
 }
 
+// Recheck the exact room and account even when a notification was already displayed.
+internal fun MessengerRoom.permitsVerifiedDirectCall(room: String, peer: String): Boolean =
+    id == room && !isGroup && !selfNotes && peerId == peer && membership == MessengerMembership.Joined &&
+        encrypted && peerVerified && !contactKeyChanged && !contactComparison.requiresCheck
+
+internal fun MessengerState.permitsIncomingAnswer(invite: MessengerCallInvite): Boolean =
+    userId == invite.callee && recovery == MessengerRecovery.Ready &&
+        rooms.any { it.permitsVerifiedDirectCall(invite.roomId, invite.caller) }
+
 // Only a transient failure on the open direct chat may recover automatically.
 // An observed key change or disagreement requires a manual comparison.
 internal fun MessengerRoom.retrySavedComparison(
@@ -93,7 +102,8 @@ internal fun MessengerRoom.retrySavedComparison(
     membership == MessengerMembership.Joined && encrypted && !contactKeyChanged &&
     contactComparison == ContactComparison.Unavailable && held == ContactComparison.Unavailable
 
-internal class ComparedContactCodes private constructor(private val records: Map<String, String>) {
+internal class ComparedContactCodes private constructor(private val records: Map<String, Entry>) {
+    private data class Entry(val digest: String, val warning: ContactComparison? = null)
     constructor() : this(emptyMap())
 
     operator fun contains(peer: String) = peer in records
@@ -101,20 +111,38 @@ internal class ComparedContactCodes private constructor(private val records: Map
     fun compare(peer: String, current: MessengerContactCode?, hold: ContactComparison? = null): ContactComparison {
         val expected = records[peer] ?: return ContactComparison.None
         return when {
+            current != null && current.digits != expected.digest -> ContactComparison.Changed
+            expected.warning != null -> expected.warning
             current == null -> ContactComparison.Unavailable
-            current.digits != expected -> ContactComparison.Changed
             hold?.requiresCheck == true -> hold
             else -> ContactComparison.Same
         }
     }
 
-    fun remember(peer: String, displayed: MessengerContactCode, checked: MessengerContactCode?): ComparedContactCodes {
-        require(matrixUserId(peer) == peer && checked?.qr == displayed.qr)
-        return ComparedContactCodes(records + (peer to displayed.digits))
+    // Only persist a confirmed problem for a contact the user already opted to remember.
+    // An offline lookup is recoverable. A conflicting result must survive a return to
+    // the old key, a subsequent matching lookup and a restart until explicit comparison.
+    fun flag(peer: String, problem: ContactComparison): ComparedContactCodes {
+        require(problem == ContactComparison.Changed || problem == ContactComparison.Disagreement)
+        val saved = records[peer] ?: return this
+        if (saved.warning != null) return this
+        return ComparedContactCodes(records + (peer to saved.copy(warning = problem)))
     }
 
-    fun encode() = JSONObject().also { json -> records.forEach { (id, hash) -> json.put(id, hash) } }
-        .toString().encodeToByteArray()
+    fun remember(peer: String, displayed: MessengerContactCode, checked: MessengerContactCode?): ComparedContactCodes {
+        require(matrixUserId(peer) == peer && checked?.qr == displayed.qr)
+        return ComparedContactCodes(records + (peer to Entry(displayed.digits)))
+    }
+
+    // Keep the original digest-only form for ordinary entries. Older readers reject
+    // a flagged entry as unreadable instead of treating it as an unchecked contact.
+    fun encode() = JSONObject().also { json ->
+        records.forEach { (id, saved) ->
+            val warning = saved.warning
+            if (warning == null) json.put(id, saved.digest)
+            else json.put(id, JSONObject().put("digest", saved.digest).put("warning", warning.name))
+        }
+    }.toString().encodeToByteArray()
 
     fun sameRecords(other: ComparedContactCodes) = records == other.records
     override fun toString() = "ComparedContactCodes(redacted)"
@@ -125,7 +153,20 @@ internal class ComparedContactCodes private constructor(private val records: Map
             val input = JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
             val values = input.keys().asSequence().associateWith { peer ->
                 require(matrixUserId(peer) == peer)
-                (input.get(peer) as String).also { require(validDigest.matches(it)) }
+                val entry = when (val value = input.get(peer)) {
+                    is String -> Entry(value)
+                    is JSONObject -> {
+                        require(value.length() == 2)
+                        val warning = when (value.get("warning")) {
+                            "Changed" -> ContactComparison.Changed
+                            "Disagreement" -> ContactComparison.Disagreement
+                            else -> throw IllegalArgumentException("Invalid contact warning")
+                        }
+                        Entry(value.get("digest") as String, warning)
+                    }
+                    else -> throw IllegalArgumentException("Invalid saved comparison")
+                }
+                entry.also { require(validDigest.matches(it.digest)) }
             }
             return ComparedContactCodes(values)
         }

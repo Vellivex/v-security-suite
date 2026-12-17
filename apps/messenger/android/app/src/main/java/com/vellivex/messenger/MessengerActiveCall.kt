@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
 import java.util.UUID
 
 // Only the user gesture, microphone permission and verified conversation can create a session.
@@ -87,15 +88,16 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         private set
     var cameraMessage by mutableStateOf<String?>(null)
         private set
-    private var established = false
+    private val continuity = MessengerCallContinuity()
     private var completed = false
     private var begun = false
     private var relayStarted = !caller
     val browser = MessengerCallWebView(invite.video, { value ->
         connected = value == "connected"
-        if (connected && !established) {
-            established = true
-            connectedAt = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        continuity.mediaChanged(connected, now)
+        if (connected && connectedAt == null) {
+            connectedAt = now
             app.calls.recents.connected(self, invite.roomId)
         }
         stage = when (value) {
@@ -142,13 +144,13 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     fun serviceFailed() = finish("Android could not keep the call open. Reopen Messenger and try again.")
     fun end() = finish("Call ended.")
     fun toggleMute() {
-        if (completed) return
+        if (completed || !continuity.established || (!connected && muted)) return
         muted = !muted
         browser.mute(muted)
     }
 
     fun toggleCamera() {
-        if (!connected || !invite.video || completed) return
+        if (completed || !invite.video || !continuity.established || (!connected && !camera)) return
         cameraMessage = null
         camera = !camera
         browser.camera(camera)
@@ -159,7 +161,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     }
 
     fun leaveScreen() {
-        if (!established) {
+        if (!continuity.established) {
             end()
             return
         }
@@ -183,8 +185,17 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private suspend fun signal() {
         val cipher = MessengerCallCipher(invite, self)
         var step = CallStep.VerifyPeer
+        // A slow WebView, relay or long poll must not outlive an unanswered invitation.
+        val window = MessengerAnswerWindow(invite.expiresAt, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+        fun canAnswer() = window.isOpen(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+        fun expired() = finish(if (caller) "No answer." else "This call has ended.")
+        val expiry = scope.launch {
+            delay(window.duration)
+            expired()
+        }
         try {
-            check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) && repository.checkCallPeer(invite.roomId, peer))
+            check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
+                repository.checkCallPeer(invite.roomId, peer, refreshSavedCode = true))
             step = CallStep.StartMedia
             withTimeout(10_000) { browser.ready.await() }
             val mediaRelay = if (allowStun || relayOnly) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
@@ -204,6 +215,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 relayStarted = true
             }
             step = CallStep.StartMedia
+            if (!canAnswer()) return expired()
             browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
@@ -211,7 +223,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 step = CallStep.SealSignal
                 val sealed = cipher.seal(accept)
                 step = CallStep.SendSignal
+                if (!canAnswer()) return expired()
                 withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
+                expiry.cancel()
             }
             var after = 0
             val started = SystemClock.elapsedRealtime()
@@ -219,8 +233,16 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             var answered = !caller
             while (!completed) {
                 val now = SystemClock.elapsedRealtime()
-                if (now - started > 3_600_000L || (!answered && System.currentTimeMillis() >= invite.expiresAt)) {
+                if (now - started > 3_600_000L || (!answered && !canAnswer())) {
                     finish(if (answered) "Call ended." else "No answer.")
+                    break
+                }
+                if (continuity.timedOut(started, answered, now)) {
+                    finish(when {
+                        continuity.established -> "Call disconnected. Check your connection and try again."
+                        relayOnly -> "Couldn’t connect through the relay. Direct calling stayed disabled."
+                        else -> "Couldn’t connect this call. Try putting both phones on the same Wi-Fi."
+                    })
                     break
                 }
                 if (now >= nextTrustCheck) {
@@ -236,7 +258,18 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
                 }
                 step = CallStep.ReadSignals
-                val response = withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
+                val response = try {
+                    withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
+                } catch (error: IOException) {
+                    val pause = continuity.retryPollAfter(error) ?: throw error
+                    if (connected) stage = "Reconnecting to call service…"
+                    // Return via the normal session and peer checks. Keep the cursor, keys,
+                    // relay policy and media state unchanged while the network settles.
+                    delay(pause)
+                    continue
+                }
+                continuity.pollSucceeded()
+                if (connected) stage = "Connected"
                 step = CallStep.OpenSignal
                 if (response.getBoolean("ended")) { finish("Call ended."); break }
                 val events = response.getJSONArray("events")
@@ -250,13 +283,13 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     step = CallStep.ApplySignal
                     val type = JSONObject(plain).getString("type")
                     require(if (caller) type == "accept" || type == "answer" else type == "offer")
-                    if (type == "accept") answered = true
+                    if (type == "accept") {
+                        if (!canAnswer()) return expired()
+                        answered = true
+                        expiry.cancel()
+                    }
                     browser.receive(plain)
                     after = seq
-                }
-                if (!connected && answered && now - started >= CALL_INVITE_LIFETIME + 40_000) {
-                    finish("Couldn’t connect this call. Try putting both phones on the same Wi-Fi.")
-                    break
                 }
                 delay(if (connected) 3000 else 700)
             }
@@ -267,7 +300,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         } catch (error: Exception) {
             reportCallFailure(step, error)
             finish(step.failureMessage)
-        } finally { cipher.close() }
+        } finally {
+            expiry.cancel()
+            cipher.close()
+        }
     }
 }
 

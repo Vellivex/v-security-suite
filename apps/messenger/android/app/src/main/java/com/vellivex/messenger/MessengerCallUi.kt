@@ -278,12 +278,16 @@ private fun MessengerCallDialog(call: MessengerActiveCall) {
             call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },
                 modifier = Modifier.fillMaxWidth().height(if (call.invite.video) 210.dp else 1.dp))
-            if (call.connected) Row {
-                TextButton(onClick = call::toggleMute) { Text(if (call.muted) "Unmute" else "Mute") }
-                if (call.invite.video) TextButton(onClick = call::toggleCamera) {
+            // Capture can continue during a short network interruption. Keep stop controls
+            // available, but wait for a connection before permitting either input to restart.
+            if (call.connectedAt != null) Row {
+                TextButton(onClick = call::toggleMute, enabled = call.connected || !call.muted) {
+                    Text(if (call.muted) "Unmute" else "Mute")
+                }
+                if (call.invite.video) TextButton(onClick = call::toggleCamera, enabled = call.connected || call.camera) {
                     Text(if (call.camera) "Camera off" else "Camera on")
                 }
-                if (call.invite.video && call.camera) TextButton(onClick = call::switchCamera) { Text("Flip") }
+                if (call.connected && call.invite.video && call.camera) TextButton(onClick = call::switchCamera) { Text("Flip") }
             }
             call.connectedAt?.let { CallTimer(it) }
             if (call.connected && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput(call.output) { call.connected }

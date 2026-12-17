@@ -167,7 +167,10 @@ class MatrixRepository internal constructor(
         MessengerCallRelay(appContext, invite.callee, sessionNamespace).isRinging(invite.callId)
     })
     internal val incomingCall: StateFlow<MessengerCallInvite?> = incomingCalls.incoming
-    internal fun consumeIncomingCall(callId: String): Boolean = incomingCalls.take(callId) != null
+    internal fun consumeIncomingCall(callId: String): Boolean {
+        val invite = incomingCalls.take(callId) ?: return false
+        return state.value.permitsIncomingAnswer(invite)
+    }
 
     internal suspend fun declineIncomingCall(callId: String): Boolean {
         val invite = incomingCalls.take(callId) ?: return false
@@ -532,7 +535,24 @@ class MatrixRepository internal constructor(
             if (current.actor != expected.actor || current.revision != expected.revision ||
                 current.members != expected.members || current.description != expected.description ||
                 !current.roles.allows(current.actor, change, current.members)) fail("Group details changed. Reopen group settings.")
-            if (change.action == GroupEdit.Title || change.action == GroupEdit.Description) {
+            if (change.action == GroupEdit.HideOldName) {
+                val source = current.profile
+                if (source == null || source != expected.profile || current.title != expected.title ||
+                    !current.permitsProfileChange(change)) fail("Wait for the encrypted group details and reopen group settings.")
+                // Repair only the public room name. Never retry a profile send, copy
+                // a server-supplied name into an encrypted profile or move its pointer.
+                requireRoom(c, current.roomId).use { room ->
+                    val fresh = checkNotNull(roomSnapshot(c, room))
+                    checkCanSendTo(c, fresh, requireJoinedPeer = true)
+                    val permissions = room.roomInfo()
+                    try {
+                        check(permissions.powerLevels?.canOwnUserSendState(StateEventType.RoomName) == true)
+                    } finally { permissions.destroy() }
+                    check(!closed && erasure.permitsSessionAccess() && state.value.connection == MessengerConnection.Synced &&
+                        room.profileSource(fresh, source.self, editing = true) == source)
+                    room.setName(PRIVATE_GROUP_NAME)
+                }
+            } else if (change.action == GroupEdit.Title || change.action == GroupEdit.Description) {
                 val source = current.profile
                 if (source == null || source != expected.profile || current.title != expected.title ||
                     !current.permitsProfileChange(change))
@@ -1159,21 +1179,32 @@ class MatrixRepository internal constructor(
         }
     }
 
-    suspend fun checkCallPeer(roomId: String, peerId: String): Boolean =
+    @JvmOverloads
+    suspend fun checkCallPeer(roomId: String, peerId: String, refreshSavedCode: Boolean = false): Boolean =
         operation(false, "Verify this contact and reconnect before calling.") {
-            requireCallRoom(requireConnection(), roomId, peerId)
+            requireCallRoom(requireConnection(), roomId, peerId, refreshSavedCode)
             true
         }
 
-    private suspend fun requireCallRoom(c: Connection, roomId: String, peerId: String) {
+    private suspend fun requireCallRoom(c: Connection, roomId: String, peerId: String, refreshSavedCode: Boolean = false) {
         if (state.value.connection != MessengerConnection.Synced || !isOtherLocalUser(c, peerId)) {
             fail("Connect to a verified contact before calling.")
         }
         requireRoom(c, roomId).use { room ->
             val info = roomSnapshot(c, room)
-            if (info == null || info.isGroup || info.peerId != peerId || !info.peerVerified ||
-                info.membership != MessengerMembership.Joined || !info.encrypted || !hasJoinedPair(room) ||
+            if (info == null || !info.permitsVerifiedDirectCall(roomId, peerId) || !hasJoinedPair(room) ||
                 room.latestEncryptionState() != EncryptionState.ENCRYPTED) fail("Verify this contact before calling.")
+            // Starting and answering from Calls can bypass opening the conversation.
+            // Recheck an opted-in comparison once at setup, never on every relay poll.
+            if (refreshSavedCode && info.contactComparison == ContactComparison.Same) {
+                val checked = queryContactCode(c, peerId)
+                val fresh = roomSnapshot(c, room)
+                if (checked == null || fresh == null || !fresh.permitsVerifiedDirectCall(roomId, peerId) ||
+                    fresh.contactComparison != ContactComparison.Same || fresh.contactKeyRevision != info.contactKeyRevision ||
+                    state.value.connection != MessengerConnection.Synced || !hasJoinedPair(room) ||
+                    room.latestEncryptionState() != EncryptionState.ENCRYPTED || !erasure.permitsSessionAccess())
+                    fail("Open the conversation and check the saved contact code before calling.")
+            }
         }
     }
 
@@ -1475,6 +1506,23 @@ class MatrixRepository internal constructor(
         sessionStore.loadComparisons(c.storeId).also { c.comparisons = it }
     } catch (_: Exception) { null }
 
+    // Under gate. Apply the hold in memory first, even if the encrypted record cannot
+    // be written. Retry failed writes at a bounded rate on subsequent comparisons.
+    private fun flagContact(c: Connection, peer: String, reason: ContactComparison) {
+        val before = comparisons(c) ?: return
+        val flagged = before.flag(peer, reason)
+        if (flagged === before && c.comparisonWriteRetryAt == 0L) return
+        c.comparisons = flagged
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (flagged === before && now < c.comparisonWriteRetryAt) return
+        try {
+            sessionStore.saveComparisons(c.storeId, flagged)
+            c.comparisonWriteRetryAt = 0L
+        } catch (_: Exception) {
+            c.comparisonWriteRetryAt = now + 10_000L
+        }
+    }
+
     private suspend fun contactComparison(c: Connection, encryption: Encryption, peer: String, peerKey: String?): ContactComparison {
         val baseline = comparisons(c) ?: return ContactComparison.Unavailable
         if (peer !in baseline) return c.comparisonHolds[peer] ?: ContactComparison.None
@@ -1485,7 +1533,9 @@ class MatrixRepository internal constructor(
         val current = if (myKey == null || peerKey == null) null else try {
             MessengerContactCode.from(me, myKey, peer, peerKey)
         } catch (_: IllegalArgumentException) { null }
-        return baseline.compare(peer, current, c.comparisonHolds[peer])
+        val result = baseline.compare(peer, current, c.comparisonHolds[peer])
+        if (result == ContactComparison.Changed || result == ContactComparison.Disagreement) flagContact(c, peer, result)
+        return result
     }
 
     private suspend fun sdkContactCode(c: Connection, peer: String, requestMissing: Boolean): MessengerContactCode? =
@@ -1509,18 +1559,26 @@ class MatrixRepository internal constructor(
         val checked = try {
             withTimeoutOrNull(E2EE_SETUP_TIMEOUT_MS) {
                 val before = sdkContactCode(c, peer, true) ?: return@withTimeoutOrNull null
+                if (comparisons(c)?.compare(peer, before) == ContactComparison.Changed)
+                    flagContact(c, peer, ContactComparison.Changed)
                 val listed = MessengerSafetyHttp(auth, c.client.session()).checkContactCode(peer)
                 ensureActive()
-                val after = sdkContactCode(c, peer, false) ?: return@withTimeoutOrNull null
-                if (listed.qr != before.qr || listed.qr != after.qr) {
+                if (listed.qr != before.qr) {
                     reason = ContactComparison.Disagreement
+                    flagContact(c, peer, reason)
+                    return@withTimeoutOrNull null
+                }
+                val after = sdkContactCode(c, peer, false) ?: return@withTimeoutOrNull null
+                if (listed.qr != after.qr) {
+                    reason = ContactComparison.Disagreement
+                    flagContact(c, peer, reason)
                     return@withTimeoutOrNull null
                 }
                 after
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { null }
-        if (checked != null) c.comparisonHolds.remove(peer)
+        if (checked != null && c.comparisonHolds[peer] == ContactComparison.Unavailable) c.comparisonHolds.remove(peer)
         else if (reason == ContactComparison.Disagreement) c.comparisonHolds[peer] = reason
         return checked
     }
@@ -1556,6 +1614,8 @@ class MatrixRepository internal constructor(
                 if (!eligible()) return@operation null
                 sessionStore.saveComparisons(c.storeId, records)
                 c.comparisons = records
+                c.comparisonWriteRetryAt = 0L
+                c.comparisonHolds.remove(peer)
                 refresh(c)
                 if (!eligible() || state.value.selectedRoom?.contactComparison != ContactComparison.Same)
                     return@operation null
@@ -2322,7 +2382,8 @@ class MatrixRepository internal constructor(
     }
 
     private fun isNotificationRoom(room: MessengerRoom): Boolean =
-        room.membership == MessengerMembership.Joined && room.encrypted && room.peerVerified
+        room.membership == MessengerMembership.Joined && room.encrypted && room.peerVerified &&
+            !room.contactKeyChanged && !room.contactComparison.requiresCheck
 
     private suspend fun roomSnapshot(c: Connection, room: Room): MessengerRoom? {
         val info = room.roomInfo()
@@ -2384,8 +2445,8 @@ class MatrixRepository internal constructor(
     private suspend fun isVerifiedIdentity(c: Connection, id: String): Boolean =
         c.client.encryption().use { encryption ->
             encryption.userIdentity(id, false)?.use {
-                it.isVerified() && !it.hasVerificationViolation() &&
-                    !contactComparison(c, encryption, id, it.masterKey()).requiresCheck
+                val comparison = contactComparison(c, encryption, id, it.masterKey())
+                it.isVerified() && !it.hasVerificationViolation() && !comparison.requiresCheck
             } == true
         }
 
@@ -2412,7 +2473,8 @@ class MatrixRepository internal constructor(
             return MessengerRoom(info.id, "Note to Self", null, membership, encrypted = true, peerVerified = true,
                 selfNotes = true, canReadHistory = true)
         }
-        val base = MessengerRoom(info.id, title, null, membership, encrypted = true, peerVerified = false, isGroup = true)
+        val base = MessengerRoom(info.id, groupTitleBeforeDecryption(title, info.topic), null, membership,
+            encrypted = true, peerVerified = false, isGroup = true)
         if (membership == MessengerMembership.Invited) {
             // Invite state is stripped. Only the inviter is known until the full joined roster arrives.
             val inviter = info.inviter?.userId?.takeIf { isOtherLocalUser(c, it) } ?: return null
@@ -3099,7 +3161,7 @@ class MatrixRepository internal constructor(
                 rendered.asReversed().firstNotNullOfOrNull { it.callInvite }?.let { invite ->
                     scope.launch {
                         gate.withLock {
-                            if (connection === c && opened === slot && state.value.recovery == MessengerRecovery.Ready)
+                            if (connection === c && opened === slot && state.value.permitsIncomingAnswer(invite))
                                 incomingCalls.offer(invite)
                         }
                     }
@@ -3836,6 +3898,7 @@ class MatrixRepository internal constructor(
         var comparisons: ComparedContactCodes? = null
         val comparisonHolds = mutableMapOf<String, ContactComparison>()
         var comparisonRetryAt = 0L
+        var comparisonWriteRetryAt = 0L
         val notifiedEvents = linkedSetOf<String>()
         val groupCallOrigins = linkedMapOf<String, GroupCallOrigin>()
         var syncedRoomIds: Set<String>? = null

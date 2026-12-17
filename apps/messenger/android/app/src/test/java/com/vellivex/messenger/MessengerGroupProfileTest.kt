@@ -163,6 +163,44 @@ class MessengerGroupProfileTest {
         assertFalse(sync.begin(legacy, null, 99_000))
     }
 
+    @Test fun interruptedLegacyMigrationNeverUsesAnOldNameInsteadOfEncryptedDetails() {
+        val legacyName = "Old public name"
+        val interrupted = source.copy(serverName = legacyName)
+        val legacy = interrupted.copy(topic = "Old public topic")
+        assertTrue(interrupted.nameStillPublic)
+        assertFalse(interrupted.legacy)
+        assertFalse(legacy.nameStillPublic)
+        assertTrue(legacy.legacy)
+        assertFalse(source.nameStillPublic)
+        assertEquals(legacyName, groupTitleBeforeDecryption(legacyName, legacy.topic))
+        assertEquals(PRIVATE_GROUP_NAME, groupTitleBeforeDecryption(legacyName, interrupted.topic))
+        val cache = GroupProfileSync()
+        assertNull(cache.visible(interrupted, legacyName))
+        cache.remember(room, owner, profileId, profile)
+        assertEquals(content, cache.visible(interrupted, null))
+        assertEquals(content, cache.visible(source, null))
+    }
+
+    @Test fun onlyAConnectedCreatorWithCurrentVerifiedDetailsCanFinishANameMigration() {
+        val members = joined.keys.map { MessengerGroupMember(it, MessengerMembership.Joined, true) }
+        val roles = GroupPermissions(org.json.JSONObject(), setOf(owner))
+        val interrupted = source.copy(serverName = "Old name", self = owner)
+        val details = GroupDetails(room, owner, roles, "revision", content.description, members, interrupted, content.name)
+        val repair = GroupChange(GroupEdit.HideOldName)
+        assertTrue(details.permitsProfileChange(repair))
+        assertFalse(details.permitsProfileChange(repair.copy(text = "Replacement")))
+        assertFalse(details.permitsProfileChange(repair.copy(member = member)))
+        assertFalse(details.permitsProfileChange(repair.copy(replaceUnavailable = true)))
+        assertFalse(details.copy(title = "").permitsProfileChange(repair))
+        assertFalse(details.copy(actor = member, profile = interrupted.copy(self = member)).permitsProfileChange(repair))
+        assertFalse(details.copy(profile = interrupted.copy(topic = "Legacy topic")).permitsProfileChange(repair))
+        assertFalse(details.copy(profile = interrupted.copy(serverName = PRIVATE_GROUP_NAME)).permitsProfileChange(repair))
+        assertFalse(details.copy(profile = interrupted.copy(canPublish = false)).permitsProfileChange(repair))
+        assertFalse(details.copy(profile = interrupted.copy(joins = joined - member)).permitsProfileChange(repair))
+        assertFalse(details.copy(members = members.map { it.copy(verified = false) }).permitsProfileChange(repair))
+        assertTrue(runCatching { roles.updated(owner, repair, members) }.isFailure)
+    }
+
     @Test fun onlyTheOwnerOfAVerifiedGroupCanEditTheTitleOrDescription() {
         val roles = GroupPermissions(org.json.JSONObject(), setOf(owner))
         val members = joined.keys.map { MessengerGroupMember(it, MessengerMembership.Joined, true) }

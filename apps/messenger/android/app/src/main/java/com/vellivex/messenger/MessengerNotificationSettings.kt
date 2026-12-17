@@ -1,6 +1,9 @@
 package com.vellivex.messenger
 
+import android.annotation.SuppressLint
 import android.app.NotificationManager
+import android.content.Context
+import androidx.core.app.NotificationCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -38,6 +41,9 @@ internal fun MessengerNotificationOptions() {
     var enabled by remember { mutableStateOf(false) }
     var appLocked by remember { mutableStateOf(true) }
     var systemAllowed by remember { mutableStateOf(false) }
+    var messagesAllowed by remember { mutableStateOf(false) }
+    var callsAllowed by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
     var sound by remember { mutableStateOf(false) }
     var vibration by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -60,15 +66,47 @@ internal fun MessengerNotificationOptions() {
         }
         Text(if (appLocked) "App Lock keeps message previews hidden." else
             "Text previews require a screen lock. Android notification history and connected devices may retain shown text.")
+        Text("Messages " + (if (messagesAllowed) "allowed" else "blocked") +
+            " · Calls " + (if (callsAllowed) "allowed" else "blocked") + " in Android")
         OutlinedButton(onClick = { context.startActivity(MessengerBackgroundSyncService.settingsIntent(context)) }) {
             Text(if (systemAllowed) "Sound and vibration" else "Open Android notification settings")
         }
-        if (systemAllowed) Text("Sound ${if (sound) "on" else "off"} · Vibration ${if (vibration) "on" else "off"}")
+        if (messagesAllowed) {
+            OutlinedButton(onClick = {
+                testResult = if (postLocalAlertTest(context)) "Check this phone’s notifications. This tests Android display and sound only."
+                    else "Android could not post the test. Check message notification settings."
+            }) { Text("Test message notification") }
+            testResult?.let { Text(it) }
+        }
+        if (messagesAllowed) Text("Sound ${if (sound) "on" else "off"} · Vibration ${if (vibration) "on" else "off"}")
         OutlinedButton(onClick = {
             context.startActivity(MessengerBackgroundSyncService.settingsIntent(context, MessengerCallNotifications.CHANNEL))
         }) { Text("Incoming call ringtone and vibration") }
         error?.let { Text(it) }
     }
+}
+
+// Local-only probe on the real channel. It never rings another phone, replaces a
+// real notification, opens an account or persists a delivery receipt.
+@SuppressLint("MissingPermission")
+private fun postLocalAlertTest(context: Context): Boolean {
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+    val channel = MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL
+    if ((context.applicationContext as MessengerApplication).emergency.phase().blocksMessenger ||
+        !MessengerBackgroundSyncService.canShowNotifications(context) ||
+        !MessengerBackgroundSyncService.channelEnabled(manager, channel)) return false
+    val test = NotificationCompat.Builder(context, channel)
+        .setSmallIcon(R.drawable.ic_messenger_notification)
+        .setContentTitle("Vellivex notification test")
+        .setContentText("This test runs only on this phone.")
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setLocalOnly(true)
+        .setTimeoutAfter(30_000L)
+        .build()
+    return try {
+        manager.notify("message-channel-test", 1, test)
+        true
+    } catch (_: SecurityException) { false }
 }
 
 @Composable

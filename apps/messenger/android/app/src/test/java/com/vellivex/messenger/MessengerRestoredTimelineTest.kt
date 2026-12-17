@@ -89,4 +89,21 @@ class MessengerRestoredTimelineTest {
         assertTrue(search("other room").isEmpty())
         assertTrue(search("", ChatSearchFilter.Pinned).isEmpty())
     }
+
+    @Test fun browserAndLocalCombinationUseTheChatSenderAndRoomRules() {
+        val verified = checkNotNull(RestoredRoomAccess.verified(owner, room, policy))
+        assertTrue(verified.allows(file))
+        assertTrue(verified.allows(old))
+        assertFalse(verified.allows(foreign))
+        assertFalse(verified.allows(stranger))
+        assertNull(RestoredRoomAccess.verified(owner, room.copy(contactKeyChanged = true), policy))
+        assertNull(RestoredRoomAccess.verified(owner, room, policy.phoneBlock(peer, false, true)))
+        assertFalse(checkNotNull(RestoredRoomAccess.verified(owner, room, policy.hide(room.id, old.id))).allows(old))
+        val me = MessengerGroupMember(owner, MessengerMembership.Joined, true)
+        val invited = MessengerGroupMember(peer, MessengerMembership.Invited, true)
+        val group = room.copy(isGroup = true, peerId = null, canReadHistory = true, members = listOf(me, invited))
+        val membership = checkNotNull(RestoredRoomAccess.verified(owner, group, policy))
+        assertFalse(membership.allows(old))
+        assertTrue(membership.allows(file))
+    }
 }

@@ -93,6 +93,29 @@ class MessengerContactCodeTest {
         }
     }
 
+    @Test fun aPendingCallCannotBeAnsweredAfterTheContactOrAccountChanges() {
+        val room = MessengerRoom("!test:example.test", "Test", bob, MessengerMembership.Joined,
+            encrypted = true, peerVerified = true)
+        val invite = newMessengerCallInvite(room.id, bob, alice, video = true)
+        val state = MessengerState(userId = alice, recovery = MessengerRecovery.Ready,
+            connection = MessengerConnection.Synced, rooms = listOf(room))
+        fun answer(snapshot: MessengerRoom) = state.copy(rooms = listOf(snapshot)).permitsIncomingAnswer(invite)
+        assertTrue(answer(room))
+        assertFalse(state.copy(userId = bob).permitsIncomingAnswer(invite))
+        assertFalse(state.copy(recovery = MessengerRecovery.Checking).permitsIncomingAnswer(invite))
+        assertFalse(state.copy(rooms = emptyList()).permitsIncomingAnswer(invite))
+        for (problem in ContactComparison.entries)
+            assertEquals(!problem.requiresCheck, answer(room.copy(contactComparison = problem)))
+        assertFalse(answer(room.copy(id = "!different:example.test")))
+        assertFalse(answer(room.copy(peerId = "@different:example.test")))
+        assertFalse(answer(room.copy(encrypted = false)))
+        assertFalse(answer(room.copy(contactKeyChanged = true)))
+        assertFalse(answer(room.copy(peerVerified = false)))
+        assertFalse(answer(room.copy(membership = MessengerMembership.Invited)))
+        assertFalse(answer(room.copy(selfNotes = true)))
+        assertFalse(answer(room.copy(isGroup = true)))
+    }
+
     @Test fun savedComparisonsDetectEitherIdentityChangingAndKeepUncertainResultsPaused() {
         val saved = ComparedContactCodes().remember(bob, a, a)
         val loaded = ComparedContactCodes.decode(saved.encode())
@@ -110,6 +133,52 @@ class MessengerContactCodeTest {
         assertFalse(saved.toString().contains(bob))
         for (status in ContactComparison.entries)
             assertEquals(status != ContactComparison.None && status != ContactComparison.Same, status.requiresCheck)
+    }
+
+    @Test fun confirmedWarningsSurviveAKeyReturningAndRequireFreshExplicitComparison() {
+        val legacy = JSONObject().put(bob, a.digits).toString().encodeToByteArray()
+        val original = ComparedContactCodes.decode(legacy)
+        val replacement = MessengerContactCode.from(alice, key(0), bob, key(3))
+        val third = "@other:example.test"
+        val other = MessengerContactCode.from(alice, key(0), third, key(4))
+        for (problem in listOf(ContactComparison.Changed, ContactComparison.Disagreement)) {
+            val warned = original.flag(bob, problem)
+            assertSame(warned, warned.flag(bob, problem))
+            assertSame(warned, warned.flag(third, problem))
+            assertFalse(third in warned)
+            assertFalse(original.sameRecords(warned))
+            val restored = ComparedContactCodes.decode(warned.remember(third, other, other).encode())
+            assertEquals(problem, restored.compare(bob, a))
+            assertEquals(problem, restored.compare(bob, a, ContactComparison.Unavailable))
+            assertEquals(problem, restored.compare(bob, null))
+            assertEquals(ContactComparison.Same, restored.compare(third, other))
+            assertEquals(ContactComparison.Changed, restored.compare(bob, replacement))
+            assertTrue(runCatching { restored.remember(bob, a, replacement) }.isFailure)
+            assertTrue(runCatching { restored.remember(bob, a, b) }.isFailure)
+            val accepted = restored.remember(bob, a, a)
+            assertEquals(ContactComparison.Same, ComparedContactCodes.decode(accepted.encode()).compare(bob, a))
+            val newCode = restored.remember(bob, replacement, replacement)
+            assertEquals(ContactComparison.Same, newCode.compare(bob, replacement))
+            assertEquals(ContactComparison.Changed, newCode.compare(bob, a))
+            assertEquals(a.digits, JSONObject(accepted.encode().decodeToString()).get(bob))
+        }
+    }
+
+    @Test fun offlineFailuresAreTransientAndInvalidWarningRecordsFailClosed() {
+        val original = ComparedContactCodes().remember(bob, a, a)
+        assertEquals(ContactComparison.Unavailable, original.compare(bob, a, ContactComparison.Unavailable))
+        assertEquals(ContactComparison.Same, ComparedContactCodes.decode(original.encode()).compare(bob, a))
+        for (problem in listOf(ContactComparison.Same, ContactComparison.None, ContactComparison.Unavailable)) {
+            assertTrue(runCatching { original.flag(bob, problem) }.isFailure)
+        }
+        fun record() = JSONObject().put("digest", a.digits).put("warning", "Disagreement")
+        for (entry in listOf(record().put("digest", "short"), record().put("warning", "Same"),
+            record().put("warning", "Unavailable"), record().put("other", 0), record().put("warning", 1),
+            record().apply { remove("warning") }, record().apply { remove("digest") })) {
+            assertTrue(runCatching {
+                ComparedContactCodes.decode(JSONObject().put(bob, entry).toString().encodeToByteArray())
+            }.isFailure)
+        }
     }
 
     @Test fun ownSideMustStillBeCurrentAndStorageMustBeWellFormed() {

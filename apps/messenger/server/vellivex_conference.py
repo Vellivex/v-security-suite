@@ -69,15 +69,22 @@ class MediaServer:
             if operation == "create":
                 room = await client.room.create_room(self.api.CreateRoomRequest(
                     name=fields["name"], max_participants=PARTICIPANTS, empty_timeout=60, departure_timeout=10))
-                if room.max_participants != PARTICIPANTS or room.name != fields["name"]:
-                    raise RuntimeError("Incorrect conference capacity")
+                if room.max_participants != PARTICIPANTS or room.name != fields["name"] or not room.sid:
+                    raise RuntimeError("Incorrect conference capacity or room identifier")
                 return room.sid
             elif operation == "rooms":
                 result = await client.room.list_rooms(self.api.ListRoomsRequest())
                 return {room.name for room in result.rooms if room.name.startswith(ROOM_PREFIX)}
             elif operation == "roster":
                 result = await client.room.list_participants(self.api.ListParticipantsRequest(room=fields["name"]))
-                return {p.identity: p.sid for p in result.participants if p.state == self.api.ParticipantInfo.ACTIVE and p.sid}
+                active = {}
+                for participant in result.participants:
+                    if participant.state != self.api.ParticipantInfo.ACTIVE:
+                        continue
+                    if not participant.identity or not participant.sid or participant.identity in active:
+                        raise RuntimeError("Ambiguous media roster")
+                    active[participant.identity] = participant.sid
+                return active
             elif operation == "close":
                 try:
                     await client.room.delete_room(self.api.DeleteRoomRequest(room=fields["name"]))
@@ -155,12 +162,21 @@ class Conference:
     grants: dict = field(default_factory=dict)
     retired: bool = False
 
+    def retire(self):
+        # Drop all participants before attempting cleanup. Do not resurrect grants
+        # if the provider returns from an outage with stale room state.
+        self.retired = True
+        self.grants.clear()
+
 
 class ConferenceAuthority:
     def __init__(self, relay, config, media=None):
         self.relay, self.api = relay, relay.api
         self.service = origin(config["service_url"], "https")
         self.transport = origin(config["sfu_url"], "wss")
+        self.max_rooms = config.get("max_rooms", MAX_ROOMS)
+        if type(self.max_rooms) is not int or not 1 <= self.max_rooms <= MAX_ROOMS:
+            raise ValueError("Conference max_rooms must be an integer between 1 and 6")
         self.media = media if media is not None else MediaServer(config)
         self.sessions = {}
         self.initialized = False
@@ -274,9 +290,10 @@ class ConferenceAuthority:
     async def close(self, room, call):
         # Retiring the opaque SFU name before deleting it prevents reuse of tickets that were
         # issued just before revocation. The SFU must have room.auto_create disabled.
-        call.retired = True
+        call.retire()
         await self.rpc("close", name=call.name)
-        self.sessions.pop(room, None)
+        if self.sessions.get(room) is call:
+            del self.sessions[room]
 
     async def initialize(self):
         if not self.initialized:
@@ -287,6 +304,9 @@ class ConferenceAuthority:
             self.initialized = True
 
     async def current(self, room, call, extra=None):
+        if call.retired:
+            await self.close(room, call)
+            raise denied()
         actors = {grant.actor for grant in call.grants.values()}
         if extra:
             actors.add(extra)
@@ -295,17 +315,32 @@ class ConferenceAuthority:
         except Exception:
             await self.close(room, call)
             raise denied() from None
-        if call.retired or any(allowed.get(g.actor) != (g.join_event, g.chain) for g in call.grants.values()):
+        if any(allowed.get(g.actor) != (g.join_event, g.chain) for g in call.grants.values()):
             await self.close(room, call)
             raise denied()
         return allowed
 
     async def sweep(self):
         async with self.lock:
-            await self.initialize()
-            names = await self.rpc("rooms")
+            try:
+                await self.initialize()
+                names = await self.rpc("rooms")
+                # Clean up any late creation after a lost reply. A failed cleanup
+                # also leaves the provider's available capacity unknown.
+                for name in names.difference(call.name for call in self.sessions.values()):
+                    await self.rpc("close", name=name)
+            except Exception:
+                # The provider might have restarted or retained the old media sessions.
+                # Require a complete cleanup before any more tickets or leases. Returning
+                # here also keeps the periodic sweep alive and provider errors private.
+                self.initialized = False
+                for call in self.sessions.values():
+                    call.retire()
+                self.sessions.clear()
+                return
             for room, call in list(self.sessions.items()):
                 if call.name not in names:
+                    call.retire()
                     del self.sessions[room]
                     continue
                 try:
@@ -318,10 +353,20 @@ class ConferenceAuthority:
                         try:
                             await self.close(room, call)
                         except Exception:
-                            call.retired = True
+                            call.retire()
 
     async def active(self, call):
-        connected = await self.rpc("roster", name=call.name)
+        try:
+            connected = await self.rpc("roster", name=call.name)
+            eligible = {grant.identity for grant in call.grants.values()}
+            if (call.retired or len(connected) > PARTICIPANTS or not eligible.issuperset(connected)
+                    or len(set(connected.values())) != len(connected) or not all(connected.values())):
+                raise RuntimeError("Unverified media roster")
+        except Exception:
+            # Do not return a partial audience or reuse a previously issued authorization.
+            # The sweep deletes the room even if the control service is unavailable now.
+            call.retire()
+            raise SynapseError(503, "Conference unavailable.", Codes.UNKNOWN) from None
         now = time.monotonic()
         for user, grant in list(call.grants.items()):
             # Allow the real SFU's default token-validation clock leeway before switching
@@ -356,7 +401,7 @@ class ConferenceAuthority:
                 return {"epoch": call.sid, "devices": sorted([g.actor.user, g.actor.device, active[g.identity], g.member]
                                                             for g in call.grants.values() if g.identity in active)}
             if call is None:
-                if len(self.sessions) >= MAX_ROOMS:
+                if len(self.sessions) >= self.max_rooms:
                     raise limited()
                 call = Conference()
                 # Record before network I/O: a lost create response must not leave an unowned room.
@@ -364,7 +409,7 @@ class ConferenceAuthority:
                 try:
                     call.sid = await self.rpc("create", name=call.name)
                 except Exception:
-                    call.retired = True
+                    call.retire()
                     raise
             existing = call.grants.get(actor.user)
             if existing and (existing.actor != actor or existing.identity != identity):

@@ -69,6 +69,10 @@ internal object MessengerCallNotifications {
         return ticket
     }
 
+    @Synchronized fun retainOnly(invite: MessengerCallInvite) {
+        if (current?.invite != invite) current = null
+    }
+
     @Synchronized fun invalidate() { current = null }
 
     @Synchronized fun notification(context: Context, invite: MessengerCallInvite): Notification {

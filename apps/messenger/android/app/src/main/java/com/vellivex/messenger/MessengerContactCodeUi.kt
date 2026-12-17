@@ -123,7 +123,9 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                 if (working) Text("Checking both keys…")
                 else if (code != null) {
                     when (room.contactComparison) {
-                        ContactComparison.Changed -> Text("This code has changed. Check with your contact in person before replacing the saved code.",
+                        ContactComparison.Changed -> Text("This phone detected a code change. Compare again in person, even if the previous code has returned.",
+                            color = MaterialTheme.colorScheme.error)
+                        ContactComparison.Disagreement -> Text("This phone and the service reported different keys. Compare again in person before saving, even if the previous code has returned.",
                             color = MaterialTheme.colorScheme.error)
                         ContactComparison.Same -> Text("Matches the comparison saved on this phone.")
                         else -> Unit
@@ -152,7 +154,7 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                         }
                         TextButton(onClick = { attempt++ }) { Text("Check again") }
                     } else {
-                        Text("Save only if the codes match. This phone will keep the comparison until sign-out and ask the server for both public keys when you open this chat online. If they change or the check fails, sending pauses.",
+                        Text("Save only if the codes match. This phone will keep the comparison until sign-out and ask the server for both public keys when you open this chat online, start a call or answer one. If the check fails, sending and calls pause. A changed key or conflicting result requires a new comparison even if the old code returns.",
                             style = MaterialTheme.typography.bodySmall)
                         Button(onClick = {
                             working = true
@@ -170,6 +172,8 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                     }
                 } else {
                     Text(if (status == ContactCodeResult.Stale) "The keys changed or could not be checked. Compare both phones again."
+                        else if (room.contactComparison == ContactComparison.Disagreement)
+                            "The phone and service reported different keys. Reconnect and check again before comparing in person."
                         else "Both keys are required. Check the connection and try again.")
                     Button(onClick = { attempt++ }) { Text("Check again") }
                 }

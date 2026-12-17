@@ -12,15 +12,23 @@ internal object MessengerGroupCallNotifications {
     private const val ANSWER = "com.vellivex.messenger.action.REVIEW_GROUP_CALL"
     private const val RING = "com.vellivex.messenger.action.SHOW_GROUP_CALL"
     private const val TICKET = "group_call_ticket"
-    private var nonce: String? = null
-    private var id: String? = null
-    private var expiresAt = 0L
+    private class Ticket(val call: MessengerGroupCall, val self: String) {
+        val nonce = UUID.randomUUID().toString()
+        fun eligible() = call.current() && self != call.caller &&
+            call.members.any { it.userId == self } && call.members.any { it.userId == call.caller }
+    }
+    private var current: Ticket? = null
 
-    @Synchronized fun invalidate() { nonce = null; id = null; expiresAt = 0L }
+    @Synchronized fun invalidate() { current = null }
+
+    @Synchronized fun retainOnly(call: MessengerGroupCall, self: String) {
+        current = current?.takeIf { it.self == self && it.call == call && it.eligible() }
+    }
 
     @Synchronized private fun validId(intent: Intent, action: String): String? {
-        if (System.currentTimeMillis() >= expiresAt) { invalidate(); return null }
-        return id.takeIf { nonce != null && intent.action == action && intent.getStringExtra(TICKET) == nonce }
+        val ticket = current ?: return null
+        if (!ticket.eligible()) { invalidate(); return null }
+        return ticket.call.id.takeIf { intent.action == action && intent.getStringExtra(TICKET) == ticket.nonce }
     }
 
     fun ringingCallId(intent: Intent) = validId(intent, RING) ?: validId(intent, ANSWER)
@@ -39,18 +47,20 @@ internal object MessengerGroupCallNotifications {
         .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
     private fun declineIntent(context: Context) = Intent(context, MessengerBackgroundSyncService::class.java)
-        .setAction(DECLINE).putExtra(TICKET, nonce)
+        .setAction(DECLINE).putExtra(TICKET, current?.nonce)
 
-    @Synchronized fun notification(context: Context, call: MessengerGroupCall): Notification {
-        id = call.id
-        expiresAt = call.expiresAt
-        nonce = UUID.randomUUID().toString()
-        val flags = PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    @Synchronized fun notification(context: Context, call: MessengerGroupCall, self: String): Notification {
+        // A foreground transition can repost an invitation while its card is still open.
+        // Keep the card only for the same recipient, membership epoch, roster and call.
+        retainOnly(call, self)
+        val existing = current
+        current = existing ?: Ticket(call, self).takeIf { it.eligible() }
+        val flags = PendingIntent.FLAG_IMMUTABLE or (if (existing == null) PendingIntent.FLAG_CANCEL_CURRENT else 0)
         // The public card and navigation carry no group, participant, event or device identifiers.
         val decline = PendingIntent.getService(context, ID, declineIntent(context), flags)
         val ring = Intent(context, MessengerRingingActivity::class.java).setAction(RING)
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(TICKET, nonce)
+            .putExtra(TICKET, current?.nonce)
         val card = PendingIntent.getActivity(context, ID, ring, flags)
         val review = PendingIntent.getActivity(context, ID, Intent(ring).setAction(ANSWER), flags)
         val title = if (call.video) "Incoming group video call" else "Incoming group voice call"

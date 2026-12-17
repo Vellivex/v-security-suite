@@ -223,7 +223,7 @@ class MessengerOnboardingFlowTest {
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
             }
-            if (seedVersion == 5L || seedVersion == 20L || seedVersion == 22L || seedVersion == 23L || seedVersion == 24L || seedVersion == 25L) {
+            if (seedVersion == 5L || seedVersion == 20L || seedVersion == 22L || seedVersion == 23L || seedVersion == 24L || seedVersion == 25L || seedVersion == 26L) {
                 val fingerprintFile = upgradeStateFile()
                 assertFalse("Use a fresh upgrade fixture", fingerprintFile.exists())
                 fingerprintFile.writeText(savedSessionFingerprint())
@@ -264,7 +264,8 @@ class MessengerOnboardingRestartTest {
                 "24" -> 24L
                 "25" -> 25L
                 "26" -> 26L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6, 22, 23, 24, 25 or 26")
+                "27" -> 27L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6, 22, 23, 24, 25, 26 or 27")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -274,13 +275,13 @@ class MessengerOnboardingRestartTest {
         }
         reportUiStage("Restoring the saved session and encrypted conversation")
         compose.waitForText("Messages")
-        if (upgradeFromVersion == 4L || upgradeFromVersion == 5L || upgradeFromVersion == 20L || upgradeFromVersion == 22L || upgradeFromVersion == 23L || upgradeFromVersion == 24L || upgradeFromVersion == 25L) {
+        if (upgradeFromVersion == 4L || upgradeFromVersion == 5L || upgradeFromVersion == 20L || upgradeFromVersion == 22L || upgradeFromVersion == 23L || upgradeFromVersion == 24L || upgradeFromVersion == 25L || upgradeFromVersion == 26L) {
             assertEquals("The update did not retain its recovery-ready session",
                 MessengerRecovery.Ready, device.state.value.recovery)
             compose.onNodeWithText("Secure your account").assertDoesNotExist()
             compose.onNodeWithText("Recover your account").assertDoesNotExist()
         }
-        if (upgradeFromVersion == 5L || upgradeFromVersion == 20L || upgradeFromVersion == 22L || upgradeFromVersion == 23L || upgradeFromVersion == 24L || upgradeFromVersion == 25L) {
+        if (upgradeFromVersion == 5L || upgradeFromVersion == 20L || upgradeFromVersion == 22L || upgradeFromVersion == 23L || upgradeFromVersion == 24L || upgradeFromVersion == 25L || upgradeFromVersion == 26L) {
             val fingerprintFile = upgradeStateFile()
             assertTrue("The original version $upgradeFromVersion session evidence is missing", fingerprintFile.isFile)
             assertTrue("The update replaced the original session, device or local store key",
@@ -661,7 +662,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "23" -> 23L
         "24" -> 24L
         "25" -> 25L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20, 22, 23, 24 or 25")
+        "26" -> 26L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20, 22, 23, 24, 25 or 26")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))

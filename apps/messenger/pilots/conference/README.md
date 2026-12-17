@@ -35,3 +35,30 @@ The authenticated `/_synapse/client/vellivex/conference/v1/devices` POST accepts
 For an existing group, its creator can enable call membership writes with an authenticated POST to `/_synapse/client/vellivex/conference/v1/enable` containing `room` and `expectedPowerEvent`. The module compares the current power-event revision, retains all unrelated permissions and updates only `org.matrix.msc3401.call.member`. A change in revision returns 409. A short room-local write barrier drains already admitted edits; competing power changes may retry. This requires the pinned, single-writer nonfederated Synapse installation. The call membership event must carry the sender's own device, state key and approved transport. An empty leave event can clear only that same device's state.
 
 An ordinary caller leaving returns their media seat. Loss of room entitlement, trusted device keys or an active grant's Matrix session retires that SFU room. The old SFU alias is never reused. Membership is rechecked at admission, on key roster requests and during a four-second sweep. A dedicated SFU with auto-create disabled is required so a stale ticket cannot reopen a retired room. When Synapse restarts it removes any old Vellivex conference sessions before admitting new calls. Server logs and remote media address exposure need a separate review before operating outside loopback.
+
+## Limit a shared-host trial
+
+Set `max_rooms` to `1` inside the relay module’s `conference` configuration to allow one conference at a time. This optional setting accepts integers from 1 to 6 and defaults to 6 for existing configurations. It leaves the 20-person limit per conference and the independent three-person calling service unchanged. A room awaiting confirmed removal continues to occupy capacity.
+
+If the periodic room inventory fails, the admission service discards the in-memory rosters and suspends new tickets and leases until it can remove the previous conference rooms. Callers then need fresh admission. An unknown participant, duplicated seat, excessive seat count or unreadable roster retires that room. During a control outage the service cannot guarantee immediate termination of existing media traffic. Use an independent network traffic limit.
+
+### Estimate transfer before a trial
+
+From the repository root, run the offline calculator with explicit assumptions. This example models 20 audio senders, 20 video senders and one selected remote camera per listener over ten minutes.
+
+```sh
+python3 apps/messenger/server/deploy/conference_capacity.py \
+  --people 20 --seconds 600 --audio-kbps 40 --video-kbps 400 \
+  --remote-videos 1 --overhead-percent 25
+```
+
+At these illustrative bitrates the server would send 2.175 GB. Set both video values to zero for a 1.425 GB audio-only estimate, or use 19 remote videos for a 15.675 GB estimate. The calculation uses decimal GB and assumes every listener receives all other audio streams throughout the call. Actual codec rate, simulcast layers, retransmission, relay paths, signalling and participant activity can change the result.
+
+Use `--remaining-bytes` and `--reserve-bytes` together to compare the estimate with a verified shared outbound allowance after reserving other traffic. Without both figures the comparison stays unknown. The calculator never opens ports or authorises spending. Before enabling free-only use, verify account terms and the current billing period, check CPU credits and memory under load, and enforce an independent non-renewing cap on **all** conference egress. The TURN namespace budget covers only traffic crossing that namespace. One busy conference can still exceed a transfer allowance.
+
+Run the admission, recovery and calculation checks without a network connection using the pinned homeserver environment.
+
+```sh
+cd apps/messenger/server
+PYTHONPATH=.:tests python3 -m unittest test_group_calls_conference -v
+```

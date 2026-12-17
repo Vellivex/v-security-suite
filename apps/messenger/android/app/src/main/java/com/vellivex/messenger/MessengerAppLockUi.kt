@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -40,6 +41,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -53,7 +55,10 @@ import kotlinx.coroutines.withContext
 private const val PIN_LENGTH = 6
 
 @Composable
-internal fun PinField(label: String, value: String, onChange: (String) -> Unit, enabled: Boolean, modifier: Modifier = Modifier) {
+internal fun PinField(
+    label: String, value: String, onChange: (String) -> Unit, enabled: Boolean,
+    modifier: Modifier = Modifier, onDone: (() -> Unit)? = null,
+) {
     OutlinedTextField(
         value = value,
         onValueChange = { input -> if (input.length <= PIN_LENGTH && input.all { it in '0'..'9' }) onChange(input) },
@@ -61,7 +66,11 @@ internal fun PinField(label: String, value: String, onChange: (String) -> Unit, 
         singleLine = true,
         enabled = enabled,
         visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false,
+            imeAction = if (onDone == null) ImeAction.Default else ImeAction.Done,
+        ),
+        keyboardActions = if (onDone == null) KeyboardActions.Default else KeyboardActions(onDone = { onDone() }),
         modifier = modifier.fillMaxWidth(),
     )
 }
@@ -104,35 +113,44 @@ internal fun MessengerLockedScreen(
     var error by remember { mutableStateOf<String?>(null) }
     val seconds = retrySeconds(store, revision)
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { pin = "" }
-    Surface(Modifier.fillMaxSize()) {
-        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(24.dp), contentAlignment = Alignment.Center) {
-            Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Messenger is locked", style = MaterialTheme.typography.headlineMedium)
-                if (lockNote != null) Text(lockNote, style = MaterialTheme.typography.bodySmall)
-                PinField("Messenger PIN", pin, { pin = it; error = null }, !busy && seconds == 0L,
-                    Modifier.testTag("app_lock_pin"))
-                val message = if (seconds > 0) "Too many attempts. Try again in ${seconds}s." else error ?: biometricMessage
-                if (message != null) PinMessage(message)
-                Button(onClick = {
-                    if (!busy) {
-                        busy = true
-                        val entry = pin
-                        pin = ""
-                        scope.launch {
-                            when (checkPin(entry)) {
-                                MessengerUnlockResult.Unlocked -> { busy = false; onPinUnlocked() }
-                                MessengerUnlockResult.Emergency -> onEmergencyTriggered()
-                                MessengerUnlockResult.Denied -> {
-                                    busy = false
-                                    error = "Incorrect PIN. Try again."
-                                    revision++
-                                }
-                            }
+    // A complete PIN alone never submits. Both explicit actions consume the same
+    // attempt, including the lockout and emergency checks in the coordinator.
+    val submit: () -> Unit = {
+        if (!busy && seconds == 0L && pin.length == PIN_LENGTH) {
+            busy = true
+            val entry = pin
+            pin = ""
+            scope.launch {
+                try {
+                    when (checkPin(entry)) {
+                        MessengerUnlockResult.Unlocked -> onPinUnlocked()
+                        MessengerUnlockResult.Emergency -> onEmergencyTriggered()
+                        MessengerUnlockResult.Denied -> {
+                            error = "Incorrect PIN. Try again."
+                            revision++
                         }
                     }
-                }, enabled = pin.length == PIN_LENGTH && !busy && seconds == 0L,
+                } finally {
+                    busy = false
+                }
+            }
+        }
+    }
+    Surface(Modifier.fillMaxSize()) {
+        // Keep the button anchored as the IME animates. The column can scroll on
+        // small screens and in landscape. Status changes appear below the target.
+        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 24.dp, vertical = 16.dp),
+            contentAlignment = Alignment.TopCenter) {
+            Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Messenger is locked", style = MaterialTheme.typography.headlineMedium)
+                PinField("Messenger PIN", pin, { pin = it; error = null }, !busy && seconds == 0L,
+                    Modifier.testTag("app_lock_pin"), onDone = submit)
+                Button(onClick = submit, enabled = pin.length == PIN_LENGTH && !busy && seconds == 0L,
                     modifier = Modifier.fillMaxWidth().testTag("app_lock_submit")) { Text("Unlock") }
+                val message = if (seconds > 0) "Too many attempts. Try again in ${seconds}s." else error ?: biometricMessage
+                if (message != null) PinMessage(message)
+                if (lockNote != null) Text(lockNote, style = MaterialTheme.typography.bodySmall)
                 if (canUseBiometrics) OutlinedButton(onClick = onBiometricUnlock, enabled = !busy,
                     modifier = Modifier.fillMaxWidth()) { Text("Use biometrics") }
             }

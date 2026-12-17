@@ -10,14 +10,19 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.view.WindowManager
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.input.ImeAction
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -162,6 +167,34 @@ class MessengerAppLockFlowTest {
         ActivityScenario.launch<MainActivity>(messageIntent).use {
             assertLocked()
             unlockToOnboarding()
+        }
+    }
+
+    @Test
+    fun keyboardDoneRequiresACompleteCorrectPinAndDoesNotUnlockOnEntry() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            assertLocked()
+            val field = compose.onNodeWithTag("app_lock_pin").performClick()
+            val submit = compose.onNodeWithTag("app_lock_submit")
+            assertEquals(ImeAction.Done, field.fetchSemanticsNode().config[SemanticsProperties.ImeAction])
+            field.performTextReplacement(TEST_PIN.dropLast(1))
+            field.performImeAction()
+            submit.assertIsNotEnabled()
+            // An incomplete entry must stay editable without counting as a failed attempt.
+            assertEquals(TEST_PIN.length - 1, field.fetchSemanticsNode().config[SemanticsProperties.EditableText].length)
+            compose.onNodeWithText("Incorrect PIN. Try again.").assertDoesNotExist()
+            assertLocked()
+
+            field.performTextReplacement("000001")
+            field.performImeAction()
+            waitForText("Incorrect PIN. Try again.")
+            assertLocked()
+            submit.assertIsNotEnabled()
+            field.performTextReplacement(TEST_PIN)
+            submit.assertIsEnabled()
+            assertLocked()
+            field.performImeAction()
+            assertOnboardingVisible()
         }
     }
 

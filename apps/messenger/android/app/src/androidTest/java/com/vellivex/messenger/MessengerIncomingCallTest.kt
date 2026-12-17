@@ -18,6 +18,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
@@ -25,6 +27,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -472,13 +475,29 @@ class MessengerIncomingCallTest {
                             MessengerCallNotifications.notification(context, answered)
                             answeringCard.assertRejected()
                         }
+                        // The denied-full-screen run exercises keyboard Done. The normal
+                        // row and shade runs still use the first available Unlock tap.
+                        val viaKeyboard = tapRow && InstrumentationRegistry.getArguments()
+                            .getString("messengerDenyFullScreen") == "true"
+                        if (viaKeyboard) {
+                            awaitPinWindow()
+                            val field = compose.onNodeWithTag("app_lock_pin").performClick()
+                            field.performTextReplacement(pin.dropLast(1))
+                            field.performImeAction()
+                            compose.onNodeWithTag("app_lock_submit").assertIsNotEnabled()
+                            compose.onNodeWithText("Incorrect PIN. Try again.").assertDoesNotExist()
+                            compose.onNodeWithText("Messenger is locked").assertExists()
+                        }
+                        assertTrue("A locked call must not start a media session", app.calls.current == null)
                         compose.onNodeWithText("End call").assertDoesNotExist()
                         val before = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
                         assertFalse(before.getBoolean("ended"))
                         assertEquals("No microphone or acceptance before the app PIN", 0, before.getJSONArray("events").length())
-                        unlock(pin)
+                        unlock(pin, viaKeyboard)
                         try {
                             awaitText("End call")
+                            assertTrue("The original call must answer", app.calls.current?.invite?.callId == answered.callId)
+                            mark(if (viaKeyboard) "Call answered by keyboard Done" else "Call answered by one Unlock tap")
                         } catch (failure: AssertionError) {
                             val after = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
                             throw AssertionError("${failure.message}; " +
@@ -535,22 +554,31 @@ class MessengerIncomingCallTest {
         throw AssertionError("Call dialog still visible after hangup")
     }
 
-    private fun unlock(pin: String) {
-        awaitText("Messenger is locked")
-        // A visible lock screen can precede Android returning window focus.
-        // Synchronise with the real foreground gate. Submit exactly once.
+    private fun pinWindowReady(): Boolean {
         val power = context.getSystemService(PowerManager::class.java)
         val keyguard = context.getSystemService(KeyguardManager::class.java)
-        fun ready(): Boolean = power.isInteractive && !keyguard.isKeyguardLocked && compose.runOnUiThread {
+        return power.isInteractive && !keyguard.isKeyguardLocked && compose.runOnUiThread {
             ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                 .filterIsInstance<MainActivity>().singleOrNull()?.hasWindowFocus() == true
         }
-        compose.waitUntil(10_000) { ready() }
-        compose.onNodeWithTag("app_lock_pin").performTextReplacement(pin)
+    }
+
+    private fun awaitPinWindow() {
+        awaitText("Messenger is locked")
+        // A visible lock screen can precede Android returning window focus.
+        compose.waitUntil(10_000) { pinWindowReady() }
+    }
+
+    private fun unlock(pin: String, viaKeyboard: Boolean = false) {
+        awaitPinWindow()
+        val field = compose.onNodeWithTag("app_lock_pin").performClick()
+        field.performTextReplacement(pin)
         compose.waitUntil(10_000) {
-            ready() && compose.onAllNodes(hasTestTag("app_lock_submit") and isEnabled()).fetchSemanticsNodes().size == 1
+            pinWindowReady() && compose.onAllNodes(hasTestTag("app_lock_submit") and isEnabled()).fetchSemanticsNodes().size == 1
         }
-        compose.onNodeWithTag("app_lock_submit").performClick()
+        // Do not wait for keyboard animation, scroll the target into view or retry.
+        if (viaKeyboard) field.performImeAction()
+        else compose.onNodeWithTag("app_lock_submit").assertIsDisplayed().performClick()
     }
 
     private fun grant(permission: String) = instrumentation.uiAutomation.grantRuntimePermission(context.packageName, permission)

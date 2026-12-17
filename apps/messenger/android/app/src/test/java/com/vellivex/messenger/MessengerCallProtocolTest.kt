@@ -3,11 +3,80 @@ package com.vellivex.messenger
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 
 class MessengerCallProtocolTest {
     private val room = "!dm:example.org"
     private val caller = "@alice:example.org"
     private val callee = "@bob:example.org"
+
+    @Test fun delayedAcceptCannotReviveAnInvitationAfterSleepOrClockCorrections() {
+        val window = MessengerAnswerWindow(expiresAt = 35_000L, wallNow = 30_000L, elapsedStart = 800L)
+        assertEquals(5_000L, window.duration)
+        assertTrue(window.isOpen(wallNow = 34_999L, elapsedNow = 5_799L))
+        assertFalse(window.isOpen(wallNow = 35_000L, elapsedNow = 3_000L))
+        assertFalse(window.isOpen(wallNow = 12_000L, elapsedNow = 5_800L))
+        assertFalse(window.isOpen(wallNow = 12_000L, elapsedNow = 190_000L))
+        val stale = MessengerAnswerWindow(expiresAt = 30_000L, wallNow = 30_000L, elapsedStart = 0L)
+        assertFalse(stale.isOpen(wallNow = 25_000L, elapsedNow = 1L))
+    }
+
+    @Test fun lateNetworkChangesUseTheInterruptionTimeNotTheOriginalCallTime() {
+        val call = MessengerCallContinuity()
+        val start = 1_000L
+        val change = start + 12 * 60_000L
+        call.mediaChanged(true, start + 7_000L)
+        call.mediaChanged(false, change)
+        assertFalse(call.timedOut(start, true, change))
+        assertFalse(call.timedOut(start, true, change + 9_999L))
+        call.mediaChanged(true, change + 9_999L)
+        assertFalse(call.timedOut(start, true, change + 55_000L))
+        call.mediaChanged(false, change + 60_000L)
+        call.mediaChanged(false, change + 69_000L)
+        assertFalse(call.timedOut(start, true, change + 69_999L))
+        assertTrue(call.timedOut(start, true, change + 70_000L))
+    }
+
+    @Test fun unestablishedMediaKeepsItsOriginalSetupLimit() {
+        val call = MessengerCallContinuity()
+        val start = 15_000L
+        val deadline = start + CALL_INVITE_LIFETIME + 40_000L
+        call.mediaChanged(false, deadline - 1)
+        assertFalse(call.timedOut(start, true, deadline - 1))
+        assertTrue(call.timedOut(start, true, deadline))
+        assertFalse(call.established)
+    }
+
+    @Test fun onlyEstablishedCallsRetryTransientReadsAndTheBudgetIsBounded() {
+        val call = MessengerCallContinuity()
+        assertNull(call.retryPollAfter(SocketException()))
+        call.mediaChanged(true, 2_000L)
+        assertEquals(750L, call.retryPollAfter(SocketTimeoutException()))
+        call.mediaChanged(false, 3_000L)
+        assertEquals(1_500L, call.retryPollAfter(UnknownHostException()))
+        call.mediaChanged(true, 4_000L)
+        assertNull(call.retryPollAfter(EOFException()))
+        call.pollSucceeded()
+        assertEquals(750L, call.retryPollAfter(EOFException()))
+        assertEquals(1_500L, call.retryPollAfter(SocketException()))
+        assertNull(call.retryPollAfter(SocketException()))
+    }
+
+    @Test fun failedIdentityAccessAndProtocolChecksNeverGrantNetworkRetries() {
+        val call = MessengerCallContinuity()
+        call.mediaChanged(true, 100L)
+        for (status in listOf(401, 403, 404, 429, 500)) {
+            assertNull(call.retryPollAfter(MessengerCallRelay.RelayError(status)))
+        }
+        assertNull(call.retryPollAfter(SSLHandshakeException("Untrusted issuer")))
+        assertNull(call.retryPollAfter(IOException("Invalid call response.")))
+        assertEquals(750L, call.retryPollAfter(SocketException()))
+    }
 
     @Test fun invitationIsBoundToOneRoomPairAndShortLifetime() {
         val invite = newMessengerCallInvite(room, caller, callee, true)

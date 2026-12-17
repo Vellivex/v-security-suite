@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -195,6 +196,63 @@ class MessengerNotificationPreferencesTest {
             assertNull(MessengerCallNotifications.answerRequest(forged))
             assertNull(MessengerCallNotifications.answerRequest(Intent(Intent.ACTION_VIEW)))
         } finally { MessengerCallNotifications.invalidate() }
+    }
+
+    @SdkSuppress(minSdkVersion = 33)
+    @Test fun groupCallRefreshPreservesHandlesOnlyForTheSameCurrentInvitationAndRecipient() {
+        val caller = "@bob:example.test"
+        val other = "@carol:example.test"
+        val members = listOf(account, caller, other).mapIndexed { index, user ->
+            MessengerGroupCallMember(user, "\$membership-$index")
+        }
+        val binding = MessengerGroupCallBinding(room, "epoch-1", members)
+        val call = MessengerGroupCall.new(MessengerGroupCall.newId(), binding, caller, video = false)
+        fun handles(invite: MessengerGroupCall, self: String = account): List<PendingIntent> {
+            val notification = MessengerGroupCallNotifications.notification(context, invite, self)
+            val actions = listOf(Notification.EXTRA_ANSWER_INTENT, Notification.EXTRA_DECLINE_INTENT).map {
+                requireNotNull(notification.extras.getParcelable(it, PendingIntent::class.java))
+            }
+            assertTrue(notification.flags and Notification.FLAG_LOCAL_ONLY != 0)
+            return (listOf(requireNotNull(notification.contentIntent)) + actions).onEach { assertTrue(it.isImmutable) }
+        }
+        fun replaced(old: List<PendingIntent>, next: List<PendingIntent>) {
+            for (index in old.indices) assertNotEquals("An earlier group call action remained live", old[index], next[index])
+        }
+        try {
+            val first = handles(call)
+            MessengerGroupCallNotifications.retainOnly(call, account)
+            assertEquals(first, handles(call.copy(binding = binding.copy(members = members.toList()))))
+            val swapped = handles(call, other)
+            replaced(first, swapped)
+            val returned = handles(call)
+            replaced(swapped, returned)
+            val rejoined = members.toMutableList().apply { this[2] = this[2].copy(membershipEvent = "\$rejoined") }
+            for (changed in listOf(
+                call.copy(id = MessengerGroupCall.newId()),
+                call.copy(binding = binding.copy(epoch = "epoch-2")),
+                call.copy(binding = binding.copy(members = rejoined)),
+                call.copy(caller = other), call.copy(video = true), call.copy(expiresAt = call.expiresAt - 1L),
+            )) {
+                val original = handles(call)
+                replaced(original, handles(changed))
+            }
+            val previous = handles(call)
+            MessengerGroupCallNotifications.retainOnly(call, other)
+            val renewed = handles(call)
+            replaced(previous, renewed)
+            MessengerGroupCallNotifications.retainOnly(call.copy(binding = binding.copy(members = rejoined)), account)
+            val afterRejoin = handles(call)
+            replaced(renewed, afterRejoin)
+            MessengerGroupCallNotifications.invalidate()
+            replaced(afterRejoin, handles(call))
+            val expired = call.copy(expiresAt = System.currentTimeMillis() - 1L)
+            replaced(handles(expired), handles(expired))
+            replaced(handles(call, caller), handles(call, caller))
+            val outsider = "@outsider:example.test"
+            replaced(handles(call, outsider), handles(call, outsider))
+        } finally {
+            MessengerGroupCallNotifications.invalidate()
+        }
     }
 
     @Test fun androidReceivesOnlyGenericLockScreenContentForOptedInAndDefaultAlerts() {

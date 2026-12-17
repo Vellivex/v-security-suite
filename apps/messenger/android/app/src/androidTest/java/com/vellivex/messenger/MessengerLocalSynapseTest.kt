@@ -148,6 +148,32 @@ class MessengerLocalSynapseTest {
             assertFalse("A rejected pre-verification message was delivered", reopened.messages.any { it.text == refusedMessage })
             assertFalse("A message rejected after SAS mismatch was delivered", reopened.messages.any { it.text == refusedAfterMismatch })
 
+            // Simulate a previous confirmed directory conflict in this synthetic
+            // account's encrypted record. A healthy server now returning the original
+            // key must not silently clear the warning on a cold start or call setup.
+            bob.close()
+            val comparisonStore = MessengerSessionStore(context, bobNamespace)
+            val syntheticSession = checkNotNull(comparisonStore.read())
+            val storeId = syntheticSession.storeId
+            syntheticSession.storeKey.fill(0)
+            comparisonStore.saveComparisons(storeId, comparisonStore.loadComparisons(storeId)
+                .flag(aliceUserId, ContactComparison.Disagreement))
+            bob = MatrixRepository(context, sessionNamespace = bobNamespace)
+            assertTrue(bob.restore())
+            awaitState(bob, "Bob's restored comparison warning") { state ->
+                state.recovery == MessengerRecovery.Ready && state.connection == MessengerConnection.Synced &&
+                    state.rooms.any { it.id == roomId && it.contactComparison == ContactComparison.Disagreement }
+            }
+            assertTrue(bob.openRoom(roomId))
+            assertEquals(rightCode.qr, bob.contactCode(bobUserId, roomId, aliceUserId)?.qr)
+            assertEquals(ContactComparison.Disagreement, bob.state.value.selectedRoom?.contactComparison)
+            assertFalse(bob.state.value.canSend)
+            assertFalse(bob.checkCallPeer(roomId, aliceUserId, refreshSavedCode = true))
+            assertFalse(bob.sendCallInvite(roomId, newMessengerCallInvite(roomId, bobUserId, aliceUserId, false)))
+            assertTrue(bob.rememberContactComparison(bobUserId, roomId, aliceUserId, rightCode))
+            assertTrue(bob.checkCallPeer(roomId, aliceUserId, refreshSavedCode = true))
+            assertEquals(ContactComparison.Same, comparisonStore.loadComparisons(storeId).compare(aliceUserId, rightCode))
+
             // A separate Matrix user creates a real plaintext invite through Synapse.
             fixture.withRawDevice("plain-$runId@example.test") { plainToken ->
                 val plainRoom = fixture.createPlainRoom(plainToken, bobUserId)

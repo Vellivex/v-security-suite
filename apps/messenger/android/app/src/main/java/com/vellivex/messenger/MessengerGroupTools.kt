@@ -84,6 +84,7 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
             GroupEdit.CreatorInvites -> "Require creator-level permission for invitations and link approvals? Existing invitations stay valid."
             GroupEdit.AdminPosting -> "Allow only admins and the creator to post messages and reactions? This also restricts encrypted call invitations."
             GroupEdit.EveryonePosting -> "Allow all verified members to post messages again?"
+            GroupEdit.HideOldName -> "Replace the old server-visible name with “Vellivex group”? The encrypted details stay unchanged. Earlier names can remain in server history."
             GroupEdit.Title, GroupEdit.Description -> when {
                 current.unavailable -> "The old details are unavailable. Save this new name and clear the previous description for the group? Earlier copies may remain in members’ history."
                 current.profile?.legacy == true -> "Move the name and description to encrypted group messages? Earlier names and descriptions may remain in the server’s history."
@@ -142,6 +143,14 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                     } else TextButton(onClick = { labelEdit = true }) { Text("Edit my group label") }
                 }
                 val source = current.profile
+                if (source?.nameStillPublic == true) {
+                    Text("The service still shows an earlier group name. The creator can hide it once the encrypted details load.",
+                        style = MaterialTheme.typography.bodySmall)
+                    val repair = GroupChange(GroupEdit.HideOldName)
+                    if (!paused && current.permitsProfileChange(repair)) {
+                        TextButton(onClick = { pending = repair }, enabled = !state.busy) { Text("Hide old group name") }
+                    }
+                }
                 if (source?.legacy == true) Text("This older group has server-visible details. The creator can encrypt new updates.",
                     style = MaterialTheme.typography.bodySmall)
                 if (!paused && source?.writable == true && roles.isOwner(actor) &&

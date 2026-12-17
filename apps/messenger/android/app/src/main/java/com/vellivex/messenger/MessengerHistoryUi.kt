@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 @Composable
 internal fun MessengerHistoryEntry(
@@ -50,7 +51,8 @@ internal fun MessengerHistoryEntry(
         }
         if (returned != null && owner != null && state.recovery == MessengerRecovery.Ready) {
             documents.result = null
-            if (returned.owner == owner && returned.valid()) selection = returned
+            if (returned.owner == owner && returned.valid() && returned.store != null &&
+                returned.store == repository.historyStoreId(owner)) selection = returned
         }
     }
     if (owner != null && state.recovery == MessengerRecovery.Ready && (requested || selection != null)) {
@@ -77,19 +79,23 @@ private fun EncryptedHistoryPanel(
     var remove by remember { mutableStateOf(false) }
     val exporting = selection?.action == HistoryAction.Export
     val generated = remember { if (exporting) newHistoryCode() else "" }
+    val combining = selection?.action == HistoryAction.Combine
     var input by remember { mutableStateOf("") }
+    var localInput by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
     val key = if (exporting) generated else normalizeHistoryCode(input)
+    val archiveKey = if (combining) normalizeHistoryCode(localInput) else key
+    fun complete(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
     val valid = if (exporting) normalizeHistoryCode(input) == generated.takeLast(8)
-        else key.length == 64 && key.all { it in '0'..'9' || it in 'a'..'f' }
+        else complete(key) && (!combining || complete(archiveKey))
     val result = completed
     val history = result?.history
     val access = LocalChatArchive.current
     if (history != null) androidx.lifecycle.compose.LifecycleResumeEffect(history) {
-        onPauseOrDispose { completed = null; input = "" }
+        onPauseOrDispose { completed = null; input = ""; localInput = ""; visible = false }
     }
     fun select(action: HistoryAction, item: HistoryLine? = null) {
-        try { picker.launch(owner, action, item) }
+        try { picker.launch(owner, action, checkNotNull(repository.historyStoreId(owner)), item) }
         catch (_: Exception) { error = "Unable to open Android’s file picker." }
     }
     LaunchedEffect(owner) {
@@ -104,15 +110,20 @@ private fun EncryptedHistoryPanel(
         progress = "Preparing encrypted history…"
         scope.launch {
             try {
-                if (request.action == HistoryAction.Import) access?.unlocked = null
-                completed = repository.transferHistory(context.contentResolver, request, key) { message ->
+                if (request.action == HistoryAction.Import || combining) access?.unlocked = null
+                completed = repository.transferHistory(context.contentResolver, request, key,
+                    localCode = if (combining) archiveKey else null) { message ->
                     scope.launch { progress = message }
                 }
+                if (combining) { input = ""; visible = false }
                 if (completed?.history != null) access?.available = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: HistoryAlreadyCombined) {
+                error = "This file adds no new messages. Your saved history is unchanged."
             } catch (_: Exception) {
                 error = when (request.action) {
+                    HistoryAction.Combine -> "Could not combine. Check both codes, available space and access to every chat. Keep both original files."
                     HistoryAction.Export -> "No verified backup was saved. Check your connection, verified chats and free space. Choose a new file to retry."
                     HistoryAction.SaveAttachment -> "Could not save the file. Check the backup code, chat permissions and free space."
                     else -> "Could not open this history. Use the original account, complete file and 64-character backup code."
@@ -149,8 +160,15 @@ private fun EncryptedHistoryPanel(
                             Text("Create encrypted backup")
                         }
                         if (state.connection != MessengerConnection.Synced) Text("Connect to create a backup.")
-                        Text("Restoring replaces the previous local archive after verification. It leaves current conversations unchanged.")
-                        OutlinedButton(onClick = { select(HistoryAction.Import) }) { Text("Restore from file") }
+                        if (local) {
+                            Text("Combine another backup with the history already on this phone. Keep both original files and their codes. New backups only include live chats.")
+                            OutlinedButton(onClick = { select(HistoryAction.Combine) },
+                                enabled = state.connection == MessengerConnection.Synced) { Text("Combine with another backup") }
+                            Text("Restoring instead replaces your local archive after verification. Current conversations stay unchanged.")
+                        }
+                        OutlinedButton(onClick = { select(HistoryAction.Import) }) {
+                            Text(if (local) "Replace restored history" else "Restore from file")
+                        }
                         if (local) {
                             if (access?.unlocked != null) TextButton(onClick = { access.unlocked = null }) {
                                 Text("Hide restored messages in all chats")
@@ -163,7 +181,9 @@ private fun EncryptedHistoryPanel(
                                     scope.launch {
                                         try {
                                             access?.unlocked = null
-                                            val deleted = withContext(Dispatchers.IO) { repository.historyFile(owner).delete() }
+                                            val deleted = withContext(Dispatchers.IO) {
+                                                historyArchiveChanges.withLock { repository.historyFile(owner).delete() }
+                                            }
                                             if (deleted) { local = false; remove = false; access?.available = false } else error = "Could not remove the local archive."
                                         } catch (cancelled: CancellationException) { throw cancelled }
                                         catch (_: Exception) { error = "Could not remove the local archive." }
@@ -175,14 +195,15 @@ private fun EncryptedHistoryPanel(
                     }
                     selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, close)
                     history != null -> {
+                        if (combining) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
                         if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {
                             Text("Show local copies alongside live messages until you leave the app. Sender details come from the backup. Nothing is sent to other people.")
                             Button(onClick = {
-                                access.unlocked = UnlockedHistory(history, key)
+                                access.unlocked = UnlockedHistory(history, archiveKey)
                                 close()
                             }) { Text("Show in verified chats") }
                         }
-                        HistoryBrowser(owner, state, repository, key, history,
+                        HistoryBrowser(owner, state, repository, archiveKey, history,
                             save = { select(HistoryAction.SaveAttachment, it) })
                     }
                     result != null -> {
@@ -201,12 +222,20 @@ private fun EncryptedHistoryPanel(
                             Text(generated.chunked(8).chunked(2).joinToString("\n") { it.joinToString(" ") },
                                 fontFamily = FontFamily.Monospace)
                         } else {
-                            Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
-                            if (selection.action == HistoryAction.Import) Text("Restore as a separate, searchable history on this phone. Only verified chats you can still access are shown.")
+                            if (combining) {
+                                Text("Enter both 64-character codes. The combined copy stays on this phone under the existing local code. For duplicate messages, this phone’s copy wins. Both external files stay unchanged.")
+                                Text("All chats must still be verified and accessible. Combining needs space for the incoming file and the combined copy.")
+                                OutlinedTextField(localInput, { if (it.length <= 96) localInput = it },
+                                    label = { Text("Current local archive code") },
+                                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                                    modifier = Modifier.fillMaxWidth())
+                            } else Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
+                            if (selection.action == HistoryAction.Import) Text("This replaces any restored archive on this phone after verification. Only verified chats you can still access are shown.")
                             if (selection.action == HistoryAction.SaveAttachment) Text("Saving this attachment makes an unencrypted copy outside Messenger.")
                         }
                         OutlinedTextField(input, { if (it.length <= 96) input = it },
-                            label = { Text(if (exporting) "Last 8 characters" else "Backup code") },
+                            label = { Text(if (exporting) "Last 8 characters" else if (combining) "Incoming backup code" else "Backup code") },
                             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                             modifier = Modifier.fillMaxWidth())
@@ -216,6 +245,7 @@ private fun EncryptedHistoryPanel(
                                 HistoryAction.Schedule -> "Enable daily backups"
                                 HistoryAction.Export -> "Encrypt and save"
                                 HistoryAction.Import -> "Verify and restore"
+                                HistoryAction.Combine -> "Verify and combine"
                                 HistoryAction.SaveAttachment -> "Save decrypted copy"
                                 HistoryAction.Reopen -> "Read history"
                             })
@@ -236,13 +266,19 @@ private fun ColumnScope.HistoryBrowser(
     var selected by remember { mutableStateOf<HistoryLine?>(null) }
     val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     val status by repository.blockSync.collectAsState()
-    var filtered by remember(history, state.rooms, query, status) { mutableStateOf<List<HistoryLine>?>(null) }
-    LaunchedEffect(history, state.rooms, query, status) {
+    val store = repository.historyStoreId(owner)
+    val policy = repository.safetyPolicy(owner)
+    val permissions = remember(history, state.rooms, state.connection, status, store, policy) {
+        repository.restoredAccess(owner, history.storeId)
+    }
+    var filtered by remember(history, permissions, query) { mutableStateOf<List<HistoryLine>?>(null) }
+    LaunchedEffect(history, permissions, query) {
         val needle = query.trim()
         filtered = withContext(Dispatchers.Default) {
             history.rows.filter { row ->
                 ensureActive()
-                repository.historyAllowed(owner, row) && (row.title.contains(needle, true) || row.matchesHistory(needle))
+                permissions[row.room]?.allows(row) == true && repository.historyAllowed(owner, row) &&
+                    (row.title.contains(needle, true) || row.matchesHistory(needle))
             }.sortedByDescending { it.time }
         }
     }

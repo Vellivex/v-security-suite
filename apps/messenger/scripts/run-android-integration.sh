@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-compact|call-lock-tall|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -277,7 +277,7 @@ if (( $# >= 3 )); then
   fi
 elif [[ $suite == standard-upgrade ]]; then
   upgrade_source=${MESSENGER_UPGRADE_SOURCE:-22}
-  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 || $upgrade_source == 25 ]] || exit 2
+  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 || $upgrade_source == 25 || $upgrade_source == 26 ]] || exit 2
   previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built previous debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
 else
@@ -432,7 +432,7 @@ case "$suite" in
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 26
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 27
     exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot
@@ -447,6 +447,33 @@ case "$suite" in
     run_instrumentation MessengerRelayCustodyTest
     node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}"
     exit ;;
+  call-lock-compact|call-lock-tall)
+    [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || exit 1
+    if [[ $suite == call-lock-tall ]]; then
+      size=864x1920 density=336
+    else
+      size=720x1280 density=320
+    fi
+    "${adb[@]}" shell wm size "$size"
+    "${adb[@]}" shell wm density "$density"
+    # The final line reports the active override, or the hardware value if they match.
+    observed_size=$("${adb[@]}" shell wm size | tr -d '\r' | tail -1)
+    observed_density=$("${adb[@]}" shell wm density | tr -d '\r' | tail -1)
+    printf '%s\n' "$observed_size" "$observed_density"
+    [[ $observed_size == "Override size: $size" || $observed_size == "Physical size: $size" ]]
+    [[ $observed_density == "Override density: $density" || $observed_density == "Physical density: $density" ]]
+    result=0
+    for mode in call-background call-card call-card-denied; do
+      echo "Exercising $mode"
+      run_incoming_call "$mode" || result=1
+      # The two notification-row scenarios call the same method. Retain both results.
+      if [[ $mode == call-card* ]]; then
+        report="$evidence_dir/MessengerIncomingCallTest#notificationRowOpensRingingScreenAndAnswerRespectsPin.log"
+        if [[ -f $report ]]; then mv "$report" "$evidence_dir/$mode.log"; else result=1; fi
+      fi
+    done
+    run_instrumentation 'MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer' || result=1
+    exit "$result" ;;
   call-voice|call-video|call-background|call-card|call-card-denied)
     result=0
     if [[ $suite == call-voice ]]; then

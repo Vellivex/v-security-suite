@@ -7,6 +7,8 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.nio.channels.Channels
+import java.nio.channels.SeekableByteChannel
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 /** A read-only personal history. No access tokens, room keys, Matrix database, trust records or live events. */
@@ -53,6 +55,16 @@ internal class HistoryLine(
     val room: String, val title: String, val id: String, val sender: String, val time: Long,
     val body: String, val attachment: MessengerAttachment? = null, val offset: Long = 0,
 ) {
+    // Memory only. Two scheduled archives can use the same key and byte offsets.
+    // A stale preview must never display different media after replacing the local file.
+    internal var attachmentDigest: ByteArray? = null
+        private set
+
+    internal fun bindAttachment(digest: ByteArray) {
+        check(attachment != null && attachmentDigest == null && digest.size == 32)
+        attachmentDigest = digest
+    }
+
     fun validate(owner: String) {
         require(room.startsWith('!') && room.length in 2..512 && room.none { it.isISOControl() })
         require(title.length <= 256 && id.startsWith('$') && id.length in 2..512 && time >= 0)
@@ -158,13 +170,16 @@ internal fun readHistoryIndex(file: File, owner: String, code: String, checkActi
                     row.validate(owner)
                     require(ids.add(room to id))
                     if (meta != null) {
+                        val digest = MessageDigest.getInstance("SHA-256")
                         var left = meta.size.toInt()
                         while (left > 0) {
                             checkActive()
                             val length = minOf(left, scratch.size)
                             data.readFully(scratch, 0, length)
+                            digest.update(scratch, 0, length)
                             left -= length
                         }
+                        row.bindAttachment(digest.digest())
                         media++
                     }
                     rows.add(row)
@@ -180,19 +195,84 @@ internal fun readHistoryIndex(file: File, owner: String, code: String, checkActi
 
 /** Re-authenticate the requested attachment segments directly from the private encrypted file. */
 internal fun readHistoryAttachment(file: File, owner: String, code: String, row: HistoryLine): ByteArray {
-    row.validate(owner)
-    val size = requireNotNull(row.attachment).size.toInt()
-    val result = ByteArray(size)
-    try {
-        file.inputStream().use { input ->
-            streamCipher(code).newSeekableDecryptingChannel(input.channel, binding(owner)).use { decrypted ->
-                decrypted.position(row.offset)
-                DataInputStream(Channels.newInputStream(decrypted)).readFully(result)
-            }
+    return file.inputStream().use { input ->
+        streamCipher(code).newSeekableDecryptingChannel(input.channel, binding(owner)).use { decrypted ->
+            indexedAttachment(decrypted, owner, row)
         }
+    }
+}
+
+private fun indexedAttachment(decrypted: SeekableByteChannel, owner: String, row: HistoryLine): ByteArray {
+    row.validate(owner)
+    val expected = checkNotNull(row.attachmentDigest)
+    val result = ByteArray(requireNotNull(row.attachment).size.toInt())
+    try {
+        decrypted.position(row.offset)
+        DataInputStream(Channels.newInputStream(decrypted)).readFully(result)
+        check(MessageDigest.isEqual(expected, MessageDigest.getInstance("SHA-256").digest(result)))
         return result
     } catch (error: Exception) {
         result.fill(0)
         throw error
     }
+}
+
+internal class HistoryAlreadyCombined : IllegalStateException()
+
+/**
+ * Combine two authenticated snapshots inside the private store. The input files are read-only.
+ * Keep the local code, so a holder of the imported code cannot open data from the prior archive.
+ * Produce an ordinary v1 archive with no Matrix side effects or unencrypted temporary files.
+ */
+internal fun stageCombinedHistory(
+    local: File, incoming: File, staged: File, owner: String, localCode: String, incomingCode: String,
+    allowed: (HistoryLine) -> Boolean, active: () -> Unit,
+): HistoryIndex {
+    require(local.isFile && incoming.isFile && staged.isFile && staged.length() == 0L)
+    require(local.parentFile == staged.parentFile && incoming.parentFile == staged.parentFile)
+    val seen = hashMapOf<Pair<String, String>, Pair<String, Long>>()
+    var unavailable = 0
+    staged.outputStream().use { output ->
+        HistoryWriter(output, owner, localCode).use { writer ->
+            fun appendFile(file: File, code: String) {
+                active()
+                val index = readHistoryIndex(file, owner, code, active)
+                unavailable = Math.addExact(unavailable, index.counts.unavailable)
+                file.inputStream().use { input ->
+                    streamCipher(code).newSeekableDecryptingChannel(input.channel, binding(owner)).use { decrypted ->
+                        for (row in index.rows) {
+                            active()
+                            // Never silently drop inaccessible local rows to make an import succeed.
+                            check(allowed(row))
+                            val key = row.room to row.id
+                            val identity = row.sender to row.time
+                            val previous = seen[key]
+                            if (previous != null) {
+                                check(previous == identity)
+                                continue
+                            }
+                            val payload = row.attachment?.let { indexedAttachment(decrypted, owner, row) }
+                            try {
+                                active()
+                                writer.append(row, payload)
+                                seen[key] = identity
+                            } finally { payload?.fill(0) }
+                        }
+                    }
+                }
+            }
+            appendFile(local, localCode)
+            val localRows = seen.size
+            appendFile(incoming, incomingCode)
+            if (seen.size == localRows) throw HistoryAlreadyCombined()
+            writer.finish(unavailable)
+        }
+    }
+    active()
+    val verified = readHistoryIndex(staged, owner, localCode, active)
+    check(verified.rows.size == seen.size && verified.rows.all {
+        active()
+        seen[it.room to it.id] == (it.sender to it.time) && allowed(it)
+    })
+    return verified
 }

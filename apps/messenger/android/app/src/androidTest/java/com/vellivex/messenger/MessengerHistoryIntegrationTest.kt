@@ -1,6 +1,8 @@
 package com.vellivex.messenger
 
+import android.net.Uri
 import android.os.SystemClock
+import java.io.File
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
@@ -67,7 +69,9 @@ class MessengerHistoryIntegrationTest {
             assertTrue(runCatching { target.historyFile(owner) }.isFailure)
             assertTrue(target.recoverWithKey(recovery.concatToString()))
             withTimeout(60_000L) {
-                target.state.first { it.rooms.any { record -> record.id == room && record.canArchiveHistory() } }
+                target.state.first { it.connection == MessengerConnection.Synced &&
+                    it.rooms.any { record -> record.id == room && record.canArchiveHistory() } }
+                target.blockSync.first { it.current }
             }
             val local = target.historyFile(owner)
             saved.copyTo(local)
@@ -85,6 +89,34 @@ class MessengerHistoryIntegrationTest {
             assertEquals(1, searchChatTimeline(restored, owner, "sample.txt", ChatSearchFilter.Files).size)
             assertArrayEquals(attachment, target.historyPreview(owner, historyCode, rows.single { it.attachment != null }))
             assertNull(target.state.value.selectedRoomId)
+
+            // Exercise the same resolver, staged verification and atomic swap used by the picker.
+            // The private fixture file never leaves this process or enters an Android intent.
+            val incoming = File.createTempFile("incoming-", ".vxh", context.cacheDir)
+            try {
+                val secondCode = newHistoryCode()
+                val extra = HistoryLine(room, "Old name", "\$extra-$id", owner,
+                    System.currentTimeMillis(), "Archive only $id")
+                HistoryWriter(incoming.outputStream(), owner, secondCode).use {
+                    it.append(extra, null)
+                    it.finish(0)
+                }
+                val request = HistorySelection(owner, HistoryAction.Combine, Uri.fromFile(incoming),
+                    store = target.historyStoreId(owner))
+                val before = local.readBytes()
+                assertTrue(runCatching {
+                    target.transferHistory(context.contentResolver, request, newHistoryCode(), localCode = historyCode) {}
+                }.isFailure)
+                assertArrayEquals(before, local.readBytes())
+                val combined = target.transferHistory(context.contentResolver, request, secondCode, localCode = historyCode) {}
+                val after = readHistoryIndex(local, owner, historyCode)
+                assertEquals(rows.size + 1, combined.summary.messages)
+                assertEquals(combined.summary.messages, after.counts.messages)
+                assertEquals(1, after.rows.count { it.id == extra.id })
+                assertArrayEquals(attachment, target.historyPreview(owner, historyCode, after.rows.single { it.attachment != null }))
+                assertTrue(runCatching { readHistoryIndex(local, owner, secondCode) }.isFailure)
+                assertNull(target.state.value.selectedRoomId)
+            } finally { incoming.delete() }
             target.signOut()
             assertTrue(localIndex.chatRows(owner, target.historyStoreId(owner), chat, policy).isEmpty())
             assertFalse(local.exists())

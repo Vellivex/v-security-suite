@@ -19,6 +19,11 @@ internal fun groupProfileTopic(eventId: String): String {
 internal fun groupProfileReference(topic: String): String? =
     topic.takeIf { it.startsWith(REFERENCE_PREFIX) }?.removePrefix(REFERENCE_PREFIX)?.takeIf(profileEventId::matches)
 
+// Do not render a stale plaintext name as the encrypted title while the SDK
+// is loading the referenced profile, or when the profile cannot be verified.
+internal fun groupTitleBeforeDecryption(serverName: String, topic: String?): String =
+    if (groupProfileReference(topic.orEmpty()) != null) PRIVATE_GROUP_NAME else serverName
+
 internal fun validPrivateGroupName(name: String): Boolean =
     normalizedGroupName(name) == name && name != SELF_ROOM_TITLE && name != PRIVATE_GROUP_NAME &&
         name.encodeToByteArray().decodeToString() == name
@@ -49,6 +54,9 @@ internal data class GroupProfileSource(
 ) {
     val reference: String? = groupProfileReference(topic)
     val legacy get() = serverName != PRIVATE_GROUP_NAME && reference == null
+    // The topic write and the subsequent generic room name are separate Matrix
+    // operations. The second can fail or be interrupted by a process restart.
+    val nameStillPublic get() = serverName != PRIVATE_GROUP_NAME && reference != null
     val eligible get() = self in joins && creator in joins && joins.size in 1..GROUP_MAX_MEMBERS &&
         joins.values.toSet().size == joins.size && joins.values.all(profileEventId::matches)
     val writable get() = eligible && self == creator && canPublish && joins.size > 1

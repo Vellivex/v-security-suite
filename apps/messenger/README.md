@@ -6,6 +6,8 @@ The app signs in with an email code, lets you share a Vellivex ID as a QR code o
 
 See [disappearing media in Alpha 26](docs/alpha26-android.md) and the [Alpha 25 guide](docs/alpha25-android.md) for Standard features, limitations and phone checks. The production website can still offer an earlier version.
 
+See the [Alpha 27 Android checks](docs/alpha27-android.md) for notification controls, locked calls, backup combination and contact comparisons.
+
 ## Everyday messages and media
 
 Use the magnifying glass in **Messages** to find a conversation by name or Vellivex ID. Open **Conversation options → Pin conversation** to keep it at the top of your inbox. Pins are stored in your own Matrix account data. You can accept or decline direct and group invitations.

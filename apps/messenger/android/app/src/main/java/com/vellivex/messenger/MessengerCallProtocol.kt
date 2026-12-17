@@ -4,9 +4,13 @@ import android.content.Context
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
@@ -21,6 +25,55 @@ internal val CALL_INVITE_BODIES = setOf("Voice call invitation", "Video call inv
 internal const val CALL_INVITE_LIFETIME = 90_000L
 private const val MAX_CALL_SIGNAL = 70_000
 private const val MAX_CALL_RESPONSE = 256 * 1024
+
+/** An unanswered call must expire on time even after sleep or a backwards clock correction. */
+internal class MessengerAnswerWindow(
+    private val expiresAt: Long,
+    wallNow: Long,
+    private val elapsedStart: Long,
+) {
+    val duration = (expiresAt - wallNow).coerceIn(0L, CALL_INVITE_LIFETIME + 10_000L)
+
+    fun isOpen(wallNow: Long, elapsedNow: Long): Boolean =
+        wallNow < expiresAt && elapsedNow - elapsedStart in 0L until duration
+}
+
+/** Elapsed times only. The ringing deadline belongs to the invitation, not to a media interruption. */
+internal class MessengerCallContinuity {
+    var established = false
+        private set
+    private var interruptedAt: Long? = null
+    private var failedReads = 0
+
+    fun mediaChanged(connected: Boolean, now: Long) {
+        if (connected) {
+            established = true
+            interruptedAt = null
+        } else if (established && interruptedAt == null) {
+            interruptedAt = now
+        }
+    }
+
+    fun timedOut(started: Long, answered: Boolean, now: Long): Boolean {
+        if (!established) return answered && now - started >= CALL_INVITE_LIFETIME + 40_000L
+        // Mirror the WebRTC watchdog even if its WebView timer is suspended in the background.
+        return interruptedAt?.let { now - it >= 10_000L } == true
+    }
+
+    // A poll can safely reuse its cursor. Never replay a write, retry a refused credential,
+    // or ignore a malformed reply. A successful read replenishes this small retry budget.
+    fun retryPollAfter(error: IOException): Long? {
+        if (!established || (error !is SocketException && error !is SocketTimeoutException &&
+                error !is UnknownHostException && error !is EOFException)) return null
+        return when (failedReads) {
+            0 -> 750L
+            1 -> 1_500L
+            else -> return null
+        }.also { failedReads++ }
+    }
+
+    fun pollSucceeded() { failedReads = 0 }
+}
 
 data class MessengerCallInvite(
     val callId: String, val roomId: String, val caller: String, val callee: String,
