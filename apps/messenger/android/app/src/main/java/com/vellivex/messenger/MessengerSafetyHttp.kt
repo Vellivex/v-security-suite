@@ -1,7 +1,9 @@
 package com.vellivex.messenger
 
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URLEncoder
 import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Session
 
@@ -41,16 +43,30 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
         check(request("$devices/confirm", "POST", body).getString("removed") == target)
     }
 
+    fun blocks(): MatrixBlockLists {
+        val user = URLEncoder.encode(session.userId, "UTF-8").replace("+", "%20")
+        fun path(list: BlockList) = "$matrix/user/$user/account_data/${list.event}"
+        return MatrixBlockLists(
+            get = { list ->
+                try { request(path(list), "GET", accountData = true) }
+                catch (_: MissingAccountEvent) { null }
+            },
+            put = { list, body -> request(path(list), "PUT", body, accountData = true) },
+        )
+    }
+
+    private class MissingAccountEvent : Exception()
+
     private fun validDevice(id: String) = id.length in 1..256 && id.all { it.code in 33..126 }
 
-    private fun request(path: String, method: String, body: JSONObject? = null): JSONObject {
+    private fun request(path: String, method: String, body: JSONObject? = null, accountData: Boolean = false): JSONObject {
         val http = URI(base + path).toURL().openConnection() as HttpURLConnection
         try {
             http.instanceFollowRedirects = false
             http.useCaches = false
             http.requestMethod = method
-            http.connectTimeout = 8_000
-            http.readTimeout = 15_000
+            http.connectTimeout = if (accountData) 3_000 else 8_000
+            http.readTimeout = if (accountData) 4_000 else 15_000
             http.setRequestProperty("Accept", "application/json")
             http.setRequestProperty("Authorization", "Bearer ${session.accessToken}")
             if (body != null) {
@@ -58,6 +74,7 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
                 http.setRequestProperty("Content-Type", "application/json")
                 val bytes = body.toString().encodeToByteArray()
                 try {
+                    if (accountData) require(bytes.size <= 128 * 1024)
                     http.setFixedLengthStreamingMode(bytes.size)
                     http.outputStream.use { it.write(bytes) }
                 } finally { bytes.fill(0) }
@@ -65,23 +82,29 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
             when (http.responseCode) {
                 200 -> Unit
                 429 -> throw MessengerFailure("Too many attempts. Please try again later.")
-                404 -> if (path.startsWith(devices)) throw MessengerFailure("Update the messaging server to use remote sign-out.")
-                    else throw MessengerFailure("The selected item is unavailable.")
+                404 -> {
+                    if (accountData && method == "GET" && http.errorStream?.use { readJson(it) }?.optString("errcode") == "M_NOT_FOUND")
+                        throw MissingAccountEvent()
+                    if (path.startsWith(devices)) throw MessengerFailure("Update the messaging server to use remote sign-out.")
+                    throw MessengerFailure("The selected item is unavailable.")
+                }
                 else -> throw MessengerFailure("The server could not confirm the request. Refresh before trying again.")
             }
-            return http.inputStream.use { input ->
-                val buffer = ByteArray(128 * 1024 + 1)
-                try {
-                    var size = 0
-                    while (size < buffer.size) {
-                        val count = input.read(buffer, size, buffer.size - size)
-                        if (count < 0) break
-                        size += count
-                    }
-                    require(size in 1 until buffer.size)
-                    JSONObject(buffer.decodeToString(endIndex = size))
-                } finally { buffer.fill(0) }
-            }
+            return http.inputStream.use { readJson(it) }
         } finally { http.disconnect() }
+    }
+
+    private fun readJson(input: InputStream): JSONObject {
+        val buffer = ByteArray(128 * 1024 + 1)
+        return try {
+            var size = 0
+            while (size < buffer.size) {
+                val count = input.read(buffer, size, buffer.size - size)
+                if (count < 0) break
+                size += count
+            }
+            require(size in 1 until buffer.size)
+            JSONObject(buffer.decodeToString(endIndex = size, throwOnInvalidSequence = true))
+        } finally { buffer.fill(0) }
     }
 }

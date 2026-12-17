@@ -26,7 +26,7 @@ Use **Share current location** to preview a single location and confirm which co
 
 Start a new conversation, choose **New group**, enter a name and select 2–99 verified contacts. Standard groups support 100 people in total, including the creator. Pending invitations reserve a place until the person declines or the invitation is withdrawn. Open the member list to see who has joined and how many places are used. The creator can invite more verified contacts from the same service. Groups above 32 people need an updated Messenger app for every participant and a homeserver configured for larger groups.
 
-Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
+Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. Alpha24 stores new group names and descriptions inside encrypted messages. A generic title is shown until the creator syncs with verified members. The service can still see membership, member labels, earlier room metadata and the reference to the encrypted details. New members receive messages sent after joining.
 
 In a verified group, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option. The poll creator can close voting.
 

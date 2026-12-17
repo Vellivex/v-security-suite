@@ -101,6 +101,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var gifCatalog by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
+    var photosTarget by remember { mutableStateOf<PhotoSelection?>(null) }
+    var photos by remember { mutableStateOf<PhotoBatch?>(null) }
     var reviewingShare by remember { mutableStateOf<RoutedShare?>(null) }
     var caption by remember { mutableStateOf("") }
     var sendOnce by remember { mutableStateOf(false) }
@@ -123,10 +125,14 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         choosing = false; gifCatalog = false; browsing = null; recording = false; notice = null; confirmation = null
         permissionDenied = false
         camera = false; stickers = false
+        photos?.clear(); photos = null; photosTarget = null
         clearDraft(); clearPreview()
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (onceViewer != null) clearUi() }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (onceViewer != null || photosTarget != null) clearUi() }
+    LaunchedEffect(photosTarget, state.userId, state.selectedRoom, state.canSend) {
+        if (photosTarget?.matches(state) == false) clearUi()
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearUi() }
     BackHandler(enabled = openedId != null) { clearUi() }
     LaunchedEffect(state.selectedRoom.allowsMediaRead()) {
@@ -251,6 +257,40 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             if (event != null) read(MediaRead(event, inbound.uri)) else notice = "Reopen this attachment before saving a copy."
         }
     }
+    val pickedPhotos = routing.photos.result
+    LaunchedEffect(pickedPhotos, lifecycleState) {
+        if (pickedPhotos == null || lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        routing.photos.clear()
+        val target = pickedPhotos.selection
+        if (!target.matches(repo.state.value) || routing.shares.routed != null || runningJob != null ||
+            !target.current(android.os.SystemClock.elapsedRealtime())) return@LaunchedEffect
+        if (pickedPhotos.uris.isEmpty()) {
+            notice = "Choose up to $MAX_SHARED_STREAMS different photos."
+            return@LaunchedEffect
+        }
+        clearUi()
+        photosTarget = target
+        task("Preparing photos…") {
+            val prepared = mutableListOf<BatchPhoto>()
+            try {
+                for ((index, uri) in pickedPhotos.uris.withIndex()) {
+                    if (!target.matches(repo.state.value) || lifecycle.currentState != Lifecycle.State.RESUMED) return@task
+                    progress = "Preparing photo ${index + 1} of ${pickedPhotos.uris.size}…"
+                    // Keep references even if cancellation interrupts the handoff back to the UI.
+                    withContext(Dispatchers.IO) { prepared.add(BatchPhoto(readBatchPhoto(context, uri))) }
+                }
+                if (photosTarget !== target || !target.matches(repo.state.value) ||
+                    lifecycle.currentState != Lifecycle.State.RESUMED) return@task
+                photos = PhotoBatch(target, prepared)
+                prepared.clear()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { throw MessengerFailure("Couldn’t prepare photo ${prepared.size + 1}. Choose readable images up to 12 MiB each.") }
+            finally {
+                prepared.forEach { it.wipe() }
+                if (photosTarget === target && photos == null) photosTarget = null
+            }
+        }
+    }
     val shared = routing.shares.routed
     LaunchedEffect(shared, lifecycleState, state.canSend, draft, runningJob, openedId) {
         if (shared == null || shared.content.streams.isEmpty() || !state.canSend || draft != null ||
@@ -278,6 +318,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             }
         }
     }
+    val batch = photos
     val selectedSource = browsing
     val pending = draft
     val operation = progress
@@ -296,6 +337,28 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 }
                 TextButton(onClick = ::clearUi) { Text("Close") }
             }
+        } }
+        batch != null && operation == null -> { {
+            PhotoBatchReview(batch, online = batch.selection.matches(state) && !state.busy &&
+                state.connection == MessengerConnection.Synced && lifecycleState == Lifecycle.State.RESUMED,
+                close = ::clearUi, send = {
+                    val total = batch.remaining.size
+                    task("Sending photos…") {
+                        val sent = batch.deliver { bytes, text, viewOnce ->
+                            val current = repo.state.value
+                            if (photos !== batch || !batch.selection.matches(current) ||
+                                current.connection != MessengerConnection.Synced ||
+                                lifecycle.currentState != Lifecycle.State.RESUMED) return@deliver false
+                            progress = "Sending photo ${total - batch.remaining.size + 1} of $total…"
+                            repo.sendAttachment(room, "Photo.jpg", "image/jpeg", bytes, caption = text, viewOnce = viewOnce,
+                                expectedOwner = owner, expectedAudience = batch.selection.room)
+                        }
+                        if (photos === batch) {
+                            if (batch.remaining.isEmpty()) { photos = null; photosTarget = null }
+                            else notice = "Confirmed $sent of $total. Sending stopped. Check the chat before retrying the remaining photos."
+                        }
+                    }
+                })
         } }
         camera -> { {
             MessengerCamera(onCapture = { captured ->
@@ -356,6 +419,13 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     choosing = false
                     recording = true
                 }) { Text("Record voice note") }
+                OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                    choosing = false
+                    val target = state.selectedRoom
+                    if (target != null && state.canSend) {
+                        try { pickers.openPhotos(owner, target) } catch (e: MessengerFailure) { notice = e.message }
+                    }
+                }) { Text("Choose multiple photos (up to $MAX_SHARED_STREAMS)") }
                 TextButton(onClick = { choosing = false }) { Text("Cancel") }
             }
         } }

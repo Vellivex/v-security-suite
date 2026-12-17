@@ -53,14 +53,14 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
     val contacts = remember(state.rooms, state.userId) { verifiedContacts(state) }
     val shown = remember(contacts, search) { contacts.filter { groupContactMatches(it, search) } }
     val invitees = contacts.mapNotNull { it.peerId }.filter { it in selected }
-    val validName = normalizedGroupName(name)
+    val validName = normalizedGroupName(name)?.takeIf(::validPrivateGroupName)
     AlertDialog(onDismissRequest = { if (!creating) close() }, title = { Text("New group") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(value = name, onValueChange = { if (it.length <= GROUP_MAX_NAME_LENGTH) name = it },
                     enabled = !creating, singleLine = true, label = { Text("Group name") }, modifier = Modifier.fillMaxWidth(),
                     isError = name.isNotBlank() && validName == null)
-                Text("Members can read the messages. The messaging server can see the group name and membership.",
+                Text("The name and messages are encrypted. The server can see who belongs to the group. Invitations show a generic name until members join and verify each other.",
                     style = MaterialTheme.typography.bodySmall)
                 if (contacts.size < 2) {
                     Text("Verify at least two contacts in direct conversations before creating a group.")
@@ -126,7 +126,10 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
     AlertDialog(onDismissRequest = close, title = { Text("Group members") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (!joined) Text("The full member list is available after you accept the invitation.", style = MaterialTheme.typography.bodySmall)
+                if (!joined) Text("Check the inviter’s ID. You can see the full member list after you join.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (room.title == PRIVATE_GROUP_NAME) Text("The name appears after members are verified and the creator’s device shares it.",
+                    style = MaterialTheme.typography.bodySmall)
                 if (joined && room.canReadHistory) {
                     Text("${members.size} of $GROUP_MAX_MEMBERS places used, including pending invitations.", style = MaterialTheme.typography.bodySmall)
                 }

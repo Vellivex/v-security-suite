@@ -35,7 +35,8 @@ class MessengerConferenceProofTest {
         val listeners = mutableMapOf<ConferenceDevice, (String, ConferenceDevice, String) -> Unit>()
         var intercept: (Packet) -> Boolean = { false }
 
-        fun attach(id: ConferenceDevice): MessengerConferenceProof {
+        fun attach(id: ConferenceDevice, activity: ConferenceActivity? = null,
+            permitted: () -> Boolean = { true }): MessengerConferenceProof {
             val transport = object : ConferenceProofTransport {
                 override val local = id
                 override fun listen(receive: (String, ConferenceDevice, String) -> Unit): AutoCloseable {
@@ -58,9 +59,9 @@ class MessengerConferenceProofTest {
                         put(JSONArray().put(device.user).put(device.device).put(sid).put("member-" + device.device))
                     }
                 })
-            }, scope, attemptMs = 150L, rosterRetryMs = 1L, now = { clock })
+            }, scope, attemptMs = 150L, rosterRetryMs = 1L, now = { clock }, permitted = permitted)
             clients[id] = proof
-            proof.start { user, device, key -> received.trySend(ConferenceDevice(user, device) to key) }
+            proof.start(activity) { user, device, key -> received.trySend(ConferenceDevice(user, device) to key) }
             return proof
         }
 
@@ -200,6 +201,85 @@ class MessengerConferenceProofTest {
             assertEquals(5, withTimeout(1500) { f.received.receive() }.second.getJSONObject("media_key").getInt("index"))
             a.close()
             assertFalse(a.sendKeys(setOf(bob.target()), key(alice, 6)))
+        }
+    }
+
+    @Test fun gesturesReachNineteenProvenPeersWithoutAnOrdinaryRoomEventOrMediaKey() = runBlocking {
+        Fixture(this).use { f ->
+            val source = ConferenceActivity(alice.user)
+            val remote = ((1..18).map { ConferenceDevice("@member-$it:fixture.test", "M$it") } + bob)
+                .associateWith { ConferenceActivity(it.user) }
+            remote.keys.forEach { device -> f.sids[device] = "PA-" + device.device }
+            val a = f.attach(alice, source)
+            remote.forEach { (id, panel) -> panel.update(f.attach(id, panel).audience()) }
+            source.update(a.audience())
+            check(source.request("up"))
+            val command = source.outgoing.tryReceive().getOrThrow()
+            val sent = a.sendGesture(command)
+            source.complete(command, sent)
+            assertEquals(19, sent)
+            withTimeout(2_000) {
+                while (remote.values.any { it.state.value.hands != listOf(alice.user) }) yield()
+            }
+            val packet = f.sent.single { it.type == CONFERENCE_GESTURE }
+            assertEquals(remote.keys, packet.to)
+            assertFalse(packet.raw.contains("media_key"))
+            assertFalse(packet.raw.contains("nonce"))
+            assertTrue(f.mediaPackets().isEmpty())
+            assertTrue(f.received.tryReceive().isFailure)
+            assertTrue(f.leases.values.all { it == 1 })
+            source.close()
+            remote.values.forEach { it.close() }
+        }
+    }
+
+    @Test fun gesturesRejectImpersonationReplacementExpiredEventsAndReplays() = runBlocking {
+        Fixture(this).use { f ->
+            val remote = ConferenceActivity(bob.user, now = { f.clock })
+            val a = f.attach(alice)
+            val b = f.attach(bob, remote)
+            remote.update(b.audience())
+            val command = ConferenceCommand(requireNotNull(a.audience()), ConferenceGesture("heart", 1, System.currentTimeMillis()))
+            assertEquals(1, a.sendGesture(command))
+            withTimeout(1_500) { while (remote.state.value.reactions[alice.user] == null) yield() }
+            val packet = f.sent.single { it.type == CONFERENCE_GESTURE }
+            f.clock += 3_001
+            remote.tick()
+            fun inject(sender: ConferenceDevice, message: String) = f.listeners.getValue(bob)(packet.type, sender, message)
+            inject(alice, packet.raw)
+            inject(stranger, JSONObject(packet.raw).put("sequence", 2).toString())
+            f.pump()
+            assertTrue(remote.state.value.reactions.isEmpty())
+            inject(alice, JSONObject(packet.raw).put("sequence", 3).put("sent_at", 100).toString())
+            inject(alice, JSONObject(packet.raw).put("sequence", 4).put("room_id", "!other:fixture.test").toString())
+            f.pump()
+            assertTrue(remote.state.value.reactions.isEmpty())
+            f.clock += 501
+            f.sids[bob] = "new-seat"
+            remote.update(b.audience())
+            inject(alice, JSONObject(packet.raw).put("sequence", 5).toString())
+            f.pump()
+            assertTrue(remote.state.value.reactions.isEmpty())
+            assertEquals(0, a.sendGesture(command))
+            remote.close()
+        }
+    }
+
+    @Test fun leavingDuringProofRevokesTheCachedLeaseImmediatelyForKeysAndGestures() = runBlocking {
+        Fixture(this).use { f ->
+            var allowed = true
+            val a = f.attach(alice, permitted = { allowed })
+            f.attach(bob)
+            val seats = requireNotNull(a.audience())
+            f.intercept = { packet ->
+                if (packet.sender == bob && packet.type.endsWith(".response.v1")) allowed = false
+                false
+            }
+            assertFalse(a.sendKeys(setOf(bob.target()), key(alice)))
+            assertNull(a.audience())
+            assertEquals(0, a.sendGesture(ConferenceCommand(seats, ConferenceGesture("up", 1, System.currentTimeMillis()))))
+            assertTrue(f.mediaPackets().isEmpty())
+            assertTrue(f.sent.none { it.type == CONFERENCE_GESTURE })
         }
     }
 }

@@ -44,18 +44,22 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
     var labelEdit by remember(room.id) { mutableStateOf(false) }
     var memberLabel by remember(room.id) { mutableStateOf("") }
     var editing by remember(room.id) { mutableStateOf(false) }
+    var renaming by remember(room.id) { mutableStateOf(false) }
+    var newName by remember(room.id) { mutableStateOf("") }
     var description by remember(room.id) { mutableStateOf("") }
     var updating by remember { mutableStateOf(false) }
     var showLink by remember { mutableStateOf(false) }
     val blocked = state.userId?.let { repository.safetyPolicy(it) }?.blocked
     val paused = blocked == null || room.members.any { it.userId in blocked }
-    LaunchedEffect(room.id, state.userId, room.members, paused) {
+    LaunchedEffect(room.id, state.userId, room.members, room.title, paused) {
         pending = null
         details = null
         editing = false
         val current = repository.groupDetails(room.id)
         status = if (current == null) "Group settings are unavailable. Check sync and reopen the member list." else ""
         labelEdit = false
+        renaming = false
+        newName = current?.title.orEmpty()
         memberLabel = current?.members?.firstOrNull { it.userId == state.userId }?.label.orEmpty()
         description = current?.description.orEmpty()
         details = current
@@ -74,7 +78,9 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
             GroupEdit.Remove -> "Remove ${change.member} from ${room.title}? They can keep earlier messages. They will need a new invitation to return."
             GroupEdit.AdminPosting -> "Allow only admins and the creator to post messages and reactions? This also restricts encrypted call invitations."
             GroupEdit.EveryonePosting -> "Allow all verified members to post messages again?"
-            GroupEdit.Description -> "Save the group description? The messaging server can see this text. Keep private information out."
+            GroupEdit.Title, GroupEdit.Description -> if (current.profile?.legacy == true)
+                "Move the name and description to encrypted group messages? Earlier names and descriptions may remain in the server’s history."
+                else "Share the updated name and description with verified group members? Future verified joins also receive the latest details."
         }
         AlertDialog(onDismissRequest = { if (!updating) pending = null },
             title = { Text("Confirm group change") },
@@ -114,14 +120,26 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                         }
                     } else TextButton(onClick = { labelEdit = true }) { Text("Edit my group label") }
                 }
-                if (!paused && roles.isOwner(actor)) {
+                val source = current.profile
+                if (source?.legacy == true) Text("This older group has server-visible details. The creator can encrypt new updates.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (!paused && source?.writable == true && roles.isOwner(actor) &&
+                    (current.title.isNotBlank() || source.initial)) {
+                    if (renaming) {
+                        val valid = normalizedGroupName(newName)?.takeIf(::validPrivateGroupName)
+                        OutlinedTextField(newName, { newName = it.take(GROUP_MAX_NAME_LENGTH) }, label = { Text("Group name") },
+                            isError = valid == null, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        TextButton(onClick = { if (valid != null) pending = GroupChange(GroupEdit.Title, text = valid) },
+                            enabled = valid != null && (valid != current.title || source.legacy || source.initial)) {
+                            Text(if (source.legacy) "Encrypt group details" else "Save name")
+                        }
+                    } else TextButton(onClick = { renaming = true }) { Text("Edit group name") }
                     if (editing) {
                         OutlinedTextField(description, { description = it.take(240) }, label = { Text("Group description") },
                             isError = !safeGroupDescription(description), modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        Text("The group description is visible to the messaging server.", style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { pending = GroupChange(GroupEdit.Description, text = description.trim()) },
                             enabled = safeGroupDescription(description) && description.trim() != current.description) { Text("Save description") }
-                    } else TextButton(onClick = { editing = true }) { Text("Edit description") }
+                    } else if (current.title.isNotBlank()) TextButton(onClick = { editing = true }) { Text("Edit description") }
                 }
                 Text(if (roles.restricted) "Posting is restricted" else "All verified members can post")
                 val toggle = GroupChange(if (roles.restricted) GroupEdit.EveryonePosting else GroupEdit.AdminPosting)
@@ -265,7 +283,7 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
         }
     }
     AlertDialog(onDismissRequest = { if (!waiting) review = null }, title = { Text("Review group request") },
-        text = { Text("Invite ${current.applicant} to ${current.title}? This contact will see the group name. Accepting reserves a place until they respond.") },
+        text = { Text("Invite ${current.applicant} to ${current.title}? New encrypted names are shared after joining and verification. Accepting reserves a place until they respond.") },
         confirmButton = { TextButton(enabled = !waiting, onClick = { decide(true) }) { Text("Approve and invite") } },
         dismissButton = { TextButton(enabled = !waiting, onClick = { decide(false) }) { Text("Decline request") } })
 }

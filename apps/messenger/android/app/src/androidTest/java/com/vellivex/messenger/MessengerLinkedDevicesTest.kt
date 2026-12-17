@@ -77,6 +77,19 @@ class MessengerLinkedDevicesTest {
                 }
             }
 
+            val contact = checkNotNull(peer.state.value.userId)
+            assertTrue(original.changeBlock(oldSession.userId, contact, group = false, block = true))
+            assertTrue(linked.refreshBlocks(newSession.userId))
+            assertTrue("Local-only rules must never be uploaded", linked.state.value.rooms.any { it.id == room })
+            assertTrue(original.changeBlock(oldSession.userId, contact, group = false, block = true, accountWide = true))
+            linked.await("the account block on the other phone") { it.rooms.none { entry -> entry.id == room } }
+            assertFalse(linked.checkCallPeer(room, contact))
+            assertFalse(linked.sendMessage("Blocked"))
+            assertNull(linked.createDirectMessage(contact))
+            assertTrue(linked.changeBlock(newSession.userId, contact, group = false, block = false, accountWide = true))
+            original.await("the account unblock on the original phone") { it.rooms.any { entry -> entry.id == room } }
+            assertTrue(original.openRoom(room))
+            original.await("the conversation to resume") { it.canSend }
             linked.signOut()
             assertFalse(linkedStore.exists())
             assertFalse(fixture.isAuthenticated(newSession.accessToken))

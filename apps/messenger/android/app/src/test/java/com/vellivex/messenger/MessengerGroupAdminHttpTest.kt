@@ -68,6 +68,10 @@ class MessengerGroupAdminHttpTest {
         Thread(fixture, "loopback-group-admin").apply { isDaemon = true; start() }
         try {
             val http = GroupAdminHttp(base, session, room)
+            for (edit in listOf(GroupEdit.Title, GroupEdit.Description)) {
+                assertTrue(runCatching { http.apply(details, GroupChange(edit, text = "private"), power) }.isFailure)
+            }
+            assertTrue("There is no HTTP fallback for a private profile", writes.isEmpty())
             http.apply(details, GroupChange(GroupEdit.Promote, member), power)
             assertEquals(path + "state/m.room.power_levels", writes.first().first)
             assertEquals(50, JSONObject(writes.first().second).getJSONObject("users").getInt(member))

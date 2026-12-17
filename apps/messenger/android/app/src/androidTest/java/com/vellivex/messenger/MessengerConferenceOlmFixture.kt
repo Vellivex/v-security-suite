@@ -5,6 +5,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,7 +46,8 @@ internal suspend fun exerciseNativeConferenceProof(
                 MessengerConferenceProof(alice, room, { lease }, this).use { sender ->
                     MessengerConferenceProof(carol, room, { lease }, this).use { listener ->
                         sender.start { account, device, content -> results.trySend(ConferenceDevice(account, device) to content) }
-                        listener.start { account, device, content -> results.trySend(ConferenceDevice(account, device) to content) }
+                        val activity = ConferenceActivity(c.user)
+                        listener.start(activity) { account, device, content -> results.trySend(ConferenceDevice(account, device) to content) }
                         val transfers = listOf(Triple(sender, a, c), Triple(listener, c, a))
                         for ((index, transfer) in transfers.withIndex()) {
                             val (from, owner, to) = transfer
@@ -63,6 +65,24 @@ internal suspend fun exerciseNativeConferenceProof(
                             assertTrue("Olm did not deliver the matching synthetic key",
                                 key == received.getJSONObject("media_key").getString("key"))
                             assertFalse(received.has("com.vellivex.conference.binding.v1"))
+                        }
+                        activity.use { panel ->
+                            panel.update(listener.audience())
+                            val audience = requireNotNull(sender.audience())
+                            for ((index, code) in listOf("up", "down", "clap").withIndex()) {
+                                val event = ConferenceGesture(code, index + 1, System.currentTimeMillis())
+                                assertEquals(1, sender.sendGesture(ConferenceCommand(audience, event)))
+                                withTimeout(20_000) {
+                                    panel.state.first { state ->
+                                        when (code) {
+                                            "up" -> a.user in state.hands
+                                            "down" -> state.hands.isEmpty()
+                                            else -> state.reactions[a.user] == "👏"
+                                        }
+                                    }
+                                }
+                            }
+                            assertTrue("A gesture reached the media-key callback", results.tryReceive().isFailure)
                         }
                     }
                 }

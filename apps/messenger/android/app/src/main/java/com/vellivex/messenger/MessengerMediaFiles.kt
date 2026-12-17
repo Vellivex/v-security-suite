@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,7 @@ internal data class MediaPermissionReturn(val request: MediaPermissionRequest, v
 }
 internal class MessengerPickerState : ViewModel() {
     val shares = MessengerShares()
+    val photos = PhotoPickerRoute()
     override fun onCleared() { clear() }
     var pending: MediaPickRequest? = null
     var result by mutableStateOf<MediaPickResult?>(null)
@@ -70,6 +72,7 @@ internal class MessengerPickerState : ViewModel() {
     }
     fun clear() {
         shares.clear()
+        photos.clear()
         pending = null
         result = null
         permissionRequest = null
@@ -92,6 +95,20 @@ internal class MessengerMediaPickers(activity: ComponentActivity, private val st
     private val permissionLauncher = activity.registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { reply ->
         stateForAccount()?.finishPermission(reply)
     }
+    private val photosLauncher = activity.registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(MAX_SHARED_STREAMS)
+    ) { uris -> stateForAccount()?.photos?.finish(uris) }
+
+    fun openPhotos(owner: String, room: MessengerRoom) {
+        val state = stateForAccount() ?: throw MessengerFailure("Unlock Messenger and open the conversation first.")
+        state.photos.start(PhotoSelection(owner, room))
+        try { photosLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+        catch (_: RuntimeException) {
+            state.photos.finish(emptyList())
+            throw MessengerFailure("Android could not open the photo picker.")
+        }
+    }
+
     fun requestGalleryPermission(owner: String, room: String, pick: MessengerPick) =
         requestPermission(MediaPermissionRequest(owner, room, pick))
     fun requestMicrophonePermission(owner: String, room: String) =

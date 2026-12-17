@@ -21,6 +21,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -91,7 +92,8 @@ class MessengerGroupSynapseTest {
 
             for (member in listOf(bob, carol)) {
                 member.await("group invitation") { state ->
-                    state.rooms.any { it.id == group && it.isGroup && it.encrypted && it.membership == MessengerMembership.Invited }
+                    state.rooms.any { it.id == group && it.isGroup && it.encrypted &&
+                        it.membership == MessengerMembership.Invited && it.title == PRIVATE_GROUP_NAME }
                 }
                 assertTrue("Could not preview group invitation", member.openRoom(group))
                 assertFalse("Invite preview enables sending", member.state.value.canSend)
@@ -104,6 +106,7 @@ class MessengerGroupSynapseTest {
                     room.id == group && room.members.any { it.userId == carol.userId && it.membership == MessengerMembership.Joined }
                 } == true
             }
+            assertEquals(PRIVATE_GROUP_NAME, bob.state.value.selectedRoom?.title)
             assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
             assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
             val fictionalFix = checkNotNull(locationFix(12.34567, -23.45678, 10f, false, android.os.SystemClock.elapsedRealtime()))
@@ -124,6 +127,7 @@ class MessengerGroupSynapseTest {
             val tokenRecord = checkNotNull(MessengerSessionStore(context, namespaces.first()).read())
             val auditToken = tokenRecord.session.accessToken
             tokenRecord.storeKey.fill(0)
+            checkEncryptedGroupProfile(fixture, clients, group, auditToken, run)
             exerciseEncryptedLocation(fixture, alice, bob, group, auditToken, fictionalFix)
             exerciseEncryptedGroupPolls(fixture, clients, group, aliceBob, run, auditToken)
             val callEvent = fixture.readEvent(auditToken, aliceBob, callEventId)
@@ -215,6 +219,48 @@ class MessengerGroupSynapseTest {
         }
     }
 
+    private suspend fun checkEncryptedGroupProfile(
+        fixture: LocalSynapseFixture, clients: List<MatrixRepository>, group: String, token: String, run: String,
+    ) {
+        val (owner, member) = clients
+        val next = "Picnic $run"
+        val description = "Bring sandwiches $run"
+        fun checkState(): String {
+            val name = fixture.groupMetadata(token, group, "m.room.name")
+            val topic = fixture.groupMetadata(token, group, "m.room.topic")
+            assertEquals(PRIVATE_GROUP_NAME, name.getString("name"))
+            val id = checkNotNull(groupProfileReference(topic.getString("topic")))
+            val event = fixture.readEvent(token, group, id)
+            assertEquals("m.room.encrypted", event.getString("type"))
+            assertEquals(owner.userId, event.getString("sender"))
+            for (raw in listOf(name, topic, event)) {
+                assertFalse(raw.toString().contains("Test group $run"))
+                assertFalse(raw.toString().contains(next))
+                assertFalse(raw.toString().contains(description))
+            }
+            return id
+        }
+        val initial = checkState()
+        val rename = GroupChange(GroupEdit.Title, text = next)
+        assertFalse(member.editGroup(checkNotNull(member.groupDetails(group)), rename))
+        val before = checkNotNull(owner.groupDetails(group))
+        assertTrue(owner.editGroup(before, rename))
+        for (client in clients) client.await("renamed encrypted group") { it.selectedRoom?.title == next }
+        val changed = checkState()
+        assertNotEquals(initial, changed)
+        val describe = GroupChange(GroupEdit.Description, text = description)
+        assertFalse("Stale profile edits must fail", owner.editGroup(before, describe))
+        assertTrue(owner.editGroup(checkNotNull(owner.groupDetails(group)), describe))
+        for (client in clients) {
+            checkNotNull(withTimeoutOrNull(60_000) {
+                while (client.groupDetails(group)?.description != description) delay(500)
+                true
+            })
+            assertFalse(client.state.value.messages.any { it.text == description || it.text == "Group details updated" })
+        }
+        assertNotEquals(changed, checkState())
+    }
+
     private suspend fun checkGroupReplyForwardAndExpiry(
         clients: List<MatrixRepository>, group: String, aliceBob: String, run: String,
     ) {
@@ -284,6 +330,9 @@ class MessengerGroupSynapseTest {
         val paused = checkNotNull(alice.groupDetails(group))
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Label, alice.userId, "Private")))
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Promote, carol.userId)))
+        assertEquals(PRIVATE_GROUP_NAME, alice.state.value.selectedRoom?.title)
+        assertEquals("", paused.description)
+        assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Title, text = "Private")))
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Description, text = "Private")))
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.AdminPosting)))
         assertNull(alice.manageGroupLink(group, GroupLinkAction.Create))
@@ -315,10 +364,15 @@ class MessengerGroupSynapseTest {
         assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
         assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
         carol.await("new group invitation") { it.rooms.any { room ->
-            room.id == group && room.isGroup && room.membership == MessengerMembership.Invited
+            room.id == group && room.isGroup && room.membership == MessengerMembership.Invited &&
+                room.title == PRIVATE_GROUP_NAME
         } }
+        val oldReference = checkNotNull(alice.groupDetails(group)?.profile?.reference)
         assertTrue(carol.joinRoom(group))
-        carol.await("rejoined group") { it.selectedRoomId == group && it.canSend }
+        carol.await("rejoined group") { it.selectedRoomId == group && it.canSend && it.selectedRoom?.title == "Picnic $run" }
+        val reissued = checkNotNull(carol.groupDetails(group))
+        assertEquals("Bring sandwiches $run", reissued.description)
+        assertNotEquals(oldReference, checkNotNull(reissued.profile?.reference))
         alice.await("a new three-member revision") { state -> state.rooms.any { room ->
             room.id == group && room.members.size == 3 && room.members.all { it.membershipEvent != null } &&
                 room.members.single { it.userId == carol.userId }.membershipEvent !=

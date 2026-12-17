@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -66,13 +67,23 @@ internal data class ConferenceService(val homeserver: String, val sfu: String) {
     }
 }
 
-private val deniedRoomEvents = setOf(CONFERENCE_MEDIA_KEY, "org.matrix.rageshake_request", "m.rtc.member", "org.matrix.msc4354.rtc.member")
+// Widget reactions use ordinary Matrix timeline events. Conference activity must only use
+// the authenticated to-device channel. Never let the widget publish a fallback room reaction.
+internal val conferenceDeniedRoomEvents = setOf(CONFERENCE_MEDIA_KEY, CONFERENCE_GESTURE,
+    "m.reaction", "io.element.call.reaction", "org.matrix.rageshake_request", "m.rtc.member", "org.matrix.msc4354.rtc.member")
+
+internal fun conferenceAdmitted(message: JSONObject, widgetId: String): Boolean {
+    if (message.opt("api") != "fromWidget" || message.opt("widgetId") != widgetId ||
+        message.opt("action") != "org.matrix.msc4533.rtc_livekit_get_token") return false
+    val grant = message.optJSONObject("response") ?: return false
+    return !grant.has("error") && grant.length() > 0
+}
 
 private fun conferenceCapabilities(requested: WidgetCapabilities, allowed: WidgetCapabilities): WidgetCapabilities {
     fun safe(filters: List<WidgetEventFilter>, maximum: List<WidgetEventFilter>) = filters.filter { filter ->
         filter in maximum && when (filter) {
             // The fallback timeline key is readable by everyone in the chat, including non-callers.
-            is WidgetEventFilter.MessageLikeWithType -> filter.eventType !in deniedRoomEvents
+            is WidgetEventFilter.MessageLikeWithType -> filter.eventType !in conferenceDeniedRoomEvents
             is WidgetEventFilter.ToDevice -> filter.eventType == CONFERENCE_MEDIA_KEY
             else -> true
         }
@@ -98,29 +109,84 @@ internal class MessengerConferenceSession private constructor(
     private val settings: WidgetSettings,
     private val lease: suspend () -> JSONObject,
     private val current: () -> Boolean,
+    video: Boolean,
 ) : AutoCloseable, ConferenceWidgetHost {
+    val activity = ConferenceActivity(ownId)
+    val media = ConferenceMediaControls(video)
     private val bridge = makeWidgetDriver(settings)
     private val maximum = getElementCallRequiredPermissions(ownId, client.deviceId())
     private val incoming = Channel<String>(64)
     private val end = CompletableDeferred<Unit>()
-    private var closed = false
+    @Volatile private var closed = false
 
     override fun submit(raw: String) = !closed && raw.length <= 512_000 && incoming.trySend(raw).isSuccess
 
-    fun requestLeave() { end.complete(Unit) }
+    fun requestLeave() {
+        end.complete(Unit)
+        activity.close()
+        media.close()
+    }
 
     suspend fun run(send: suspend (String) -> Unit, hungUp: () -> Unit): Unit = coroutineScope {
         val stop = CompletableDeferred<Unit>()
-        val keys = Channel<JSONObject>(8)
-        val proof = MessengerConferenceProof(client, room.id(), lease, this)
+        val keys = Channel<JSONObject>(CONFERENCE_LIMIT)
+        val issued = CompletableDeferred<Unit>()
+        val proof = MessengerConferenceProof(client, room.id(), lease, this,
+            permitted = { issued.isCompleted && !closed && !end.isCompleted && current() })
         try {
-            proof.start { sender, _, content ->
+            proof.start(activity) { sender, _, content ->
                 launch {
                     val data = JSONObject().put("type", CONFERENCE_MEDIA_KEY).put("sender", sender)
                         .put("encrypted", true).put("content", content)
                     val out = JSONObject().put("api", "toWidget").put("widgetId", settings.widgetId)
                         .put("requestId", "vx-proof-" + UUID.randomUUID()).put("action", "send_to_device").put("data", data)
-                    if (current()) send(out.toString())
+                    if (!end.isCompleted && current()) send(out.toString())
+                }
+            }
+            // Issuing a token does not reserve a media seat. Wait for this authenticated
+            // device to become ACTIVE before showing participants and call controls.
+            launch(Dispatchers.IO) {
+                issued.await()
+                var wasAdmitted = false
+                var misses = 0
+                while (!end.isCompleted) {
+                    check(current())
+                    val seats = proof.audience()
+                    if (end.isCompleted) break
+                    activity.update(seats)
+                    when {
+                        seats != null -> { wasAdmitted = true; misses = 0 }
+                        wasAdmitted && ++misses >= 4 -> error("Conference membership unavailable")
+                    }
+                    delay(if (seats == null) 900L else 1_500L)
+                }
+            }
+            launch {
+                issued.await()
+                while (!end.isCompleted) {
+                    activity.tick()
+                    delay(250)
+                }
+            }
+            launch(Dispatchers.IO) {
+                for (command in activity.outgoing) {
+                    check(current())
+                    if (end.isCompleted) break
+                    activity.complete(command, proof.sendGesture(command))
+                }
+            }
+            launch {
+                for (request in media.outgoing) {
+                    check(current())
+                    if (end.isCompleted) break
+                    val id = request.getString("requestId")
+                    if (!media.pending(id)) continue
+                    if (activity.state.value.participants.isEmpty()) {
+                        media.timeout(id)
+                        continue
+                    }
+                    send(request.put("widgetId", settings.widgetId).toString())
+                    launch { delay(3_000); media.timeout(id) }
                 }
             }
             launch {
@@ -140,6 +206,7 @@ internal class MessengerConferenceSession private constructor(
                 while (true) {
                     val raw = bridge.handle.recv() ?: break
                     val out = JSONObject(raw)
+                    if (conferenceAdmitted(out, settings.widgetId)) issued.complete(Unit)
                     if (out.optString("action") == "send_to_device" && out.optString("api") == "toWidget" && !out.has("response")) {
                         // The ordinary widget stream has lost the crypto SDK's authenticated sender device.
                         // Acknowledge it privately. Only the separate strictly verified subscription can deliver a key.
@@ -187,11 +254,15 @@ internal class MessengerConferenceSession private constructor(
                     if (event.optString("widgetId") != settings.widgetId) continue
                     val action = event.optString("action")
                     if (event.optString("api") == "toWidget" && event.has("response")) {
-                        if (!event.optString("requestId").startsWith("vx-")) bridge.handle.send(raw)
+                        val id = event.optString("requestId")
+                        if (action == CONFERENCE_DEVICE_MUTE && id.startsWith("vx-mute-")) {
+                            media.observe(event.optJSONObject("response"), responseTo = id)
+                        } else if (!id.startsWith("vx-")) bridge.handle.send(raw)
                         continue
                     }
                     if (event.optString("api") != "fromWidget" || event.has("response")) continue
-                    if (action in setOf("io.element.join", "io.element.device_mute", "im.vector.hangup", "io.element.close")) {
+                    if (action in setOf("io.element.join", CONFERENCE_DEVICE_MUTE, "im.vector.hangup", "io.element.close")) {
+                        if (action == CONFERENCE_DEVICE_MUTE) media.observe(event.optJSONObject("data"))
                         send(event.put("response", JSONObject()).toString())
                         if (action == "im.vector.hangup" || action == "io.element.close") break
                         continue
@@ -208,9 +279,9 @@ internal class MessengerConferenceSession private constructor(
                         "get_openid" -> false
                         "org.matrix.msc4533.rtc_livekit_get_token", "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave" ->
                             data.optString("url") == service.sfu && data.optString("room_id") == room.id() &&
-                                data.optString("slot_id") == "m.call#ROOM" &&
+                                data.optString("slot_id") in setOf("m.call#ROOM", "m.call#room") &&
                                 (!data.has("server_name") || data.optString("server_name") == client.userIdServerName())
-                        "send_event" -> data.optString("type") !in deniedRoomEvents
+                        "send_event" -> data.optString("type") !in conferenceDeniedRoomEvents
                         else -> true
                     }
                     if (ok) check(bridge.handle.send(raw))
@@ -225,14 +296,17 @@ internal class MessengerConferenceSession private constructor(
             withContext(Dispatchers.Main.immediate) { hungUp() }
             throw CancellationException("Conference ended")
         } finally {
-            keys.close()
+            keys.cancel()
             proof.close()
+            activity.close()
+            media.close()
         }
     }
 
     override fun close() {
         if (closed) return
         closed = true
+        requestLeave()
         incoming.close()
         bridge.handle.close()
         bridge.driver.close()
@@ -259,7 +333,7 @@ internal class MessengerConferenceSession private constructor(
             // The pinned Rust enum lacks group-voice intent variants supported by the bundled Element Call.
             val fragment = parts.map { if (!video && it == "intent=$intent") "intent=${intent}_voice" else it }
             val url = "$CONFERENCE_ENTRY#?" + (fragment + "allowIceFallback=false").joinToString("&")
-            return MessengerConferenceSession(url, service, client.userId(), room, client, settings, lease, current)
+            return MessengerConferenceSession(url, service, client.userId(), room, client, settings, lease, current, video)
         }
     }
 }

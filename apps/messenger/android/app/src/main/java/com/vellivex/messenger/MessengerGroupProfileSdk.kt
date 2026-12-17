@@ -1,0 +1,73 @@
+package com.vellivex.messenger
+
+import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
+import org.matrix.rustcomponents.sdk.ClientException
+import org.matrix.rustcomponents.sdk.DateDividerMode
+import org.matrix.rustcomponents.sdk.EventOrTransactionId
+import org.matrix.rustcomponents.sdk.MessageType
+import org.matrix.rustcomponents.sdk.MsgLikeKind
+import org.matrix.rustcomponents.sdk.Room
+import org.matrix.rustcomponents.sdk.Timeline
+import org.matrix.rustcomponents.sdk.TimelineConfiguration
+import org.matrix.rustcomponents.sdk.TimelineFilter
+import org.matrix.rustcomponents.sdk.TimelineFocus
+import org.matrix.rustcomponents.sdk.TimelineItemContent
+import uniffi.matrix_sdk_ui.TimelineEventFocusThreadMode
+import uniffi.matrix_sdk_ui.TimelineReadReceiptTracking
+import uniffi.ruma_events.StateEventType
+
+// Always use a fresh, safety-filtered snapshot. Invite previews, incomplete membership,
+// unverified devices and rooms with a blocked participant get no decrypted profile.
+internal suspend fun Room.profileSource(snapshot: MessengerRoom, self: String, editing: Boolean = false): GroupProfileSource? {
+    if (!snapshot.isGroup || !snapshot.encrypted || !snapshot.canReadHistory ||
+        snapshot.membership != MessengerMembership.Joined || !snapshot.members.all { it.verified }) return null
+    return try {
+        val name = rawName()?.let(::normalizedGroupName) ?: return null
+        val topic = topic().orEmpty()
+        val reference = groupProfileReference(topic)
+        if (name != PRIVATE_GROUP_NAME && reference == null && !editing) return null
+        val creator = stateEvents(StateEventType.RoomCreate).singleOrNull { it.stateKey.isEmpty() }?.sender ?: return null
+        if (reference != null) {
+            val pointer = stateEvents(StateEventType.RoomTopic).singleOrNull { it.stateKey.isEmpty() } ?: return null
+            if (pointer.sender != creator || JSONObject(pointer.contentJson).opt("topic") != topic) return null
+        }
+        val current = snapshot.members.filter { it.membership == MessengerMembership.Joined }.map { it.userId }.toSet()
+        val joins = mutableMapOf<String, String>()
+        for (entry in stateEvents(StateEventType.RoomMember)) {
+            if (entry.stateKey !in current) continue
+            val eventId = entry.eventId ?: return null
+            if (entry.sender != entry.stateKey || JSONObject(entry.contentJson).opt("membership") != "join" ||
+                joins.put(entry.stateKey, eventId) != null) return null
+        }
+        if (joins.keys != current) return null
+        GroupProfileSource(snapshot.id, creator, self, joins, name, topic, snapshot.canPost).takeIf { it.eligible }
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { null } // Missing profile state must never disable group administration or leaving.
+}
+
+internal suspend fun Room.fetchGroupProfile(source: GroupProfileSource): GroupProfile? {
+    val id = source.reference ?: return null
+    suspend fun read(timeline: Timeline): GroupProfile? {
+        val event = timeline.getEventTimelineItemByEventId(id)
+        try {
+            if (!event.isRemote || event.sender != source.creator ||
+                (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId != id ||
+                !canRenderStrictTimelineText(true, event.lazyProvider.getShields(true))) return null
+            val kind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message ?: return null
+            if (kind.content.isEdited || kind.content.msgType !is MessageType.Notice) return null
+            val debug = event.lazyProvider.debugInfo()
+            if (debug.latestEditJson != null) return null
+            val content = JSONObject(debug.originalJson ?: return null).optJSONObject("content") ?: return null
+            return authenticatedGroupProfile(source, id, event.sender, content)
+        } finally { event.destroy() }
+    }
+
+    // First use the existing SDK event cache. On cold restore the referenced event may
+    // be far outside the live window. Focus on it without tracking or sending read receipts.
+    try { timeline().use { read(it) }?.let { return it } } catch (_: ClientException) { }
+    val target = TimelineFocus.Event(id, 1u, TimelineEventFocusThreadMode.Automatic(false))
+    val configuration = TimelineConfiguration(target, TimelineFilter.All, "group-details", DateDividerMode.DAILY,
+        TimelineReadReceiptTracking.DISABLED, false)
+    return timelineWithConfiguration(configuration).use { read(it) }
+}

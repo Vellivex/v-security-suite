@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -14,6 +15,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,6 +30,10 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
+
+private const val ACCOUNT_BLOCK_NOTICE = "The messaging server and devices signed in to this account can read the blocked contact or group ID. These lists are not end-to-end encrypted. Account blocks survive sign-out. Other phones apply changes after syncing. Older apps may still show messages."
+
+private data class BlockEdit(val id: String, val group: Boolean, val accountWide: Boolean, val move: Boolean = false)
 
 internal data class SafetyTarget(val eventId: String? = null)
 private enum class SafetyChoice(val label: String) {
@@ -45,6 +51,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
     val scope = rememberCoroutineScope()
     var choice by remember { mutableStateOf<SafetyChoice?>(null) }
     var reason by remember { mutableStateOf<SafetyReport?>(null) }
+    var accountWide by remember(account, room.id, person) { mutableStateOf(false) }
     var pending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val expired = target.eventId != null && message == null
@@ -55,8 +62,8 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
         pending = true
         scope.launch {
             val success = when (action) {
-                SafetyChoice.Block -> person != null && repo.changeBlock(account, person, group = false, block = true)
-                SafetyChoice.Group -> repo.changeBlock(account, room.id, group = true, block = true)
+                SafetyChoice.Block -> person != null && repo.changeBlock(account, person, group = false, block = true, accountWide = accountWide)
+                SafetyChoice.Group -> repo.changeBlock(account, room.id, group = true, block = true, accountWide = accountWide)
                 SafetyChoice.Hide, SafetyChoice.Clear, SafetyChoice.Retract ->
                     repo.removeMessage(account, room.id, target.eventId, action == SafetyChoice.Retract)
                 SafetyChoice.Report -> reason?.let { repo.reportSafety(account, room.id, target.eventId, it) } == true
@@ -90,8 +97,18 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                     }
                     if (message?.own != true) TextButton(onClick = { choice = SafetyChoice.Report }) { Text("Report abuse") }
                 }
-                SafetyChoice.Block -> Text("Block $person on this phone? Their messages, calls and invitations will be hidden. Shared groups will pause while they are a member. Messages you already queued may still reach them. The block lasts until you unblock them or sign out.")
-                SafetyChoice.Group -> Text("Hide this group, including messages, calls and invitations, until you unblock it or sign out on this phone? You will remain a member. Messages you already queued may still reach the group.")
+                SafetyChoice.Block, SafetyChoice.Group -> {
+                    Text(if (action == SafetyChoice.Block)
+                        "Hide messages, calls and invitations from $person? Shared groups pause while this person is a member."
+                    else "Hide this group, including messages, calls and invitations? You will remain a member.")
+                    Text("Messages already queued may still be delivered.")
+                    androidx.compose.foundation.layout.Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Checkbox(accountWide, onCheckedChange = { accountWide = it }, enabled = enabled)
+                        Text("Block across my devices")
+                    }
+                    Text(if (accountWide) ACCOUNT_BLOCK_NOTICE + " If sync fails, this phone will still block them until sign-out."
+                        else "This phone only. The block ends when you unblock or sign out.")
+                }
                 SafetyChoice.Hide, SafetyChoice.Clear -> Text(
                     (if (action == SafetyChoice.Clear) "Hide this chat’s history through the latest visible message?" else "Hide this message on this phone?") +
                         " Copies may remain in encrypted storage, on other devices and in backups. Signing in again after sign-out may restore them.")
@@ -129,7 +146,8 @@ internal fun MessengerSafetySettings(account: String, repo: MatrixRepository) {
 @Composable
 private fun SafetySettingsDialog(account: String, repo: MatrixRepository, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var policy by remember { mutableStateOf(repo.safetyPolicy(account)) }
+    val sync by repo.blockSync.collectAsState()
+    val policy = remember(account, sync.revision) { repo.safetyPolicy(account) }
     var devices by remember { mutableStateOf<List<SafetyDevice>?>(null) }
     var target by remember { mutableStateOf<SafetyDevice?>(null) }
     var email by remember { mutableStateOf("") }
@@ -137,7 +155,7 @@ private fun SafetySettingsDialog(account: String, repo: MatrixRepository, close:
     var challenge by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var unblock by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var edit by remember { mutableStateOf<BlockEdit?>(null) }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { code = "" }
     fun runAction(action: suspend () -> Boolean) {
         if (busy) return
@@ -150,9 +168,14 @@ private fun SafetySettingsDialog(account: String, repo: MatrixRepository, close:
         }
     }
     val item = target
-    val pendingUnblock = unblock
+    val change = edit
     AlertDialog(onDismissRequest = { if (!busy) close() },
-        title = { Text(if (item != null) "Sign out a device" else if (pendingUnblock != null) "Unblock?" else "Blocks and devices") },
+        title = { Text(when {
+            item != null -> "Sign out a device"
+            change?.move == true -> "Move block to account?"
+            change != null -> "Unblock?"
+            else -> "Blocks and devices"
+        }) },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             when {
                 item != null -> {
@@ -183,21 +206,49 @@ private fun SafetySettingsDialog(account: String, repo: MatrixRepository, close:
                         }) { Text("Confirm sign-out") }
                     }
                 }
-                pendingUnblock != null -> {
-                    Text("Messages and invitations for ${pendingUnblock.first} may reappear.")
+                change != null -> {
+                    Text(change.id)
+                    Text(when {
+                        change.move -> "Replace the phone-only block with an account block? Unblocking from another phone will then unblock it here too."
+                        change.accountWide -> "Remove the account block on all your devices? Messages and invitations may reappear. Separate phone-only blocks stay in place."
+                        else -> "Remove the block on this phone? Messages and invitations may reappear. Any account block stays in place."
+                    })
+                    if (change.accountWide) Text(ACCOUNT_BLOCK_NOTICE)
                     Button(enabled = !busy, onClick = { runAction {
-                        val done = repo.changeBlock(account, pendingUnblock.first, pendingUnblock.second, false)
-                        if (done) { policy = repo.safetyPolicy(account); unblock = null }
+                        val done = repo.changeBlock(account, change.id, change.group, change.move, change.accountWide)
+                        if (done) edit = null
                         done
-                    } }) { Text("Unblock") }
+                    } }) { Text(if (change.move) "Move to account" else "Unblock") }
                 }
                 else -> {
+                    Text("Blocked across devices", style = MaterialTheme.typography.titleMedium)
+                    Text(if (sync.current) "Saved to your account. The server can read these IDs."
+                        else "Showing the last saved list. Reconnect and refresh to check for changes.")
+                    val global = policy?.accountBlocks
+                    val accountEntries = global?.let { p -> p.users.map { it to false } + p.rooms.map { it to true } }.orEmpty()
+                    if (accountEntries.isEmpty()) Text("No saved account blocks.")
+                    for ((id, group) in accountEntries) {
+                        Text((if (group) "Group " else "") + id)
+                        TextButton(onClick = { edit = BlockEdit(id, group, true) }, enabled = !busy) {
+                            Text("Unblock on account")
+                        }
+                    }
+                    OutlinedButton(enabled = !busy, onClick = { runAction { repo.refreshBlocks(account) } }) {
+                        Text("Refresh account blocks")
+                    }
+                    HorizontalDivider()
                     Text("Blocked on this phone", style = MaterialTheme.typography.titleMedium)
-                    val entries = policy?.let { p -> p.blocked.map { it to false } + p.blockedGroups.map { it to true } }.orEmpty()
-                    if (entries.isEmpty()) Text("No blocked contacts or groups.")
-                    for (entry in entries) {
-                        Text((if (entry.second) "Group " else "") + entry.first)
-                        TextButton(onClick = { unblock = entry }, enabled = !busy) { Text("Unblock") }
+                    Text("Phone-only blocks end when you sign out.")
+                    val entries = policy?.let { p -> p.phoneUsers.map { it to false } + p.phoneGroups.map { it to true } }.orEmpty()
+                    if (entries.isEmpty()) Text("No phone-only blocks.")
+                    for ((id, group) in entries) {
+                        Text((if (group) "Group " else "") + id)
+                        if ((id to group) !in accountEntries) {
+                            TextButton(onClick = { edit = BlockEdit(id, group, true, move = true) }, enabled = !busy) {
+                                Text("Move to account")
+                            }
+                        }
+                        TextButton(onClick = { edit = BlockEdit(id, group, false) }, enabled = !busy) { Text("Unblock on phone") }
                     }
                     HorizontalDivider()
                     Text("Linked devices", style = MaterialTheme.typography.titleMedium)
@@ -220,8 +271,8 @@ private fun SafetySettingsDialog(account: String, repo: MatrixRepository, close:
             notice?.let { Text(it) }
         } }, confirmButton = { TextButton(enabled = !busy, onClick = close) { Text("Done") } },
         dismissButton = {
-            if (item != null || pendingUnblock != null) TextButton(enabled = !busy, onClick = {
-                unblock = null
+            if (item != null || change != null) TextButton(enabled = !busy, onClick = {
+                edit = null
                 target = null
                 challenge = null
                 email = ""

@@ -84,6 +84,16 @@ class MessengerLocalSynapseTest {
             val refusedMessage = "refused sample $runId"
             assertFalse("An unverified peer must not unlock sending", alice.sendMessage(refusedMessage))
 
+            val aliceUserId = requireNotNull(alice.state.value.userId)
+            val leftCode = requireNotNull(alice.contactCode(aliceUserId, roomId, bobUserId)) { "Missing initiator contact code" }
+            val rightCode = requireNotNull(bob.contactCode(bobUserId, roomId, aliceUserId)) { "Missing recipient contact code" }
+            assertEquals(leftCode.display, rightCode.display)
+            val rendered = renderContactCode(rightCode.qr)
+            val decoded = try { readContactQr(rendered) } finally { rendered.recycle() }
+            assertEquals(ContactCodeResult.Match, leftCode.check(decoded, alice.contactCode(aliceUserId, roomId, bobUserId)))
+            assertFalse("Comparing a contact code must never approve SAS", alice.state.value.canSend)
+            assertTrue(alice.contactCode(aliceUserId, roomId, aliceUserId) == null)
+
             compareSas(alice, bob, "first attempt")
             // Model one participant reporting a mismatch after reaching the actual SDK comparison state.
             bob.rejectVerification()
@@ -100,6 +110,7 @@ class MessengerLocalSynapseTest {
             confirmSas(alice, bob)
             awaitState(alice, "Alice's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
             awaitState(bob, "Bob's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
+            assertEquals(leftCode.qr, alice.contactCode(aliceUserId, roomId, bobUserId)?.qr)
 
             bob.close()
             bob = MatrixRepository(context, sessionNamespace = bobNamespace)
@@ -551,6 +562,11 @@ internal class LocalSynapseFixture(matrixBase: String, mailboxBase: String, priv
         "/_matrix/client/v3/rooms/${segment(roomId)}/event/${segment(eventId)}",
         bearer = token,
     )
+
+    fun groupMetadata(token: String, roomId: String, type: String): JSONObject {
+        require(type == "m.room.name" || type == "m.room.topic")
+        return request(matrix, "/_matrix/client/v3/rooms/${segment(roomId)}/state/$type", bearer = token)
+    }
 
     fun createPlainRoom(token: String, invitee: String): String = post(
         matrix,

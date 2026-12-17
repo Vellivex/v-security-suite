@@ -16,7 +16,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.delay
 
-private val callEmoji = mapOf("wave" to "👋", "yes" to "👍", "no" to "👎", "heart" to "❤️", "clap" to "👏", "laugh" to "😂")
+internal val callEmoji = mapOf("wave" to "👋", "yes" to "👍", "no" to "👎", "heart" to "❤️", "clap" to "👏", "laugh" to "😂")
 
 /** Controls stay in this session. No text, identifiers or chat events travel over the activity channel. */
 internal class MessengerLiveCallEvents {

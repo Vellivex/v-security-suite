@@ -1,0 +1,162 @@
+package com.vellivex.messenger
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+/** Results always belong to the current visible timeline. No saved-state query or plaintext cache. */
+@Composable
+internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions, list: LazyListState,
+    viewport: IntSize, close: (String?) -> Unit): String? {
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalFocusManager.current
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(ChatSearchFilter.All) }
+    var filtersOpen by remember { mutableStateOf(false) }
+    var resultsOpen by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(false) }
+    var more by remember { mutableStateOf(true) }
+    var revision by remember { mutableIntStateOf(0) }
+    var selectedId by remember(query, filter) { mutableStateOf<String?>(null) }
+    val messages = state.messages
+    var matches by remember(query, filter, messages) { mutableStateOf<List<MessengerMessage>?>(null) }
+    val searching = query.isNotBlank() || filter != ChatSearchFilter.All
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(query, filter, messages) {
+        val needle = query
+        val scope = filter
+        matches = withContext(Dispatchers.Default) {
+            searchChatMessages(messages, needle, scope) { ensureActive() }
+        }
+    }
+    val hits = matches.orEmpty()
+    val current = chatMatchIndex(hits, selectedId)
+    val target = hits.getOrNull(current)?.id
+    val index = if (target == null) -1 else messages.indexOfFirst { it.id == target }
+    LaunchedEffect(target, index, viewport, revision) {
+        if (index >= 0 && viewport.height > 0) {
+            selectedId = target
+            // The first item contains the conversation encryption notice.
+            list.scrollToItem(index + 1)
+        }
+    }
+    fun select(id: String) {
+        selectedId = id
+        resultsOpen = false
+        keyboard.clearFocus()
+        revision++
+    }
+    BackHandler { close(target) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        OutlinedTextField(query, { query = it.take(128) }, singleLine = true,
+            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            label = { Text("Text, sender or filename") },
+            leadingIcon = {
+                IconButton(onClick = { close(target) }) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close conversation search")
+                }
+            },
+            trailingIcon = {
+                if (query.isNotEmpty()) IconButton(onClick = { query = ""; focus.requestFocus() }) {
+                    Icon(Icons.Outlined.Close, "Clear search")
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+            keyboardActions = KeyboardActions(onSearch = { keyboard.clearFocus(); revision++ }))
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            Box {
+                TextButton(onClick = { filtersOpen = true }, modifier = Modifier.semantics {
+                    contentDescription = "Filter conversation search"
+                }) { Text(filter.label + " ▾") }
+                DropdownMenu(filtersOpen, onDismissRequest = { filtersOpen = false }) {
+                    for (option in ChatSearchFilter.entries) DropdownMenuItem(text = { Text(option.label) },
+                        onClick = { filter = option; filtersOpen = false; keyboard.clearFocus() })
+                }
+            }
+            if (searching) {
+                if (current >= 0) {
+                    TextButton(onClick = { keyboard.clearFocus(); resultsOpen = true }) {
+                        Text("${current + 1} of ${hits.size}")
+                    }
+                    IconButton(onClick = { hits.getOrNull(current + 1)?.let { select(it.id) } },
+                        enabled = current < hits.lastIndex) { Icon(Icons.Outlined.KeyboardArrowUp, "Older match") }
+                    IconButton(onClick = { hits.getOrNull(current - 1)?.let { select(it.id) } },
+                        enabled = current > 0) { Icon(Icons.Outlined.KeyboardArrowDown, "Newer match") }
+                } else Text(if (matches == null) "Searching…" else "No matches")
+                if (more) TextButton(onClick = {
+                    loading = true
+                    keyboard.clearFocus()
+                    actions.earlier { remaining -> loading = false; more = remaining }
+                }, enabled = !loading && !state.busy, modifier = Modifier.semantics {
+                    contentDescription = "Search earlier messages"
+                }) { Text(if (loading) "Loading…" else "Earlier") }
+                else Text("No earlier pages available", style = MaterialTheme.typography.labelSmall)
+            } else Text("Search loaded messages or choose a filter", style = MaterialTheme.typography.labelSmall)
+        }
+    }
+    if (resultsOpen) AlertDialog(onDismissRequest = { resultsOpen = false },
+        title = { Text("Search results") }, text = {
+            val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
+            LazyColumn(Modifier.heightIn(max = 340.dp)) {
+                items(hits, key = { it.id }) { msg ->
+                    TextButton(onClick = { select(msg.id) }) {
+                        Column(Modifier.fillMaxWidth()) {
+                            val sender = if (msg.own) "You" else msg.sender
+                            Text(sender + " · " + date.format(Date(msg.timestampMillis)), maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                            Text(replySummary(msg), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }, confirmButton = { TextButton(onClick = { resultsOpen = false }) { Text("Close") } })
+    return target
+}

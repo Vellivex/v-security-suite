@@ -63,13 +63,42 @@ internal fun MessengerMessage.canEdit() = own && attachment == null && canForwar
 internal fun MessengerRoom.isForwardDestination(currentRoomId: String?) = id != currentRoomId && encrypted && canPost &&
     peerVerified && membership == MessengerMembership.Joined
 
-internal fun searchChatMessages(messages: List<MessengerMessage>, query: String): List<MessengerMessage> {
-    val needle = query.trim()
-    if (needle.isEmpty()) return emptyList()
-    return messages.asReversed().filter {
-        if (it.expiresAt != null || it.attachment?.viewOnce == true) return@filter false
-        (it.attachment?.name?.contains(needle, ignoreCase = true) == true) ||
-            (messengerTransferName(it.text) == null && it.text.contains(needle, ignoreCase = true)) ||
-            it.sender.contains(needle, ignoreCase = true)
+internal enum class ChatSearchFilter(val label: String) {
+    All("All"), Sent("Sent"), Received("Received"), Media("Media"), Files("Files"),
+    Audio("Audio"), Links("Links"), Polls("Polls"), Pinned("Pinned");
+
+    fun accepts(m: MessengerMessage) = when (this) {
+        All -> true
+        Sent -> m.own
+        Received -> !m.own
+        Media -> when (m.attachment?.kind) {
+            MessengerAttachmentKind.Image, MessengerAttachmentKind.Gif, MessengerAttachmentKind.Video -> true
+            else -> false
+        }
+        Files -> m.attachment?.kind == MessengerAttachmentKind.File
+        Audio -> m.attachment?.kind == MessengerAttachmentKind.Audio || m.attachment?.kind == MessengerAttachmentKind.Voice
+        Links -> m.attachment == null && m.poll == null && localSiteUri(m.text) != null
+        Polls -> m.poll != null
+        Pinned -> m.messagePinned
     }
 }
+
+// Only search the current safety-filtered timeline. Never build a second, persistent index.
+internal fun searchChatMessages(messages: List<MessengerMessage>, query: String,
+    filter: ChatSearchFilter = ChatSearchFilter.All, checkActive: () -> Unit = {}): List<MessengerMessage> {
+    val needle = query.trim()
+    if (needle.isEmpty() && filter == ChatSearchFilter.All) return emptyList()
+    return messages.asReversed().filter { m ->
+        checkActive()
+        if (m.expiresAt != null || m.attachment?.viewOnce == true || m.openedHere ||
+            m.groupRequest != null || messengerTransferName(m.text) != null || !filter.accepts(m)) return@filter false
+        needle.isEmpty() || m.sender.contains(needle, ignoreCase = true) ||
+            m.attachment?.name?.contains(needle, ignoreCase = true) == true ||
+            parseChatDisplay(m.text).text.contains(needle, ignoreCase = true) ||
+            m.poll?.choices?.any { it.contains(needle, ignoreCase = true) } == true
+    }
+}
+
+// Track the selected event, not the old row number, when a new reply arrives or older pages load.
+internal fun chatMatchIndex(matches: List<MessengerMessage>, selectedId: String?): Int =
+    if (matches.isEmpty()) -1 else matches.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)

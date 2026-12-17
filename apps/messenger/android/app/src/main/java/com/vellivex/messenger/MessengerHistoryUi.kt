@@ -124,6 +124,8 @@ private fun EncryptedHistoryPanel(
                     }
                     selection == null -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        HistoryScheduleSettings(repository, owner) { select(HistoryAction.Schedule) }
+                        HorizontalDivider()
                         Text("Move your chat history", style = MaterialTheme.typography.titleMedium)
                         Text("Create an encrypted file on this phone. Move the file and its separate code securely. On the new phone, recover the same account before restoring.")
                         Text("Includes readable texts and available attachments from verified chats. Timed and view-once items, calls, tool packages and hidden messages are excluded.")
@@ -153,6 +155,7 @@ private fun EncryptedHistoryPanel(
                             }
                         }
                     }
+                    selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, close)
                     history != null -> HistoryBrowser(owner, state, repository, key, history,
                         save = { select(HistoryAction.SaveAttachment, it) })
                     result != null -> {
@@ -183,6 +186,7 @@ private fun EncryptedHistoryPanel(
                         TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide code" else "Show code") }
                         Button(onClick = { transfer(selection) }, enabled = valid) {
                             Text(when (selection.action) {
+                                HistoryAction.Schedule -> "Enable daily backups"
                                 HistoryAction.Export -> "Encrypt and save"
                                 HistoryAction.Import -> "Verify and restore"
                                 HistoryAction.SaveAttachment -> "Save decrypted copy"

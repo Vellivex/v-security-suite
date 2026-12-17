@@ -122,7 +122,7 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
         val label = if (choice.video) "video" else "voice"
         AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Join group $label call?") },
-            text = { Text("Members of ${room.title} can join. The conference server at ${java.net.URI(endpoint.sfu).host} receives your IP address and forwards end-to-end encrypted media.") },
+            text = { Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. Check your microphone and camera in the lobby before joining. The conference server at ${java.net.URI(endpoint.sfu).host} receives your IP address and forwards end-to-end encrypted media.") },
             confirmButton = { Button(onClick = {
                 asking = null
                 if (unlocked()) {
@@ -141,7 +141,7 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
     }
     active?.let { choice ->
         DisposableEffect(Unit) { onDispose { calls.releaseGroupCall() } }
-        ConferenceDialog(room.id, choice, repository, available = { unlocked() && granted(choice.video) }) { status ->
+        ConferenceDialog(room, choice, repository, available = { unlocked() && granted(choice.video) }) { status ->
             active = null
             if (status != null) onStatus(status)
         }
@@ -149,8 +149,9 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
 }
 
 @Composable
-private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repository: MatrixRepository,
+private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repository: MatrixRepository,
     available: () -> Boolean, finish: (String?) -> Unit) {
+    val roomId = room.id
     val recents = (LocalContext.current.applicationContext as MessengerApplication).calls.recents
     var session by remember { mutableStateOf<MessengerConferenceSession?>(null) }
     val latestAvailable by rememberUpdatedState(available)
@@ -158,7 +159,6 @@ private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repositor
     LaunchedEffect(roomId, choice) {
         try {
             session = repository.openConference(roomId, choice.service, choice.video)
-            session?.let { recents.connected(it.ownId, roomId) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -169,8 +169,18 @@ private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repositor
         val opened = session
         onDispose { opened?.close() }
     }
-    LifecycleResumeEffect(Unit) { onPauseOrDispose { latestFinish(null) } }
     var leave by remember { mutableStateOf(false) }
+    fun leaveNow() {
+        session?.requestLeave()
+        leave = true
+    }
+    LifecycleResumeEffect(Unit) {
+        onPauseOrDispose {
+            // Withdraw the key and reaction permissions before the next composition.
+            session?.requestLeave()
+            latestFinish(null)
+        }
+    }
     val opened = session
     LaunchedEffect(leave, opened) {
         if (leave) {
@@ -179,18 +189,21 @@ private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repositor
             latestFinish(null)
         }
     }
-    Dialog(onDismissRequest = { leave = true },
+    Dialog(onDismissRequest = { leaveNow() },
         properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
                 val current = session
                 if (current != null) {
                     val page = remember(current) {
-                        MessengerConferencePage(current, choice.video, { latestAvailable() },
+                        MessengerConferencePage(current, choice.video, { !leave && latestAvailable() },
                             { latestFinish("The group call could not continue.") })
                     }
                     DisposableEffect(page) { onDispose { page.close() } }
                     AndroidView(factory = { context -> page.create(context).also { page.open() } }, modifier = Modifier.fillMaxWidth().weight(1f))
+                    if (!leave) ConferenceTools(current, room, choice.video, { latestAvailable() }) {
+                        recents.connected(current.ownId, roomId)
+                    }
                     LaunchedEffect(page) {
                         try {
                             current.run(page::send) { latestFinish(null) }
@@ -201,7 +214,7 @@ private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repositor
                         }
                     }
                 } else Text("Opening group call…")
-                TextButton(enabled = !leave, onClick = { leave = true }) { Text("Leave group call") }
+                TextButton(enabled = !leave, onClick = { leaveNow() }) { Text("Leave group call") }
             }
         }
     }

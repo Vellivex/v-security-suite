@@ -17,11 +17,21 @@ internal fun MessengerMessage.canRequestRetraction(now: Long): Boolean =
 
 /** Per-installation policy. No message bodies or attachment keys are kept here. */
 internal data class MessengerSafetyPolicy(
-    val blocked: Set<String> = emptySet(),
-    val blockedGroups: Set<String> = emptySet(),
+    val phoneUsers: Set<String> = emptySet(),
+    val phoneGroups: Set<String> = emptySet(),
     val clearedThrough: Map<String, Long> = emptyMap(),
     val hidden: Map<String, Set<String>> = emptyMap(),
+    val accountBlocks: AccountBlocks? = null,
+    val incomingTimers: IncomingTimers = IncomingTimers(),
 ) {
+    // A remote unblock never removes a separate phone-only rule.
+    val blocked = phoneUsers + accountBlocks?.users.orEmpty()
+    val blockedGroups = phoneGroups + accountBlocks?.rooms.orEmpty()
+
+    fun phoneBlock(id: String, group: Boolean, block: Boolean): MessengerSafetyPolicy =
+        if (group) copy(phoneGroups = if (block) phoneGroups + id else phoneGroups - id)
+        else copy(phoneUsers = if (block) phoneUsers + id else phoneUsers - id)
+
     fun allows(room: String, sender: String, eventId: String, timestamp: Long) =
         sender !in blocked && room !in blockedGroups && timestamp > (clearedThrough[room] ?: Long.MIN_VALUE) &&
             eventId !in hidden[room].orEmpty()
@@ -31,7 +41,7 @@ internal data class MessengerSafetyPolicy(
         if (!room.isGroup || room.members.none { it.userId in blocked }) return room
         if (room.membership == MessengerMembership.Invited) return null
         // Never drop a blocked person from the roster and then send to the entire room.
-        return room.copy(peerVerified = false, canReadHistory = false, canInvite = false,
+        return room.copy(title = PRIVATE_GROUP_NAME, peerVerified = false, canReadHistory = false, canInvite = false,
             hasConferenceCall = false, canPublishConferenceMembership = false)
     }
 
@@ -46,15 +56,22 @@ internal data class MessengerSafetyPolicy(
         clearedThrough.forEach { (id, time) -> times.put(id, time) }
         val markers = JSONObject()
         hidden.forEach { (id, ids) -> markers.put(id, JSONArray(ids.toList())) }
-        return JSONObject().put("version", 1).put("users", JSONArray(blocked.toList()))
-            .put("groups", JSONArray(blockedGroups.toList())).put("times", times)
-            .put("hidden", markers).toString().encodeToByteArray()
+        return JSONObject().put("version", 2).put("users", JSONArray(phoneUsers.toList()))
+            .apply {
+                accountBlocks?.let { blocks ->
+                    put("account", JSONObject().put("users", JSONArray(blocks.users.toList()))
+                        .put("rooms", JSONArray(blocks.rooms.toList())))
+                }
+            }
+            .put("groups", JSONArray(phoneGroups.toList())).put("times", times)
+            .put("hidden", markers).put("incomingTimers", incomingTimers.encode()).toString().encodeToByteArray()
     }
 
     companion object {
         fun decode(bytes: ByteArray): MessengerSafetyPolicy {
             val json = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
-            require(json.getInt("version") == 1)
+            val version = json.getInt("version")
+            require(version in 1..2)
             fun ids(values: JSONArray) = (0 until values.length()).map { values.getString(it) }.toSet()
             val times = json.getJSONObject("times")
             val markers = json.getJSONObject("hidden")
@@ -62,6 +79,10 @@ internal data class MessengerSafetyPolicy(
                 ids(json.getJSONArray("users")), ids(json.getJSONArray("groups")),
                 times.keys().asSequence().associateWith { times.getLong(it) },
                 markers.keys().asSequence().associateWith { ids(markers.getJSONArray(it)) },
+                accountBlocks = if (version == 2 && json.has("account")) json.getJSONObject("account").let {
+                    AccountBlocks(ids(it.getJSONArray("users")), ids(it.getJSONArray("rooms")))
+                } else null,
+                incomingTimers = IncomingTimers.decode(json),
             )
         }
     }

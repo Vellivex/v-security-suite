@@ -1,7 +1,6 @@
 package com.vellivex.messenger
 
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -27,12 +26,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 internal class MessengerChatActions(
     val reply: (String, String, () -> Unit) -> Unit,
@@ -75,7 +76,7 @@ internal fun MessageActionsMenu(message: MessengerMessage, reply: () -> Unit, re
     }
     if (pinning && pin != null) AlertDialog(onDismissRequest = { pinning = false }, title = { Text("Pin for everyone") },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text("Choose how long to pin this message. A fourth pin replaces the oldest. Timed messages still expire.")
+            Text("Choose how long to pin this message. A fourth pin replaces the oldest. Timed messages cannot be pinned.")
             for ((duration, title) in pinDurations)
                 TextButton(onClick = { pinning = false; pin(duration) }) { Text(title) }
         } }, confirmButton = { TextButton(onClick = { pinning = false }) { Text("Cancel") } })
@@ -112,31 +113,6 @@ internal fun ReactionCounts(message: MessengerMessage, enabled: Boolean, react: 
                 }) { Text("${reaction.emoji} ${reaction.count}") }
         }
     }
-}
-
-@Composable
-internal fun ChatSearchDialog(state: MessengerState, actions: MessengerChatActions, close: () -> Unit,
-    select: (String) -> Unit) {
-    var query by remember { mutableStateOf("") }
-    var more by remember { mutableStateOf(true) }
-    var loading by remember { mutableStateOf(false) }
-    val matches = remember(query, state.messages) { searchChatMessages(state.messages, query) }
-    AlertDialog(onDismissRequest = close, title = { Text("Search conversation") }, text = { Column {
-        OutlinedTextField(query, { query = it.take(128) }, singleLine = true,
-            modifier = Modifier.fillMaxWidth(), label = { Text("Text, sender or filename") })
-        if (query.isNotBlank()) {
-            if (matches.isEmpty()) Text("No matches in loaded messages.")
-            LazyColumn(Modifier.heightIn(max = 280.dp)) {
-                items(matches, key = { it.id }) { msg ->
-                    TextButton(onClick = { select(msg.id) }) { Text(replySummary(msg)) }
-                }
-            }
-            if (more) TextButton(onClick = {
-                loading = true
-                actions.earlier { remaining -> loading = false; more = remaining }
-            }, enabled = !loading && !state.busy) { Text(if (loading) "Loading…" else "Search earlier messages") }
-        }
-    } }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
 }
 
 @Composable
@@ -178,19 +154,48 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
 
 @Composable
 internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
-    select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit) {
+    select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
-        title = { Text(if (forConversation) "Default timer for my texts" else "Timer for next text") },
+        title = { Text(when {
+            incoming -> "Timer for incoming texts"
+            forConversation -> "Default timer for my texts"
+            else -> "Timer for next text"
+        }) },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            if (forConversation) Text("Applies to new texts and replies you write in this conversation on this device. Timed texts need a connection to send.")
-            Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
+            if (incoming) {
+                Text("Hide new texts and replies from this contact on this phone. Time starts when the server receives a text. The earlier timer wins. Changing this setting keeps previous deadlines.")
+                Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
+            } else {
+                if (forConversation) Text("Applies to new texts and replies you write in this conversation on this device. Timed texts need a connection to send.")
+                Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
+            }
+            if (selected != null && selected !in ChatExpiry.entries) Text("Current timer · ${selected.label}")
             for (duration in listOf(null) + ChatExpiry.entries) TextButton(enabled = !saving,
                 onClick = { select(ChatTimerChoice(duration)) }) {
                 Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
             }
             if (inherit != null) TextButton(onClick = inherit) { Text("Use conversation default") }
-            Text("Use an updated Messenger app on each phone for the new timer lengths.")
+            if (!incoming) Text("Use an updated Messenger app on each phone for the new timer lengths.")
             CustomChatTimer(saving, select)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } }, confirmButton = { TextButton(enabled = !saving, onClick = close) { Text("Close") } })
+}
+
+@Composable
+internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, room: String, close: () -> Unit) {
+    val current = repository.safetyPolicy(account)?.incomingTimers?.active(room)
+    var saving by remember(account, room) { mutableStateOf(false) }
+    var error by remember(account, room) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    ChatExpiryDialog(current, true, saving, error, select = { choice ->
+        if (!saving) {
+            saving = true
+            scope.launch {
+                try {
+                    if (repository.setIncomingTimer(account, room, choice)) close()
+                    else error = "Couldn’t save this timer. Check your phone clock and conversation."
+                } finally { saving = false }
+            }
+        }
+    }, inherit = null, close = close, incoming = true)
 }

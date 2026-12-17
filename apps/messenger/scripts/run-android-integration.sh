@@ -276,7 +276,9 @@ if (( $# >= 3 )); then
     verify_installed_arm64 "$target_app_version"
   fi
 elif [[ $suite == standard-upgrade ]]; then
-  previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built Alpha22 debug APK}")
+  upgrade_source=${MESSENGER_UPGRADE_SOURCE:-22}
+  [[ $upgrade_source == 22 || $upgrade_source == 23 ]] || exit 2
+  previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built previous debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
 else
   "${adb[@]}" install -t "$app_apk"
@@ -401,11 +403,14 @@ case "$suite" in
     run_instrumentation MessengerConferenceTest
     run_instrumentation MessengerGroupUiTest
     run_instrumentation MessengerChatLayoutTest
+    run_instrumentation MessengerChatSearchUiTest
     run_instrumentation MessengerNotificationPreferencesTest
     run_instrumentation MessengerLocationUiTest
     run_instrumentation MessengerPollUiTest
     run_instrumentation MessengerCreativeMediaTest
+    run_instrumentation MessengerPhotoBatchDeviceTest
     run_instrumentation MessengerScheduledStorageTest
+    run_instrumentation MessengerHistoryScheduleTest
     run_instrumentation MessengerAppLockStoreTest
     run_instrumentation MessengerAppLockFlowTest
     run_instrumentation MessengerAppLockSettingsFlowTest
@@ -415,7 +420,7 @@ case "$suite" in
   standard-accounts)
     # Record each class independently. A single failure must not hide results from other accounts.
     results=0
-    for suite_class in MessengerLocalSynapseTest MessengerSafetyTest MessengerPersonalInboxTest \
+    for suite_class in MessengerLocalSynapseTest MessengerSafetyTest MessengerIncomingTimerTest MessengerPersonalInboxTest \
       MessengerDeviceDeliverySynapseTest MessengerHistoryIntegrationTest MessengerLinkedDevicesTest; do
       start_synapse "$suite_class"
       run_instrumentation "$suite_class" -e messengerMailboxKey "$mailbox_key" || results=1
@@ -424,10 +429,10 @@ case "$suite" in
     exit "$results" ;;
   standard-upgrade)
     start_synapse upgrade
-    run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion 22
+    run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion 22 -e messengerUpgradeTargetVersion 23
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 24
     exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot

@@ -67,6 +67,7 @@ data class MessengerRoom(
     val unread: Boolean = false,
     val selfNotes: Boolean = false,
     val canPost: Boolean = true,
+    val contactKeyChanged: Boolean = false,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024

@@ -20,7 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 internal fun attachmentRoots(context: Context): List<Uri> = context.contentResolver.persistedUriPermissions
-    .filter { it.isReadPermission && DocumentsContract.isTreeUri(it.uri) }.map { it.uri }
+    .filter { it.isReadPermission && !it.isWritePermission && DocumentsContract.isTreeUri(it.uri) }.map { it.uri }
 
 internal fun forgetAttachmentRoot(context: Context, root: Uri): Boolean = try {
     context.contentResolver.releasePersistableUriPermission(root, Intent.FLAG_GRANT_READ_URI_PERMISSION)

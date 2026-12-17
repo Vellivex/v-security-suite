@@ -245,7 +245,7 @@ private class ChatCamera(
 }
 
 @Composable
-internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, cancel: () -> Unit) {
+internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly: Boolean = false, cancel: () -> Unit) {
     val context = LocalContext.current
     var front by remember { mutableStateOf(false) }
     var hasCamera by remember { mutableStateOf(false) }
@@ -289,6 +289,10 @@ internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, cancel: (
             error != null -> Row {
                 TextButton(onClick = { front = !front; error = null }) { Text("Flip") }
                 TextButton(onClick = { error = null }) { Text("Retry") }
+            }
+            hasCamera && scanOnly -> {
+                Text("Centre the other phone’s contact QR code. The image stays in memory for this check.")
+                Button(enabled = lens.ready, onClick = lens::photo) { Text("Scan code") }
             }
             hasCamera -> {
                 Text("Clips up to 45 seconds. ${if (sound) "Sound on" else "Sound off"}.")

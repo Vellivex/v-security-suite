@@ -112,7 +112,12 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         if (completed || begun) return
         begun = true
         scope.launch {
-            val accountReady = repository.state.map { it.userId == self && it.recovery == MessengerRecovery.Ready }.distinctUntilChanged()
+            val accountReady = repository.state.map { state ->
+                state.userId == self && state.recovery == MessengerRecovery.Ready && state.rooms.any {
+                    it.id == invite.roomId && !it.isGroup && it.peerId == peer && it.encrypted && it.peerVerified &&
+                        it.membership == MessengerMembership.Joined
+                }
+            }.distinctUntilChanged()
             combine(accountReady, MessengerErasure.revision) { ready, _ ->
                 ready && !app.emergency.phase().blocksMessenger
             }.collect { permitted -> if (!permitted) end() }

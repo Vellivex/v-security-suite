@@ -138,32 +138,53 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
 
     // Account-specific local preferences share the existing Keystore lifecycle. The separate
     // authenticated domain prevents exchanging the session record with the inbox record.
-    private fun inboxRecord(storeId: String): AtomicFile {
+    private fun localRecord(storeId: String, kind: String): AtomicFile {
         require(UUID.fromString(storeId).toString() == storeId)
-        return AtomicFile(File(File(directory, storeId), "inbox-v1.gcm"))
+        return AtomicFile(File(File(directory, storeId), "$kind-v1.gcm"))
     }
 
-    fun loadInbox(storeId: String): PersonalInbox {
-        val file = inboxRecord(storeId)
-        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return PersonalInbox()
+    fun loadInbox(storeId: String): PersonalInbox =
+        readRecord(storeId, "inbox") { PersonalInbox.parse(it) } ?: PersonalInbox()
+
+    fun saveInbox(storeId: String, value: PersonalInbox) = writeRecord(storeId, "inbox", value.serialize())
+
+    // The initial name stays in the account's encrypted no-backup store until the first
+    // joined, verified recipient is available and the encrypted event pointer has synced.
+    fun groupDrafts(storeId: String): Map<String, String> = readRecord(storeId, "group-drafts") { clear ->
+        val json = JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
+        json.keys().asSequence().associateWith { key -> json.getString(key).also { require(validPrivateGroupName(it)) } }
+    }.orEmpty()
+
+    fun saveGroupDrafts(storeId: String, names: Map<String, String>) {
+        if (names.isEmpty()) return localRecord(storeId, "group-drafts").delete()
+        val json = JSONObject()
+        names.forEach { (id, name) -> require(validPrivateGroupName(name)); json.put(id, name) }
+        writeRecord(storeId, "group-drafts", json.toString().encodeToByteArray())
+    }
+
+    private fun <T> readRecord(storeId: String, kind: String, decode: (ByteArray) -> T): T? {
+        val file = localRecord(storeId, kind)
+        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return null
         val record = file.readFully()
         require(record.size in 29..(1024 * 1024 + 28))
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, requireNotNull(keyStore.getKey(keyAlias, null) as? SecretKey),
             GCMParameterSpec(128, record.copyOfRange(0, 12)))
-        cipher.updateAAD("$keyAlias/inbox/v1/$storeId".encodeToByteArray())
+        cipher.updateAAD("$keyAlias/$kind/v1/$storeId".encodeToByteArray())
         val clear = cipher.doFinal(record, 12, record.size - 12)
-        return try { PersonalInbox.parse(clear) } finally { clear.fill(0) }
+        return try { decode(clear) } finally { clear.fill(0) }
     }
 
-    fun saveInbox(storeId: String, value: PersonalInbox) {
-        val file = inboxRecord(storeId)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, requireNotNull(keyStore.getKey(keyAlias, null) as? SecretKey))
-        check(cipher.iv.size == 12)
-        cipher.updateAAD("$keyAlias/inbox/v1/$storeId".encodeToByteArray())
-        val clear = value.serialize()
-        val bytes = try { cipher.iv + cipher.doFinal(clear) } finally { clear.fill(0) }
+    private fun writeRecord(storeId: String, kind: String, clear: ByteArray) {
+        val file = localRecord(storeId, kind)
+        val bytes = try {
+            require(clear.size in 1..1024 * 1024)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, requireNotNull(keyStore.getKey(keyAlias, null) as? SecretKey))
+            check(cipher.iv.size == 12)
+            cipher.updateAAD("$keyAlias/$kind/v1/$storeId".encodeToByteArray())
+            cipher.iv + cipher.doFinal(clear)
+        } finally { clear.fill(0) }
         val out = file.startWrite()
         try {
             out.write(bytes)

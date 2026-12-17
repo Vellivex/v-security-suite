@@ -12,7 +12,7 @@ class MessengerSafetyPolicyTest {
         members = listOf(owner, peer).map { MessengerGroupMember(it, MessengerMembership.Joined, true) })
 
     @Test fun blockedMemberCannotBeSilentlyDroppedFromVerifiedGroupRoster() {
-        val policy = MessengerSafetyPolicy(blocked = setOf(peer))
+        val policy = MessengerSafetyPolicy(phoneUsers = setOf(peer))
         assertNull(policy.visibleRoom(dm))
         assertNull(policy.visibleRoom(dm.copy(membership = MessengerMembership.Invited)))
         assertNull(policy.visibleRoom(group.copy(membership = MessengerMembership.Invited)))
@@ -22,11 +22,11 @@ class MessengerSafetyPolicyTest {
             paused.canPublishConferenceMembership)
         assertFalse(MessengerState(owner, recovery = MessengerRecovery.Ready, connection = MessengerConnection.Synced,
             rooms = listOf(paused), selectedRoomId = paused.id).canSend)
-        assertEquals(group, policy.copy(blocked = emptySet()).visibleRoom(group))
+        assertEquals(group, policy.copy(phoneUsers = emptySet()).visibleRoom(group))
     }
 
     @Test fun blockingAGroupDoesNotBlockDirectContact() {
-        val policy = MessengerSafetyPolicy(blockedGroups = setOf(group.id))
+        val policy = MessengerSafetyPolicy(phoneGroups = setOf(group.id))
         assertNull(policy.visibleRoom(group))
         assertFalse(policy.allows(group.id, peer, "id", 10L))
         assertEquals(dm, policy.visibleRoom(dm))
