@@ -20,7 +20,9 @@ import android.widget.FrameLayout
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.isEnabled
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -479,6 +481,7 @@ class MessengerIncomingCallTest {
                         unlock(pin)
                         try {
                             awaitText("End call")
+                            mark("In-call controls present after the PIN")
                         } catch (failure: AssertionError) {
                             val after = withContext(Dispatchers.IO) { pair.relay.poll(answered.callId, 0) }
                             throw AssertionError("${failure.message}; " +
@@ -550,7 +553,38 @@ class MessengerIncomingCallTest {
         compose.waitUntil(10_000) {
             ready() && compose.onAllNodes(hasTestTag("app_lock_submit") and isEnabled()).fetchSemanticsNodes().size == 1
         }
-        compose.onNodeWithTag("app_lock_submit").performClick()
+        // The keyboard can move the button after it first becomes enabled.
+        // Wait for a visible, steady touch target on the resumed activity.
+        val button = compose.onNodeWithTag("app_lock_submit")
+        button.performScrollTo()
+        var steadySince = SystemClock.elapsedRealtime()
+        var lastBounds: androidx.compose.ui.geometry.Rect? = null
+        var moved = false
+        compose.waitUntil(10_000) {
+            if (!ready() || !button.isDisplayed()) {
+                steadySince = SystemClock.elapsedRealtime()
+                false
+            } else {
+                val bounds = button.fetchSemanticsNode().boundsInWindow
+                if (bounds != lastBounds) {
+                    if (lastBounds != null) moved = true
+                    lastBounds = bounds
+                    steadySince = SystemClock.elapsedRealtime()
+                }
+                SystemClock.elapsedRealtime() - steadySince >= 450L
+            }
+        }
+        mark(if (moved) "PIN target moved before tap" else "PIN target steady before tap")
+        // Do not retry a PIN or change any production lock condition.
+        button.performClick()
+        try {
+            compose.waitUntil(4_000) {
+                compose.onAllNodes(hasTestTag("app_lock_submit") and isEnabled()).fetchSemanticsNodes().isEmpty()
+            }
+        } catch (failure: AssertionError) {
+            throw AssertionError("After one tap, PIN submit remained enabled. Ready=" + ready(), failure)
+        }
+        mark("PIN control consumed one tap")
     }
 
     private fun grant(permission: String) = instrumentation.uiAutomation.grantRuntimePermission(context.packageName, permission)
