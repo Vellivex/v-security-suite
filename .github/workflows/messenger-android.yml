@@ -1,7 +1,7 @@
-name: Messenger Alpha25 Android verification
+name: Messenger Alpha26 Android verification
 on:
   push:
-    branches: [qa/messenger-alpha25-standard-validation]
+    branches: [qa/messenger-alpha26-standard-validation]
 permissions:
   actions: read
   contents: read
@@ -34,7 +34,7 @@ jobs:
       - name: Select the complete Android release matrix
         id: plan
         run: |
-          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","standard-upgrade23","standard-upgrade24","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","conference-capacity","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
+          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","standard-upgrade23","standard-upgrade24","standard-upgrade25","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","conference-capacity","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
       - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -151,7 +151,7 @@ jobs:
           }
           GROOVY
       - name: Build the previous public source for an in-place debug upgrade
-        if: matrix.suite == 'standard-upgrade' || matrix.suite == 'standard-upgrade23' || matrix.suite == 'standard-upgrade24'
+        if: matrix.suite == 'standard-upgrade' || matrix.suite == 'standard-upgrade23' || matrix.suite == 'standard-upgrade24' || matrix.suite == 'standard-upgrade25'
         shell: bash
         run: |
           set -euo pipefail
@@ -162,6 +162,9 @@ jobs:
           elif [[ '${{ matrix.suite }}' == standard-upgrade24 ]]; then
             previous_commit=e42226cc22ea9a758bde4fcd012ce9efdbf3e641
             echo "MESSENGER_UPGRADE_SOURCE=24" >> "$GITHUB_ENV"
+          elif [[ '${{ matrix.suite }}' == standard-upgrade25 ]]; then
+            previous_commit=80e9806a213cecbae7ee8128313b1aebe42f1348
+            echo "MESSENGER_UPGRADE_SOURCE=25" >> "$GITHUB_ENV"
           fi
           git fetch --depth=1 origin "$previous_commit"
           test "$(git rev-parse FETCH_HEAD)" = "$previous_commit"
@@ -242,7 +245,7 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           export MESSENGER_INTEGRATION_SUITE="$CASE_NAME"
-          if [[ $CASE_NAME == standard-upgrade23 || $CASE_NAME == standard-upgrade24 ]]; then export MESSENGER_INTEGRATION_SUITE=standard-upgrade; fi
+          if [[ $CASE_NAME == standard-upgrade23 || $CASE_NAME == standard-upgrade24 || $CASE_NAME == standard-upgrade25 ]]; then export MESSENGER_INTEGRATION_SUITE=standard-upgrade; fi
           if [[ $CASE_NAME == call-voice-legacy ]]; then export MESSENGER_INTEGRATION_SUITE=call-voice; fi
           # Retry only Android SDK setup if a downloaded emulator archive is unusable.
           ready=false
@@ -480,7 +483,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CHECK_SHA"
           unsigned="$PWD/app/build/outputs/apk/release/app-release-unsigned.apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$unsigned" > "$RUNNER_TEMP/release-badging.txt"
-          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='25' versionName='0.1.0-alpha25'" "$RUNNER_TEMP/release-badging.txt"
+          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='26' versionName='0.1.0-alpha26'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "sdkVersion:'26'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "targetSdkVersion:'36'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "native-code: 'arm64-v8a' 'x86_64'" "$RUNNER_TEMP/release-badging.txt"
