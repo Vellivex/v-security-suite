@@ -1289,15 +1289,17 @@ class MatrixRepository internal constructor(
 
     /** Upload only ciphertext outside the repository lock. The decryption key leaves this device
      * in the encrypted room event after a second check of the exact room, roster and session. */
-    suspend fun sendAttachment(
+    internal suspend fun sendAttachment(
         roomId: String, name: String, mimeType: String, bytes: ByteArray,
         voiceNote: Boolean = false, durationMillis: Long? = null, caption: String = "", viewOnce: Boolean = false,
         expectedPeer: String? = null, expectedOwner: String? = null,
         separateCopy: MessengerRoom? = null, expectedAudience: MessengerRoom? = null,
+        mediaExpiry: ChatExpiry? = null,
     ): Boolean = mediaTransfer(false, "Could not send the attachment. Check its size and your connection.") {
         val meta = attachmentMetadata(name, mimeType, bytes.size.toLong(), voiceNote, durationMillis)
         require(caption.encodeToByteArray().size <= 1024)
         require(!viewOnce || (meta.allowsViewOnce() && caption.isEmpty()))
+        require(mediaExpiry == null || (!viewOnce && meta.supportsMediaTimer()))
         val target = operation<Pair<Connection, OpenTimeline>?>(null, "Verify the conversation before attaching a file.") {
             val c = requireConnection()
             val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
@@ -1332,7 +1334,11 @@ class MatrixRepository internal constructor(
             requireMediaSend(c, slot)
             val file = upload.fileAt(url)
             check(MatrixMediaFile.parse(file, c.client.userIdServerName()) != null)
-            val content = if (epoch != null) viewOnceContent(meta, file, epoch) else mediaContent(meta, caption, file)
+            val content = when {
+                epoch != null -> viewOnceContent(meta, file, epoch)
+                mediaExpiry != null -> timedMediaContent(meta, caption, file, mediaExpiry, c.client.userIdServerName())
+                else -> mediaContent(meta, caption, file)
+            }
             if (separateCopy != null) checkCanSendTo(c, separateCopy, requireJoinedPeer = true)
             requireRoom(c, separateCopy?.id ?: roomId).use {
                 it.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = MEDIA_EVENT_RETRY_LIMIT, timeout = null))
@@ -1423,7 +1429,7 @@ class MatrixRepository internal constructor(
             ) fail("Verify the conversation before downloading attachments.")
         }
         return synchronized(slot) { slot.items.lastOrNull { it?.message?.id == messageId && it.file != null &&
-            c.safety.policy.allows(slot.room.id, it.message.sender, messageId, it.message.timestampMillis) } }
+            it.message.liveAttachment() && c.safety.policy.allows(slot.room.id, it.message.sender, messageId, it.message.timestampMillis) } }
             ?: fail("This attachment is no longer available.")
     }
 
@@ -2243,8 +2249,14 @@ class MatrixRepository internal constructor(
                     !content.has(GROUP_REQUEST_FIELD) && messengerTransferName(text) == null)
                     c.safety.policy.incomingTimers.deadline(roomId, event.timestamp.toLong()) else null
                 if (localExpiry != null && localExpiry <= System.currentTimeMillis()) return@withLock
-                if (content.has(EXPIRY_FIELD) &&
-                    (parseTimedText(content, event.timestamp.toLong())?.expiresAt ?: 0L) <= System.currentTimeMillis()) return@withLock
+                if (content.has(EXPIRY_FIELD)) {
+                    val now = System.currentTimeMillis()
+                    val sentAt = event.timestamp.toLong()
+                    val deadline = parseTimedText(content, sentAt)?.expiresAt
+                        ?: parseTimedMedia(content, sentAt, c.client.userIdServerName(), now)?.expiresAt
+                        ?: return@withLock
+                    if (deadline <= now) return@withLock
+                }
                 val preview = if (textMessage && !content.has(PROFILE_SHARE_FIELD) && localExpiry == null && !text.contains("||") && !content.has(VIEW_ONCE_FIELD) && !content.has(EXPIRY_FIELD) && primarySession && !groupControl && !content.has("com.vellivex.call") &&
                     messengerTransferName(text) == null) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
                 else null
@@ -3268,6 +3280,14 @@ class MatrixRepository internal constructor(
                 is EventOrTransactionId.TransactionId -> value.transactionId
             }
             val original = if (event.isRemote) originalContent(event, allowEdited = true) else null
+            if (original?.optJSONObject(EXPIRY_FIELD)?.has("media") == true) {
+                if (type !is MessageType.Text || kind.content.isEdited || replyToId != null ||
+                    event.eventOrTransactionId !is EventOrTransactionId.EventId || originalContent(event) == null) return null
+                val timed = parseTimedMedia(original, event.timestamp.toLong(), slot.ownUserId.substringAfter(':'),
+                    System.currentTimeMillis()) ?: return null
+                return TimelineEntry(MessengerMessage(id, event.sender, timed.media.caption, event.timestamp.toLong(),
+                    event.isOwn, delivery, timed.media.meta, expiresAt = timed.expiresAt), timed.media.file)
+            }
             if (original?.has(GROUP_PROFILE_FIELD) == true || original?.has(GROUP_LABEL_FIELD) == true || original?.has(SHARED_TIMER_FIELD) == true) return null
             if (original?.has(GROUP_REQUEST_FIELD) == true) {
                 if (slot.room.isGroup || !slot.room.peerVerified || type !is MessageType.Text || original.has(FORWARDED_FIELD) ||

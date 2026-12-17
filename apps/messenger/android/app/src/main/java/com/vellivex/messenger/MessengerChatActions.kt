@@ -48,6 +48,7 @@ internal class MessengerChatActions(
 
 internal fun replySummary(message: MessengerMessage?): String {
     if (message == null) return "Earlier message"
+    if (message.expiresAt != null && message.attachment != null) return "Disappearing media"
     if (message.attachment != null) return safeMediaName(message.attachment.name)
     messengerTransferName(message.text)?.let { return it }
     return parseChatDisplay(message.text).text.take(100).replace(Regex("\\s+"), " ").trim().ifEmpty { "Message" }

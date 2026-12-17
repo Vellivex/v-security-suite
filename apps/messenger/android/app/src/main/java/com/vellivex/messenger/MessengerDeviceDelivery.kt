@@ -23,38 +23,44 @@ internal fun isOrdinaryDeliveryText(content: JSONObject): Boolean {
 
 // A receipt covers an authenticated encrypted event, never a fetch from the media server.
 // Match only the standard envelopes the app emits. Reject future controls and unusual metadata.
-internal fun isOrdinaryDeliveryMedia(content: JSONObject, server: String): Boolean {
-    val type = content.opt("msgtype") as? String ?: return false
-    if (type !in setOf("m.image", "m.video", "m.audio", "m.file")) return false
+internal fun isOrdinaryDeliveryMedia(content: JSONObject, server: String): Boolean =
+    parseOrdinaryMedia(content, server) != null
+
+// Validate the encrypted media envelope identically for receipts and nested timed content.
+// Only top-level, ordinary media can qualify for a delivery receipt.
+internal fun parseOrdinaryMedia(content: JSONObject, server: String): IncomingMedia? {
+    val type = content.opt("msgtype") as? String ?: return null
+    if (type !in setOf("m.image", "m.video", "m.audio", "m.file")) return null
     val ordinary = setOf("msgtype", "body", "info", "filename", "file", "m.mentions")
     val voice = type == "m.audio" && content.has("org.matrix.msc3245.voice")
     val allowed = if (voice) ordinary + setOf("org.matrix.msc3245.voice", "org.matrix.msc1767.audio") else ordinary
-    if (content.keys().asSequence().any { it !in allowed }) return false
-    val body = content.opt("body") as? String ?: return false
-    val name = content.opt("filename") as? String ?: return false
+    if (content.keys().asSequence().any { it !in allowed }) return null
+    val body = content.opt("body") as? String ?: return null
+    val name = content.opt("filename") as? String ?: return null
     if (name.isBlank() || name.length > 120 || body.isBlank() || body.length > 1024 ||
-        body.encodeToByteArray().size > 1024 || messengerTransferName(body) != null) return false
-    val info = content.optJSONObject("info") ?: return false
-    if (info.keys().asSequence().any { it !in setOf("size", "mimetype", "duration") }) return false
-    val mime = info.opt("mimetype") as? String ?: return false
+        body.encodeToByteArray().size > 1024 || messengerTransferName(body) != null) return null
+    val info = content.optJSONObject("info") ?: return null
+    if (info.keys().asSequence().any { it !in setOf("size", "mimetype", "duration") }) return null
+    val mime = info.opt("mimetype") as? String ?: return null
     val size = info.opt("size")
-    if (size !is Long && size !is Int) return false
+    if (size !is Long && size !is Int) return null
     val duration = info.opt("duration")
-    if (info.has("duration") && duration !is Long && duration !is Int) return false
+    if (info.has("duration") && duration !is Long && duration !is Int) return null
     val meta = try {
         attachmentMetadata(name, mime, (size as Number).toLong(), voice, (duration as? Number)?.toLong())
-    } catch (_: IllegalArgumentException) { return false }
+    } catch (_: IllegalArgumentException) { return null }
     if (meta.name != name || meta.mimeType != mime || mediaMessageType(meta.kind) != type ||
-        (info.has("duration") && meta.durationMillis == null)) return false
+        (info.has("duration") && meta.durationMillis == null)) return null
     if (voice) {
-        val audio = content.optJSONObject("org.matrix.msc1767.audio") ?: return false
+        val audio = content.optJSONObject("org.matrix.msc1767.audio") ?: return null
         if (content.optJSONObject("org.matrix.msc3245.voice")?.length() != 0 || audio.length() != 2 ||
-            audio.opt("duration") != duration || audio.optJSONArray("waveform")?.length() != 0) return false
+            audio.opt("duration") != duration || audio.optJSONArray("waveform")?.length() != 0) return null
     }
-    val file = content.optJSONObject("file") ?: return false
+    val file = content.optJSONObject("file") ?: return null
     if (file.keys().asSequence().any { it !in setOf("url", "key", "iv", "hashes", "v") } ||
-        file.optJSONObject("hashes")?.length() != 1 || file.optJSONObject("key")?.length() != 5) return false
-    return MatrixMediaFile.parse(file, server) != null
+        file.optJSONObject("hashes")?.length() != 1 || file.optJSONObject("key")?.length() != 5) return null
+    val parsed = MatrixMediaFile.parse(file, server) ?: return null
+    return IncomingMedia(meta, body.takeUnless { it == name }.orEmpty(), parsed)
 }
 
 internal fun verifiedDeliveryPeer(room: MessengerRoom, own: String, sender: String): Boolean =

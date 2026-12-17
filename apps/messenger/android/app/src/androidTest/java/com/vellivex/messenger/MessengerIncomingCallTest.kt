@@ -18,7 +18,9 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -535,7 +537,19 @@ class MessengerIncomingCallTest {
 
     private fun unlock(pin: String) {
         awaitText("Messenger is locked")
+        // A visible lock screen can precede Android returning window focus.
+        // Synchronise with the real foreground gate. Submit exactly once.
+        val power = context.getSystemService(PowerManager::class.java)
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        fun ready(): Boolean = power.isInteractive && !keyguard.isKeyguardLocked && compose.runOnUiThread {
+            ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MainActivity>().singleOrNull()?.hasWindowFocus() == true
+        }
+        compose.waitUntil(10_000) { ready() }
         compose.onNodeWithTag("app_lock_pin").performTextReplacement(pin)
+        compose.waitUntil(10_000) {
+            ready() && compose.onAllNodes(hasTestTag("app_lock_submit") and isEnabled()).fetchSemanticsNodes().size == 1
+        }
         compose.onNodeWithTag("app_lock_submit").performClick()
     }
 

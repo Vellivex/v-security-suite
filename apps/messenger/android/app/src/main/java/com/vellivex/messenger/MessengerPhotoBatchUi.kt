@@ -43,7 +43,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Unit, close: () -> Unit) {
+internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Unit, close: () -> Unit,
+    expiry: ChatExpiry? = null, setExpiry: ((ChatExpiry?) -> Unit)? = null) {
     val photos = batch.remaining
     if (photos.isEmpty()) return
     var requested by remember(batch) { mutableIntStateOf(0) }
@@ -92,7 +93,8 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
         }
         Text("Each photo sends as a separate still JPEG without the original filename or location tags.",
             style = MaterialTheme.typography.bodySmall)
-        if (!room.selfNotes) {
+        if (!batch.viewOnce && setExpiry != null) MediaTimerPicker(expiry, true, setExpiry)
+        if (!room.selfNotes && expiry == null) {
             val noCaptions = photos.all { it.caption.isEmpty() }
             Row(Modifier.fillMaxWidth().toggleable(batch.viewOnce, enabled = noCaptions, role = Role.Checkbox,
                 onValueChange = { if (photos.all { item -> item.caption.isEmpty() }) batch.setOnce(it) }), verticalAlignment = Alignment.CenterVertically) {
@@ -111,7 +113,8 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false },
         title = { Text("Send $count${if (batch.viewOnce) " for one viewing each" else ""}?") },
-        text = { Text("To $to. Keep this chat open while sending. Closing it stops the remaining photos.") },
+        text = { Text("To $to. " + (expiry?.let { "Each photo hides after ${it.label}. " } ?: "") +
+            "Keep this chat open while sending. Closing it stops the remaining photos.") },
         confirmButton = { TextButton(enabled = online, onClick = { confirm = false; send() }) { Text("Send now") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Review") } })
 }

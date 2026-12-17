@@ -58,10 +58,33 @@ class MessengerSharedTimerSynapseTest {
                     client.state.first { it.messages.none { m -> m.id == target.id || m.id == reply.id } }
                 }
             }
+            // A per-upload timer must work independently of the shared text timer.
+            val sample = "synthetic media".encodeToByteArray()
+            val mediaTimer = requireNotNull(ChatExpiry.fromMillis(12_000L))
+            assertFalse(writer.sendAttachment(room, "note.pdf", "application/pdf", sample, mediaExpiry = mediaTimer))
+            assertFalse(writer.sendAttachment(room, "once.png", "image/png", sample, viewOnce = true, mediaExpiry = mediaTimer))
+            assertTrue(writer.sendAttachment(room, "note.png", "image/png", sample, caption = "Private sample",
+                mediaExpiry = mediaTimer))
+            val timed = withTimeout(20_000) {
+                owner.state.first { it.messages.any { row -> row.text == "Private sample" } }
+                    .messages.single { it.text == "Private sample" }
+            }
+            assertEquals(timed.timestampMillis + mediaTimer.millis, timed.expiresAt)
+            assertFalse(timed.canExportAttachment() || timed.canForward() || timed.eligibleForHistory())
+            val received = requireNotNull(owner.readAttachment(room, timed.id))
+            try { assertArrayEquals(sample, received) } finally { received.fill(0) }
+            withTimeout(20_000) {
+                for (client in listOf(owner, writer)) client.state.first { it.messages.none { m -> m.id == timed.id } }
+            }
+            assertNull(owner.readAttachment(room, timed.id))
+            owner.closeRoom()
+            assertTrue(owner.openRoom(room))
             assertTrue(writer.sendMessage("Persistent message"))
             withTimeout(30_000) {
                 owner.state.first { it.messages.any { m -> m.text == "Persistent message" && m.expiresAt == null } }
             }
+            assertTrue(owner.state.value.messages.none { it.id == timed.id })
+            assertNull(owner.readAttachment(room, timed.id))
         } finally {
             owner.close()
             writer.close()

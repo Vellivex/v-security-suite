@@ -1494,7 +1494,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                     } else Row {
                                         TextButton(onClick = { media.preview(msg) }, enabled = !media.transferring,
                                             modifier = Modifier.testTag("media_open_" + msg.id)) { Text("Open") }
-                                        TextButton(onClick = { media.save(msg) }, enabled = !media.transferring) { Text("Save a copy…") }
+                                        if (msg.canExportAttachment()) TextButton(onClick = { media.save(msg) },
+                                            enabled = !media.transferring) { Text("Save a copy…") }
                                     }
                                 }
                             } else if (transfer != null) {

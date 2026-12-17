@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -80,6 +81,24 @@ class MessengerPhotoBatchDeviceTest {
         routing.clear()
         routing.photos.finish(uris.take(2))
         assertNull(routing.photos.result)
+    }
+
+    @Test fun mediaTimerRequiresSelectionAndExcludesViewOnce() {
+        val batch = PhotoBatch(target, listOf(BatchPhoto(jpeg(Color.RED)), BatchPhoto(jpeg(Color.BLUE))))
+        val expiry = mutableStateOf<ChatExpiry?>(null)
+        var sent: ChatExpiry? = null
+        compose.setContent { MaterialTheme {
+            PhotoBatchReview(batch, online = true, send = { sent = expiry.value }, close = {},
+                expiry = expiry.value, setExpiry = { expiry.value = it })
+        } }
+        compose.onNodeWithText("Media timer · Off").performScrollTo().performClick()
+        compose.onNodeWithText("30 seconds").performScrollTo().performClick()
+        compose.onNodeWithText("Hide media after 30 seconds").assertExists()
+        compose.onNodeWithText("View each photo once").assertDoesNotExist()
+        compose.onNodeWithText("Send 2 photos").performScrollTo().performClick()
+        compose.runOnIdle { assertNull(sent) }
+        compose.onNodeWithText("Send now").performClick()
+        compose.runOnIdle { assertEquals(30_000L, sent?.millis); batch.clear() }
     }
 
     @Test fun reviewMovesTheCaptionWithItsImageAndRequiresConfirmation() {
