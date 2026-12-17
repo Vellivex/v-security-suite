@@ -1,0 +1,69 @@
+name: Messenger encrypted database recovery
+on:
+  push:
+    branches: [qa/messenger-alpha24-recovery]
+permissions: {}
+jobs:
+  rehearsal:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        writer: [current, previous]
+    steps:
+      - name: Fetch and verify the public source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo 'b645c198acde6b89e450ac69652444a090ca7961ebabad7dd81d4c6f294b71b2  apps/messenger/server/deploy/manage.py' | sha256sum -c -
+          echo 'a644d42bcef6e2814ce7142e83438c6edb63af17df7a49ca4a55cbc1416eec83  apps/messenger/server/tests/deploy_smoke.py' | sha256sum -c -
+      - name: Obtain the earlier writer for the compatibility case
+        if: matrix.writer == 'previous'
+        shell: bash
+        run: |
+          set -euo pipefail
+          writer=d5a916d539eb16e1aeb199aa37741dcd8e065b9c
+          git fetch --depth=1 origin "$writer"
+          test "$(git rev-parse FETCH_HEAD)" = "$writer"
+          git show "$writer:apps/messenger/server/deploy/manage.py" > apps/messenger/server/deploy/previous_writer.py
+          echo '0f766049f57c4ad7a73ab160a485553a1a9a90fcbdf7ad37c3fc96ac49910e09  apps/messenger/server/deploy/previous_writer.py' | sha256sum -c -
+      - name: Prepare the local database exercise
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose version
+          if ! command -v age-keygen >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y age
+          fi
+          age --version
+      - name: Test restricted routes, backup, restore, closure handling and sign-in
+        env:
+          WRITER: ${{ matrix.writer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd apps/messenger/server/tests
+          python3.12 -B - <<'PY'
+          import os
+          import deploy_smoke as test
+          import manage
+          writer = os.environ["WRITER"]
+          assert writer in ("current", "previous")
+          if writer == "previous":
+              import previous_writer
+              test.backup = previous_writer.backup
+          assert test.backup.__module__ == ("previous_writer" if writer == "previous" else "manage")
+          assert test.restore is manage.restore
+          test.main()
+          print("PASS encrypted PostgreSQL recovery with", writer, "backup writer")
+          PY
