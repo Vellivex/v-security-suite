@@ -1,7 +1,7 @@
-name: Messenger Alpha22 Android verification
+name: Messenger Alpha24 Android verification
 on:
   push:
-    branches: [qa/messenger-alpha22-standard-validation]
+    branches: [qa/messenger-alpha24-standard-validation]
 permissions:
   actions: read
   contents: read
@@ -34,7 +34,7 @@ jobs:
       - name: Select the complete Android release matrix
         id: plan
         run: |
-          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","conference-capacity","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
+          echo 'suites=["all","standard-ui","standard-accounts","standard-upgrade","standard-upgrade23","call-voice","call-video","call-voice-legacy","call-background","call-card-denied","everyday-groups","conference-capacity","hardened","nearby","attachments-extra"]' >> "$GITHUB_OUTPUT"
       - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -151,17 +151,21 @@ jobs:
           }
           GROOVY
       - name: Build the previous public source for an in-place debug upgrade
-        if: matrix.suite == 'standard-upgrade'
+        if: matrix.suite == 'standard-upgrade' || matrix.suite == 'standard-upgrade23'
         shell: bash
         run: |
           set -euo pipefail
-          source20=c49b03deb7aa7f7254245fe2d91f5aba97fc2780
-          git fetch --depth=1 origin "$source20"
-          test "$(git rev-parse FETCH_HEAD)" = "$source20"
-          previous="$RUNNER_TEMP/messenger-alpha20"
-          git worktree add --detach "$previous" "$source20"
-          test "$(git -C "$previous" rev-parse HEAD:apps/messenger/sdk)" = "24843707c28a5afec8a0495f7d1d0981aeef1321"
-          git diff --exit-code "$source20" "$CHECK_SHA" -- apps/messenger/sdk ':(exclude)apps/messenger/sdk/build.sh'
+          previous_commit=ca6beae2777ea75383e802fcf869e88c8ab3bf15
+          if [[ '${{ matrix.suite }}' == standard-upgrade23 ]]; then
+            previous_commit=046fb983b5f2421dd642a58e4c244e4f3b0eb502
+            echo "MESSENGER_UPGRADE_SOURCE=23" >> "$GITHUB_ENV"
+          fi
+          git fetch --depth=1 origin "$previous_commit"
+          test "$(git rev-parse FETCH_HEAD)" = "$previous_commit"
+          previous="$RUNNER_TEMP/messenger-previous"
+          git worktree add --detach "$previous" "$previous_commit"
+          test "$(git -C "$previous" rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+          git diff --exit-code "$previous_commit" "$CHECK_SHA" -- apps/messenger/sdk ':(exclude)apps/messenger/sdk/build.sh'
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           cd "$previous/apps/messenger/android"
@@ -194,12 +198,12 @@ jobs:
             sudo chmod u+rw /dev/kvm
           fi
           case "$CASE_NAME" in
-            all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
+            standard-accounts|all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
               ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
               test -s "$ubuntu_sources"
               apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
               sudo apt-get "${apt_sources[@]}" update -qq
-              packages=(pulseaudio pulseaudio-utils)
+              packages=(libpulse0 pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
               if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra || $CASE_NAME == conference-capacity ]]; then packages+=(ffmpeg); fi
               sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends "${packages[@]}" ;;
@@ -235,7 +239,19 @@ jobs:
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           export MESSENGER_INTEGRATION_SUITE="$CASE_NAME"
+          if [[ $CASE_NAME == standard-upgrade23 ]]; then export MESSENGER_INTEGRATION_SUITE=standard-upgrade; fi
           if [[ $CASE_NAME == call-voice-legacy ]]; then export MESSENGER_INTEGRATION_SUITE=call-voice; fi
+          # Retry only Android SDK setup if a downloaded emulator archive is unusable.
+          ready=false
+          for delay in 0 10 25; do
+            sleep "$delay"
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'emulator' 'platform-tools' 'system-images;android-35;default;x86_64' &&
+              "$ANDROID_HOME/emulator/emulator" -accel-check; then
+              ready=true
+              break
+            fi
+          done
+          test "$ready" = true
           bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
       - name: Summarize executed Android test classes
         if: ${{ !cancelled() && steps.instrument.outcome != 'skipped' }}
@@ -461,7 +477,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CHECK_SHA"
           unsigned="$PWD/app/build/outputs/apk/release/app-release-unsigned.apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$unsigned" > "$RUNNER_TEMP/release-badging.txt"
-          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='22' versionName='0.1.0-alpha22'" "$RUNNER_TEMP/release-badging.txt"
+          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='24' versionName='0.1.0-alpha24'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "sdkVersion:'26'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "targetSdkVersion:'36'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "native-code: 'arm64-v8a' 'x86_64'" "$RUNNER_TEMP/release-badging.txt"
@@ -480,6 +496,7 @@ jobs:
                       digest = hashlib.file_digest(data, "sha256").hexdigest()
                   records.append(f"{digest}  {item.filename}\n")
               payload_digest = hashlib.sha256("".join(records).encode()).hexdigest()
+          print("Verified installer payload SHA-256", payload_digest)
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
               summary.write(f"Source {os.environ['CHECK_SHA']}\n\nAPK payload SHA-256 {payload_digest}\n")
           PYTHON
@@ -508,14 +525,30 @@ jobs:
           test -c /dev/kvm
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then sudo chown "$(id -u):$(id -g)" /dev/kvm; sudo chmod u+rw /dev/kvm; fi
           image='system-images;android-35;default;x86_64'
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$image"
+          setup=false
+          for pause in 0 10 25; do
+            sleep "$pause"
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$image"; then
+              setup=true
+              break
+            fi
+          done
+          test "$setup" = true
           printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n release-smoke -k "$image"
           "$ANDROID_HOME/emulator/emulator" -avd release-smoke -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$dir/emulator.log" 2>&1 &
           emulator_pid=$!
           export ANDROID_SERIAL=emulator-5554
           timeout 360 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
-          adb root
-          adb wait-for-device
+          # ADB may reconnect while the isolated test emulator finishes booting.
+          for retry in {1..5}; do
+            timeout 30 adb wait-for-device
+            if adb root; then
+              timeout 30 adb wait-for-device
+              if [[ "$(adb shell id -u | tr -d '\r')" == 0 ]]; then break; fi
+            fi
+            sleep 3
+          done
+          test "$(adb shell id -u | tr -d '\r')" = 0
           adb shell cmd connectivity airplane-mode enable
           adb shell svc wifi disable
           adb shell svc data disable
