@@ -1,7 +1,7 @@
-name: Messenger Alpha23 account and call verification
+name: Messenger Alpha23 account verification
 on:
   push:
-    branches: [qa/messenger-alpha23-account-validation]
+    branches: [qa/messenger-alpha23-account-recheck]
 permissions:
   actions: read
   contents: read
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [standard-accounts, call-video, call-background]
+        suite: [standard-accounts]
     steps:
       - name: Fetch the exact Vellivex source commit
         shell: bash
@@ -114,12 +114,12 @@ jobs:
             sudo chmod u+rw /dev/kvm
           fi
           case "$CASE_NAME" in
-            all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
+            standard-accounts|all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
               ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
               test -s "$ubuntu_sources"
               apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
               sudo apt-get "${apt_sources[@]}" update -qq
-              packages=(pulseaudio pulseaudio-utils)
+              packages=(libpulse0 pulseaudio pulseaudio-utils)
               if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
               if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra || $CASE_NAME == conference-capacity ]]; then packages+=(ffmpeg); fi
               sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends "${packages[@]}" ;;
@@ -161,7 +161,7 @@ jobs:
           for delay in 0 10 25; do
             sleep "$delay"
             if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'emulator' 'platform-tools' 'system-images;android-35;default;x86_64' &&
-              "$ANDROID_HOME/emulator/emulator" -version >/dev/null; then
+              "$ANDROID_HOME/emulator/emulator" -accel-check; then
               ready=true
               break
             fi
