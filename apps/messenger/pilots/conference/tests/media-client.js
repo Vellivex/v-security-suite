@@ -1,5 +1,22 @@
 // Synthetic voices and camera frames for the private conference capacity test.
-const { Room, RoomEvent, Track, ExternalE2EEKeyProvider } = window.LivekitClient;
+const { Room, RoomEvent, Track, BaseKeyProvider, createKeyMaterialFromBuffer } = window.LivekitClient;
+
+class ParticipantKeys extends BaseKeyProvider {
+    constructor() {
+        super({ sharedKey: false, ratchetWindowSize: 0, failureTolerance: -1 });
+    }
+    async load(ring) {
+        for (const [source, value] of Object.entries(ring)) {
+            const bytes = Uint8Array.from(atob(value), ch => ch.charCodeAt(0));
+            if (bytes.length !== 16) throw Error('Unexpected key length');
+            try {
+                const material = await createKeyMaterialFromBuffer(bytes.buffer);
+                this.onSetEncryptionKey(material, source, 3);
+            } finally { bytes.fill(0); }
+        }
+        if (this.getKeys().length !== 20) throw Error('Missing sender key');
+    }
+}
 
 // Only record enums and counts for diagnostics. SDP, IP addresses and credentials stay private.
 window.iceDiagnostics = [];
@@ -40,8 +57,8 @@ window.RTCPeerConnection = class extends RTCPeerConnection {
 };
 
 class TestPhone {
-    async join(url, token, secret) {
-        this.keyProvider = new ExternalE2EEKeyProvider();
+    async join(url, token) {
+        this.keyProvider = new ParticipantKeys();
         this.worker = new Worker('/worker.js');
         this.room = new Room({
             adaptiveStream: false,
@@ -56,7 +73,6 @@ class TestPhone {
             document.body.append(element);
             this.sinks.push(element);
         });
-        await this.keyProvider.setKey(Uint8Array.from(secret).buffer);
         await this.room.setE2EEEnabled(true);
         // The isolated clients can reach one another directly. Never contact fallback STUN or TURN.
         await this.room.connect(url, token, { autoSubscribe: false, rtcConfig: { iceServers: [] } });

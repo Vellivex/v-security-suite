@@ -15,7 +15,36 @@ import { chromium } from 'playwright';
 const capacity = 20;
 const room = 'fixture-' + randomBytes(8).toString('hex');
 let apiKey, apiSecret;
-const mediaKey = Array.from(randomBytes(32));
+// No media is published until the selected participants have their individual
+// keys from the release implementation. Test identities and media are synthetic.
+async function installKeys(roster, waiting) {
+    const replacement = Number(waiting.replace('member-', ''));
+    assert([19, 20].includes(replacement));
+    const folder = fileURLToPath(new URL('.', import.meta.url));
+    let rings;
+    try {
+        const bytes = execFileSync(process.env.JAVA_BIN, [
+            '-cp', process.env.TEST_CLASSES, 'com.vellivex.messenger.ConferenceCheckKt',
+            process.env.TEST_PYTHON, String(replacement),
+        ], { cwd: folder, timeout: 95000, stdio: ['ignore', 'pipe', 'inherit'],
+            env: { ...process.env, VELLIVEX_MEDIA_PIPE: 'synthetic' } });
+        try { rings = JSON.parse(bytes.toString('utf8')); }
+        finally { bytes.fill(0); }
+    } catch { throw Error('The isolated Android key exchange did not complete.'); }
+    function valid(rows) {
+        return Object.keys(rows).length === capacity && roster.every(id => Object.hasOwn(rows, id));
+    }
+    assert(valid(rings), 'Key recipients differ from the actual SFU occupants.');
+    assert(new Set(roster.map(id => rings[id][id])).size === capacity, 'Each sender needs a different key.');
+    for (const receiver of roster) {
+        const ring = rings[receiver];
+        assert(valid(ring) && roster.every(sender => ring[sender] === rings[sender][sender]),
+            'A listener lacks the verified sender material.');
+    }
+    await Promise.all(roster.map(id => pages.get(id).evaluate(ring => phone.keyProvider.load(ring), rings[id])));
+    rings = null;
+    console.log('PASS individual sender keys installed by 20 admitted browsers. No shared room key.');
+}
 const scratch = await mkdtemp(join(tmpdir(), 'vellivex-conference-'));
 const pages = new Map();
 const browsers = [];
@@ -161,13 +190,13 @@ try {
         await page.goto(localSite);
         pages.set(identity, page);
     }
-    const enter = identity => pages.get(identity).evaluate(async ({ url, ticket, key }) => {
+    const enter = identity => pages.get(identity).evaluate(async ({ url, ticket }) => {
         try {
-            await phone.join(url, ticket, key);
+            await phone.join(url, ticket);
         } catch {
             throw Error('SFU join failed: ' + JSON.stringify(window.iceDiagnostics));
         }
-    }, { url: origin.replace('http:', 'ws:'), key: mediaKey,
+    }, { url: origin.replace('http:', 'ws:'),
         ticket: token(identity, { roomJoin: true, room, canSubscribe: true, canPublish: true,
             canPublishData: false, canPublishSources: ['camera', 'microphone'] }) });
     console.log('Private SFU room and 21 browser clients ready.');
@@ -190,6 +219,7 @@ try {
     roster.push(waiting);
     assert.deepEqual(new Set((await rpc('ListParticipants', { room })).participants.map(p => p.identity)), new Set(roster));
     console.log('PASS: twenty admitted, simultaneous final-seat contention, waiting member admitted after departure.');
+    await installKeys(roster, waiting);
     await Promise.all(roster.map((id, i) => pages.get(id).evaluate(peer => phone.selectSpeakers(peer), roster[(i + 1) % capacity])));
     for (let i = 0; i < capacity; i += 3) {
         await Promise.all(roster.slice(i, i + 3).map((id, j) => pages.get(id).evaluate(index => phone.microphone(index), i + j)));
