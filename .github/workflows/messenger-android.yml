@@ -1,7 +1,7 @@
-name: Messenger Alpha22 Android verification
+name: Messenger Alpha23 Android verification
 on:
   push:
-    branches: [qa/messenger-alpha22-standard-validation]
+    branches: [qa/messenger-alpha23-standard-validation]
 permissions:
   actions: read
   contents: read
@@ -155,13 +155,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          source20=c49b03deb7aa7f7254245fe2d91f5aba97fc2780
-          git fetch --depth=1 origin "$source20"
-          test "$(git rev-parse FETCH_HEAD)" = "$source20"
-          previous="$RUNNER_TEMP/messenger-alpha20"
-          git worktree add --detach "$previous" "$source20"
-          test "$(git -C "$previous" rev-parse HEAD:apps/messenger/sdk)" = "24843707c28a5afec8a0495f7d1d0981aeef1321"
-          git diff --exit-code "$source20" "$CHECK_SHA" -- apps/messenger/sdk ':(exclude)apps/messenger/sdk/build.sh'
+          source22=ca6beae2777ea75383e802fcf869e88c8ab3bf15
+          git fetch --depth=1 origin "$source22"
+          test "$(git rev-parse FETCH_HEAD)" = "$source22"
+          previous="$RUNNER_TEMP/messenger-alpha22"
+          git worktree add --detach "$previous" "$source22"
+          test "$(git -C "$previous" rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+          git diff --exit-code "$source22" "$CHECK_SHA" -- apps/messenger/sdk ':(exclude)apps/messenger/sdk/build.sh'
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
           cd "$previous/apps/messenger/android"
@@ -461,7 +461,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CHECK_SHA"
           unsigned="$PWD/app/build/outputs/apk/release/app-release-unsigned.apk"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$unsigned" > "$RUNNER_TEMP/release-badging.txt"
-          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='22' versionName='0.1.0-alpha22'" "$RUNNER_TEMP/release-badging.txt"
+          grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='23' versionName='0.1.0-alpha23'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "sdkVersion:'26'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "targetSdkVersion:'36'" "$RUNNER_TEMP/release-badging.txt"
           grep -Fxq "native-code: 'arm64-v8a' 'x86_64'" "$RUNNER_TEMP/release-badging.txt"
