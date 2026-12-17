@@ -60,6 +60,7 @@ internal class ChatMediaActions(
     val transferring: Boolean = false,
     val selection: (@Composable () -> Unit)? = null,
     val reader: @Composable (MessengerMessage) -> Unit = {},
+    val shares: MessengerShares? = null,
 )
 private data class MediaRead(val event: MessengerMessage, val export: Uri? = null)
 
@@ -94,9 +95,13 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var showFoldersAfterGrant by remember { mutableStateOf(false) }
     var browsing by remember { mutableStateOf<MessengerPick?>(null) }
     var choosing by remember { mutableStateOf(false) }
+    var camera by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
+    var stickers by remember { mutableStateOf(false) }
     var gifCatalog by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
+    var reviewingShare by remember { mutableStateOf<RoutedShare?>(null) }
     var caption by remember { mutableStateOf("") }
     var sendOnce by remember { mutableStateOf(false) }
     var onceViewer by remember { mutableStateOf<MessengerAttachment?>(null) }
@@ -106,12 +111,18 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var notice by remember { mutableStateOf<String?>(null) }
     var progress by remember { mutableStateOf<String?>(null) }
     var runningJob by remember { mutableStateOf<Job?>(null) }
-    fun clearDraft() { draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false }
+    fun clearDraft() {
+        if (reviewingShare != null && routing.shares.routed === reviewingShare) routing.shares.routed = null
+        editing = false
+        reviewingShare = null
+        draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false
+    }
     fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null; onceViewer = null }
     fun clearUi() {
         runningJob?.cancel(); runningJob = null; progress = null
         choosing = false; gifCatalog = false; browsing = null; recording = false; notice = null; confirmation = null
         permissionDenied = false
+        camera = false; stickers = false
         clearDraft(); clearPreview()
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
@@ -240,6 +251,33 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             if (event != null) read(MediaRead(event, inbound.uri)) else notice = "Reopen this attachment before saving a copy."
         }
     }
+    val shared = routing.shares.routed
+    LaunchedEffect(shared, lifecycleState, state.canSend, draft, runningJob, openedId) {
+        if (shared == null || shared.content.streams.isEmpty() || !state.canSend || draft != null ||
+            runningJob != null || openedId != null || lifecycleState != Lifecycle.State.RESUMED ||
+            !shared.matches(owner, room, android.os.SystemClock.elapsedRealtime())) return@LaunchedEffect
+        val uri = shared.content.streams[shared.index]
+        clearUi()
+        task("Reviewing shared file…") {
+            var imported: MessengerMediaDraft? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    if (!canReadSharedUri(context, uri)) throw MessengerFailure("Share the file again and allow read access.")
+                    imported = readPickedMedia(context, uri, MessengerPick.File)
+                }
+                if (routing.shares.routed !== shared || !shared.matches(repo.state.value.userId,
+                        repo.state.value.selectedRoomId, android.os.SystemClock.elapsedRealtime()) ||
+                        !repo.state.value.canSend || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
+                reviewingShare = shared
+                draft = imported
+                if (shared.index == 0) caption = shared.content.text
+                imported = null
+            } finally {
+                if (reviewingShare !== shared && routing.shares.routed === shared) routing.shares.routed = null
+                imported?.bytes?.fill(0)
+            }
+        }
+    }
     val selectedSource = browsing
     val pending = draft
     val operation = progress
@@ -259,12 +297,51 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 TextButton(onClick = ::clearUi) { Text("Close") }
             }
         } }
+        camera -> { {
+            MessengerCamera(onCapture = { captured ->
+                camera = false
+                clearDraft()
+                if (captured.mime != "image/jpeg") draft = captured
+                else task("Preparing photo…") {
+                    var cleaned: MessengerMediaDraft? = null
+                    try {
+                        withContext(Dispatchers.Default) {
+                            val picture = editorBitmap(captured.bytes)
+                            try { cleaned = flattenedPhoto(picture) } finally { picture.recycle() }
+                        }
+                        draft = cleaned
+                        cleaned = null
+                    } finally { captured.bytes.fill(0); cleaned?.bytes?.fill(0) }
+                }
+            }, cancel = { camera = false; choosing = true })
+        } }
+        editing && pending != null -> { {
+            MessengerPhotoEditor(pending, save = { edited ->
+                pending.bytes.fill(0)
+                draft = edited
+                editing = false
+            }, close = { editing = false })
+        } }
+        stickers -> { {
+            MessengerStickerShelf(selected = { sticker, animated ->
+                stickers = false
+                task("Creating sticker…") {
+                    val next = withContext(Dispatchers.Default) { stickerDraft(sticker, animated) }
+                    clearDraft()
+                    draft = next
+                }
+            }, close = { stickers = false; choosing = true })
+        } }
         choosing -> { {
             BackHandler { choosing = false }
             Column(Modifier.fillMaxSize().testTag("attachment_choices").verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Attach", style = MaterialTheme.typography.titleLarge)
                 Text("Up to 12 MiB per attachment. Videos can be up to 5 minutes.", style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(modifier = Modifier.weight(1f), onClick = { choosing = false; camera = true }) { Text("Camera") }
+                    OutlinedButton(modifier = Modifier.weight(1f), onClick = { choosing = false; stickers = true }) { Text("Stickers") }
+                }
                 OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { choosing = false; gifCatalog = true }) {
                     Text("Search built-in GIFs")
                 }
@@ -314,15 +391,24 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         } }
         pending != null -> { {
             val info = attachmentMetadata(pending.name, pending.mime, pending.bytes.size.toLong(), pending.voice, pending.durationMillis)
+            val candidates = additionalRecipients(state, room)
+            var copies by remember(pending) { mutableStateOf<List<MessengerRoom>>(emptyList()) }
+            val selectionValid = copies.all { chosen -> candidates.any { it.id == chosen.id && it.peerId == chosen.peerId } }
             BackHandler { if (progress == null) clearDraft() }
             Column(Modifier.fillMaxSize().testTag("attachment_review").verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Review attachment", style = MaterialTheme.typography.titleLarge)
+                Text("To ${state.selectedRoom?.title.orEmpty()} · ${state.selectedRoom?.peerId ?: "group"}")
+                reviewingShare?.let { Text("Shared file ${it.index + 1} of ${it.content.streams.size}") }
                 Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
                 MessengerMediaPreview(info, pending.bytes)
-                if (info.allowsViewOnce()) {
+                if (info.kind == MessengerAttachmentKind.Image) {
+                    OutlinedButton(enabled = progress == null, onClick = { editing = true }) { Text("Edit photo or blur faces") }
+                    Text("Apply edits to send a new JPEG without the original metadata.", style = MaterialTheme.typography.bodySmall)
+                }
+                if (info.allowsViewOnce() && state.selectedRoom?.selfNotes != true) {
                     Row(Modifier.fillMaxWidth().toggleable(value = sendOnce, enabled = progress == null, role = Role.Checkbox,
-                        onValueChange = { sendOnce = it }), verticalAlignment = Alignment.CenterVertically) {
+                        onValueChange = { sendOnce = it; copies = emptyList() }), verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = sendOnce, onCheckedChange = null)
                         Text("View once", modifier = Modifier.padding(start = 8.dp))
                     }
@@ -332,18 +418,49 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 if (!sendOnce) OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
                     modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
                 progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                TextButton(enabled = state.canSend && progress == null && !state.busy, onClick = {
+                if (!sendOnce) {
+                    AdditionalMediaRecipients(candidates, copies, progress == null) { copies = it }
+                    if (!selectionValid) Text("One of the conversations changed. Review the recipients again.")
+                }
+                TextButton(enabled = state.canSend && progress == null && !state.busy && selectionValid, onClick = {
+                    val targets = copies
                     val viewOnce = sendOnce
                     val text = if (viewOnce) "" else caption.trim()
                     task("Sending attachment…") {
                         val payload = pending.bytes.copyOf()
                         try {
-                            if (repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text, viewOnce)) clearDraft()
-                            else notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
+                            if (!repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text, viewOnce)) {
+                                notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
+                                return@task
+                            }
+                            // Each recipient goes through a new encryption, upload and roster check.
+                            // Never retry the first chat if a separate copy fails partway through.
+                            for ((index, target) in targets.withIndex()) {
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                if (repo.state.value.userId != owner || repo.state.value.selectedRoomId != room ||
+                                    !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                                    !repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice,
+                                        pending.durationMillis, text, separateCopy = target)) {
+                                    notice = "Sent to this chat and $index additional contacts. Check before resending to " +
+                                        targets.drop(index).joinToString { it.peerId.orEmpty() }
+                                    clearDraft()
+                                    return@task
+                                }
+                            }
+                            if (reviewingShare != null && reviewingShare === routing.shares.routed) {
+                                routing.shares.routed = reviewingShare?.next()
+                            }
+                            clearDraft()
                         } finally { payload.fill(0) }
                     }
-                }) { Text("Send attachment") }
-                TextButton(onClick = { clearDraft(); notice = null }, enabled = progress == null) { Text("Discard") }
+                }) { Text(if (copies.isEmpty()) "Send attachment" else "Send to ${copies.size + 1} chats") }
+                if (reviewingShare?.next() != null) TextButton(onClick = {
+                    if (reviewingShare === routing.shares.routed) routing.shares.routed = reviewingShare?.next()
+                    clearDraft(); notice = null
+                }, enabled = progress == null) { Text("Skip file") }
+                TextButton(onClick = { clearDraft(); notice = null }, enabled = progress == null) {
+                    Text(if (reviewingShare?.next() == null) "Discard" else "Discard remaining files")
+                }
             }
         } }
         operation != null && openedId == null -> { {
@@ -373,6 +490,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         confirmButton = { TextButton(onClick = { confirmation = null; read(requested, approvedMobile = true) }) { Text("Download") } },
         dismissButton = { TextButton(onClick = { confirmation = null }) { Text("Cancel") } }) }
     return ChatMediaActions(
+        shares = routing.shares,
         selection = selection,
         attach = { clearUi(); choosing = true },
         preview = { event ->

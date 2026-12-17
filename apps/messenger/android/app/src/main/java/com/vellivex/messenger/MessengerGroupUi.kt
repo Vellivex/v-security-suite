@@ -96,8 +96,14 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
 
 @Composable
 internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, close: () -> Unit,
-    direct: (String) -> Unit, leave: () -> Unit, invite: (String, (Boolean) -> Unit) -> Unit) {
+    direct: (String) -> Unit, leave: () -> Unit, invite: (String, (Boolean) -> Unit) -> Unit,
+    repository: MatrixRepository? = null) {
     val joined = room.membership == MessengerMembership.Joined
+    var settings by remember(room.id, state.userId) { mutableStateOf(false) }
+    if (settings && joined && repository != null) {
+        GroupSettingsDialog(room, state, repository) { settings = false }
+        return
+    }
     val members = remember(room.members, state.userId) {
         room.members.sortedWith(compareBy({ it.membership != MessengerMembership.Joined }, { it.userId != state.userId }, { it.userId }))
     }
@@ -125,10 +131,14 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
                     Text("${members.size} of $GROUP_MAX_MEMBERS places used, including pending invitations.", style = MaterialTheme.typography.bodySmall)
                 }
                 if (canAdd) OutlinedButton(onClick = { lastInvite = null; adding = true }, enabled = !state.busy) { Text("Add member") }
+                if (joined && repository != null) OutlinedButton(onClick = { settings = true }, enabled = !state.busy) {
+                    Text("Group settings")
+                }
                 lastInvite?.let { Text("Invitation sent to $it.", style = MaterialTheme.typography.bodySmall) }
                 for (member in members) {
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(member.userId, fontWeight = FontWeight.Medium)
+                        member.label?.let { Text("Member label · $it", style = MaterialTheme.typography.bodySmall) }
                         val membership = if (member.membership == MessengerMembership.Invited) "Invited" else "Joined"
                         val status = when {
                             member.userId == state.userId -> "You"

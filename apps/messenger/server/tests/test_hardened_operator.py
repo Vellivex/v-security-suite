@@ -123,7 +123,11 @@ class HardenedOperatorTests(TestCase):
     @skipUnless(shutil.which("age") and shutil.which("age-keygen"), "requires the age operator tools")
     def test_real_encrypted_backup_restore(self):
         identity = self.dir / "owner.agekey"
-        subprocess.run(["age-keygen", "-o", str(identity)], capture_output=True, check=True)
+        # The operator accepts classic age recipients. Newer age-keygen releases
+        # default to hybrid keys, while older builds predate the -pq switch.
+        usage = subprocess.run(["age-keygen", "-h"], capture_output=True, text=True, timeout=10)
+        classic = ["-pq=false"] if "-pq" in usage.stdout + usage.stderr else []
+        subprocess.run(["age-keygen", *classic, "-o", str(identity)], capture_output=True, check=True)
         recipient = subprocess.check_output(["age-keygen", "-y", str(identity)], text=True).strip()
         op.issuer(self.dir, self.pin)
         output = self.dir / "issuer.age"

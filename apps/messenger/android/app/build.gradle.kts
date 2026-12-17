@@ -50,8 +50,8 @@ android {
         applicationId = "com.vellivex.messenger"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.1.0-alpha22"
+        versionCode = 23
+        versionName = "0.1.0-alpha23"
         if (universalApk.get()) {
             ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         }
@@ -269,6 +269,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("com.google.zxing:core:3.5.3")
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

@@ -1,0 +1,103 @@
+package com.vellivex.messenger
+
+import org.json.JSONObject
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+
+// Request only. Neither room ID nor name nor a join capability is present in this URL.
+// It opens the same verified first-party invitation route used by direct contacts.
+private const val GROUP_LINK_PATH = "https://www.vellivex.com/invite#/group/"
+private const val GROUP_REQUEST_BODY = "Request to join a group"
+internal const val GROUP_REQUEST_FIELD = "com.vellivex.group_request.v1"
+private const val LINK_LIFETIME = 7L * 24 * 60 * 60 * 1000
+private val codePattern = Regex("[a-zA-Z0-9_-]{32}")
+private val linkEncoder = Base64.getUrlEncoder().withoutPadding()
+
+data class MessengerGroupRequest(internal val code: String) {
+    override fun toString() = "Group invitation request"
+}
+
+internal data class GroupReview(val roomId: String, val title: String, val applicant: String, val eventId: String, val actor: String)
+
+internal class GroupLink(val owner: String, val code: String) {
+    init { require(matrixUserId(owner) == owner && owner.startsWith('@') && codePattern.matches(code)) }
+    fun url() = GROUP_LINK_PATH + linkEncoder.encodeToString(owner.encodeToByteArray()) + "/" + code
+    fun request() = JSONObject().put("msgtype", "m.text").put("body", GROUP_REQUEST_BODY)
+        .put(GROUP_REQUEST_FIELD, code)
+    override fun toString() = "GroupLink"
+}
+
+internal fun parseGroupLink(input: String): GroupLink? {
+    if (!input.startsWith(GROUP_LINK_PATH) || input.length > 448) return null
+    val parts = input.removePrefix(GROUP_LINK_PATH).split('/')
+    if (parts.size != 2 || !codePattern.matches(parts[1])) return null
+    return runCatching {
+        val contact = Base64.getUrlDecoder().decode(parts[0]).decodeToString(throwOnInvalidSequence = true)
+        GroupLink(contact, parts[1]).takeIf { it.url() == input }
+    }.getOrNull()
+}
+
+internal fun readGroupRequest(content: JSONObject): String? {
+    if (content.optString("msgtype") != "m.text" || content.optString("body") != GROUP_REQUEST_BODY ||
+        content.has("m.relates_to") || content.has("m.new_content") || content.has("com.vellivex.forwarded")) return null
+    return (content.opt(GROUP_REQUEST_FIELD) as? String)?.takeIf(codePattern::matches)
+}
+
+// The actor's per-installation Matrix session directory is purged on sign-out and emergency erasure.
+// Hashed filenames avoid storing room or contact IDs. Only random request references and expiries persist.
+internal class GroupLinkStore(private val directory: File) {
+    private fun file(scope: String, id: String): File {
+        val hash = MessageDigest.getInstance("SHA-256").digest(id.encodeToByteArray())
+        return File(directory, scope + linkEncoder.encodeToString(hash))
+    }
+
+    fun current(room: String, now: Long = System.currentTimeMillis()): String? {
+        val path = file("group-link-", room)
+        if (!path.isFile || path.length() !in 34L..64L) return null
+        val raw = path.readText()
+        val expiry = raw.substringBefore(' ').toLongOrNull() ?: return null
+        if (expiry <= now || expiry - now > LINK_LIFETIME) return null
+        return raw.substringAfter(' ').takeIf(codePattern::matches)
+    }
+
+    fun issue(room: String, now: Long = System.currentTimeMillis()): String {
+        val code = linkEncoder.encodeToString(ByteArray(24).also(SecureRandom()::nextBytes))
+        val next = File.createTempFile("issuing-", ".tmp", directory)
+        try {
+            next.outputStream().use { it.write("${now + LINK_LIFETIME} $code".encodeToByteArray()); it.fd.sync() }
+            Files.move(next.toPath(), file("group-link-", room).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { next.delete() }
+        return code
+    }
+
+    fun revoke(room: String) { Files.deleteIfExists(file("group-link-", room).toPath()) }
+    fun decided(event: String) = file("group-decision-", event).exists()
+    fun decide(event: String) = file("group-decision-", event).createNewFile()
+}
+
+internal fun mentionSuggestions(draft: String, room: MessengerRoom, ownId: String?): List<String> {
+    if (!room.isGroup || !room.peerVerified || draft.isEmpty()) return emptyList()
+    val search = draft.takeLast(256).substringAfterLast(' ').substringAfterLast('\n')
+    if (!search.startsWith("@") || ':' in search || search.drop(1).contains('@')) return emptyList()
+    return room.members.asSequence().filter {
+        it.userId != ownId && it.verified && it.membership == MessengerMembership.Joined &&
+            it.userId.substringBefore(':').startsWith(search, true)
+    }.map { it.userId }.sorted().take(4).toList()
+}
+
+internal fun hasGroupMention(text: String, userId: String): Boolean =
+    text.contains(userId) && Regex("(?<!\\S)" + Regex.escape(userId) + "(?=$|\\s|[,.!?)](?:$|\\s))").containsMatchIn(text)
+
+internal fun JSONObject.addGroupMentions(room: MessengerRoom, text: String): JSONObject {
+    if (!room.isGroup || !room.peerVerified || '@' !in text) return this
+    val mentioned = room.members.filter { it.verified && it.membership == MessengerMembership.Joined && hasGroupMention(text, it.userId) }
+        .map { it.userId }.distinct()
+    if (mentioned.isNotEmpty()) put("m.mentions", JSONObject().put("user_ids", org.json.JSONArray(mentioned)))
+    return this
+}
+
+internal enum class GroupLinkAction { Read, Create, Revoke }

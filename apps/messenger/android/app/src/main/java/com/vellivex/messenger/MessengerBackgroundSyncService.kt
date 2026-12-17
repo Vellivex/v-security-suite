@@ -113,7 +113,10 @@ class MessengerBackgroundSyncService : Service() {
                     getSystemService(PowerManager::class.java)?.isInteractive == true &&
                     getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
                 val account = repository.state.value.userId
-                if (!readingThisChat && account != null && !messenger.alertPreferences.isMuted(account, event.roomId)) {
+                if (!readingThisChat && account != null && event.account == account &&
+                    repository.safetyAllows(account, event.roomId, event.sender, event.id, event.timestamp) &&
+                    repository.state.value.rooms.any { it.id == event.roomId && it.peerVerified } &&
+                    !messenger.alertPreferences.isMuted(account, event.roomId)) {
                     publishIncomingMessage(account, event.roomId, event.preview)
                 }
             }

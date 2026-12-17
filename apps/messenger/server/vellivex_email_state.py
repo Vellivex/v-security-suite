@@ -249,14 +249,15 @@ class EmailState:
         return next_expiry + period - now
 
     def issue(self, email: str, client_address: str, purpose="login", device_id=None) -> Challenge:
-        if purpose not in ("login", *ERASURE_ACTIONS) or (purpose != "login" and not device_id):
+        if purpose not in ("login", "device_logout", *ERASURE_ACTIONS) or (purpose != "login" and not device_id):
             raise ValueError("Invalid challenge purpose")
         now = int(self.now())
         email_bytes = email.encode("ascii")
         email_hash = self._digest("email-address-v1", email_bytes)
         ip_hash = self._digest("request-address-v1", client_address.encode("utf-8"))
         localpart = self.localpart_for(email)
-        device_hash = self._digest("erasure-device-v1", device_id.encode()) if device_id else None
+        domain = "device-logout-v1" if purpose == "device_logout" else "erasure-device-v1"
+        device_hash = self._digest(domain, device_id.encode()) if device_id else None
         challenge = Challenge(secrets.token_urlsafe(32), f"{secrets.randbelow(100_000_000):08}", now + CODE_TTL, purpose)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -331,6 +332,28 @@ class EmailState:
             if accepted:
                 return localpart
             return None
+
+    def consume_device_logout(self, localpart, binding, challenge, code):
+        """A sign-out code is valid once for a particular requester, token and target."""
+        if not isinstance(challenge, str) or not CHALLENGE_PATTERN.fullmatch(challenge):
+            return False
+        if not isinstance(code, str) or not CODE_PATTERN.fullmatch(code):
+            return False
+        device_hash = self._digest("device-logout-v1", binding.encode())
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT code_hash FROM challenges
+                   WHERE id=? AND localpart=? AND device_hash=? AND purpose='device_logout'
+                   AND state='ready' AND expires_at>? AND attempts<?""",
+                (challenge, localpart, device_hash, int(self.now()), MAX_ATTEMPTS),
+            ).fetchone()
+            if not row or self._closed(db, localpart):
+                return False
+            ok = hmac.compare_digest(row[0], self._code_digest(challenge, code))
+            db.execute("UPDATE challenges SET attempts=attempts+1, state=? WHERE id=?",
+                       ("used" if ok else "ready", challenge))
+            return ok
 
     @staticmethod
     def _closed(db, localpart):

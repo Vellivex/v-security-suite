@@ -1,0 +1,258 @@
+package com.vellivex.messenger
+
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import java.text.DateFormat
+import java.util.Date
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@Composable
+internal fun MessengerHistoryEntry(
+    state: MessengerState, repository: MatrixRepository, requested: Boolean, onClose: () -> Unit,
+) {
+    val picker = (LocalActivity.current as? MainActivity)?.historyPicker ?: return
+    val documents = picker.documents
+    val returned = documents.result
+    val owner = state.userId
+    var selection by remember(owner, state.recovery) { mutableStateOf<HistorySelection?>(null) }
+    LaunchedEffect(returned, owner, state.recovery) {
+        if (owner == null && !state.hasSavedSession) {
+            documents.result = null
+            documents.pending = null
+        }
+        if (returned != null && owner != null && state.recovery == MessengerRecovery.Ready) {
+            documents.result = null
+            if (returned.owner == owner && returned.valid()) selection = returned
+        }
+    }
+    if (owner != null && state.recovery == MessengerRecovery.Ready && (requested || selection != null)) {
+        key(owner, selection) {
+            EncryptedHistoryPanel(owner, state, repository, picker, selection,
+                openLocal = { selection = HistorySelection(owner, HistoryAction.Reopen) },
+                close = { selection = null; onClose() })
+        }
+    }
+}
+
+@Composable
+private fun EncryptedHistoryPanel(
+    owner: String, state: MessengerState, repository: MatrixRepository, picker: HistoryPicker,
+    selection: HistorySelection?, openLocal: () -> Unit, close: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var local by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var completed by remember { mutableStateOf<HistoryOutcome?>(null) }
+    var remove by remember { mutableStateOf(false) }
+    val exporting = selection?.action == HistoryAction.Export
+    val generated = remember { if (exporting) newHistoryCode() else "" }
+    var input by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+    val key = if (exporting) generated else normalizeHistoryCode(input)
+    val valid = if (exporting) normalizeHistoryCode(input) == generated.takeLast(8)
+        else key.length == 64 && key.all { it in '0'..'9' || it in 'a'..'f' }
+    val result = completed
+    val history = result?.history
+    fun select(action: HistoryAction, item: HistoryLine? = null) {
+        try { picker.launch(owner, action, item) }
+        catch (_: Exception) { error = "Unable to open Android’s file picker." }
+    }
+    LaunchedEffect(owner) {
+        try { local = withContext(Dispatchers.IO) { repository.historyFile(owner).isFile } }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { error = "Finish account recovery first." }
+    }
+    fun transfer(request: HistorySelection) {
+        if (busy || !valid) return
+        busy = true
+        error = null
+        progress = "Preparing encrypted history…"
+        scope.launch {
+            try {
+                completed = repository.transferHistory(context.contentResolver, request, key) { message ->
+                    scope.launch { progress = message }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                error = when (request.action) {
+                    HistoryAction.Export -> "No verified backup was saved. Check your connection, verified chats and free space. Choose a new file to retry."
+                    HistoryAction.SaveAttachment -> "Could not save the file. Check the backup code, chat permissions and free space."
+                    else -> "Could not open this history. Use the original account, complete file and 64-character backup code."
+                }
+            } finally { busy = false }
+        }
+    }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
+        securePolicy = SecureFlagPolicy.SecureOn)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Chat backups", style = MaterialTheme.typography.titleLarge)
+                    TextButton(onClick = close) { Text(if (busy) "Cancel" else "Close") }
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                when {
+                    busy -> {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text(progress)
+                        Text("Keep Messenger open. Closing it or locking the app can interrupt the transfer.")
+                    }
+                    selection == null -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Text("Move your chat history", style = MaterialTheme.typography.titleMedium)
+                        Text("Create an encrypted file on this phone. Move the file and its separate code securely. On the new phone, recover the same account before restoring.")
+                        Text("Includes readable texts and available attachments from verified chats. Timed and view-once items, calls, tool packages and hidden messages are excluded.")
+                        Text("Media may use mobile data. Allow space for a temporary encrypted copy. A backup holds up to 50,000 entries, 16 MB of text and metadata, and 2 GB in total.")
+                        Text("Anyone with the backup and code may read its contents. Later deletions cannot change a file you already saved.")
+                        Button(onClick = { select(HistoryAction.Export) }, enabled = state.connection == MessengerConnection.Synced) {
+                            Text("Create encrypted backup")
+                        }
+                        if (state.connection != MessengerConnection.Synced) Text("Connect to create a backup.")
+                        Text("Restoring replaces the previous local archive after verification. It leaves current conversations unchanged.")
+                        OutlinedButton(onClick = { select(HistoryAction.Import) }) { Text("Restore from file") }
+                        if (local) {
+                            Button(onClick = openLocal) { Text("Read restored history") }
+                            if (!remove) TextButton(onClick = { remove = true }) { Text("Remove restored copy") }
+                            else {
+                                Text("Remove the encrypted copy on this phone? External copies will remain.")
+                                OutlinedButton(onClick = {
+                                    scope.launch {
+                                        try {
+                                            val deleted = withContext(Dispatchers.IO) { repository.historyFile(owner).delete() }
+                                            if (deleted) { local = false; remove = false } else error = "Could not remove the local archive."
+                                        } catch (cancelled: CancellationException) { throw cancelled }
+                                        catch (_: Exception) { error = "Could not remove the local archive." }
+                                    }
+                                }) { Text("Remove local copy") }
+                                TextButton(onClick = { remove = false }) { Text("Keep copy") }
+                            }
+                        }
+                    }
+                    history != null -> HistoryBrowser(owner, state, repository, key, history,
+                        save = { select(HistoryAction.SaveAttachment, it) })
+                    result != null -> {
+                        if (exporting) {
+                            Text("Backup saved and verified", style = MaterialTheme.typography.titleMedium)
+                            Text("Saved " + result.summary.messages + " messages including " + result.summary.attachments + " attachments.")
+                            if (result.summary.unavailable > 0) Text("Unavailable media messages skipped: " + result.summary.unavailable)
+                            Text("Keep your backup code separate from the file. You will need it to read or restore this history.")
+                        } else Text("Attachment saved to the selected location.")
+                    }
+                    else -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (exporting) {
+                            Text("Save this backup code separately", style = MaterialTheme.typography.titleMedium)
+                            Text("This code opens only this backup. If you lose it, we cannot restore this file.")
+                            Text(generated.chunked(8).chunked(2).joinToString("\n") { it.joinToString(" ") },
+                                fontFamily = FontFamily.Monospace)
+                        } else {
+                            Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
+                            if (selection.action == HistoryAction.Import) Text("Restore as a separate, searchable history on this phone. Only verified chats you can still access are shown.")
+                            if (selection.action == HistoryAction.SaveAttachment) Text("Saving this attachment makes an unencrypted copy outside Messenger.")
+                        }
+                        OutlinedTextField(input, { if (it.length <= 96) input = it },
+                            label = { Text(if (exporting) "Last 8 characters" else "Backup code") },
+                            visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                            modifier = Modifier.fillMaxWidth())
+                        TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide code" else "Show code") }
+                        Button(onClick = { transfer(selection) }, enabled = valid) {
+                            Text(when (selection.action) {
+                                HistoryAction.Export -> "Encrypt and save"
+                                HistoryAction.Import -> "Verify and restore"
+                                HistoryAction.SaveAttachment -> "Save decrypted copy"
+                                HistoryAction.Reopen -> "Read history"
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.HistoryBrowser(
+    owner: String, state: MessengerState, repository: MatrixRepository, code: String,
+    history: HistoryIndex, save: (HistoryLine) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf<HistoryLine?>(null) }
+    val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
+    val rows = remember(history, state.rooms, query) {
+        history.rows.filter { row ->
+            repository.historyAllowed(owner, row) && (query.isEmpty() ||
+                row.title.contains(query, true) || row.sender.contains(query, true) ||
+                row.body.contains(query, true) || row.attachment?.name?.contains(query, true) == true)
+        }.sortedByDescending { it.time }
+    }
+    Text("Read-only history · " + rows.size + " of " + history.rows.size + " messages")
+    if (history.counts.unavailable > 0) Text("Media messages unavailable at backup time: " + history.counts.unavailable)
+    if (rows.isEmpty() && query.isEmpty()) Text("Sync your chats and verify your contacts to see eligible messages.")
+    val row = selected
+    if (row != null && row in rows && row.attachment != null && repository.historyAllowed(owner, row)) {
+        val attachment = row.attachment
+        var preview by remember(row) { mutableStateOf<ByteArray?>(null) }
+        var failed by remember(row) { mutableStateOf(false) }
+        DisposableEffect(row) { onDispose { preview?.fill(0) } }
+        LaunchedEffect(row) {
+            try { preview = repository.historyPreview(owner, code, row) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { failed = true }
+        }
+        OutlinedButton(onClick = { selected = null }) { Text("Back to history") }
+        Text(safeMediaName(attachment.name))
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            val bytes = preview
+            if (bytes != null) MessengerMediaPreview(attachment, bytes)
+            else if (failed) Text("Attachment could not be opened.")
+            else LinearProgressIndicator()
+        }
+        OutlinedButton(enabled = preview != null, onClick = { save(row) }) { Text("Save a copy…") }
+    } else {
+        OutlinedTextField(query, { query = it.take(120) }, label = { Text("Search history") },
+            singleLine = true, modifier = Modifier.fillMaxWidth())
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(rows, key = { "${it.room.length}:${it.room}${it.id}" }) { message ->
+                if (repository.historyAllowed(owner, message)) {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(message.title, style = MaterialTheme.typography.titleSmall)
+                            Text((if (message.sender == owner) "You" else message.sender) + " · " + date.format(Date(message.time)),
+                                style = MaterialTheme.typography.labelSmall)
+                            if (message.body.isNotEmpty()) StyledChatText(message.body)
+                            message.attachment?.let { attachment ->
+                                TextButton(onClick = { selected = message }) { Text(safeMediaName(attachment.name)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

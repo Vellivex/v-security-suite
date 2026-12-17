@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ActivityScenario
@@ -269,7 +270,9 @@ class MessengerAdditionalAttachmentSendTest {
 
     private fun tap(label: String, description: String = label) {
         expectUnlocked(label, description)
-        compose.onNodeWithText(label).performClick()
+        val node = compose.onNodeWithText(label)
+        if (label == "Send attachment" || label == "View once") node.performScrollTo().assertIsDisplayed()
+        node.performClick()
     }
 
     private fun allowInAndroid(permission: String, vararg labels: String) {

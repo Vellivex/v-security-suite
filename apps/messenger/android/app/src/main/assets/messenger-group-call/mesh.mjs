@@ -11,7 +11,7 @@ function safeSdp(sdp) {
   if (typeof sdp !== 'string' || sdp.length>65_000 || !sdp.includes('a=fingerprint:sha-256 ') || !sdp.includes('a=candidate:'))
     fail('No direct connection');
 }
-async function fullDescription(pc,description) {
+async function fullDescription(pc,description,relayOnly) {
   await pc.setLocalDescription(description);
   if (pc.iceGatheringState!=='complete') {
     await new Promise(resolve=>{
@@ -21,18 +21,22 @@ async function fullDescription(pc,description) {
       pc.addEventListener('icegatheringstatechange',change); change();
     });
   }
-  const d=pc.localDescription; safeSdp(d?.sdp); return {type:d.type,sdp:d.sdp};
+  const d=pc.localDescription; safeSdp(d?.sdp);
+  if (relayOnly && !window.VellivexCallControls?.relayDescription(d.sdp)) fail('Relay unavailable');
+  return {type:d.type,sdp:d.sdp};
 }
 
 export class GroupCallMesh {
   #seat; #authority; #send; #remote; #localView; #state; #scope; #links=new Map(); #local;
   #lease; #startTimer; #started=false; #renewing=false; #unsubscribe;
-  #mediaRelay;
-  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay}) {
+  #mediaRelay; #relayOnly; #onActivity; #rear = false; #changing = false; #camera = true;
+  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,onActivity=()=>{}}) {
     if (!seat.ready) fail('All three verified seats must consent first');
     this.#seat=seat; this.#authority=authority; this.#send=send; this.#remote=onRemote; this.#localView=onLocal; this.#state=onState;
     this.#scope=seat.signal;
     this.#mediaRelay=mediaRelay;
+    this.#relayOnly=relayOnly===true; this.#onActivity=onActivity;
+    if(this.#relayOnly && !mediaRelay)fail('Relay unavailable');
     this.#scope.addEventListener('abort',()=>{
       clearInterval(this.#lease);clearTimeout(this.#startTimer);this.#unsubscribe?.();
       this.#local?.getTracks().forEach(track=>track.stop());
@@ -48,7 +52,25 @@ export class GroupCallMesh {
     return snapshot;
   }
   setMuted(muted) { for(const track of this.#local?.getAudioTracks()??[]) track.enabled=!muted; }
-  setCamera(enabled) { for(const track of this.#local?.getVideoTracks()??[]) track.enabled=enabled; }
+  setCamera(enabled) {
+    this.#camera=enabled;
+    for(const track of this.#local?.getVideoTracks()??[]) track.enabled=enabled;
+  }
+  async switchCamera() {
+    if(this.#changing || !this.#camera || this.#scope.aborted || !this.#seat.mediaConsent.video) return this.#rear;
+    const current = this.#local?.getVideoTracks()[0];
+    if(!current) return this.#rear;
+    this.#changing=true;
+    // Request a different lens on the same capture track so both links switch atomically.
+    // Unsupported devices retain the existing lens and return a visible error.
+    try {
+      const facingMode = this.#rear ? 'user' : 'environment';
+      await current.applyConstraints({...current.getConstraints(),facingMode:{exact:facingMode}});
+      if(current.getSettings().facingMode!==facingMode) fail('Lens unavailable');
+      this.#rear=!this.#rear;
+      return this.#rear;
+    } finally { this.#changing=false; }
+  }
   stop() { this.#seat.close(); }
 
   async start() {
@@ -83,12 +105,14 @@ export class GroupCallMesh {
       for(const track of this.#local.getTracks()) track.onended=()=>this.stop();
       await this.#fresh();
       for(const peer of this.#seat.peers) {
-        const iceServers=consent.stun?[{urls:'stun:stun.cloudflare.com:3478'}]:[];
-        if(consent.stun && this.#mediaRelay)iceServers.push(this.#mediaRelay);
-        const pc=new RTCPeerConnection({iceServers,
+        const iceServers=consent.stun&&!this.#relayOnly?[{urls:'stun:stun.cloudflare.com:3478'}]:[];
+        if((consent.stun || this.#relayOnly) && this.#mediaRelay)iceServers.push(this.#mediaRelay);
+        const pc=new RTCPeerConnection({iceServers, iceTransportPolicy:this.#relayOnly?'relay':'all',
           bundlePolicy:'max-bundle',iceCandidatePoolSize:0});
         const link={pc,stage:this.#seat.self<peer?'offer':'awaitOffer',timer:null,queue:Promise.resolve()};
         this.#links.set(peer,link);
+        if(this.#relayOnly && pc.getConfiguration?.().iceTransportPolicy!=='relay')fail('Relay unavailable');
+        window.VellivexCallControls?.attach(pc,link.stage==='offer',this.#seat.peers.indexOf(peer),this.#onActivity);
         pc.ontrack=event=>{ if (!this.#scope.aborted && event.streams[0]) this.#remote(peer,event.streams[0]); };
         pc.oniceconnectionstatechange=()=>{
           if (this.#scope.aborted) return;
@@ -106,7 +130,7 @@ export class GroupCallMesh {
       },START_LIMIT_MS);
       for(const [peer,link] of this.#links) if(link.stage==='offer') {
         link.stage='awaitAnswer';
-        const description=await fullDescription(link.pc,await link.pc.createOffer());
+        const description=await fullDescription(link.pc,await link.pc.createOffer(),this.#relayOnly);
         await this.#send(await this.#seat.seal(peer,description,await this.#fresh()));
       }
     } catch(error) { this.stop();throw error; }
@@ -124,7 +148,7 @@ export class GroupCallMesh {
         link.stage='negotiated';
         await link.pc.setRemoteDescription({type:description.type,sdp:description.sdp});
         if(description.type==='offer') {
-          const answer=await fullDescription(link.pc,await link.pc.createAnswer());
+          const answer=await fullDescription(link.pc,await link.pc.createAnswer(),this.#relayOnly);
           await this.#send(await this.#seat.seal(box.from,answer,await this.#fresh()));
         }
       } else fail('Invalid group call negotiation');

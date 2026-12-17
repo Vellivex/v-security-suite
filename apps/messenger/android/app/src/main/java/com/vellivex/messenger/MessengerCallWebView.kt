@@ -29,9 +29,10 @@ import java.io.ByteArrayInputStream
 private const val CALL_ORIGIN = "https://appassets.androidplatform.net"
 private const val CALL_DOCUMENT = "$CALL_ORIGIN/call.html"
 
-/** Only the two shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
+/** Only the shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
     val onFailure: (String) -> Unit, private val onCameraUnavailable: () -> Unit = {}) {
+    val events = MessengerLiveCallEvents()
     val ready = CompletableDeferred<Unit>()
     val outgoing = Channel<String>(4)
     private val handler = Handler(Looper.getMainLooper())
@@ -43,6 +44,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
 
     @Keep
     private inner class Bridge {
+        @JavascriptInterface fun callActivity(seat: Int, value: String) {
+            if (seat == 0 && value.length <= 6) handler.post { if (!closed && started) events.receive(seat, value) }
+        }
         @JavascriptInterface fun ready() { handler.post { if (!closed) ready.complete(Unit) } }
         @JavascriptInterface fun send(data: String) {
             if (data.length in 1..68_000) handler.post {
@@ -96,6 +100,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
                 val resource = if (request.method != "GET") null else when (request.url.toString()) {
                     CALL_DOCUMENT -> "text/html" to "index.html"
+                    "$CALL_ORIGIN/controls.js" -> "application/javascript" to "controls.js"
                     "$CALL_ORIGIN/client.js" -> "application/javascript" to "client.js"
                     else -> null
                 }
@@ -132,14 +137,19 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         loadUrl(CALL_DOCUMENT)
     }
 
-    @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null) {
+    @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null, relayOnly: Boolean = false) {
         check(!closed && !started)
+        require(!relayOnly || mediaRelay != null)
         started = true
-        val relay = if (allowStun) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay)")
+        val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))")
     fun mute(value: Boolean) = run("window.callMute($value)")
+    fun switchCamera() {
+        if (cameraAllowed && video) run("window.callSwitchCamera()")
+    }
+    fun gesture(value: String) = run("window.VellivexCallControls.share(${JSONObject.quote(value)})")
     fun camera(value: Boolean) {
         cameraAllowed = video && value
         run("window.callCamera($cameraAllowed)")

@@ -2,10 +2,26 @@ package com.vellivex.messenger
 
 import org.json.JSONObject
 
-internal enum class ChatExpiry(val label: String, val millis: Long) {
-    Hour("1 hour", 3_600_000),
-    Day("24 hours", 86_400_000),
-    Week("7 days", 604_800_000),
+internal data class ChatExpiry(val label: String, val millis: Long) {
+    init { require(millis in 1_000L..2_419_200_000L && millis % 1_000L == 0L) }
+
+    companion object {
+        val Hour = ChatExpiry("1 hour", 3_600_000)
+        val Day = ChatExpiry("24 hours", 86_400_000)
+        val Week = ChatExpiry("7 days", 604_800_000)
+        val entries = listOf(Hour, Day, Week, ChatExpiry("30 seconds", 30_000),
+            ChatExpiry("5 minutes", 300_000), ChatExpiry("8 hours", 28_800_000),
+            ChatExpiry("4 weeks", 2_419_200_000))
+
+        fun fromMillis(value: Long): ChatExpiry? {
+            if (value !in 1_000L..2_419_200_000L || value % 1_000L != 0L) return null
+            entries.firstOrNull { it.millis == value }?.let { return it }
+            val (unit, name) = listOf(86_400_000L to "day", 3_600_000L to "hour", 60_000L to "minute", 1_000L to "second")
+                .first { value % it.first == 0L }
+            val amount = value / unit
+            return ChatExpiry("$amount $name" + if (amount == 1L) "" else "s", value)
+        }
+    }
 }
 
 // A choice holding null means explicitly Off. A missing choice inherits the conversation default.
@@ -22,7 +38,8 @@ internal fun parseTimedText(content: JSONObject, sentAt: Long): TimedText? {
     if (content.optString("msgtype") != "m.text" || content.optString("body") != TIMED_FALLBACK ||
         sentAt < 0 || timed.opt("version") != 1) return null
     val duration = timed.opt("duration_ms") as? Number ?: return null
-    val expiry = ChatExpiry.entries.firstOrNull { it.millis.toDouble() == duration.toDouble() } ?: return null
+    if (duration !is Long && duration !is Int) return null
+    val expiry = ChatExpiry.fromMillis(duration.toLong()) ?: return null
     if (sentAt > Long.MAX_VALUE - expiry.millis) return null
     val text = timed.opt("text") as? String ?: return null
     if (text.isBlank() || text.encodeToByteArray().size > 4096) return null
@@ -38,12 +55,12 @@ internal fun MessengerState.withoutExpiredTexts(now: Long = System.currentTimeMi
     return copy(messages = messages.filter { it.expiresAt == null || it.expiresAt > now })
 }
 
-internal fun MessengerMessage.canForward() = location == null && poll == null && attachment?.viewOnce != true && expiresAt == null && !callRecord &&
+internal fun MessengerMessage.canForward() = groupRequest == null && location == null && poll == null && attachment?.viewOnce != true && expiresAt == null && !callRecord &&
     delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent) && messengerTransferName(text) == null
 
 internal fun MessengerMessage.canEdit() = own && attachment == null && canForward()
 
-internal fun MessengerRoom.isForwardDestination(currentRoomId: String?) = id != currentRoomId && encrypted &&
+internal fun MessengerRoom.isForwardDestination(currentRoomId: String?) = id != currentRoomId && encrypted && canPost &&
     peerVerified && membership == MessengerMembership.Joined
 
 internal fun searchChatMessages(messages: List<MessengerMessage>, query: String): List<MessengerMessage> {

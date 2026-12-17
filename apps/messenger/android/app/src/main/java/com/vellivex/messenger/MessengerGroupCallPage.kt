@@ -55,6 +55,7 @@ internal class MessengerGroupCallPage(private val video:Boolean, private val ass
                 val file = when {
                     request.method != "GET" -> null
                     full == document -> "index.html"
+                    full == "$CALL_ORIGIN/controls.js" -> "controls.js"
                     else -> assetScripts.firstOrNull { full == "$CALL_ORIGIN/$it" }
                 }
                 val resource = file?.let { (if (it=="index.html") "text/html" else "application/javascript") to it }
@@ -63,7 +64,7 @@ internal class MessengerGroupCallPage(private val video:Boolean, private val ass
                 return WebResourceResponse(resource.first, "utf-8", 200, "OK", mapOf(
                     "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff",
                     "Permissions-Policy" to "camera=(self), microphone=(self), geolocation=()",
-                ), context.assets.open("$assetDirectory/${resource.second}"))
+                ), context.assets.open(if (file == "controls.js") "messenger-call/controls.js" else "$assetDirectory/${resource.second}"))
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 rendererGone = true

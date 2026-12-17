@@ -5,7 +5,7 @@
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
   let watchdog, deadline, videoSender, mediaRelay;
-  let cameraChange = 0;
+  let cameraChange = 0, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
@@ -35,6 +35,7 @@
   }
   async function makePeer() {
     if (pc || closed) throw Error();
+    if (relayOnly && !mediaRelay) return fail('route');
     if (!navigator.mediaDevices || !window.RTCPeerConnection) throw Error();
     const acquired = await navigator.mediaDevices.getUserMedia({
       audio: {echoCancellation:true, noiseSuppression:true},
@@ -43,9 +44,11 @@
     if (closed) { acquired.getTracks().forEach(track => track.stop()); throw Error(); }
     stream = acquired;
     local.srcObject = acquired;
-    const iceServers = useStun ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
-    if (useStun && mediaRelay) iceServers.push(mediaRelay);
-    pc = new RTCPeerConnection({iceServers, iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
+    const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
+    if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
+    pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
+    if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
+    window.VellivexCallControls?.attach(pc,caller,0,(seat,token)=>bridge.callActivity(seat,token));
     pc.ontrack = event => {
       if (event.streams.length && remote.srcObject !== event.streams[0]) {
         remote.srcObject = event.streams[0];
@@ -97,12 +100,15 @@
     const desc = pc.localDescription;
     if (!desc.sdp || desc.sdp.length > 65000 || !desc.sdp.includes('a=fingerprint:sha-256 ') ||
         !desc.sdp.includes('a=candidate:')) return fail('route');
+    if (relayOnly && !window.VellivexCallControls?.relayDescription(desc.sdp)) return fail('route');
     bridge.send(JSON.stringify({type:desc.type,sdp:desc.sdp}));
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
-    mediaRelay = useStun ? relay : undefined;
+    relayOnly = requireRelay === true;
+    mediaRelay = useStun || relayOnly ? relay : undefined;
+    if (relayOnly && !mediaRelay) return fail('route');
     local.hidden = remote.hidden = !video;
     if (!caller) {
       stage = 'awaitOffer';
@@ -129,6 +135,12 @@
   window.callMute = value => {
     if (stream) stream.getAudioTracks().forEach(track => { track.enabled = !value; });
   };
+  window.callSwitchCamera = () => {
+    if (!videoSender || !stream || closed || !stream.getVideoTracks().length) return;
+    window.callCamera(false);
+    rear = !rear;
+    window.callCamera(true);
+  };
   window.callCamera = value => {
     if (!videoSender || !stream || closed) return;
     const change = ++cameraChange;
@@ -147,16 +159,20 @@
     (async () => {
       let track;
       try {
-        const acquired = await navigator.mediaDevices.getUserMedia({audio:false, video:videoConstraints});
+        const constraints = rear ? {...videoConstraints, facingMode:{exact:'environment'}} : videoConstraints;
+        const acquired = await navigator.mediaDevices.getUserMedia({audio:false, video:constraints});
         track = acquired.getVideoTracks()[0];
         if (closed || change !== cameraChange) { track.stop(); return; }
         // Attach before awaiting replaceTrack so an intervening lock releases this track immediately.
         stream.addTrack(track);
         await videoSender.replaceTrack(track);
-        if (!closed && change === cameraChange) watchCamera(track);
+        if (!closed && change === cameraChange) {
+          if (local.style) local.style.transform = rear ? 'none' : 'scaleX(-1)';
+          watchCamera(track);
+        }
       } catch (_) {
         if (track) { track.stop(); stream.removeTrack(track); }
-        if (!closed && change === cameraChange) bridge.cameraUnavailable();
+        if (!closed && change === cameraChange) { rear = false; bridge.cameraUnavailable(); }
       }
     })();
   };

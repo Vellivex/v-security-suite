@@ -50,6 +50,29 @@ class MessengerNotificationPreferencesTest {
         assertEquals(ChatSharing(), preferences.chatSharing(account, room))
     }
 
+    @Test fun deliveryOptInIsRoomScopedAndDoesNotEnableReadReceipts() {
+        val prefs = reopenPrefs()
+        assertEquals(0L, prefs.deliverySince(account, room))
+        val sharing = ChatSharing(delivery = true)
+        assertTrue(prefs.setChatSharing(account, room, sharing))
+        val since = prefs.deliverySince(account, room)
+        assertTrue(since > 0)
+        assertEquals(sharing, reopenPrefs().chatSharing(account, room))
+        assertEquals(0L, prefs.deliverySince("@other:example.test", room))
+        assertEquals(0L, prefs.deliverySince(account, "!other:example.test"))
+        assertFalse(raw.all.keys.any { it.contains(account) || it.contains(room) })
+        assertTrue(prefs.setChatSharing(account, room, sharing.copy(typing = true)))
+        assertEquals(since, prefs.deliverySince(account, room))
+        assertTrue(prefs.setChatSharing(account, room, ChatSharing()))
+        assertEquals(0L, prefs.deliverySince(account, room))
+        assertTrue(prefs.setChatSharing(account, room, sharing))
+        assertTrue(prefs.clearForSignOut())
+        assertEquals(0L, prefs.deliverySince(account, room))
+        assertTrue(prefs.setChatSharing(account, room, sharing))
+        assertTrue(prefs.clearForEmergency())
+        assertEquals(0L, prefs.deliverySince(account, room))
+    }
+
     @Test fun upgradeKeepsOptInAndPreviewsRequireSeparateConsentAndAnUnlockedApp() {
         assertTrue(raw.edit().putBoolean("enabled", true).commit())
         val prefs = reopenPrefs()

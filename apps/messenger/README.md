@@ -4,6 +4,8 @@ Messenger is an Android source alpha for one-to-one and private group text conve
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
 
+See [Alpha23 for Android](docs/alpha23-android.md) for the Standard changes, limitations and combined test. The production website can still offer an earlier version.
+
 ## Everyday messages and media
 
 Use the magnifying glass in **Messages** to find a conversation by name or Vellivex ID. Open **Conversation options → Pin conversation** to keep it at the top of your inbox. Pins are stored in your own Matrix account data. You can accept or decline direct and group invitations.
@@ -12,7 +14,7 @@ Use the magnifying glass in **Messages** to find a conversation by name or Velli
 
 The message menu includes **Reply**, **React**, **Edit** for your own delivered text, and **Forward** to another verified conversation. Forwarded attachments are re-encrypted for the destination. Open **Conversation options → Search conversation** to find a sender, filename or text. Choose **Search earlier messages** to load more of the conversation.
 
-Set **Default timer for my texts** in a conversation to apply a timer to future outgoing texts and replies from this device. Use **Timer for next text** for a one-message override, including sending an untimed text. Available durations are one hour, one day and seven days. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
+Set **Default timer for my texts** in a conversation to apply a timer to future outgoing texts and replies from this device. Use **Timer for next text** for a one-message override, including sending an untimed text. Choose a preset or a custom interval from one second to four weeks. The timer starts when the server receives it. Updated Messenger clients hide expired text even after reopening the conversation. Search and notification previews omit timed text. Earlier clients see a generic placeholder. Encrypted history, backups and a recipient’s saved copies can remain.
 
 Open **Attach → Search built-in GIFs** for ten searchable animations that work without an external GIF service. **GIF** still lets you pick a file from the phone. With an updated homeserver, Messenger accepts attachments up to 12 MiB and videos up to five minutes within that size. Previous pilot servers retain their existing 5 MiB limit.
 
@@ -26,11 +28,11 @@ Start a new conversation, choose **New group**, enter a name and select 2–99 v
 
 Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. The homeserver can see group names and membership, so choose a name you are comfortable sharing with it. New members receive messages sent after joining.
 
-In a verified group, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option.
+In a verified group, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option. The poll creator can close voting.
 
 ## Voice and video calls
 
-Open a verified direct chat and tap **Voice call** or **Video call**. On Alpha20, the other person sees **Answer** and **Decline** even when they are in their inbox or another conversation. Android asks for microphone access the first time they answer a voice call, and for camera access when answering a video call.
+Open a verified direct chat and tap **Voice call** or **Video call**. The other person sees **Answer** and **Decline** even when they are in their inbox or another conversation. Android asks for microphone access the first time they answer a voice call, and for camera access when answering a video call.
 
 To receive a call while Messenger is in the background, enable **Your profile → Enable background alerts** and allow Android notifications. With App Lock on, tapping **Answer** takes you through your usual unlock before Messenger connects. You can decline from the call notification.
 

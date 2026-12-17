@@ -77,6 +77,8 @@ class SmtpMailer:
             "close": ("Permanently delete your Vellivex Messenger account", "permanently delete your Messenger account now"),
             "close_with_uploads": ("Confirm account closure and removal of your Messenger uploads",
                                    "close this account and remove the files it uploaded from the Messenger media server"),
+            "device_logout": ("Confirm Messenger device sign-out",
+                              "sign a linked device out of Vellivex Messenger"),
             "revoke": ("Turn off Vellivex Messenger account erasure", "disable account erasure from your phone"),
         }[challenge.purpose]
         message["Subject"] = subject
@@ -118,6 +120,51 @@ def admit(request, budget: AddressBudget) -> str:
         request.setHeader(b"Cache-Control", b"no-store")
         raise SynapseError(429, "Try again later.", Codes.LIMIT_EXCEEDED) from None
     return address
+
+
+class DeviceSignOut(DirectServeJsonResource):
+    """Reauthenticate an existing first-party device by email to disconnect another one."""
+
+    def __init__(self, module, *, confirm):
+        super().__init__()
+        self.module = module
+        self.confirm = confirm
+
+    async def _async_render_POST(self, request):
+        fields = {"device_id", "challenge_id", "code"} if self.confirm else {"device_id", "email"}
+        body = require_fields(request, fields)
+        module = self.module
+        requester = await module.erasure.owner(request)
+        target = body["device_id"]
+        if (not isinstance(target, str) or not 1 <= len(target) <= 256 or
+                any(not 33 <= ord(char) <= 126 for char in target) or target == requester.device_id):
+            raise SynapseError(400, "Select a different device.", Codes.INVALID_PARAM)
+        address = admit(request, module.verifications if self.confirm else module.requests)
+        user = requester.user.to_string()
+        localpart = requester.user.localpart
+        # Match Synapse 1.165.0's device lifecycle handler. Resolve the target under
+        # the authenticated account on both requests. No administrator token is used.
+        handler = module.api._hs.get_device_handler()
+        await handler.get_device(user, target)
+        binding = json.dumps([requester.device_id, requester.access_token_id, target], separators=(",", ":"))
+        run = module.api.defer_to_thread
+        if self.confirm:
+            allowed = await run(module.state.consume_device_logout, localpart, binding,
+                                body["challenge_id"], body["code"])
+            if not allowed:
+                raise SynapseError(403, "The device sign-out code was not accepted.", Codes.FORBIDDEN)
+            await handler.delete_devices(user, [target])
+            return 200, {"removed": target}
+        try:
+            email = normalize_email(body["email"])
+            if module.state.localpart_for(email) != localpart or (module.dev and not email.endswith("@example.test")):
+                raise InvalidEmail
+            challenge = await run(module.state.issue, email, address, "device_logout", binding)
+        except (AccountClosed, InvalidEmail):
+            raise SynapseError(403, "Check your account email.", Codes.FORBIDDEN) from None
+        except RateLimited:
+            raise SynapseError(429, "Try again later.", Codes.LIMIT_EXCEEDED) from None
+        return await deliver_challenge(module, email, challenge)
 
 
 class ViewOnceResource(DirectServeJsonResource):
@@ -314,6 +361,8 @@ class EmailCodeModule:
         api.register_web_resource(VERIFY_PATH, VerifyCode(self))
         from vellivex_erasure import AccountErasure
         self.erasure = AccountErasure(self)
+        api.register_web_resource("/_synapse/client/vellivex/devices/request", DeviceSignOut(self, confirm=False))
+        api.register_web_resource("/_synapse/client/vellivex/devices/confirm", DeviceSignOut(self, confirm=True))
         api.register_web_resource("/_synapse/client/vellivex/media/view-once", ViewOnceResource(self))
         from vellivex_calls import CallRelay
         self.calls = CallRelay(api)

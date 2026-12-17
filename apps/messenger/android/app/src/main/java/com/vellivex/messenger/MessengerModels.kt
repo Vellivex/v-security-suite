@@ -36,6 +36,7 @@ data class MessengerGroupMember(
     val membership: MessengerMembership,
     val verified: Boolean,
     val membershipEvent: String? = null,
+    val label: String? = null,
 )
 
 internal fun List<MessengerGroupMember>.isCompleteGroupRoster(
@@ -62,6 +63,10 @@ data class MessengerRoom(
     val pinned: Boolean = false,
     val hasConferenceCall: Boolean = false,
     val canPublishConferenceMembership: Boolean = false,
+    val archived: Boolean = false,
+    val unread: Boolean = false,
+    val selfNotes: Boolean = false,
+    val canPost: Boolean = true,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
@@ -96,11 +101,16 @@ data class MessengerMessage(
     val forwarded: Boolean = false,
     val expiresAt: Long? = null,
     val callRecord: Boolean = false,
+    val deviceDelivered: Boolean = false,
     val groupCallEvent: MessengerGroupCallEvent? = null,
     val poll: MessengerPoll? = null,
     val location: MessengerLocation? = null,
     val openedHere: Boolean = false,
-)
+    val groupRequest: MessengerGroupRequest? = null,
+    val pinOrder: Int = -1,
+) {
+    val messagePinned: Boolean get() = pinOrder >= 0
+}
 
 enum class MessengerVerificationStage { Incoming, Waiting, Compare, Done, Failed }
 
@@ -134,7 +144,7 @@ data class MessengerState(
     val selectedRoom: MessengerRoom? get() = rooms.firstOrNull { it.id == selectedRoomId }
     val canSend: Boolean
         get() = recovery == MessengerRecovery.Ready && selectedRoom?.let {
-            it.membership == MessengerMembership.Joined && it.encrypted && it.peerVerified &&
+            it.membership == MessengerMembership.Joined && it.encrypted && it.peerVerified && it.canPost &&
                 (!it.isGroup || (connection == MessengerConnection.Synced &&
                     it.members.any { member -> member.userId != userId && member.membership == MessengerMembership.Joined }))
         } == true

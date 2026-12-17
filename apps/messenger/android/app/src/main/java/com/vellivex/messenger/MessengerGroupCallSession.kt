@@ -19,6 +19,7 @@ internal suspend fun runMessengerGroupCall(
     repository: MatrixRepository,
     relay: MessengerGroupCallTransport,
     browser: MessengerGroupCallWebView,
+    relayOnly: Boolean = false,
     onAccepted: (Int) -> Unit,
 ) {
     withTimeout(10_000) { browser.ready.await() }
@@ -30,6 +31,8 @@ internal suspend fun runMessengerGroupCall(
             incoming.call.video == video && incoming.sender == incoming.call.caller && incoming.sender != self)
     }
     try {
+        val mediaRelay = if (allowStun || relayOnly) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
+        if (relayOnly && mediaRelay == null) throw MissingGroupRelay()
         val invitation = incoming ?: run {
             val binding = withContext(Dispatchers.IO) { relay.create(roomId, room.members.map { it.userId }, id) }
             require(binding.matches(room))
@@ -38,11 +41,10 @@ internal suspend fun runMessengerGroupCall(
             }
         }
         val call = invitation.call
-        val consent = JSONObject().put("microphone", true).put("camera", video).put("stun", allowStun)
-        val mediaRelay = if (allowStun) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
+        val consent = JSONObject().put("microphone", true).put("camera", video).put("stun", allowStun && !relayOnly)
         browser.command("accept", JSONObject().put("invite", invitation.verifiedEnvelope())
             .put("room", call.binding.snapshot(room)).put("self", self).put("device", device).put("consent", consent)
-            .put("mediaRelay", mediaRelay))
+            .put("mediaRelay", mediaRelay).put("relayOnly", relayOnly))
         val contribution = withTimeout(10_000) { browser.contribution.await() }
         val own = checkedGroupCallContribution(call, self, device, contribution)
         withContext(Dispatchers.IO) { relay.accept(own) }
@@ -109,3 +111,5 @@ internal fun checkedGroupCallContribution(call: MessengerGroupCall, self: String
     require(seat.length() == 3 && seat.getString(0) == self && seat.getString(1) == device && validGroupBase64(key, 65))
     return MessengerGroupCallEvent(call, self, device, key)
 }
+
+internal class MissingGroupRelay : Exception()

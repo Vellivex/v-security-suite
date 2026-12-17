@@ -260,7 +260,8 @@ class MessengerOnboardingRestartTest {
                 "5" -> 5L
                 "6" -> 6L
                 "22" -> 22L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22")
+                "23" -> 23L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6, 22 or 23")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -653,7 +654,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "4" -> 4L
         "5" -> 5L
         "20" -> 20L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5 or 20")
+        "22" -> 22L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))

@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 internal class MessengerPollActions(
     val create: (MessengerPoll, (Boolean) -> Unit) -> Unit,
     val vote: (String, List<Int>, (Boolean) -> Unit) -> Unit,
+    val end: ((String) -> Unit)? = null,
 )
 
 @Composable
@@ -67,11 +68,12 @@ internal fun NewMessengerPollDialog(close: () -> Unit, create: (MessengerPoll, (
 }
 
 @Composable
-internal fun MessengerPollCard(poll: MessengerPoll, enabled: Boolean, vote: (List<Int>, (Boolean) -> Unit) -> Unit) {
-    var editing by remember { mutableStateOf(false) }
+internal fun MessengerPollCard(poll: MessengerPoll, enabled: Boolean, end: (() -> Unit)? = null, vote: (List<Int>, (Boolean) -> Unit) -> Unit) {
+    var editing by remember(poll.closed) { mutableStateOf(false) }
+    var ending by remember(poll.closed) { mutableStateOf(false) }
     var showVotes by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Poll", style = MaterialTheme.typography.labelSmall)
+        Text(if (poll.closed) "Poll ended" else "Poll", style = MaterialTheme.typography.labelSmall)
         Text(poll.question, fontWeight = FontWeight.SemiBold)
         poll.choices.forEachIndexed { index, label ->
             val count = poll.totals[index]
@@ -79,8 +81,15 @@ internal fun MessengerPollCard(poll: MessengerPoll, enabled: Boolean, vote: (Lis
         }
         Text("${poll.voterCount} ${if (poll.voterCount == 1) "voter" else "voters"}", style = MaterialTheme.typography.bodySmall)
         Row {
-            TextButton(onClick = { editing = true }, enabled = enabled) { Text(if (poll.mine.isEmpty()) "Vote" else "Change vote") }
+            if (!poll.closed) TextButton(onClick = { editing = true }, enabled = enabled) { Text(if (poll.mine.isEmpty()) "Vote" else "Change vote") }
             TextButton(onClick = { showVotes = true }, enabled = poll.voterCount > 0) { Text("View votes") }
+        }
+        if (end != null && !poll.closed) {
+            TextButton(onClick = { ending = true }, enabled = enabled) { Text("End poll") }
+            if (ending) AlertDialog(onDismissRequest = { ending = false }, title = { Text("End poll?") },
+                text = { Text("New votes will no longer count in updated Messenger apps. You cannot reopen this poll.") },
+                confirmButton = { TextButton(enabled = enabled, onClick = { ending = false; end() }) { Text("End poll for everyone") } },
+                dismissButton = { TextButton(onClick = { ending = false }) { Text("Cancel") } })
         }
     }
     if (showVotes) {

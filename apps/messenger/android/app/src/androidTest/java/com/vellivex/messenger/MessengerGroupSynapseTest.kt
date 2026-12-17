@@ -267,6 +267,28 @@ class MessengerGroupSynapseTest {
     ) {
         val (alice, bob, carol) = clients
         val carolHistory = alice.state.value.messages.single { it.sender == carol.userId && it.text == "Synthetic group message $run 2" }
+        // A trusted member can also be blocked. A complete roster must not override the local pause.
+        val activity = ChatVisit(alice.userId, group)
+        val sharing = ChatSharing(read = true, typing = true)
+        assertTrue(alice.setChatSharing(alice.userId, group, sharing))
+        alice.updateChatActivity(activity, null, true, sharing)
+        assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = true))
+        assertTrue(alice.openRoom(group))
+        assertFalse(alice.state.value.canSend)
+        assertTrue(alice.state.value.messages.isEmpty())
+        assertEquals(ChatActivityStatus(), alice.updateChatActivity(activity, carolHistory.id, true, sharing))
+        assertNull(activity.lastRead)
+        activity.visible = false
+        alice.endChatVisit(activity)
+        assertTrue(alice.setChatSharing(alice.userId, group, ChatSharing()))
+        val paused = checkNotNull(alice.groupDetails(group))
+        assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Label, alice.userId, "Private")))
+        assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Promote, carol.userId)))
+        assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Description, text = "Private")))
+        assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.AdminPosting)))
+        assertNull(alice.manageGroupLink(group, GroupLinkAction.Create))
+        assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = false))
+        alice.await("group active after unblocking") { it.canSend && it.messages.any { m -> m.id == carolHistory.id } }
         assertTrue("Could not leave the group", carol.leaveGroup(group))
         carol.await("group removed after leaving") { it.rooms.none { room -> room.id == group } }
         assertFalse("Could reopen a group after leaving", carol.openRoom(group))
@@ -283,6 +305,13 @@ class MessengerGroupSynapseTest {
             }
             assertEquals(MessengerDelivery.Received, history.messages.single { it.id == carolHistory.id }.delivery)
         }
+        // A former member does not pause this chat. Their messages must vanish without another sync.
+        assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = true))
+        assertTrue(alice.state.value.canSend)
+        assertTrue(alice.state.value.messages.none { it.sender == carol.userId })
+        assertFalse(alice.inviteGroupMember(group, carol.userId))
+        assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = false))
+        assertTrue(alice.state.value.messages.any { it.id == carolHistory.id })
         assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
         assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
         carol.await("new group invitation") { it.rooms.any { room ->
@@ -564,6 +593,27 @@ private suspend fun exerciseEncryptedGroupPolls(fixture: LocalSynapseFixture, cl
     delay(5_200)
     checkNotNull(bob.voteInPoll(group, pollId, emptyList()))
     carol.await("group vote withdrawal") { state -> state.messages.any { it.id == pollId && it.poll?.voterCount == 0 } }
+    delay(5_200)
+    assertFalse("A voter cannot end another person's poll", bob.endPoll(group, pollId))
+    assertTrue(alice.endPoll(group, pollId))
+    for (client in clients) client.await("poll creator ended voting") { state ->
+        state.messages.any { it.id == pollId && it.poll?.closed == true && it.poll.voterCount == 0 }
+    }
+    assertNull(bob.voteInPoll(group, pollId, listOf(0)))
+    delay(5_200)
+    assertTrue(alice.pinMessage(group, pollId, true, ChatExpiry.Day.millis))
+    for (client in clients) client.await("encrypted pin") { state ->
+        state.messages.any { it.id == pollId && it.messagePinned }
+    }
+    assertTrue(bob.setReaction(group, pollId, "🧑🏽‍🚀", true))
+    carol.await("keyboard emoji reaction") { state ->
+        state.messages.any { it.id == pollId && it.reactions.any { reaction -> reaction.emoji == "🧑🏽‍🚀" } }
+    }
+    delay(5_200)
+    assertTrue(alice.pinMessage(group, pollId, false))
+    for (client in clients) client.await("encrypted unpin") { state ->
+        state.messages.any { it.id == pollId && !it.messagePinned && it.poll?.closed == true }
+    }
     delay(5_200)
 }
 

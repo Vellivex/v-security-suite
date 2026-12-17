@@ -2,7 +2,7 @@ import {GroupCallSeat} from './protocol.mjs';
 import {GroupCallMesh} from './mesh.mjs';
 const host=window.MessengerGroupCall;
 let seat, mesh, snapshot, updated=0, queue=Promise.resolve(), stopped=false, video=false;
-let mediaRelay;
+let mediaRelay, relayOnly = false;
 const streams=new Map();
 function stop(){
   if(stopped)return;
@@ -30,7 +30,9 @@ async function handle(cmd){
     case 'accept': {
       if(seat)throw Error();
       video=cmd.consent.camera;
-      mediaRelay=cmd.consent.stun===true ? cmd.mediaRelay : undefined;
+      relayOnly=cmd.relayOnly===true;
+      mediaRelay=cmd.consent.stun===true || relayOnly ? cmd.mediaRelay : undefined;
+      if (relayOnly && !mediaRelay) throw Error();
       refresh(cmd.room);
       seat=await GroupCallSeat.accept(cmd.invite,cmd.room,cmd.self,cmd.device,cmd.consent);
       if(stopped){seat.close();return;}
@@ -44,7 +46,8 @@ async function handle(cmd){
     }
     case 'start': {
       if(!seat.ready||mesh)throw Error();
-      mesh=new GroupCallMesh(seat,{mediaRelay,authority:{
+      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,
+        onActivity:(index,token)=>host.callActivity(index,token),authority:{
         read:async()=>{if(stopped || performance.now()-updated>4200)throw Error();return snapshot;},
         subscribe:()=>()=>{},
       },send:box=>host.send(JSON.stringify(box)),onRemote:streamFor,
@@ -64,6 +67,13 @@ window.groupCommand = raw=>{
     if(stopped)return;
     if(cmd.op==='lease'){refresh(cmd.room);return;}
     if(cmd.op==='mute'){mesh?.setMuted(cmd.value===true);return;}
+    if(cmd.op==='gesture'){window.VellivexCallControls?.share(cmd.value);return;}
+    if(cmd.op==='switchCamera'){
+      mesh?.switchCamera().then(rear=>{
+        if (!stopped) document.getElementById('self').style.transform=rear?'none':'scaleX(-1)';
+      }).catch(()=>{if(!stopped)host.callActivity(0,'camerr');});
+      return;
+    }
     if(cmd.op==='camera'){mesh?.setCamera(cmd.value===true);return;}
     queue=queue.then(()=>handle(cmd)).catch(failed);
   } catch {failed();}

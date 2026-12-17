@@ -276,7 +276,7 @@ if (( $# >= 3 )); then
     verify_installed_arm64 "$target_app_version"
   fi
 elif [[ $suite == standard-upgrade ]]; then
-  previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built Alpha20 debug APK}")
+  previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built Alpha22 debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
 else
   "${adb[@]}" install -t "$app_apk"
@@ -404,6 +404,8 @@ case "$suite" in
     run_instrumentation MessengerNotificationPreferencesTest
     run_instrumentation MessengerLocationUiTest
     run_instrumentation MessengerPollUiTest
+    run_instrumentation MessengerCreativeMediaTest
+    run_instrumentation MessengerScheduledStorageTest
     run_instrumentation MessengerAppLockStoreTest
     run_instrumentation MessengerAppLockFlowTest
     run_instrumentation MessengerAppLockSettingsFlowTest
@@ -414,15 +416,21 @@ case "$suite" in
     start_synapse direct
     run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_key"
     stop_synapse
+    start_synapse alpha23
+    run_instrumentation MessengerSafetyTest -e messengerMailboxKey "$mailbox_key"
+    run_instrumentation MessengerPersonalInboxTest -e messengerMailboxKey "$mailbox_key"
+    run_instrumentation MessengerDeviceDeliverySynapseTest -e messengerMailboxKey "$mailbox_key"
+    run_instrumentation MessengerHistoryIntegrationTest -e messengerMailboxKey "$mailbox_key"
+    stop_synapse
     start_synapse linked-devices
     run_instrumentation MessengerLinkedDevicesTest -e messengerMailboxKey "$mailbox_key"
     exit ;;
   standard-upgrade)
     start_synapse upgrade
-    run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion 20
+    run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion 22
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion 20 -e messengerUpgradeTargetVersion 22
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion 22 -e messengerUpgradeTargetVersion 23
     exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot

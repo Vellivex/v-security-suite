@@ -62,6 +62,7 @@ internal fun MessengerCallControls(state: MessengerState, start: (MessengerCallI
 // A genuine notification tap survives rotation and App Lock, without persisting anything to disk.
 internal class MessengerCallAnswerGesture : ViewModel() {
     var id by mutableStateOf<String?>(null)
+    var link by mutableStateOf<MessengerCallLink?>(null)
 }
 
 private data class AcceptedCall(val invite: MessengerCallInvite, val allowStun: Boolean)
@@ -85,6 +86,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     val incoming by repository.incomingCall.collectAsStateWithLifecycle()
     val settings = (context.applicationContext as MessengerApplication).alertPreferences
     val preferencesRevision by settings.revision.collectAsStateWithLifecycle()
+    val relayOnly = remember(preferencesRevision) { settings.relayOnly }
     var waitingPermission by remember { mutableStateOf<AcceptedCall?>(null) }
     var accepted by remember { mutableStateOf<AcceptedCall?>(null) }
     var permissionMessage by remember(incoming?.callId) { mutableStateOf<String?>(null) }
@@ -149,7 +151,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     if (ring != null && foreground) {
         var discover by remember(ring.callId) { mutableStateOf(false) }
         val callerName = rooms.firstOrNull { it.id == ring.roomId && it.peerId == ring.caller }?.title
-        MessengerIncomingCallDialog(ring, callerName, discover, onDiscovery = { discover = it }, message = permissionMessage,
+        MessengerIncomingCallDialog(ring, callerName, discover, relayOnly, onDiscovery = { discover = it }, message = permissionMessage,
             answer = { begin(ring, discover) }, decline = {
                 scope.launch { repository.declineIncomingCall(ring.callId) }
             })
@@ -158,9 +160,13 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         AlertDialog(onDismissRequest = clearOutgoing,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(if (outgoing.video) "Start video call?" else "Start voice call?") },
-            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Call ${outgoing.callee}? Each phone may see the other’s network address.")
-                CallNetworkDiscovery(discover) { discover = it }
+            text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Call ${outgoing.callee}?")
+                if (relayOnly) CallRelayNotice()
+                else {
+                    Text("Each phone may see the other’s network address.")
+                    CallNetworkDiscovery(discover) { discover = it }
+                }
             } },
             confirmButton = { TextButton(onClick = {
                 clearOutgoing()
@@ -170,6 +176,12 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     }
 
     if (active != null && active.self == self && foreground) MessengerCallDialog(active)
+}
+
+@Composable
+internal fun CallRelayNotice() {
+    Text("Relay only. The Vellivex relay sees your network address. The call stops if no relay is available.",
+        style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -184,7 +196,7 @@ private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) 
 }
 
 @Composable
-private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean, onDiscovery: (Boolean) -> Unit,
+private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean, relayOnly: Boolean, onDiscovery: (Boolean) -> Unit,
     message: String?, answer: () -> Unit, decline: () -> Unit) {
     AlertDialog(onDismissRequest = decline, modifier = Modifier.testTag("incoming_call"),
         properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
@@ -193,9 +205,12 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(callerName?.takeIf { it.isNotBlank() } ?: invite.caller, style = MaterialTheme.typography.titleLarge)
             if (!callerName.isNullOrBlank() && callerName != invite.caller) Text(invite.caller, style = MaterialTheme.typography.bodyMedium)
-            Text("Direct calls can reveal your network address to this verified contact.",
-                style = MaterialTheme.typography.bodySmall)
-            CallNetworkDiscovery(discover, onDiscovery)
+            if (relayOnly) CallRelayNotice()
+            else {
+                Text("Direct calls can reveal your network address to this verified contact.",
+                    style = MaterialTheme.typography.bodySmall)
+                CallNetworkDiscovery(discover, onDiscovery)
+            }
             message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } },
         confirmButton = { Button(onClick = answer, modifier = Modifier.testTag("incoming_call_answer")) {
@@ -213,9 +228,9 @@ private fun MessengerCallDialog(call: MessengerActiveCall) {
         onDismissRequest = { call.end() },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(if (call.invite.video) "Video call" else "Voice call") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(call.peer)
-            Text(call.stage)
+            Text(if (call.relayOnly) "${call.stage} · Relay only" else call.stage)
             call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },
                 modifier = Modifier.fillMaxWidth().height(if (call.invite.video) 210.dp else 1.dp))
@@ -224,7 +239,9 @@ private fun MessengerCallDialog(call: MessengerActiveCall) {
                 if (call.invite.video) TextButton(onClick = call::toggleCamera) {
                     Text(if (call.camera) "Camera off" else "Camera on")
                 }
+                if (call.invite.video && call.camera) TextButton(onClick = call::switchCamera) { Text("Flip") }
             }
+            if (call.connected) CallGestures(call.browser.events, listOf(call.peer), call.browser::gesture)
         } },
         confirmButton = { TextButton(onClick = call::end) { Text("End call") } },
     )

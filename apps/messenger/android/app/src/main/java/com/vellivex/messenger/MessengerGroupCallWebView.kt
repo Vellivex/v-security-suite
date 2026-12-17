@@ -10,6 +10,7 @@ import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 
 internal class MessengerGroupCallWebView(val video:Boolean,private val stateChanged:(String)->Unit,private val failed:()->Unit) {
+    val events = MessengerLiveCallEvents()
     val ready=CompletableDeferred<Unit>()
     val contribution=CompletableDeferred<JSONObject>()
     val verified=CompletableDeferred<Unit>()
@@ -24,6 +25,9 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
     @Keep
     internal inner class Bridge {
         private fun whenOpen(block:()->Unit){main.post { if(!closed) block() }}
+        @JavascriptInterface fun callActivity(seat:Int,value:String) {
+            if (seat in 0..1 && value.length <= 6) whenOpen { if (captureAllowed) events.receive(seat, value) }
+        }
         @JavascriptInterface fun ready()=whenOpen { ready.complete(Unit) }
         @JavascriptInterface fun contribution(raw:String)=whenOpen {
             if(raw.length !in 1..8192 || contribution.isCompleted) failed()

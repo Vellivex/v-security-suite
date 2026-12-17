@@ -23,6 +23,18 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     private val changes = MutableStateFlow(0L)
     val enabled = requested.asStateFlow()
     val revision = changes.asStateFlow()
+    // Device preference only. No caller, room, address or call history is stored.
+    @Volatile private var relaySaveFailed = false
+    val relayOnly: Boolean get() = relaySaveFailed || try {
+        store.getBoolean("calls_relay_only", false)
+    } catch (_: Exception) { true }
+
+    @Synchronized fun setRelayOnly(value: Boolean): Boolean {
+        relaySaveFailed = try { !store.edit().putBoolean("calls_relay_only", value).commit() } catch (_: Exception) { true }
+        changes.value++
+        return !relaySaveFailed
+    }
+
     val previews: Boolean get() = store.getBoolean("preview_unlocked", false)
     private val muted: Set<String> get() = store.getStringSet("muted", emptySet()).orEmpty()
 
@@ -81,7 +93,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
             val id = token(account, room, false) ?: return null
             val millis = store.getLong("duration_$id", 0)
             if (millis == 0L) ChatTimerChoice(null)
-            else ChatExpiry.entries.firstOrNull { it.millis == millis }?.let(::ChatTimerChoice)
+            else ChatExpiry.fromMillis(millis)?.let(::ChatTimerChoice)
         } catch (_: Exception) { null }
     }
 
@@ -90,7 +102,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         return try {
             val duration = choice.duration
             val setup = duration != null && muted.isEmpty() && store.all.keys.none {
-                it == "timer_key" || it.startsWith("read_") || it.startsWith("typing_")
+                it == "timer_key" || it.startsWith("read_") || it.startsWith("typing_") || it.startsWith("delivery_")
             }
             val id = token(account, room, setup) ?: return duration == null
             val edit = store.edit()
@@ -122,16 +134,24 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     // Reuse the account/room-scoped Keystore tag and the existing sign-out/emergency cleanup.
     @Synchronized fun chatSharing(account: String, room: String): ChatSharing = try {
         val id = token(account, room, false)
-        if (id == null) ChatSharing() else ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false))
+        if (id == null) ChatSharing() else ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false),
+            store.getLong("delivery_$id", 0L) > 0L)
     } catch (_: Exception) { ChatSharing() }
+
+    @Synchronized fun deliverySince(account: String, room: String): Long = try {
+        token(account, room, false)?.let { store.getLong("delivery_$it", 0L) } ?: 0L
+    } catch (_: Exception) { 0L }
 
     @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing): Boolean {
         if (account.isBlank() || room.isBlank()) return false
         return try {
-            val id = token(account, room, setting.read || setting.typing) ?: return !setting.read && !setting.typing
+            val any = setting.read || setting.typing || setting.delivery
+            val id = token(account, room, any) ?: return !any
             val edit = store.edit()
             if (setting.read) edit.putBoolean("read_$id", true) else edit.remove("read_$id")
             if (setting.typing) edit.putBoolean("typing_$id", true) else edit.remove("typing_$id")
+            if (!setting.delivery) edit.remove("delivery_$id")
+            else if (!store.contains("delivery_$id")) edit.putLong("delivery_$id", System.currentTimeMillis())
             edit.commit()
         } catch (_: Exception) { false }
     }

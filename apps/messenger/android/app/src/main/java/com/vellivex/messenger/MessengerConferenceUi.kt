@@ -151,12 +151,14 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
 @Composable
 private fun ConferenceDialog(roomId: String, choice: ConferenceChoice, repository: MatrixRepository,
     available: () -> Boolean, finish: (String?) -> Unit) {
+    val recents = (LocalContext.current.applicationContext as MessengerApplication).calls.recents
     var session by remember { mutableStateOf<MessengerConferenceSession?>(null) }
     val latestAvailable by rememberUpdatedState(available)
     val latestFinish by rememberUpdatedState(finish)
     LaunchedEffect(roomId, choice) {
         try {
             session = repository.openConference(roomId, choice.service, choice.video)
+            session?.let { recents.connected(it.ownId, roomId) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

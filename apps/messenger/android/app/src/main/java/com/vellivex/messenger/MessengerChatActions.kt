@@ -42,36 +42,61 @@ internal class MessengerChatActions(
     val timed: (String, ChatExpiry, String?, () -> Unit) -> Unit = { _, _, _, _ -> },
     val earlier: ((Boolean) -> Unit) -> Unit = { it(false) },
     val setPinned: (Boolean) -> Unit = {},
+    val pinMessage: ((String, Boolean, Long) -> Unit)? = null,
 )
 
 internal fun replySummary(message: MessengerMessage?): String {
     if (message == null) return "Earlier message"
     if (message.attachment != null) return safeMediaName(message.attachment.name)
     messengerTransferName(message.text)?.let { return it }
-    return message.text.take(100).replace(Regex("\\s+"), " ").trim().ifEmpty { "Message" }
+    return parseChatDisplay(message.text).text.take(100).replace(Regex("\\s+"), " ").trim().ifEmpty { "Message" }
 }
 
 @Composable
 internal fun MessageActionsMenu(message: MessengerMessage, reply: () -> Unit, react: (String, Boolean) -> Unit,
-    edit: (() -> Unit)? = null, forward: (() -> Unit)? = null) {
+    edit: (() -> Unit)? = null, forward: (() -> Unit)? = null,
+    safety: (() -> Unit)? = null, active: Boolean = true, pin: ((Long) -> Unit)? = null) {
+    var pinning by remember(message.id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Message actions") }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; reply() })
-            if (edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; edit() })
-            if (forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; forward() })
-            DropdownMenuItem(text = { Text("React") }, onClick = { menu = false; picking = true })
+            if (active) DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; reply() })
+            if (active && edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; edit() })
+            if (active && forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; forward() })
+            if (active) DropdownMenuItem(text = { Text("React") }, onClick = { menu = false; picking = true })
+            if (safety != null) DropdownMenuItem(text = { Text(if (message.own) "Delete message" else "Delete, block or report") },
+                onClick = { menu = false; safety() })
+            if (active && pin != null && message.canPinMessage()) DropdownMenuItem(
+                text = { Text(if (message.messagePinned) "Unpin message" else "Pin message for everyone") },
+                onClick = { menu = false; if (message.messagePinned) pin(0L) else pinning = true })
         }
     }
+    if (pinning && pin != null) AlertDialog(onDismissRequest = { pinning = false }, title = { Text("Pin for everyone") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text("Choose how long to pin this message. A fourth pin replaces the oldest. Timed messages still expire.")
+            for ((duration, title) in pinDurations)
+                TextButton(onClick = { pinning = false; pin(duration) }) { Text(title) }
+        } }, confirmButton = { TextButton(onClick = { pinning = false }) { Text("Cancel") } })
     if (picking) AlertDialog(onDismissRequest = { picking = false }, title = { Text("React to message") },
-        text = { Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            for (emoji in MESSENGER_REACTIONS) {
-                val mine = message.reactions.any { it.emoji == emoji && it.mine }
-                TextButton(onClick = { picking = false; react(emoji, !mine) }, modifier = Modifier.semantics {
-                    contentDescription = if (mine) "Remove $emoji reaction" else "Add $emoji reaction"
-                }) { Text(emoji) }
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            var custom by remember { mutableStateOf("") }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (emoji in MESSENGER_REACTIONS) {
+                    val mine = message.reactions.any { it.emoji == emoji && it.mine }
+                    TextButton(onClick = { picking = false; react(emoji, !mine) }, modifier = Modifier.semantics {
+                        contentDescription = if (mine) "Remove $emoji reaction" else "Add $emoji reaction"
+                    }) { Text(emoji) }
+                }
+            }
+            OutlinedTextField(custom, { if (it.length <= 48) custom = it }, singleLine = true,
+                label = { Text("Emoji from your keyboard") })
+            if (custom.isNotEmpty()) {
+                val mine = message.reactions.any { it.emoji == custom && it.mine }
+                TextButton(enabled = validChatReaction(custom), onClick = { picking = false; react(custom, !mine) }) {
+                    Text(if (mine) "Remove reaction" else "Add reaction")
+                }
             }
         } }, confirmButton = { TextButton(onClick = { picking = false }) { Text("Close") } })
 }
@@ -164,6 +189,8 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
             }
             if (inherit != null) TextButton(onClick = inherit) { Text("Use conversation default") }
+            Text("Use an updated Messenger app on each phone for the new timer lengths.")
+            CustomChatTimer(saving, select)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         } }, confirmButton = { TextButton(enabled = !saving, onClick = close) { Text("Close") } })
 }

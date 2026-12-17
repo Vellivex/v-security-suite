@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val POLL_START_BODY = "Created a group poll"
+private const val POLL_END_BODY = "Closed a group poll"
 internal const val POLL_VOTE_BODY = "Voted in a group poll"
 internal const val POLL_FIELD = "com.vellivex.poll.v1"
 internal const val MAX_POLL_CHOICES = 12
@@ -19,6 +20,7 @@ data class MessengerPoll(
     val totals: List<Int> = List(choices.size) { 0 },
     val mine: Set<Int> = emptySet(),
     val voterCount: Int = 0,
+    val closed: Boolean = false,
     val votersByChoice: List<List<String>> = List(choices.size) { emptyList() },
 )
 
@@ -40,7 +42,7 @@ internal data class MessengerPollVote(val target: String, val selection: List<In
 internal fun validPollEventId(id: String): Boolean = id.startsWith('$') && id.length in 2..256 && id.none { it.isWhitespace() || it.isISOControl() }
 
 internal fun MessengerPoll.accepts(selection: List<Int>): Boolean =
-    selection.size <= (if (multiple) choices.size else 1) && selection.distinct().size == selection.size &&
+    !closed && selection.size <= (if (multiple) choices.size else 1) && selection.distinct().size == selection.size &&
         selection.all { it in choices.indices }
 
 private fun pollContent(body: String, payload: JSONObject) =
@@ -55,6 +57,17 @@ internal fun MessengerPollVote.toVoteContent(): JSONObject = pollContent(POLL_VO
 private fun checkedPayload(content: JSONObject?, body: String): JSONObject? = content?.takeIf {
     it.optString("msgtype") == "m.text" && it.optString("body") == body && !it.has("m.relates_to") && !it.has("m.new_content")
 }?.optJSONObject(POLL_FIELD)
+
+internal fun pollEndContent(id: String): JSONObject {
+    require(validPollEventId(id))
+    return pollContent(POLL_END_BODY, JSONObject().put("target", id))
+}
+
+internal fun readPollEnd(content: JSONObject?): String? {
+    val data = checkedPayload(content, POLL_END_BODY) ?: return null
+    if (data.length() != 1) return null
+    return (data.opt("target") as? String)?.takeIf(::validPollEventId)
+}
 
 internal fun readPollStart(content: JSONObject?): MessengerPoll? {
     val data = checkedPayload(content, POLL_START_BODY) ?: return null
@@ -79,13 +92,17 @@ internal fun readPollVote(content: JSONObject?): MessengerPollVote? {
 }
 
 /** The Matrix timeline is in room order. Repeated events, device changes and re-votes each count once per sender. */
-internal class MessengerPollTally(private val poll: MessengerPoll) {
+internal class MessengerPollTally(private val poll: MessengerPoll, private val creator: String? = null) {
+    private var ended = poll.closed
+    fun end(sender: String) {
+        if (sender == creator) ended = true
+    }
     private val ballots = mutableMapOf<String, Set<Int>>()
     private val latest = mutableMapOf<String, Pair<Long, String>>()
 
     /** Count each authenticated account once, including after a re-sync or delivery out of order. */
     fun submitEvent(sender: String, selection: List<Int>, time: Long, eventId: String) {
-        if (!poll.accepts(selection) || time < 0 || !validPollEventId(eventId)) return
+        if (ended || !poll.accepts(selection) || time < 0 || !validPollEventId(eventId)) return
         val previous = latest[sender]
         if (previous != null && (time < previous.first || time == previous.first && eventId <= previous.second)) return
         latest[sender] = time to eventId
@@ -93,7 +110,7 @@ internal class MessengerPollTally(private val poll: MessengerPoll) {
     }
 
     fun submit(sender: String, selection: List<Int>) {
-        if (!poll.accepts(selection)) return
+        if (ended || !poll.accepts(selection)) return
         if (selection.isEmpty()) ballots.remove(sender) else ballots[sender] = selection.toSet()
     }
 
@@ -101,7 +118,7 @@ internal class MessengerPollTally(private val poll: MessengerPoll) {
         val voters = List(poll.choices.size) { mutableListOf<String>() }
         ballots.forEach { (sender, selection) -> selection.forEach { voters[it].add(sender) } }
         voters.forEach { it.sort() }
-        return poll.copy(totals = voters.map { it.size }, mine = ballots[ownUserId].orEmpty(),
+        return poll.copy(closed = ended, totals = voters.map { it.size }, mine = ballots[ownUserId].orEmpty(),
             voterCount = ballots.size, votersByChoice = voters)
     }
 }

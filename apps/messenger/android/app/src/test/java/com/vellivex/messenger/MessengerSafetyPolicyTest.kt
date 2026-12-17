@@ -1,0 +1,57 @@
+package com.vellivex.messenger
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class MessengerSafetyPolicyTest {
+    private val owner = "@owner:example.test"
+    private val peer = "@peer:example.test"
+    private val dm = MessengerRoom("!dm:example.test", "Peer", peer, MessengerMembership.Joined, true, true)
+    private val group = dm.copy(id = "!group:example.test", isGroup = true, peerId = null, canReadHistory = true,
+        canInvite = true, hasConferenceCall = true, canPublishConferenceMembership = true,
+        members = listOf(owner, peer).map { MessengerGroupMember(it, MessengerMembership.Joined, true) })
+
+    @Test fun blockedMemberCannotBeSilentlyDroppedFromVerifiedGroupRoster() {
+        val policy = MessengerSafetyPolicy(blocked = setOf(peer))
+        assertNull(policy.visibleRoom(dm))
+        assertNull(policy.visibleRoom(dm.copy(membership = MessengerMembership.Invited)))
+        assertNull(policy.visibleRoom(group.copy(membership = MessengerMembership.Invited)))
+        val paused = requireNotNull(policy.visibleRoom(group))
+        assertEquals(group.members, paused.members)
+        assertFalse(paused.canReadHistory || paused.peerVerified || paused.canInvite || paused.hasConferenceCall ||
+            paused.canPublishConferenceMembership)
+        assertFalse(MessengerState(owner, recovery = MessengerRecovery.Ready, connection = MessengerConnection.Synced,
+            rooms = listOf(paused), selectedRoomId = paused.id).canSend)
+        assertEquals(group, policy.copy(blocked = emptySet()).visibleRoom(group))
+    }
+
+    @Test fun blockingAGroupDoesNotBlockDirectContact() {
+        val policy = MessengerSafetyPolicy(blockedGroups = setOf(group.id))
+        assertNull(policy.visibleRoom(group))
+        assertFalse(policy.allows(group.id, peer, "id", 10L))
+        assertEquals(dm, policy.visibleRoom(dm))
+    }
+
+    @Test fun olderHistoryRemainsHiddenAfterPagingRestartAndClockReversal() {
+        val policy = MessengerSafetyPolicy().hide(dm.id, "later").clear(dm.id, 102).clear(dm.id, 75)
+        val reload = MessengerSafetyPolicy.decode(policy.encode())
+        assertEquals(policy, reload)
+        assertFalse(reload.allows(dm.id, peer, "earlier", 10))
+        assertFalse(reload.allows(dm.id, owner, "same-time", 102))
+        assertFalse(reload.allows(dm.id, owner, "later", 110))
+        assertTrue(reload.allows(dm.id, peer, "new", 103))
+        assertTrue(reload.allows(group.id, peer, "later", 20))
+    }
+
+    @Test fun retractOnlyOwnDeliveredMessageWithinTwentyFourHours() {
+        val own = MessengerMessage("\$id", owner, "Hello", 5000L, true, MessengerDelivery.Sent)
+        assertTrue(own.canRetract(5000L))
+        assertTrue(own.canRetract(4999L + MESSAGE_RETRACTION_MILLIS))
+        assertFalse(own.canRetract(5000L + MESSAGE_RETRACTION_MILLIS))
+        assertFalse(own.canRetract(4999L))
+        assertFalse(own.copy(own = false).canRetract(5000L))
+        assertFalse(own.copy(id = "pending").canRetract(5000L))
+        assertFalse(own.copy(delivery = MessengerDelivery.Queued).canRetract(5000L))
+        assertFalse(own.copy(delivery = MessengerDelivery.Failed).canRetract(5000L))
+    }
+}

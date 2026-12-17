@@ -63,7 +63,7 @@ private const val PREVIEW_EDGE = 1280
 private const val MAX_SOURCE_PIXELS = 64_000_000L
 private const val MAX_TEXT_PREVIEW = 8192
 private const val MAX_VIDEO_MILLIS = 300_000L
-private const val MAX_VOICE_MILLIS = 120_000L
+private const val MAX_VOICE_MILLIS = 600_000L
 private const val MAX_AUDIO_MILLIS = 600_000L
 
 /** Keep the native reader's buffer valid even when the chat discards its preview during playback. */
@@ -322,12 +322,25 @@ private class AttachmentPlayer(context: Context, bytes: ByteArray, private val t
     fun display(holder: SurfaceHolder?) {
         if (!closed) try { media.setDisplay(holder) } catch (_: RuntimeException) { fail() }
     }
+    var speed by mutableStateOf(1f); private set
+    fun cycleSpeed() {
+        if (closed || !ready || tracks.width != 0) return
+        val next = when (speed) { 1f -> 1.5f; 1.5f -> 2f; else -> 1f }
+        try {
+            // PlaybackParams with a nonzero speed starts playback, even on paused players.
+            if (playing) media.playbackParams = media.playbackParams.setSpeed(next)
+            speed = next
+        } catch (_: RuntimeException) { speed = 1f }
+    }
     fun toggle() {
         if (!ready || closed) return
         if (playing) { pause(); return }
         try {
             if (manager?.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return
             media.start(); playing = true
+            if (tracks.width == 0) try {
+                media.playbackParams = media.playbackParams.setSpeed(speed)
+            } catch (_: RuntimeException) { speed = 1f }
         } catch (_: RuntimeException) { fail() }
     }
     fun pause() {
@@ -379,6 +392,9 @@ private fun AttachmentPlayback(bytes: ByteArray, tracks: MediaTracks) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             TextButton(onClick = player::toggle, enabled = player.ready) { Text(if (player.playing) "Pause" else "Play") }
             Text("${playbackTime(elapsed.toLong())} / ${playbackTime(tracks.durationMillis)}")
+            if (tracks.width == 0) TextButton(onClick = player::cycleSpeed, enabled = player.ready) {
+                Text(if (player.speed == 1.5f) "1.5×" else "${player.speed.toInt()}×")
+            }
         }
     }
 }

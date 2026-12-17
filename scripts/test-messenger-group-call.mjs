@@ -13,6 +13,7 @@ import {knownRoom,users,envelope} from '../tests/fixtures/group-call/fixture.mjs
 
 const base=new URL('../apps/messenger/android/app/src/main/assets/messenger-group-call/',import.meta.url);
 const resources=new Map(await Promise.all(['protocol.mjs','mesh.mjs'].map(async file=>['/'+file,await readFile(new URL(file,base))])));
+resources.set('/controls.js',await readFile(new URL('../messenger-call/controls.js',base)));
 const server=createServer((req,res)=>{
   if(req.url==='/'){res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Local group-call fixture</title>');}
   else if(resources.has(req.url)){res.setHeader('Content-Type','text/javascript');res.end(resources.get(req.url));}
@@ -70,6 +71,7 @@ try {
           assert.equal('sdp' in box,false);assert.ok(box.data.length<94_000);await rpc('send',id,i,{box});
         });
         await page.goto(origin);
+        await page.addScriptTag({url:origin+'/controls.js'});
         const content=await page.evaluate(async ({announcement,room,user,device,video,relay})=>{
           const {GroupCallSeat}=await import('/protocol.mjs');
           const {GroupCallMesh}=await import('/mesh.mjs');
@@ -78,9 +80,8 @@ try {
           window.RTCPeerConnection=class extends Native {
             constructor(opts){
               if(relay){
-                if(opts.iceServers.length!==2 || JSON.stringify(opts.iceServers[1])!==JSON.stringify(relay))
+                if(opts.iceServers.length!==1 || opts.iceTransportPolicy!=='relay' || JSON.stringify(opts.iceServers[0])!==JSON.stringify(relay))
                   throw Error('Missing local relay configuration');
-                opts={...opts,iceServers:[relay],iceTransportPolicy:'relay'};
               }else if(opts.iceServers.length)throw Error('Unexpected external ICE');
               super(opts);connections.push(this);
             }
@@ -91,10 +92,11 @@ try {
             const stream=await get(options);tracks.push(...stream.getTracks());return stream;
           };
           const seat=await GroupCallSeat.accept(announcement,room,user,device,{microphone:true,camera:video,stun:Boolean(relay)});
-          window.fixture={seat,connections,tracks,watchers,room,captureCount:0,remote:new Map(),ended:false,
+          window.fixture={seat,connections,tracks,watchers,room,captureCount:0,remote:new Map(),ended:false,activities:[],
             init(){
               const f=window.fixture;
-              f.mesh=new GroupCallMesh(seat,{mediaRelay:relay,authority:{read:async()=>{
+              f.mesh=new GroupCallMesh(seat,{mediaRelay:relay,relayOnly:Boolean(relay),
+                onActivity:(index,value)=>f.activities.push([index,value]),authority:{read:async()=>{
                   const lease=await window.fixtureLease();
                   if(lease.binding[1]!==f.room.epoch||lease.devices.length!==3)throw Error('Incomplete group authority');
                   return f.room;
@@ -151,6 +153,12 @@ try {
         await new Promise(resolve=>setTimeout(resolve,100));
       }
       assert.equal(connected,true,'Expected received RTP and decoded media at all six links: '+JSON.stringify(endpoints));
+      await Promise.all(fixture.map(({page})=>page.waitForFunction(()=>
+        fixture.activities.filter(([,token])=>token==='ready').length===2,undefined,{timeout:8000})));
+      await fixture[0].page.evaluate(()=>window.VellivexCallControls.share('heart'));
+      for (const {page} of fixture.slice(1)) {
+        await page.waitForFunction(()=>fixture.activities.some(([seat,token])=>seat===0&&token==='heart'),undefined,{timeout:6000});
+      }
       for(const {page} of fixture) {
         assert.equal(await page.evaluate(video=>{
           fixture.mesh.setMuted(true);if(video)fixture.mesh.setCamera(false);

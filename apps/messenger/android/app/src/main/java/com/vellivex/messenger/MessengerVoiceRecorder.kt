@@ -35,7 +35,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import kotlinx.coroutines.delay
 
-private const val MAX_VOICE_MILLIS = 120_000
+internal const val MAX_RECORDED_VOICE_MILLIS = 590_000
 
 // Keep the encoder's descriptor open but unlink its file immediately. Android can reclaim
 // it even if the process is killed before the recorder gets a lifecycle callback.
@@ -60,7 +60,7 @@ private class VoiceCapture(private val context: Context) {
             active.setAudioChannels(1)
             active.setAudioSamplingRate(24_000)
             active.setAudioEncodingBitRate(48_000)
-            active.setMaxDuration(MAX_VOICE_MILLIS)
+            active.setMaxDuration(MAX_RECORDED_VOICE_MILLIS)
             active.setMaxFileSize(MAX_ATTACHMENT_BYTES.toLong())
             active.setOutputFile(checkNotNull(stream).fd)
             active.prepare()
@@ -74,14 +74,14 @@ private class VoiceCapture(private val context: Context) {
         val source = checkNotNull(stream)
         val elapsed = SystemClock.elapsedRealtime() - startedAt
         try {
-            try { active.stop() } catch (e: RuntimeException) { if (elapsed < MAX_VOICE_MILLIS) throw e }
+            try { active.stop() } catch (e: RuntimeException) { if (elapsed < MAX_RECORDED_VOICE_MILLIS) throw e }
             val size = source.length()
             if (elapsed < 350 || size !in 1L..MAX_ATTACHMENT_BYTES.toLong()) throw MessengerFailure("Record a longer voice note and try again.")
             source.seek(0)
             val bytes = ByteArray(size.toInt())
             try { source.readFully(bytes) } catch (e: Exception) { bytes.fill(0); throw e }
             return MessengerMediaDraft("Voice note.m4a", "audio/mp4", bytes, voice = true,
-                durationMillis = elapsed.coerceIn(1L, MAX_VOICE_MILLIS.toLong()))
+                durationMillis = elapsed.coerceIn(1L, MAX_RECORDED_VOICE_MILLIS.toLong()))
         } finally { close() }
     }
 
@@ -114,7 +114,7 @@ internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, clos
         val capture = recording ?: return@LaunchedEffect
         while (recording === capture) {
             seconds = (SystemClock.elapsedRealtime() - capture.startedAt) / 1000
-            if (seconds * 1000 >= MAX_VOICE_MILLIS) { finish(); break }
+            if (seconds * 1000 >= MAX_RECORDED_VOICE_MILLIS) { finish(); break }
             delay(200)
         }
     }
@@ -122,7 +122,7 @@ internal fun MessengerVoiceRecorder(onDraft: (MessengerMediaDraft) -> Unit, clos
     Column(Modifier.fillMaxSize().testTag("attachment_recording").verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Voice note", style = MaterialTheme.typography.titleLarge)
-        Text(error ?: if (recording == null) "Record up to two minutes. You can review your note before sending."
+        Text(error ?: if (recording == null) "Record up to 9 minutes 50 seconds. You can review your note before sending."
             else "Recording · ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}")
         TextButton(onClick = {
             error = null

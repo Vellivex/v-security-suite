@@ -26,6 +26,7 @@ import java.util.UUID
 // The service holds the foreground grant, while this application-scoped owner keeps the same
 // renderer, cipher and relay cursor across Home, App Lock and activity recreation.
 internal class MessengerActiveCalls(private val app: MessengerApplication) {
+    val recents = MessengerCallRecents()
     var current by mutableStateOf<MessengerActiveCall?>(null)
         private set
     var result by mutableStateOf<String?>(null)
@@ -67,6 +68,7 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
 internal class MessengerActiveCall(private val app: MessengerApplication, val invite: MessengerCallInvite,
     val self: String, private val allowStun: Boolean, private val finished: (MessengerActiveCall, String) -> Unit) {
     val ticket = UUID.randomUUID().toString()
+    val relayOnly = app.alertPreferences.relayOnly
     private val caller = invite.caller == self
     val peer = if (caller) invite.callee else invite.caller
     private val repository get() = app.repository
@@ -88,14 +90,18 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private var relayStarted = !caller
     val browser = MessengerCallWebView(invite.video, { value ->
         connected = value == "connected"
-        if (connected) established = true
+        if (connected && !established) {
+            established = true
+            app.calls.recents.connected(self, invite.roomId)
+        }
         stage = when (value) {
             "connected" -> "Connected"
             "reconnecting" -> "Reconnecting…"
             else -> "Connecting…"
         }
     }, { reason ->
-        finish(if (reason == "route") "Couldn’t connect this call. Try putting both phones on the same Wi-Fi."
+        finish(if (reason == "route" && relayOnly) "Couldn’t connect through the relay. Direct calling stayed disabled."
+            else if (reason == "route") "Couldn’t connect this call. Try putting both phones on the same Wi-Fi."
             else "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
     }, onCameraUnavailable = {
         camera = false
@@ -139,6 +145,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         browser.camera(camera)
     }
 
+    fun switchCamera() {
+        if (connected && camera && invite.video && !completed) browser.switchCamera()
+    }
+
     fun leaveScreen() {
         if (!established) {
             end()
@@ -166,6 +176,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) && repository.checkCallPeer(invite.roomId, peer))
             step = CallStep.StartMedia
             withTimeout(10_000) { browser.ready.await() }
+            val mediaRelay = if (allowStun || relayOnly) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
+            if (relayOnly && mediaRelay == null) {
+                finish("The private relay is unavailable. Direct calling stayed disabled.")
+                return
+            }
             if (caller) {
                 // The relay exists before publishing the invitation; a missing service can't ring a contact.
                 relayStarted = true
@@ -178,8 +193,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 relayStarted = true
             }
             step = CallStep.StartMedia
-            val mediaRelay = if (allowStun) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
-            browser.start(caller, allowStun, mediaRelay)
+            browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
                 check(JSONObject(accept).getString("type") == "accept")

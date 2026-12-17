@@ -2,6 +2,8 @@ package com.vellivex.messenger
 
 import android.os.SystemClock
 import android.view.ViewTreeObserver
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -93,7 +95,7 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
 }
 
 @Composable
-internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharing) -> Boolean, close: () -> Unit) {
+internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharing) -> Boolean, close: () -> Unit, direct: Boolean = false) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -105,8 +107,8 @@ internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharin
         }
     }
     AlertDialog(onDismissRequest = close, title = { Text("Chat privacy") },
-        text = { Column {
-            Text("Members of this chat and the Messenger server can see the indicators you share from this device.")
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text("Members of this chat and the Messenger server can see the read and typing indicators you share from this device.")
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(setting.read, { update(setting.copy(read = it)) }, enabled = !busy)
                 Text("Share and show read receipts")
@@ -114,6 +116,13 @@ internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharin
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(setting.typing, { update(setting.copy(typing = it)) }, enabled = !busy)
                 Text("Share and show typing indicators")
+            }
+            if (direct) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(setting.delivery, { update(setting.copy(delivery = it)) }, enabled = !busy)
+                    Text("Confirm delivery of new direct texts")
+                }
+                Text("Send encrypted confirmations when this phone receives ordinary texts, even in the background. This can reveal when you’re online. Reading stays separate.")
             }
             if (failed) Text("Could not save your settings. Try again.", Modifier.padding(top = 8.dp))
         } }, confirmButton = { TextButton(onClick = close, enabled = !busy) { Text("Done") } })

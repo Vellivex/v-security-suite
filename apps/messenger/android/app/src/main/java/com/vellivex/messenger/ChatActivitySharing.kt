@@ -1,6 +1,6 @@
 package com.vellivex.messenger
 
-internal data class ChatSharing(val read: Boolean = false, val typing: Boolean = false)
+internal data class ChatSharing(val read: Boolean = false, val typing: Boolean = false, val delivery: Boolean = false)
 
 internal class ChatVisit(val account: String, val roomId: String) {
     @Volatile var visible = true

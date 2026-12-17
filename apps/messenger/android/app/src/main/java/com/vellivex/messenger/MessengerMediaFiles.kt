@@ -40,6 +40,8 @@ internal data class MediaPermissionReturn(val request: MediaPermissionRequest, v
     val pick get() = request.pick
 }
 internal class MessengerPickerState : ViewModel() {
+    val shares = MessengerShares()
+    override fun onCleared() { clear() }
     var pending: MediaPickRequest? = null
     var result by mutableStateOf<MediaPickResult?>(null)
     private var permissionRequest: MediaPermissionRequest? = null
@@ -67,6 +69,7 @@ internal class MessengerPickerState : ViewModel() {
         return returned.takeIf { it.request.owner == owner && it.request.room == room && it.request.isCurrent(now) }
     }
     fun clear() {
+        shares.clear()
         pending = null
         result = null
         permissionRequest = null

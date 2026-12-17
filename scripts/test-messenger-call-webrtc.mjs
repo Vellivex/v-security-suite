@@ -9,8 +9,10 @@ import { chromium } from 'playwright';
 const assets = new URL('../apps/messenger/android/app/src/main/assets/messenger-call/', import.meta.url);
 const index = await readFile(new URL('index.html', assets));
 const script = await readFile(new URL('client.js', assets));
+const controls = await readFile(new URL('controls.js', assets));
 const server = createServer((request, response) => {
   if (request.url === '/client.js') { response.setHeader('Content-Type','application/javascript'); response.end(script); }
+  else if (request.url === '/controls.js') { response.setHeader('Content-Type','application/javascript'); response.end(controls); }
   else if (request.url === '/') { response.setHeader('Content-Type','text/html'); response.end(index); }
   else { response.writeHead(404); response.end(); }
 });
@@ -64,26 +66,26 @@ try {
             constructor(config) {
               window.requestedIceServers = config.iceServers;
               if (config.iceServers.length) {
-                const expected=[{urls:'stun:stun.cloudflare.com:3478'}];
-                if(turn)expected.push(turn);
+                const expected=turn ? [turn] : [{urls:'stun:stun.cloudflare.com:3478'}];
+                if(turn && config.iceTransportPolicy !== 'relay')throw Error('Relay privacy disabled');
                 if (JSON.stringify(config.iceServers) !== JSON.stringify(expected)) {
                   throw Error('Unexpected ICE service');
                 }
-                config = turn ? {...config,iceServers:[turn],iceTransportPolicy:'relay'}
-                  : {...config,iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]};
+                if(!turn)config={...config,iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]};
               }
               super(config);
               window.testPeer = this;
             }
           };
-          window.MessengerCall = {ready:()=>{},send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
+          window.receivedGestures = [];
+          window.MessengerCall = {ready:()=>{},callActivity:(seat,token)=>window.receivedGestures.push([seat,token]),send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
         }, {stunPort:stun.address().port,turn:turnFixture?.[i]});
         await page.goto(origin);
       }
-      await pages[0].evaluate(([v,stun,turn]) => window.callStart(true,v,stun,turn),[video,consent[0],turnFixture?.[0]]);
+      await pages[0].evaluate(([v,stun,turn]) => window.callStart(true,v,stun,turn,Boolean(turn)),[video,consent[0],turnFixture?.[0]]);
       assert.equal(await pages[0].evaluate(()=>window.testTracks.length),0,'no capture before answer');
       assert.equal(stunRequests,previousRequests,'no STUN before acceptance');
-      await pages[1].evaluate(([v,stun,turn]) => window.callStart(false,v,stun,turn),[video,consent[1],turnFixture?.[1]]);
+      await pages[1].evaluate(([v,stun,turn]) => window.callStart(false,v,stun,turn,Boolean(turn)),[video,consent[1],turnFixture?.[1]]);
       const deadline = Date.now() + 45_000;
       let endpoints;
       do {
@@ -100,6 +102,11 @@ try {
         await new Promise(resolve => setTimeout(resolve,100));
       } while (true);
       assert.deepEqual(failures,[]);
+      await Promise.all(pages.map(p=>p.waitForFunction(()=>window.receivedGestures.some(([s,v])=>s===0&&v==='ready'),undefined,{timeout:8000})));
+      await pages[0].evaluate(()=>window.VellivexCallControls.share('up'));
+      await pages[1].evaluate(()=>window.VellivexCallControls.share('clap'));
+      for(const [i,p] of pages.entries()) await p.waitForFunction(token=>
+        window.receivedGestures.some(([s,v])=>s===0&&v===token),i===0?'clap':'up',{timeout:6000});
       for (const [i,page] of pages.entries()) {
         if(turnFixture) {
           const types=await page.evaluate(async()=>{
