@@ -66,8 +66,22 @@ class MessengerSafetyTest {
             val sent = withTimeout(45_000) {
                 peer.state.first { it.messages.any { m -> m.text == "Second example" } }
             }.messages.first { it.text == "Second example" }
-            withTimeout(45_000) { owner.state.first { it.messages.any { m -> m.id == sent.id } } }
-            assertTrue(owner.removeMessage(self, room, sent.id, true))
+            // Server confirmation can arrive before the SDK replaces the local echo.
+            // Mirror the UI guard, including the server timestamp and sent state.
+            val confirmed = withTimeout(45_000) {
+                owner.state.first { state -> state.messages.any { it.id == sent.id && it.delivery == MessengerDelivery.Sent } }
+            }.messages.single { it.id == sent.id }
+            assertTrue("Only an authenticated own event may be retracted", confirmed.own && confirmed.sender == self)
+            assertTrue("Wait for a server event ID before retracting", confirmed.id.startsWith('$'))
+            val clockGap = confirmed.timestampMillis - System.currentTimeMillis()
+            assertTrue("Clock difference too large for a new message", clockGap <= 30_000)
+            // The test homeserver replenishes its room-event budget at one event per five seconds.
+            kotlinx.coroutines.delay(maxOf(5_200L, clockGap + 100L))
+            val item = owner.state.value.messages.single { it.id == sent.id }
+            assertTrue("The original message must pass the same age and ownership checks as the app",
+                item.canRetract(System.currentTimeMillis()))
+            val removed = owner.removeMessage(self, room, sent.id, true)
+            assertTrue("Server retraction must succeed. " + owner.state.value.error.orEmpty(), removed)
             withTimeout(45_000) { peer.state.first { it.messages.none { m -> m.id == sent.id } } }
             assertTrue(owner.changeBlock(self, other, false, true))
             assertFalse(owner.checkCallPeer(room, other))

@@ -413,18 +413,15 @@ case "$suite" in
     run_instrumentation MessengerErasureTransportTest
     exit ;;
   standard-accounts)
-    start_synapse direct
-    run_instrumentation MessengerLocalSynapseTest -e messengerMailboxKey "$mailbox_key"
-    stop_synapse
-    start_synapse alpha23
-    run_instrumentation MessengerSafetyTest -e messengerMailboxKey "$mailbox_key"
-    run_instrumentation MessengerPersonalInboxTest -e messengerMailboxKey "$mailbox_key"
-    run_instrumentation MessengerDeviceDeliverySynapseTest -e messengerMailboxKey "$mailbox_key"
-    run_instrumentation MessengerHistoryIntegrationTest -e messengerMailboxKey "$mailbox_key"
-    stop_synapse
-    start_synapse linked-devices
-    run_instrumentation MessengerLinkedDevicesTest -e messengerMailboxKey "$mailbox_key"
-    exit ;;
+    # Record each class independently. A single failure must not hide results from other accounts.
+    results=0
+    for suite_class in MessengerLocalSynapseTest MessengerSafetyTest MessengerPersonalInboxTest \
+      MessengerDeviceDeliverySynapseTest MessengerHistoryIntegrationTest MessengerLinkedDevicesTest; do
+      start_synapse "$suite_class"
+      run_instrumentation "$suite_class" -e messengerMailboxKey "$mailbox_key" || results=1
+      stop_synapse
+    done
+    exit "$results" ;;
   standard-upgrade)
     start_synapse upgrade
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion 22
