@@ -25,6 +25,21 @@ class MessengerSafetyPolicyTest {
         assertEquals(group, policy.copy(phoneUsers = emptySet()).visibleRoom(group))
     }
 
+    @Test fun removingOneBlockNeverReactivatesAPausedGroupFromAnOldSnapshot() {
+        val local = MessengerSafetyPolicy(phoneUsers = setOf(peer))
+        val blocked = local.copy(accountBlocks = AccountBlocks(setOf(peer), emptySet()))
+        val paused = checkNotNull(blocked.visibleRoom(group))
+        val accountOnly = blocked.phoneBlock(peer, false, false)
+        assertFalse(checkNotNull(accountOnly.visibleRoom(group)).canReadHistory)
+        val unblocked = MessengerSafetyPolicy()
+        val stillMasked = checkNotNull(unblocked.visibleRoom(paused))
+        assertEquals(group.id, stillMasked.id)
+        assertFalse(stillMasked.canReadHistory || stillMasked.peerVerified)
+        assertEquals(group, unblocked.visibleRoom(group))
+        assertNull(local.visibleRoom(dm))
+        assertNull(local.phoneBlock(group.id, true, true).visibleRoom(paused))
+    }
+
     @Test fun hiddenGroupDetailsCannotBeSearchedOrUsedForCallAdmission() {
         val ids = listOf(owner, peer, "@third:example.test").sorted()
         val roster = ids.mapIndexed { index, id ->

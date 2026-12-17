@@ -326,6 +326,9 @@ class MessengerGroupSynapseTest {
         assertTrue(alice.setChatSharing(alice.userId, group, sharing))
         alice.updateChatActivity(activity, null, true, sharing)
         assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = true))
+        assertEquals("Keep the paused group selected without a timeline", group, alice.state.value.selectedRoomId)
+        assertFalse(alice.state.value.canSend)
+        assertTrue(alice.state.value.messages.isEmpty())
         assertTrue(alice.openRoom(group))
         assertFalse(alice.state.value.canSend)
         assertTrue(alice.state.value.messages.isEmpty())
@@ -347,7 +350,11 @@ class MessengerGroupSynapseTest {
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.AdminPosting)))
         assertNull(alice.manageGroupLink(group, GroupLinkAction.Create))
         assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = false))
-        alice.await("group active after unblocking") { it.canSend && it.messages.any { m -> m.id == carolHistory.id } }
+        assertEquals("Unblocking lost the selected encrypted group", group, alice.state.value.selectedRoomId)
+        alice.await("group active after unblocking") { state ->
+            state.selectedRoomId == group && state.canSend &&
+                state.messages.any { it.id == carolHistory.id && it.sender == carol.userId && it.text == carolHistory.text }
+        }
         assertTrue("Could not leave the group", carol.leaveGroup(group))
         carol.await("group removed after leaving") { it.rooms.none { room -> room.id == group } }
         assertFalse("Could reopen a group after leaving", carol.openRoom(group))

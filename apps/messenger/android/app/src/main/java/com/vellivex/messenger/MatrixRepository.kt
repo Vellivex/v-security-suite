@@ -3081,7 +3081,7 @@ class MatrixRepository internal constructor(
         mutableState.update { it.copy(verification = MessengerVerification(peer, stage)) }
     }
 
-    private fun closeTimeline(keepSelectedRoomId: String? = null) {
+    private fun closeTimeline(keepSelectedRoomId: String? = null, filteredRooms: List<MessengerRoom>? = null) {
         val old = opened
         opened = null
         if (old != null) {
@@ -3094,7 +3094,8 @@ class MatrixRepository internal constructor(
             old.listener?.apply { cancel(); close() }
             old.timeline.close()
         }
-        mutableState.update { it.copy(selectedRoomId = keepSelectedRoomId, messages = emptyList()) }
+        mutableState.update { it.copy(rooms = filteredRooms ?: it.rooms,
+            selectedRoomId = keepSelectedRoomId, messages = emptyList()) }
     }
 
     private suspend fun disconnect() = withContext(NonCancellable) {
@@ -3173,7 +3174,13 @@ class MatrixRepository internal constructor(
         if (old.blocked == next.blocked && old.blockedGroups == next.blockedGroups) return
         val rooms = state.value.rooms.mapNotNull(next::visibleRoom)
         val selected = rooms.firstOrNull { it.id == state.value.selectedRoomId }
-        if (selected == null || (selected.isGroup && !selected.canReadHistory)) closeTimeline()
+        // These rooms may already have been masked by a previous block. Only a new SDK
+        // snapshot can restore access. Keep the visible group selected while paused so
+        // refresh() can attach a fresh timeline after the final block is removed.
+        // A blocked room or direct contact disappears from rooms and loses selection.
+        if (selected == null || (selected.isGroup && !selected.canReadHistory)) {
+            closeTimeline(selected?.id, filteredRooms = rooms)
+        }
         incomingCalls.retainOnly(rooms)
         groupInvitations.retainOnly(rooms)
         if (c.verificationPeer in next.blocked || c.incoming?.userId in next.blocked) {
