@@ -219,6 +219,35 @@ function logCounts(label, snapshots) {
     console.log(label, JSON.stringify(snapshots.map(item => item.counts)));
 }
 
+// All 20 publish throughout. Each listener selects one camera at a time.
+// Count a direction only after seeing both phases on the intended remote track.
+async function checkCameraRotation(roster) {
+    const n = roster.length;
+    const seen = new Set();
+    for (let offset = 1; offset < n; offset++) {
+        const targets = roster.map((_, i) => (i + offset) % n);
+        const phases = new Uint8Array(n);
+        await Promise.all(roster.map((id, i) =>
+            pages.get(id).evaluate(peer => phone.switchCamera(peer), roster[targets[i]])));
+        const deadline = Date.now() + 45000;
+        while (Date.now() < deadline && phases.some(mask => mask !== 3)) {
+            await Promise.all(roster.map(async (id, i) => {
+                if (phases[i] === 3) return;
+                const marker = await pages.get(id).evaluate(() => phone.cameraMarker());
+                if (!marker) return;
+                assert.equal(marker.seat, targets[i] + 1, 'The decoded camera belongs to another speaker');
+                phases[i] |= 1 << marker.phase;
+                if (phases[i] === 3) seen.add(i + ':' + targets[i]);
+            }));
+            if (phases.some(mask => mask !== 3)) await delay(210);
+        }
+        console.log('Verified camera rotation', offset, 'of', n - 1, 'with', seen.size, 'directions');
+        assert.equal(seen.size, n * offset, 'Missing moving camera. Phase masks ' + phases.join(','));
+    }
+    assert.equal(seen.size, n * (n - 1));
+    console.log('PASS all 380 directed camera switches showed both phases of the intended encrypted video source.');
+}
+
 async function speak(roster, talking) {
     await Promise.all(roster.map(id => pages.get(id).evaluate(enabled => phone.setTalking(enabled), talking.includes(id))));
 }
@@ -306,6 +335,7 @@ try {
     console.log('Encrypted camera publishers decoded by a different listener:', cameraCount, '/', capacity);
     if (allCameras.passed) console.log('PASS: twenty encrypted cameras, every camera decoded on a different listener.');
 
+    await checkCameraRotation(roster);
     // Differentiate an all-talk mixer limit from a caller who cannot be heard.
     // Each window requires new energy and new decoded samples from each selected
     // speaker at all nineteen other callers while all twenty remain connected.

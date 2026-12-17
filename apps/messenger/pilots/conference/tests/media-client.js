@@ -69,6 +69,30 @@ window.RTCPeerConnection = class extends RTCPeerConnection {
     }
 };
 
+// The first five bands identify the source's seat, numbered 1 through 20.
+// The sixth alternates so a frozen image cannot count as moving video.
+function drawMarker(context, seat, frame) {
+    const code = seat | ((Math.floor(frame / 3) % 2) << 5);
+    for (let bit = 0; bit < 6; bit++) {
+        context.fillStyle = code & (1 << bit) ? '#eeeeee' : '#101010';
+        context.fillRect(bit * 16, 0, 16, 64);
+    }
+}
+
+function readMarker(context, image) {
+    context.drawImage(image, 0, 0, 96, 64);
+    const pixels = context.getImageData(0, 32, 96, 1).data;
+    let code = 0;
+    for (let bit = 0; bit < 6; bit++) {
+        const value = pixels[(bit * 16 + 8) * 4];
+        if (value >= 80 && value <= 175) return null;
+        if (value > 175) code |= 1 << bit;
+    }
+    const seat = code & 31;
+    if (seat < 1 || seat > 20) return null;
+    return { seat, phase: code >> 5 };
+}
+
 class TestPhone {
     async receivedMediaBytes() {
         // Codec loss concealment can play synthetic audio after transport loss.
@@ -117,12 +141,25 @@ class TestPhone {
             e2ee: { keyProvider: this.keyProvider, worker: this.worker },
         });
         this.sinks = [];
-        this.room.on(RoomEvent.TrackSubscribed, track => {
+        this.views = new Map();
+        const probe = document.createElement('canvas');
+        probe.width = 96;
+        probe.height = 64;
+        this.reader = probe.getContext('2d', { willReadFrequently: true });
+        this.room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
             const element = track.attach();
             element.autoplay = true;
             element.volume = 0.01;
             document.body.append(element);
             this.sinks.push(element);
+            if (track.kind === Track.Kind.Video) this.views.set(participant.identity, { element, track, publication });
+        });
+        this.room.on(RoomEvent.TrackUnsubscribed, (track, publication, participant) => {
+            if (this.views.get(participant.identity)?.track === track) this.views.delete(participant.identity);
+            for (const element of track.detach()) {
+                this.sinks = this.sinks.filter(sink => sink !== element);
+                element.remove();
+            }
         });
         await this.room.setE2EEEnabled(true);
         // No direct candidate may be emitted during a relay-only test.
@@ -132,8 +169,9 @@ class TestPhone {
     }
 
     selectSpeakers(videoPeer) {
+        this.videoPeer = videoPeer;
         const choose = (publication, participant) => {
-            if (publication.kind === Track.Kind.Audio || participant.identity === videoPeer) {
+            if (publication.kind === Track.Kind.Audio || participant.identity === this.videoPeer) {
                 publication.setSubscribed(true);
             }
         };
@@ -141,6 +179,25 @@ class TestPhone {
         for (const participant of this.room.remoteParticipants.values()) {
             for (const publication of participant.trackPublications.values()) choose(publication, participant);
         }
+    }
+
+    switchCamera(peer) {
+        const previous = this.videoPeer;
+        this.videoPeer = peer;
+        if (previous === peer) return;
+        for (const participant of this.room.remoteParticipants.values()) {
+            if (participant.identity !== peer && participant.identity !== previous) continue;
+            for (const pub of participant.trackPublications.values()) {
+                if (pub.kind === Track.Kind.Video) pub.setSubscribed(participant.identity === peer);
+            }
+        }
+    }
+
+    cameraMarker() {
+        const view = this.views.get(this.videoPeer);
+        if (!view || view.publication.track !== view.track || view.element.readyState < 2) return null;
+        if (!view.publication.isEncrypted || !this.room.isE2EEEnabled) throw Error('Unexpected clear camera');
+        return readMarker(this.reader, view.element);
     }
 
     async microphone(index) {
@@ -170,8 +227,7 @@ class TestPhone {
         const context = canvas.getContext('2d');
         let frame = 0;
         const draw = () => {
-            context.fillStyle = 'hsl(' + ((index * 17 + frame++) % 360) + ' 75% 48%)';
-            context.fillRect(0, 0, canvas.width, canvas.height);
+            drawMarker(context, index + 1, frame++);
         };
         draw();
         this.drawTimer = setInterval(draw, 200);
