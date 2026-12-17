@@ -112,7 +112,7 @@ test('optional reaction channels are peer-bound, rate-limited, ephemeral and clo
   const received=[],wire=[];
   let now=0;
   const window={};
-  vm.runInNewContext(controls,{window,performance:{now:()=>now}});
+  vm.runInNewContext(controls,{window,performance:{now:()=>now},setTimeout,clearTimeout});
   const events=window.VellivexCallControls;
   const channel={label:'vellivex-call-events-v1',readyState:'open',bufferedAmount:0,send:x=>wire.push(x)};
   const peer={};

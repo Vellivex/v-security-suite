@@ -11,6 +11,15 @@ class MessengerContactCodeTest {
     private val a = MessengerContactCode.from(alice, key(0), bob, key(1))
     private val b = MessengerContactCode.from(bob, key(1), alice, key(0))
 
+    @Test fun replacingEvenAnUnverifiedKeyInvalidatesTheDisplayedCode() {
+        val original = ContactKeyRevision(key(2))
+        val same = ContactKeyRevision(key(2))
+        assertEquals(original, same)
+        assertEquals(original.hashCode(), same.hashCode())
+        assertNotEquals(original, ContactKeyRevision(key(3)))
+        assertFalse(original.toString().contains(key(2)))
+    }
+
     @Test fun oppositeDirectionsMatchWithoutSendingIdentifiers() {
         assertEquals(a.display, b.display)
         assertEquals(64, a.digits.length)

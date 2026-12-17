@@ -8,6 +8,7 @@ import org.matrix.rustcomponents.sdk.EventOrTransactionId
 import org.matrix.rustcomponents.sdk.MessageType
 import org.matrix.rustcomponents.sdk.MsgLikeKind
 import org.matrix.rustcomponents.sdk.Room
+import org.matrix.rustcomponents.sdk.RoomStateEvent
 import org.matrix.rustcomponents.sdk.Timeline
 import org.matrix.rustcomponents.sdk.TimelineConfiguration
 import org.matrix.rustcomponents.sdk.TimelineFilter
@@ -16,6 +17,36 @@ import org.matrix.rustcomponents.sdk.TimelineItemContent
 import uniffi.matrix_sdk_ui.TimelineEventFocusThreadMode
 import uniffi.matrix_sdk_ui.TimelineReadReceiptTracking
 import uniffi.ruma_events.StateEventType
+
+// Compare both directions. Checking only the members seen earlier misses a new join
+// or invitation that sync delivered while the preceding snapshot was being verified.
+internal fun checkedGroupProfileJoins(
+    members: List<MessengerGroupMember>, events: List<RoomStateEvent>,
+): Map<String, String>? {
+    val expected = members.associateBy { it.userId }
+    if (members.size !in 1..GROUP_MAX_MEMBERS || expected.size != members.size || members.any { !it.verified }) return null
+    val active = mutableSetOf<String>()
+    val joins = mutableMapOf<String, String>()
+    for (entry in events) {
+        val state = try { JSONObject(entry.contentJson).opt("membership") }
+            catch (_: org.json.JSONException) { return null }
+        val user = entry.stateKey
+        if (state == "leave" || state == "ban") {
+            if (user in expected) return null
+            continue
+        }
+        val member = expected[user] ?: return null
+        if (!active.add(user)) return null
+        when (member.membership) {
+            MessengerMembership.Invited -> if (state != "invite") return null
+            MessengerMembership.Joined -> {
+                if (state != "join" || entry.sender != user) return null
+                joins[user] = entry.eventId ?: return null
+            }
+        }
+    }
+    return joins.takeIf { active == expected.keys }
+}
 
 // Always use a fresh, safety-filtered snapshot. Invite previews, incomplete membership,
 // unverified devices and rooms with a blocked participant get no decrypted profile.
@@ -32,15 +63,7 @@ internal suspend fun Room.profileSource(snapshot: MessengerRoom, self: String, e
             val pointer = stateEvents(StateEventType.RoomTopic).singleOrNull { it.stateKey.isEmpty() } ?: return null
             if (pointer.sender != creator || JSONObject(pointer.contentJson).opt("topic") != topic) return null
         }
-        val current = snapshot.members.filter { it.membership == MessengerMembership.Joined }.map { it.userId }.toSet()
-        val joins = mutableMapOf<String, String>()
-        for (entry in stateEvents(StateEventType.RoomMember)) {
-            if (entry.stateKey !in current) continue
-            val eventId = entry.eventId ?: return null
-            if (entry.sender != entry.stateKey || JSONObject(entry.contentJson).opt("membership") != "join" ||
-                joins.put(entry.stateKey, eventId) != null) return null
-        }
-        if (joins.keys != current) return null
+        val joins = checkedGroupProfileJoins(snapshot.members, stateEvents(StateEventType.RoomMember)) ?: return null
         GroupProfileSource(snapshot.id, creator, self, joins, name, topic, snapshot.canPost).takeIf { it.eligible }
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { null } // Missing profile state must never disable group administration or leaving.

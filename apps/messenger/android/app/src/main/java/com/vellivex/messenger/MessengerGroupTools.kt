@@ -72,15 +72,18 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
     val change = pending?.takeIf { !paused || it.action == GroupEdit.Remove || it.action == GroupEdit.Demote }
     if (current != null && change != null) {
         val descriptionOfChange = when (change.action) {
-            GroupEdit.Label -> "This replaces your display name in this group only. Members and the messaging server can see it. Changing it may interrupt an active group call."
+            GroupEdit.Label -> "This replaces your display name in this group. Group members and the messaging server can see it. A change may interrupt a group call." +
+                if (current.profile?.creator == current.actor) " You may need to enter the group name and description again." else ""
             GroupEdit.Promote -> "Make ${change.member} an admin? Admins can invite verified contacts, remove ordinary members and have Matrix moderation permissions."
             GroupEdit.Demote -> "Remove admin permissions from ${change.member}? They will stay in the group."
             GroupEdit.Remove -> "Remove ${change.member} from ${room.title}? They can keep earlier messages. They will need a new invitation to return."
             GroupEdit.AdminPosting -> "Allow only admins and the creator to post messages and reactions? This also restricts encrypted call invitations."
             GroupEdit.EveryonePosting -> "Allow all verified members to post messages again?"
-            GroupEdit.Title, GroupEdit.Description -> if (current.profile?.legacy == true)
-                "Move the name and description to encrypted group messages? Earlier names and descriptions may remain in the server’s history."
-                else "Share the updated name and description with verified group members? Future verified joins also receive the latest details."
+            GroupEdit.Title, GroupEdit.Description -> when {
+                current.unavailable -> "The old details are unavailable. Save this new name and clear the previous description for the group? Earlier copies may remain in members’ history."
+                current.profile?.legacy == true -> "Move the name and description to encrypted group messages? Earlier names and descriptions may remain in the server’s history."
+                else -> "Share the updated name and description with verified group members? Future verified joins also receive the latest details."
+            }
         }
         AlertDialog(onDismissRequest = { if (!updating) pending = null },
             title = { Text("Confirm group change") },
@@ -107,7 +110,7 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                 val roles = current.roles
                 Text(room.title, fontWeight = FontWeight.Bold)
                 if (paused) Text("Group updates are paused. Admins can still remove members and revoke admin permissions.")
-                if (current.description.isNotBlank()) Text(current.description)
+                if (!paused && room.canReadHistory && current.description.isNotBlank()) Text(current.description)
                 if (!paused && current.members.all { it.verified }) {
                     if (labelEdit) {
                         OutlinedTextField(memberLabel, { memberLabel = it.take(32) }, label = { Text("My group label") },
@@ -124,16 +127,21 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                 if (source?.legacy == true) Text("This older group has server-visible details. The creator can encrypt new updates.",
                     style = MaterialTheme.typography.bodySmall)
                 if (!paused && source?.writable == true && roles.isOwner(actor) &&
-                    (current.title.isNotBlank() || source.initial)) {
+                    (current.title.isNotBlank() || source.initial || current.unavailable)) {
+                    if (current.unavailable) Text("Earlier details are unavailable. Wait for sync or enter a new name and clear the old description.",
+                        style = MaterialTheme.typography.bodySmall)
                     if (renaming) {
                         val valid = normalizedGroupName(newName)?.takeIf(::validPrivateGroupName)
                         OutlinedTextField(newName, { newName = it.take(GROUP_MAX_NAME_LENGTH) }, label = { Text("Group name") },
                             isError = valid == null, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        TextButton(onClick = { if (valid != null) pending = GroupChange(GroupEdit.Title, text = valid) },
+                        TextButton(onClick = { if (valid != null) pending = GroupChange(GroupEdit.Title, text = valid,
+                            replaceUnavailable = current.unavailable) },
                             enabled = valid != null && (valid != current.title || source.legacy || source.initial)) {
                             Text(if (source.legacy) "Encrypt group details" else "Save name")
                         }
-                    } else TextButton(onClick = { renaming = true }) { Text("Edit group name") }
+                    } else TextButton(onClick = { renaming = true }) {
+                        Text(if (current.unavailable) "Replace unavailable details" else "Edit group name")
+                    }
                     if (editing) {
                         OutlinedTextField(description, { description = it.take(240) }, label = { Text("Group description") },
                             isError = !safeGroupDescription(description), modifier = Modifier.fillMaxWidth(), singleLine = true)

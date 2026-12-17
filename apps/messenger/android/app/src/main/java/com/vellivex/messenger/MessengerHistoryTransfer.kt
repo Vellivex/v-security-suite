@@ -15,7 +15,6 @@ import androidx.lifecycle.ViewModelProvider
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -88,11 +87,17 @@ internal suspend fun MatrixRepository.transferHistory(
     val owner = request.owner
     val saved = historyFile(owner)
     val context = currentCoroutineContext()
+    // Pin this consent and safety snapshot until the provider's final readback completes.
+    val erasureRevision = MessengerErasure.revision.value
+    val export = if (request.action == HistoryAction.Export)
+        HistoryExportGuard(checkNotNull(safetyPolicy(owner)), erasureRevision) else null
     fun active() {
         context.ensureActive()
         background?.checkActive?.invoke()
         val current = state.value
         check(current.userId == owner && current.recovery == MessengerRecovery.Ready)
+        check(MessengerErasure.revision.value == erasureRevision)
+        export?.checkActive(safetyPolicy(owner), blockSync.value.current, current.connection)
     }
     suspend fun checkSession() {
         active()
@@ -123,7 +128,9 @@ internal suspend fun MatrixRepository.transferHistory(
     try {
         if (request.action == HistoryAction.Export) {
             stage.outputStream().use { output ->
-                HistoryWriter(output, owner, code).use { writer -> writeHistory(owner, writer, progress) }
+                HistoryWriter(output, owner, code).use { writer ->
+                    writeHistory(owner, writer, automatic = background != null, progress = progress)
+                }
             }
         } else {
             checkNotNull(resolver.openInputStream(checkNotNull(request.uri))).use { input ->
@@ -134,18 +141,18 @@ internal suspend fun MatrixRepository.transferHistory(
         val index = readHistoryIndex(stage, owner, code, ::active)
         checkSession()
         if (request.action == HistoryAction.Export) {
-            // Never send an unfinished backup to a provider. Read it back before reporting success.
+            // Re-read both account block lists before handing any bytes to a document provider.
+            confirmHistoryBlocks(owner, checkNotNull(export))
+            active()
             check(index.rows.all { historyAllowed(owner, it) })
             // Automatic runs never rotate a known good backup after an attachment failed to download.
             if (background != null) check(index.counts.unavailable == 0)
             active()
             val uri = background?.create?.invoke() ?: checkNotNull(request.uri)
             active()
-            val sent = stage.inputStream().use { input ->
-                checkNotNull(resolver.openOutputStream(uri, "wt")).use { copyHistory(input, it, ::active) }
-            }
-            val received = checkNotNull(resolver.openInputStream(uri)).use { copyHistory(it, null, ::active) }
-            check(MessageDigest.isEqual(sent, received))
+            val (sent, received) = publishHistory(stage,
+                openOutput = { checkNotNull(resolver.openOutputStream(uri, "wt")) },
+                openInput = { checkNotNull(resolver.openInputStream(uri)) }, active = ::active)
             checkSession()
             HistoryOutcome(index.counts, written = sent, readBack = received)
         } else {

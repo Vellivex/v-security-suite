@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
@@ -124,4 +125,45 @@ internal fun copyHistory(input: InputStream, output: OutputStream?, active: () -
     }
     check(total > 0)
     return digest.digest()
+}
+
+/** A scheduled export must never rely on an offline cache of account blocks. Local rules stay on the phone. */
+internal class HistoryExportGuard(private val policy: MessengerSafetyPolicy, private val erasureRevision: Long) {
+    private val cached = checkNotNull(policy.accountBlocks)
+
+    fun checkActive(current: MessengerSafetyPolicy?, blocksCurrent: Boolean, connection: MessengerConnection) {
+        check(current === policy && blocksCurrent && connection == MessengerConnection.Synced)
+        check(MessengerErasure.revision.value == erasureRevision)
+    }
+
+    fun confirm(source: MatrixBlockLists) {
+        check(source.load(cached) == cached)
+    }
+}
+
+/** Both the manual picker and the scheduled folder use this exact ciphertext write and readback path. */
+internal fun publishHistory(
+    staged: File, openOutput: () -> OutputStream, openInput: () -> InputStream, active: () -> Unit,
+): Pair<ByteArray, ByteArray> {
+    active()
+    val sent = staged.inputStream().use { input ->
+        openOutput().use { copyHistory(input, it, active) }
+    }
+    active()
+    val received = openInput().use { copyHistory(it, null, active) }
+    active()
+    check(MessageDigest.isEqual(sent, received))
+    return sent to received
+}
+
+/** Called under the timeline lock. A queued retry does not imply that its messages decrypted. */
+internal class HistoryKeyWait {
+    private val missing = mutableSetOf<String>()
+
+    fun update(event: String, waiting: Boolean) {
+        if (waiting) missing.add(event) else missing.remove(event)
+    }
+
+    fun clear() = missing.clear()
+    fun ready(expectsEvents: Boolean, hasItems: Boolean) = (!expectsEvents || hasItems) && missing.isEmpty()
 }

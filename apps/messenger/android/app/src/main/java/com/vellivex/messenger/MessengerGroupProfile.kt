@@ -59,7 +59,7 @@ internal data class GroupProfileSource(
     // Departures alone do not generate traffic. A new join or a changed membership state
     // needs a new ciphertext because joined-only history excludes earlier room events.
     fun needsReissue(profile: GroupProfile): Boolean =
-        writable && reference != null && joins.values.any { it !in profile.joins }
+        writable && reference != null && canRead(profile) && joins.values.any { it !in profile.joins }
 }
 
 // Called only after strict Matrix decryption and shield checks. Never follow a pointer to

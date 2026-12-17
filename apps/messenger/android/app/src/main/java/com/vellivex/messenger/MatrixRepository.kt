@@ -56,6 +56,8 @@ import org.matrix.rustcomponents.sdk.ReceiptType
 import org.matrix.rustcomponents.sdk.TypingNotificationsListener
 import org.matrix.rustcomponents.sdk.RoomInfo
 import org.matrix.rustcomponents.sdk.RoomHistoryVisibility
+import org.matrix.rustcomponents.sdk.RoomListServiceState
+import org.matrix.rustcomponents.sdk.RoomListServiceStateListener
 import org.matrix.rustcomponents.sdk.RoomMessageLikeEvent
 import org.matrix.rustcomponents.sdk.RoomMessageLikeEventsListener
 import org.matrix.rustcomponents.sdk.RoomPreset
@@ -513,10 +515,11 @@ class MatrixRepository internal constructor(
                 !current.roles.allows(current.actor, change, current.members)) fail("Group details changed. Reopen group settings.")
             if (change.action == GroupEdit.Title || change.action == GroupEdit.Description) {
                 val source = current.profile
-                if (source == null || !source.writable || source != expected.profile || current.title != expected.title ||
-                    (current.title.isEmpty() && (!source.initial || change.action != GroupEdit.Title)))
+                if (source == null || source != expected.profile || current.title != expected.title ||
+                    !current.permitsProfileChange(change))
                     fail("Wait for the current encrypted group details and a verified member to join.")
-                val text = if (change.action == GroupEdit.Title) GroupProfileText(change.text, current.description)
+                val text = if (change.action == GroupEdit.Title)
+                    GroupProfileText(change.text, if (current.unavailable) "" else current.description)
                     else GroupProfileText(current.title, change.text)
                 requireRoom(c, current.roomId).use { room ->
                     publishGroupProfile(c, room, source, text)
@@ -1333,7 +1336,7 @@ class MatrixRepository internal constructor(
         selected.timeline.retrySend(EventOrTransactionId.TransactionId(id), SendTarget.Event)
     }
 
-    /** Fresh SDK identities only. A visual comparison must never approve its own keys. */
+    /** Read SDK identities again, requesting missing records. A displayed code never approves a key. */
     internal suspend fun contactCode(account: String, roomId: String, peer: String): MessengerContactCode? =
         operation(null, "Could not check both contact keys. Reconnect and try again.") {
             val c = safetySession(account)
@@ -1632,6 +1635,14 @@ class MatrixRepository internal constructor(
                             }
                         }
                     })
+                    // The outer sync service can be running while the room list is still being restored.
+                    c.historyRoomObserver = sync.roomListService().use { service ->
+                        service.state(object : RoomListServiceStateListener {
+                            override fun onUpdate(state: RoomListServiceState) {
+                                c.historyRoomsReady.value = state == RoomListServiceState.RUNNING
+                            }
+                        })
+                    }
                     refreshStoredRooms(c)
                     sync.start()
                     c.blockWatch = scope.launch {
@@ -1712,13 +1723,15 @@ class MatrixRepository internal constructor(
         }
     }
 
-    private suspend fun refresh(c: Connection) {
+    private suspend fun refresh(c: Connection, strictHistory: Boolean = false) {
         val all = c.client.rooms()
         val visible = try {
             all.mapNotNull { room ->
                 try {
                     roomSnapshot(c, room)?.let { snapshot -> withGroupTitle(c, room, snapshot) }
-                } catch (_: ClientException) {
+                } catch (error: ClientException) {
+                    // A transient room failure must never replace a good automatic backup with a partial one.
+                    if (strictHistory) throw error
                     // An unavailable room must not keep a stale group timeline open or hide unrelated rooms.
                     null
                 }
@@ -2104,7 +2117,7 @@ class MatrixRepository internal constructor(
                 encryption.userIdentity(peer, false)?.use { identity ->
                     val changed = identity.hasVerificationViolation() ||
                         (!identity.isVerified() && identity.wasPreviouslyVerified())
-                    (identity.isVerified() && !changed) to changed
+                    Triple(identity.isVerified() && !changed, changed, identity.masterKey()?.let(::ContactKeyRevision))
                 }
             }
         } else null
@@ -2119,6 +2132,7 @@ class MatrixRepository internal constructor(
             encrypted = info.encryptionState == EncryptionState.ENCRYPTED,
             peerVerified = trust?.first == true,
             contactKeyChanged = trust?.second == true,
+            contactKeyRevision = trust?.third,
         )
     }
 
@@ -2463,19 +2477,39 @@ class MatrixRepository internal constructor(
             else room.peerId == line.sender) && safetyAllows(owner, line.room, line.sender, line.id, line.time)
     }
 
-    internal suspend fun writeHistory(owner: String, writer: HistoryWriter, progress: (String) -> Unit): HistoryCount =
+    internal suspend fun confirmHistoryBlocks(owner: String, guard: HistoryExportGuard) {
+        val (c, source) = gate.withLock {
+            val current = safetySession(owner)
+            check(!closed && current.recoveryConfirmed && erasure.permitsSessionAccess())
+            guard.checkActive(current.safety.policy, blockSync.value.current, state.value.connection)
+            current to MessengerSafetyHttp(auth, current.client.session()).blocks()
+        }
+        try {
+            // Read only. A network failure or disagreement with the pinned rules aborts this export.
+            guard.confirm(source)
+        } catch (failure: Exception) {
+            c.nextBlockRead = 0L
+            throw failure
+        }
+    }
+
+    internal suspend fun writeHistory(owner: String, writer: HistoryWriter, automatic: Boolean = false,
+        progress: (String) -> Unit): HistoryCount =
         withContext(Dispatchers.IO) {
+            val session = gate.withLock { safetySession(owner) }
+            if (automatic) checkNotNull(withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } })
             val c = gate.withLock {
                 val current = requireConnection()
+                check(current === session && (!automatic || current.historyRoomsReady.value))
                 check(!closed && current.recoveryConfirmed && current.client.userId() == owner && erasure.permitsSessionAccess())
                 check(state.value.connection == MessengerConnection.Synced)
-                refresh(current)
+                refresh(current, strictHistory = automatic)
                 current
             }
             fun active() {
                 check(!closed && connection === c && erasure.permitsSessionAccess() && c.recoveryConfirmed &&
                     state.value.userId == owner && state.value.recovery == MessengerRecovery.Ready &&
-                    state.value.connection == MessengerConnection.Synced)
+                    state.value.connection == MessengerConnection.Synced && (!automatic || c.historyRoomsReady.value))
             }
             val eligible = state.value.rooms.filter { it.canArchiveHistory() }
             var unavailable = 0
@@ -2488,7 +2522,10 @@ class MatrixRepository internal constructor(
                         val current = checkNotNull(roomSnapshot(c, room))
                         check(current.canArchiveHistory() && sameRoomRoster(chat, current))
                         OpenTimeline(current, owner, room.timeline(), c.groupCallOrigins,
-                            sessionStore.viewOnceReceipts(c.storeId)).apply { historyScan = true }
+                            sessionStore.viewOnceReceipts(c.storeId)).apply {
+                            historyScan = true
+                            if (automatic) historyKeys = HistoryKeyWait()
+                        }
                     }
                 }
                 try {
@@ -2504,6 +2541,7 @@ class MatrixRepository internal constructor(
                         // The SDK delivers timeline changes on an independent callback.
                         delay(75)
                     } while (!reached)
+                    val expectsEvents = automatic && slot.timeline.latestEventId() != null
                     checkNotNull(withTimeoutOrNull(15_000L) {
                         while (true) {
                             val revision = slot.historyRevision
@@ -2513,16 +2551,23 @@ class MatrixRepository internal constructor(
                                 val pending = synchronized(slot) {
                                     slot.pendingDecryptionSessions.toList().also { slot.pendingDecryptionSessions.clear() }
                                 }
-                                if (pending.isEmpty()) break
-                                slot.timeline.retryDecryption(pending)
-                                delay(1_000)
+                                if (pending.isEmpty()) {
+                                    // retryDecryption only queues work. Wait for the corresponding SDK diffs.
+                                    val ready = synchronized(slot) {
+                                        slot.historyKeys?.ready(expectsEvents, slot.items.isNotEmpty()) != false
+                                    }
+                                    if (ready) break
+                                } else {
+                                    slot.timeline.retryDecryption(pending)
+                                    delay(1_000)
+                                }
                             }
                         }
                     })
                     var snapshot = 0L
                     val items = synchronized(slot) {
                         snapshot = slot.historyRevision
-                        check(!slot.historyFailed)
+                        check(!slot.historyFailed && slot.historyKeys?.ready(expectsEvents, slot.items.isNotEmpty()) != false)
                         slot.visibleLimit = slot.items.size
                         val mapped = slot.items.filterNotNull().associateBy { it.message.id }
                         visibleMessages(slot).mapNotNull { msg ->
@@ -2579,7 +2624,9 @@ class MatrixRepository internal constructor(
                             check(current.canArchiveHistory() && slot.matches(current))
                         }
                     }
-                    check(!slot.historyFailed)
+                    synchronized(slot) {
+                        check(!slot.historyFailed && slot.historyKeys?.ready(expectsEvents, slot.items.isNotEmpty()) != false)
+                    }
                 } finally {
                     synchronized(slot) {
                         slot.closed = true
@@ -2590,7 +2637,18 @@ class MatrixRepository internal constructor(
                     slot.timeline.close()
                 }
             }
-            gate.withLock { active() }
+            gate.withLock {
+                active()
+                if (automatic) {
+                    refresh(c, strictHistory = true)
+                    // A cold sync can discover more rooms during pagination. Retry with the complete roster.
+                    val current = state.value.rooms.filter { it.canArchiveHistory() }.associateBy { it.id }
+                    check(eligible.size == current.size && eligible.all { room ->
+                        current[room.id]?.let { sameRoomRoster(room, it) } == true
+                    })
+                    active()
+                }
+            }
             writer.finish(unavailable)
         }
 
@@ -2622,7 +2680,10 @@ class MatrixRepository internal constructor(
                 // Keep null placeholders so virtual/non-text entries do not shift SDK diff indices.
                 for (diff in diffs) when (diff) {
                     is TimelineDiff.Append -> slot.items.addAll(diff.values.map { readMessage(slot, it) })
-                    TimelineDiff.Clear -> slot.items.clear()
+                    TimelineDiff.Clear -> {
+                        slot.historyKeys?.clear()
+                        slot.items.clear()
+                    }
                     is TimelineDiff.PushFront -> slot.items.add(0, readMessage(slot, diff.value))
                     is TimelineDiff.PushBack -> slot.items.add(readMessage(slot, diff.value))
                     TimelineDiff.PopFront -> slot.items.removeAt(0)
@@ -2632,6 +2693,7 @@ class MatrixRepository internal constructor(
                     is TimelineDiff.Remove -> slot.items.removeAt(diff.index.toInt())
                     is TimelineDiff.Truncate -> slot.items.subList(diff.length.toInt(), slot.items.size).clear()
                     is TimelineDiff.Reset -> {
+                        slot.historyKeys?.clear()
                         slot.items.clear()
                         slot.items.addAll(diff.values.map { readMessage(slot, it) })
                     }
@@ -2804,6 +2866,11 @@ class MatrixRepository internal constructor(
                 } else if (event.sender != slot.room.peerId) return null
             }
             val eventKind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind
+            slot.historyKeys?.let { missing ->
+                val id = (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId
+                val encrypted = (eventKind as? MsgLikeKind.UnableToDecrypt)?.msg as? EncryptedMessage.MegolmV1AesSha2
+                if (id != null) missing.update(id, encrypted?.cause == UtdCause.UNKNOWN)
+            }
             if (eventKind is MsgLikeKind.UnableToDecrypt && state.value.recoveredWithKey) {
                 val encrypted = eventKind.msg as? EncryptedMessage.MegolmV1AesSha2
                 if (encrypted?.cause == UtdCause.UNKNOWN &&
@@ -3043,6 +3110,7 @@ class MatrixRepository internal constructor(
             old.safety.close()
             old.pendingRecoveryKey?.close()
             old.roomWatch?.cancel()
+            old.historyRoomObserver?.apply { cancel(); close() }
             old.syncObserver?.apply { cancel(); close() }
             old.backgroundSubscriptions.values.forEach { it.cancel(); it.close() }
             old.backgroundSubscriptions.clear()
@@ -3355,6 +3423,8 @@ class MatrixRepository internal constructor(
         val groupCallOrigins = linkedMapOf<String, GroupCallOrigin>()
         var syncedRoomIds: Set<String>? = null
         var syncObserver: TaskHandle? = null
+        var historyRoomObserver: TaskHandle? = null
+        val historyRoomsReady = MutableStateFlow(false)
         var ignoreObserver: TaskHandle? = null
         var blockWatch: Job? = null
         var blocksReady = false
@@ -3395,6 +3465,7 @@ class MatrixRepository internal constructor(
         fun matches(current: MessengerRoom) = sameRoomRoster(room, current)
 
         var historyScan = false
+        var historyKeys: HistoryKeyWait? = null
         @Volatile var historyRevision = 0L
         @Volatile var historyFailed = false
         var visibleLimit = MAX_VISIBLE_MESSAGES

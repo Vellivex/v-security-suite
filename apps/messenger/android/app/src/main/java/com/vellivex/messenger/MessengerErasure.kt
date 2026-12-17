@@ -77,7 +77,12 @@ internal class MessengerErasure(
         val current = try { readForOwner() } catch (_: Exception) { return@synchronized MessengerUnlockResult.Denied }
         if (current.phase.blocksMessenger || pin.emergencyPending) return@synchronized MessengerUnlockResult.Denied
         if (current.phase == ErasurePhase.Armed && pin.emergencyEnabled) {
-            hardened.withValidReceipt(current.userId) { pin.unlock(pinCode) }?.let { return@synchronized it }
+            hardened.withValidReceipt(current.userId) { pin.unlock(pinCode) }?.let { result ->
+                // Interrupt outgoing copies as soon as App Lock commits the authenticated handoff,
+                // even if writing the next ticket or enqueuing its worker must be retried.
+                if (result == MessengerUnlockResult.Emergency) changes.value += 1
+                return@synchronized result
+            }
         }
         if (pin.verify(pinCode)) MessengerUnlockResult.Unlocked else MessengerUnlockResult.Denied
     }

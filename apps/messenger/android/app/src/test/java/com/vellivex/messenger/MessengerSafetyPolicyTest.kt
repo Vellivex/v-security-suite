@@ -25,6 +25,41 @@ class MessengerSafetyPolicyTest {
         assertEquals(group, policy.copy(phoneUsers = emptySet()).visibleRoom(group))
     }
 
+    @Test fun hiddenGroupDetailsCannotBeSearchedOrUsedForCallAdmission() {
+        val ids = listOf(owner, peer, "@third:example.test").sorted()
+        val roster = ids.mapIndexed { index, id ->
+            MessengerGroupMember(id, MessengerMembership.Joined, true, "\$join$index", "Label $index")
+        }
+        val binding = MessengerGroupCallBinding(group.id, "epoch", roster.map {
+            MessengerGroupCallMember(it.userId, checkNotNull(it.membershipEvent))
+        })
+        val named = group.copy(title = "Family picnic", members = roster)
+        val local = MessengerSafetyPolicy()
+        assertTrue(binding.matches(named))
+        assertEquals(named, local.visibleRoom(named))
+        val unverified = roster.map { if (it.userId == peer) it.copy(verified = false) else it }
+        val hidden = listOf(
+            local.visibleRoom(named.copy(members = unverified)),
+            local.phoneBlock(peer, false, true).visibleRoom(named),
+            local.copy(accountBlocks = AccountBlocks(setOf(peer), emptySet())).visibleRoom(named),
+        )
+        for (item in hidden) {
+            val paused = checkNotNull(item)
+            assertEquals(PRIVATE_GROUP_NAME, paused.title)
+            assertEquals(ids, paused.members.map { it.userId })
+            assertEquals(roster.map { it.membershipEvent }, paused.members.map { it.membershipEvent })
+            assertTrue(paused.members.all { it.label == null })
+            assertTrue(visibleInboxRooms(listOf(paused), InboxView.Groups, emptySet(), "picnic").isEmpty())
+            assertFalse(binding.matches(paused))
+            assertFalse(paused.canUseConference())
+            assertFalse(paused.permitsCallLink())
+        }
+        val waiting = roster.map { if (it.userId == peer) it.copy(membership = MessengerMembership.Invited) else it }
+        val mixed = checkNotNull(local.visibleRoom(named.copy(members = waiting)))
+        assertNull(mixed.members.single { it.userId == peer }.label)
+        assertNotNull(mixed.members.single { it.userId == owner }.label)
+    }
+
     @Test fun blockingAGroupDoesNotBlockDirectContact() {
         val policy = MessengerSafetyPolicy(phoneGroups = setOf(group.id))
         assertNull(policy.visibleRoom(group))

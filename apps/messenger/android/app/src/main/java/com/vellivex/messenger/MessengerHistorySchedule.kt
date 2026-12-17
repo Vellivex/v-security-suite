@@ -27,6 +27,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -226,8 +227,11 @@ internal object AutomaticHistory {
         try {
             permitted()
             checkNotNull(withTimeoutOrNull(60_000L) {
-                repo.state.first { it.userId == plan.owner && it.recovery == MessengerRecovery.Ready &&
-                    it.connection == MessengerConnection.Synced }
+                repo.state.combine(repo.blockSync) { state, blocks ->
+                    state.userId == plan.owner && state.recovery == MessengerRecovery.Ready &&
+                        state.connection == MessengerConnection.Synced && blocks.current &&
+                        state.rooms.any { it.canArchiveHistory() }
+                }.first { ready -> ready }
             })
             val filename = "Vellivex-auto-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ".vxh"
             var created: Uri? = null

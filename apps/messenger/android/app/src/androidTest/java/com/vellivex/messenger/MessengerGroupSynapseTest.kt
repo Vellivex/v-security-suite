@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
@@ -241,16 +242,21 @@ class MessengerGroupSynapseTest {
             return id
         }
         val initial = checkState()
+        val createdAt = SystemClock.elapsedRealtime()
         val rename = GroupChange(GroupEdit.Title, text = next)
         assertFalse(member.editGroup(checkNotNull(member.groupDetails(group)), rename))
+        paceSynapseWrites(createdAt, writes = 2)
         val before = checkNotNull(owner.groupDetails(group))
-        assertTrue(owner.editGroup(before, rename))
+        assertTrue("Encrypted rename failed", owner.editGroup(before, rename))
+        val renamedAt = SystemClock.elapsedRealtime()
         for (client in clients) client.await("renamed encrypted group") { it.selectedRoom?.title == next }
         val changed = checkState()
         assertNotEquals(initial, changed)
         val describe = GroupChange(GroupEdit.Description, text = description)
         assertFalse("Stale profile edits must fail", owner.editGroup(before, describe))
-        assertTrue(owner.editGroup(checkNotNull(owner.groupDetails(group)), describe))
+        paceSynapseWrites(renamedAt, writes = 2)
+        assertTrue("Encrypted description failed", owner.editGroup(checkNotNull(owner.groupDetails(group)), describe))
+        val describedAt = SystemClock.elapsedRealtime()
         for (client in clients) {
             checkNotNull(withTimeoutOrNull(60_000) {
                 while (client.groupDetails(group)?.description != description) delay(500)
@@ -259,6 +265,7 @@ class MessengerGroupSynapseTest {
             assertFalse(client.state.value.messages.any { it.text == description || it.text == "Group details updated" })
         }
         assertNotEquals(changed, checkState())
+        paceSynapseWrites(describedAt, writes = 2)
     }
 
     private suspend fun checkGroupReplyForwardAndExpiry(
@@ -328,6 +335,9 @@ class MessengerGroupSynapseTest {
         alice.endChatVisit(activity)
         assertTrue(alice.setChatSharing(alice.userId, group, ChatSharing()))
         val paused = checkNotNull(alice.groupDetails(group))
+        assertTrue(paused.members.all { it.label == null })
+        assertTrue(visibleInboxRooms(alice.state.value.rooms, InboxView.Groups, emptySet(), "Picnic $run").isEmpty())
+        assertNull(alice.checkedGroupCallRoom(group))
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Label, alice.userId, "Private")))
         assertFalse(alice.editGroup(paused, GroupChange(GroupEdit.Promote, carol.userId)))
         assertEquals(PRIVATE_GROUP_NAME, alice.state.value.selectedRoom?.title)
@@ -362,14 +372,15 @@ class MessengerGroupSynapseTest {
         assertTrue(alice.changeBlock(alice.userId, carol.userId, group = false, block = false))
         assertTrue(alice.state.value.messages.any { it.id == carolHistory.id })
         assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
+        val oldReference = checkNotNull(alice.groupDetails(group)?.profile?.reference)
         assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
         carol.await("new group invitation") { it.rooms.any { room ->
             room.id == group && room.isGroup && room.membership == MessengerMembership.Invited &&
                 room.title == PRIVATE_GROUP_NAME
         } }
-        val oldReference = checkNotNull(alice.groupDetails(group)?.profile?.reference)
         assertTrue(carol.joinRoom(group))
         carol.await("rejoined group") { it.selectedRoomId == group && it.canSend && it.selectedRoom?.title == "Picnic $run" }
+        val reissuedAt = SystemClock.elapsedRealtime()
         val reissued = checkNotNull(carol.groupDetails(group))
         assertEquals("Bring sandwiches $run", reissued.description)
         assertNotEquals(oldReference, checkNotNull(reissued.profile?.reference))
@@ -382,6 +393,29 @@ class MessengerGroupSynapseTest {
         assertFalse("Rejoining resurrected a previous room binding", originalBinding.matches(fresh))
         val staleCall = MessengerGroupCall.new(MessengerGroupCall.newId(), originalBinding, alice.userId, false)
         assertFalse("A new invitation accepted a stale roster", alice.sendGroupCallEvent(MessengerGroupCallEvent(staleCall, alice.userId)))
+
+        // A profile label change also creates a new membership event. Never automatically
+        // reuse the creator's old private details after that revision.
+        paceSynapseWrites(reissuedAt, writes = 2)
+        val original = checkNotNull(alice.groupDetails(group))
+        assertTrue(alice.editGroup(original, GroupChange(GroupEdit.Label, alice.userId, "Host")))
+        val labelAt = SystemClock.elapsedRealtime()
+        alice.await("new creator membership revision") { state ->
+            state.selectedRoom?.let { room ->
+                room.title == PRIVATE_GROUP_NAME && room.members.any { it.userId == alice.userId && it.label == "Host" }
+            } == true
+        }
+        val unavailable = checkNotNull(alice.groupDetails(group))
+        assertTrue(unavailable.unavailable)
+        assertEquals(original.profile?.reference, unavailable.profile?.reference)
+        val rename = GroupChange(GroupEdit.Title, text = "New group $run")
+        assertFalse(alice.editGroup(unavailable, rename))
+        paceSynapseWrites(labelAt)
+        assertTrue(alice.editGroup(unavailable, rename.copy(replaceUnavailable = true)))
+        for (client in clients) {
+            client.await("explicit replacement") { it.rooms.any { room -> room.id == group && room.title == rename.text } }
+            assertEquals("", client.groupDetails(group)?.description)
+        }
 
         assertTrue(bob.leaveGroup(group))
         assertTrue(carol.leaveGroup(group))
@@ -599,6 +633,14 @@ private suspend fun exerciseAccountPins(alice: MatrixRepository, carol: MatrixRe
     alice.await("unpin") { it.rooms.none { r -> r.pinned } }
 }
 
+// Keep the loopback server's normal 0.2/s per-account limit. A private group update
+// writes both an encrypted notice and a topic pointer. Count time already spent waiting
+// for echoes and wire checks. Never retry a rejected operation against a later roster.
+private suspend fun paceSynapseWrites(since: Long, writes: Int = 1) {
+    val remaining = since + writes * 5_200L - SystemClock.elapsedRealtime()
+    if (remaining > 0) delay(remaining)
+}
+
 private suspend fun exerciseEncryptedLocation(
     fixture: LocalSynapseFixture, alice: MatrixRepository, bob: MatrixRepository,
     group: String, auditToken: String, fictionalFix: MessengerLocationFix,
@@ -608,10 +650,12 @@ private suspend fun exerciseEncryptedLocation(
     assertNull(alice.sendLocation(alice.userId, audience, freshFix.copy(elapsedMillis = 0)))
     assertNull(alice.sendLocation(alice.userId, audience.copy(members = emptyList()), freshFix))
     val sentLocation = checkNotNull(alice.sendLocation(alice.userId, audience, freshFix))
+    val sentAt = SystemClock.elapsedRealtime()
     bob.await("synthetic shared location") { it.messages.any { msg -> msg.id == sentLocation && msg.location == freshFix.point } }
     val locationWire = fixture.readEvent(auditToken, group, sentLocation)
     assertEquals("m.room.encrypted", locationWire.getString("type"))
     assertFalse(locationWire.toString().contains(freshFix.point.geoUri))
+    paceSynapseWrites(sentAt)
 }
 
 private suspend fun exerciseEncryptedGroupPolls(fixture: LocalSynapseFixture, clients: List<MatrixRepository>,
@@ -619,7 +663,14 @@ private suspend fun exerciseEncryptedGroupPolls(fixture: LocalSynapseFixture, cl
     val (alice, bob, carol) = clients
     val poll = checkNotNull(newMessengerPoll("Choose a day $run", listOf("Monday", "Friday"), false))
     assertNull("Poll accepted a direct conversation", alice.createPoll(aliceBob, poll))
-    val pollId = checkNotNull(alice.createPoll(group, poll))
+    val beforePoll = alice.state.value
+    assertEquals("Rejected direct poll changed the selected room", group, beforePoll.selectedRoomId)
+    assertTrue("Group is no longer sendable (${beforePoll.connection})", beforePoll.canSend)
+    assertTrue("Poll creator left the verified roster", alice.userId in eligiblePollVoters(checkNotNull(beforePoll.selectedRoom)))
+    val pollId = checkNotNull(alice.createPoll(group, poll)) {
+        val after = alice.state.value
+        "Poll creation failed (sync=${after.connection}, canSend=${after.canSend}): ${after.error}"
+    }
     for (client in clients) client.await("group poll creation") { state ->
         state.messages.any { it.id == pollId && it.poll == poll }
     }

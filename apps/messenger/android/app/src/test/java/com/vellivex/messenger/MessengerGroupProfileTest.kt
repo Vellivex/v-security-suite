@@ -3,6 +3,8 @@ package com.vellivex.messenger
 import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
+import org.matrix.rustcomponents.sdk.RoomStateEvent
+import uniffi.ruma_events.StateEventType
 
 class MessengerGroupProfileTest {
     private val owner = "@owner:example.test"
@@ -70,6 +72,49 @@ class MessengerGroupProfileTest {
         assertFalse(ownerState.copy(joins = joined).needsReissue(fresh))
         assertTrue(source.copy(self = third, joins = expanded).canRead(fresh))
         assertFalse(ownerState.copy(joins = expanded).needsReissue(fresh))
+    }
+
+    @Test fun aCreatorWithANewJoinCannotRepublishAnEarlierProfileWithoutExplicitReplacement() {
+        val changed = source.copy(self = owner, joins = joined + (owner to "\$new_owner_join"))
+        val sync = GroupProfileSync()
+        sync.remember(room, owner, profileId, profile)
+        assertFalse(changed.canRead(profile))
+        assertFalse(changed.needsReissue(profile))
+        assertNull(sync.visible(changed, null))
+        assertFalse(sync.begin(changed, null, 1))
+        val roles = GroupPermissions(org.json.JSONObject(), setOf(owner))
+        val members = joined.keys.map { MessengerGroupMember(it, MessengerMembership.Joined, true) }
+        val missing = GroupDetails(room, owner, roles, "revision", "", members, changed)
+        val rename = GroupChange(GroupEdit.Title, text = "New name")
+        val replacement = rename.copy(replaceUnavailable = true)
+        assertTrue(missing.unavailable)
+        assertFalse(missing.permitsProfileChange(rename))
+        assertTrue(missing.permitsProfileChange(replacement))
+        assertFalse(missing.permitsProfileChange(replacement.copy(action = GroupEdit.Description)))
+        assertFalse(missing.copy(title = "Synced").permitsProfileChange(replacement))
+        assertFalse(missing.copy(actor = member, profile = source).permitsProfileChange(replacement))
+        assertFalse(missing.copy(roomId = "!another:test").permitsProfileChange(replacement))
+        assertFalse(missing.copy(profile = changed.copy(canPublish = false)).permitsProfileChange(replacement))
+    }
+
+    @Test fun profileChecksTheWholeActiveRosterIncludingLateJoinsAndOutstandingInvitations() {
+        fun state(id: String, status: String = "join", sender: String = id) = RoomStateEvent(
+            StateEventType.RoomMember, id, sender, org.json.JSONObject().put("membership", status).toString(),
+            joined[id] ?: "\$new", 1uL)
+        val roster = joined.keys.map { MessengerGroupMember(it, MessengerMembership.Joined, true) }
+        val events = roster.map { state(it.userId) }
+        assertEquals(joined, checkedGroupProfileJoins(roster, events))
+        assertEquals(joined, checkedGroupProfileJoins(roster, events + state(third, "leave")))
+        assertNull(checkedGroupProfileJoins(roster, events + state(third)))
+        assertNull(checkedGroupProfileJoins(roster, events + state(third, "invite", owner)))
+        assertNull(checkedGroupProfileJoins(roster, events + state(owner)))
+        assertNull(checkedGroupProfileJoins(roster, events.take(1)))
+        assertNull(checkedGroupProfileJoins(roster, events.take(1) + state(member, "join", owner)))
+        val invited = roster + MessengerGroupMember(third, MessengerMembership.Invited, true)
+        assertEquals(joined, checkedGroupProfileJoins(invited, events + state(third, "invite", owner)))
+        assertNull(checkedGroupProfileJoins(invited, events + state(third)))
+        assertNull(checkedGroupProfileJoins(invited, events))
+        assertNull(checkedGroupProfileJoins(roster.map { it.copy(verified = false) }, events))
     }
 
     @Test fun draftIsPrivateToCreatorAndPublicationIsBoundedWithNoRetryAfterSuccess() {

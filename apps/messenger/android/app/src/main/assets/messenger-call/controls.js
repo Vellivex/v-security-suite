@@ -5,19 +5,52 @@
   const label = 'vellivex-call-events-v1';
   const allowed = new Set(['up', 'down', 'wave', 'heart', 'clap', 'laugh', 'yes', 'no']);
   const channels = new Map();
+  const helloDelays = [150, 400, 900, 1800];
   function attach(pc, offerer, seat, notify) {
     function bind(channel) {
       if (channel.label !== label || channels.has(seat)) { channel.close(); return; }
       const entry = {channel,ready:false};
       channels.set(seat,entry);
       let last = -Infinity;
+      let started = false, heard = false, sent = false, sending = false;
+      let timer = null, retry = 0;
+      const live = () => channels.get(seat) === entry && channel.readyState === 'open';
       function send(value) {
-        if (channel.readyState !== 'open' || channel.bufferedAmount > 512) return;
-        try { channel.send(value); } catch { /* Closing an optional channel must not end the call. */ }
+        if (!live() || channel.bufferedAmount > 512) return false;
+        try { channel.send(value); return true; }
+        catch { return false; } // The optional channel must never end the call.
       }
       entry.send = send;
-      channel.onopen = () => send('hello');
+      function ready() {
+        if (!entry.ready && heard && sent && live()) {
+          entry.ready = true;
+          notify(seat,'ready');
+        }
+      }
+      function greet() {
+        timer = null;
+        if (!live()) return;
+        // A peer can send its hello before it has received ours. Keep one reply
+        // scheduled after hearing it, then stop. A silent peer gets at most five probes.
+        const answering = heard;
+        sending = true;
+        const delivered = send('hello');
+        sending = false;
+        if (delivered) sent = true;
+        ready();
+        if (live() && !(answering && delivered) && retry < helloDelays.length) {
+          timer = setTimeout(greet, helloDelays[retry++]);
+        }
+      }
+      function open() {
+        if (started || !live()) return;
+        started = true;
+        greet();
+      }
+      channel.onopen = open;
       channel.onclose = () => {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
         if (channels.get(seat) === entry) {
           channels.delete(seat);
           if (entry.ready) notify(seat,'left');
@@ -26,17 +59,25 @@
       channel.onmessage = event => {
         if (channels.get(seat) !== entry || typeof event.data !== 'string' || event.data.length > 6) return;
         const value = event.data;
-        if (value === 'hello' && !entry.ready) {
-          entry.ready = true;
-          notify(seat,'ready');
+        if (value === 'hello') {
+          if (heard) return;
+          heard = true;
+          if (!started) open();
+          // An older v1 peer can first appear after the bounded retry window.
+          // Only its first greeting can earn this final reply.
+          else if (!sending && timer === null) greet();
+          ready();
           return;
         }
-        if (!entry.ready || !allowed.has(value)) return;
+        if (!entry.ready || !live() || !allowed.has(value)) return;
         const now = performance.now();
         if (now - last < 125) return;
         last = now;
         notify(seat,value);
       };
+      // Incoming RTCDataChannels may already be open at the datachannel event.
+      // Install the listener first and tolerate a later duplicate open event.
+      open();
     }
     if (offerer) {
       if (typeof pc.createDataChannel === 'function') {

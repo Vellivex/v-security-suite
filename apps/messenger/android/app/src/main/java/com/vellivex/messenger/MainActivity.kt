@@ -1262,7 +1262,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     if (showContactCode && activityRepository != null && account != null && room?.peerId != null &&
         room.encrypted && room.membership == MessengerMembership.Joined && !room.selfNotes && !room.isGroup &&
         state.connection == MessengerConnection.Synced && state.verification == null) {
-        key(account, room.id, room.peerId, room.contactKeyChanged, room.peerVerified) {
+        key(account, room.id, room.peerId, room.contactKeyChanged, room.peerVerified, room.contactKeyRevision) {
             ContactCodeDialog(account, room, activityRepository) { showContactCode = false }
         }
     }

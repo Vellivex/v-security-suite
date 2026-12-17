@@ -43,7 +43,7 @@ internal fun MessengerRoom.canArchiveHistory() =
     encrypted && peerVerified && membership == MessengerMembership.Joined && (!isGroup || canReadHistory)
 
 internal fun MessengerMessage.eligibleForHistory() =
-    id.startsWith('$') && !callRecord && callInvite == null && groupCallEvent == null &&
+    id.startsWith('$') && groupRequest == null && !callRecord && callInvite == null && groupCallEvent == null &&
         expiresAt == null && attachment?.viewOnce != true && !openedHere &&
         (delivery == MessengerDelivery.Received || delivery == MessengerDelivery.Sent) &&
         (attachment != null || text.isNotBlank()) && messengerTransferName(text) == null

@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -75,7 +76,13 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
         current = repository.contactCode(account, room.id, peer)
         working = false
     }
-    // Do not let a stale green result linger on an unattended screen.
+    LifecycleResumeEffect(Unit) {
+        onPauseOrDispose {
+            // Keep Android's camera permission prompt usable, but never carry a result through a lock.
+            if (status != null || working) close()
+        }
+    }
+    // Do not let a stale result linger on an unattended screen.
     LaunchedEffect(current, status) {
         if (current != null) {
             delay(90_000)
@@ -117,7 +124,7 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                     Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
                     Text(code.display, fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 21.sp)
                     Text(when (status) {
-                        ContactCodeResult.Match -> "Both contact codes match."
+                        ContactCodeResult.Match -> "The displayed codes match. This check uses the keys known to each phone."
                         ContactCodeResult.Own -> "That’s your own code. Scan the other phone."
                         ContactCodeResult.Mismatch -> "The codes differ. Stop and check the contact in person before continuing."
                         ContactCodeResult.Invalid -> "No contact code found. Open this same screen on the other phone and try again."

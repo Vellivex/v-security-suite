@@ -5,6 +5,14 @@ import java.io.DataOutputStream
 import java.security.MessageDigest
 import java.util.Base64
 
+/** Used for UI invalidation only, including a second unverified-to-unverified key change. */
+class ContactKeyRevision internal constructor(key: String) {
+    private val digest = MessageDigest.getInstance("SHA-256").digest(key.encodeToByteArray())
+    override fun equals(other: Any?) = other is ContactKeyRevision && MessageDigest.isEqual(digest, other.digest)
+    override fun hashCode() = digest.contentHashCode()
+    override fun toString() = "ContactKeyRevision(redacted)"
+}
+
 /**
  * A display fingerprint of two SDK public identities. A match has no side effects:
  * cross-signing and SAS verification remain entirely with the Matrix SDK.

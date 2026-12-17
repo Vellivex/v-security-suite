@@ -38,11 +38,19 @@ internal data class MessengerSafetyPolicy(
 
     fun visibleRoom(room: MessengerRoom): MessengerRoom? {
         if (room.id in blockedGroups || room.peerId in blocked) return null
-        if (!room.isGroup || room.members.none { it.userId in blocked }) return room
-        if (room.membership == MessengerMembership.Invited) return null
-        // Never drop a blocked person from the roster and then send to the entire room.
-        return room.copy(title = PRIVATE_GROUP_NAME, peerVerified = false, canReadHistory = false, canInvite = false,
-            hasConferenceCall = false, canPublishConferenceMembership = false)
+        if (!room.isGroup) return room
+        val paused = room.members.any { it.userId in blocked }
+        if (paused && room.membership == MessengerMembership.Invited) return null
+        val trusted = !paused && room.encrypted && room.membership == MessengerMembership.Joined &&
+            room.canReadHistory && room.members.all { it.verified }
+        // Only show labels supplied by joined members in a trusted group. Preserve every
+        // identity and membership revision for moderation, key sharing and call checks.
+        val members = room.members.map {
+            if (it.label != null && (!trusted || it.membership != MessengerMembership.Joined)) it.copy(label = null) else it
+        }
+        if (trusted) return if (members == room.members) room else room.copy(members = members)
+        return room.copy(title = PRIVATE_GROUP_NAME, members = members, peerVerified = false,
+            canReadHistory = false, canInvite = false, hasConferenceCall = false, canPublishConferenceMembership = false)
     }
 
     fun hide(room: String, event: String) = copy(hidden = hidden + (room to (hidden[room].orEmpty() + event)))

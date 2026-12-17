@@ -12,7 +12,8 @@ private const val ENCRYPTED_EVENT = "m.room.encrypted"
 
 internal enum class GroupEdit { Promote, Demote, Remove, AdminPosting, EveryonePosting, Description, Title, Label }
 
-internal data class GroupChange(val action: GroupEdit, val member: String = "", val text: String = "")
+internal data class GroupChange(val action: GroupEdit, val member: String = "", val text: String = "",
+    val replaceUnavailable: Boolean = false)
 
 internal fun safeGroupDescription(value: String): Boolean =
     value.length <= 240 && value.none {
@@ -94,7 +95,22 @@ internal class GroupPermissions(private val power: JSONObject, private val creat
 
 internal data class GroupDetails(val roomId: String, val actor: String, val roles: GroupPermissions,
     val revision: String, val description: String, val members: List<MessengerGroupMember>,
-    val profile: GroupProfileSource? = null, val title: String = "")
+    val profile: GroupProfileSource? = null, val title: String = "") {
+    val unavailable get() = title.isEmpty() && profile?.reference != null
+
+    // A creator with a new membership must explicitly supply a replacement. Never
+    // restore a cached name or description from a previous stay on their behalf.
+    fun permitsProfileChange(change: GroupChange): Boolean {
+        val source = profile ?: return false
+        if (!source.writable || source.room != roomId || source.self != actor || !roles.isOwner(actor) ||
+            !roles.allows(actor, change, members) || unavailable != change.replaceUnavailable) return false
+        return when (change.action) {
+            GroupEdit.Title -> title.isNotEmpty() || source.initial || unavailable
+            GroupEdit.Description -> title.isNotEmpty()
+            else -> false
+        }
+    }
+}
 
 private fun sameState(a: Any?, b: Any?): Boolean = when {
     a is JSONObject && b is JSONObject -> a.length() == b.length() &&
