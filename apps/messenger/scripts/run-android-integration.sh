@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-tall|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -447,6 +447,24 @@ case "$suite" in
     run_instrumentation MessengerRelayCustodyTest
     node "$messenger_dir/scripts/check-nearby-relay-vault.mjs" "$runner" "${adb[@]}"
     exit ;;
+  call-lock-tall)
+    [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || exit 1
+    # Confirm actual overrides. The base harness has already configured a
+    # 720 by 1280 display at 320 dpi on this disposable emulator.
+    "${adb[@]}" shell wm size 1080x2400
+    "${adb[@]}" shell wm density 420
+    size=$("${adb[@]}" shell wm size | tr -d '\r')
+    density=$("${adb[@]}" shell wm density | tr -d '\r')
+    printf '%s\n' "$size" "$density"
+    grep -Fxq 'Override size: 1080x2400' <<< "$size"
+    grep -Fxq 'Override density: 420' <<< "$density"
+    result=0
+    for mode in call-background call-card call-card-denied; do
+      echo "Exercising $mode"
+      run_incoming_call "$mode" || result=1
+    done
+    run_instrumentation 'MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer' || result=1
+    exit "$result" ;;
   call-voice|call-video|call-background|call-card|call-card-denied)
     result=0
     if [[ $suite == call-voice ]]; then
