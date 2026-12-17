@@ -116,4 +116,25 @@ class MessengerSafetyPolicyTest {
         assertFalse(sent.copy(delivery = MessengerDelivery.Queued).canRequestRetraction(49_999L))
         assertFalse(sent.copy(id = "local").canRequestRetraction(49_999L))
     }
+
+    @Test fun redactionRequiresTheServerTimestampEvenWhenASelectedEchoHasTheSameId() {
+        val server = MessengerMessage("\$event", owner, "Hello", 50_000L, true, MessengerDelivery.Sent)
+        val echo = server.copy(timestampMillis = 50_120L)
+        fun checkAt(now: Long, row: MessengerMessage? = server, selection: MessengerMessage = echo) =
+            retractionWait(owner, server.id, selection, row, now)
+        assertEquals(100L, checkAt(50_000L, null))
+        assertEquals(0L, checkAt(50_000L))
+        // Clock stepped backwards after the first check. The request must wait again.
+        assertEquals(80L, checkAt(49_920L))
+        assertEquals(500L, checkAt(20_000L))
+        assertNull(checkAt(19_999L))
+        assertNull(checkAt(50_000L + MESSAGE_RETRACTION_MILLIS))
+        assertNull(checkAt(50_000L, server.copy(own = false)))
+        assertNull(checkAt(50_000L, server.copy(sender = "other")))
+        assertNull(checkAt(50_000L, server.copy(id = "\$different")))
+        assertNull(checkAt(50_000L, selection = echo.copy(own = false)))
+        assertNull(checkAt(50_000L, selection = echo.copy(delivery = MessengerDelivery.Queued)))
+        assertNull(checkAt(50_000L, server.copy(timestampMillis = 49_000L), echo.copy(sender = "other")))
+        assertNull(checkAt(50_000L, selection = echo.copy(id = "\$another")))
+    }
 }

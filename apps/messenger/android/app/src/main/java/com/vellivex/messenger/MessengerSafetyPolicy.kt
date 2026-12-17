@@ -15,6 +15,18 @@ internal fun MessengerMessage.canRequestRetraction(now: Long): Boolean =
     canRetract(now) || (own && delivery == MessengerDelivery.Sent && id.startsWith('$') &&
         timestampMillis > now && timestampMillis <= now + 30_000L)
 
+// A local echo and its authenticated replacement can coexist under the same
+// event ID with different timestamps. The visible row proves user selection.
+// Only the fresh server row can authorise a redaction. Null means refuse.
+internal fun retractionWait(account: String, id: String, selected: MessengerMessage?,
+    confirmed: MessengerMessage?, now: Long): Long? {
+    if (selected == null || selected.id != id || selected.sender != account || !selected.own ||
+        selected.delivery != MessengerDelivery.Sent || !id.startsWith('$')) return null
+    if (confirmed == null) return if (selected.canRequestRetraction(now)) 100L else null
+    if (confirmed.id != id || confirmed.sender != account || !confirmed.canRequestRetraction(now)) return null
+    return if (confirmed.canRetract(now)) 0L else (confirmed.timestampMillis - now).coerceIn(1L, 500L)
+}
+
 /** Per-installation policy. No message bodies or attachment keys are kept here. */
 internal data class MessengerSafetyPolicy(
     val phoneUsers: Set<String> = emptySet(),

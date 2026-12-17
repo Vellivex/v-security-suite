@@ -3638,69 +3638,77 @@ class MatrixRepository internal constructor(
         true
     }
 
-    // A local echo can acquire an event ID before its server-confirmed replacement is
-    // readable. Wait outside the operation lock so sync, sign-out and room changes still run.
-    private suspend fun confirmedForRetraction(slot: OpenTimeline, account: String, id: String): Boolean {
-        return withTimeoutOrNull(32_000L) {
-            while (true) {
-                val pause = synchronized(slot) {
-                    if (slot.closed || state.value.userId != account || state.value.selectedRoomId != slot.room.id)
-                        return@withTimeoutOrNull false
-                    val entry = slot.items.firstOrNull { it?.message?.id == id && it.fromServer }
-                    if (entry == null) 100L else {
-                        val message = entry.message
-                        val now = System.currentTimeMillis()
-                        if (message.sender != account || !message.canRequestRetraction(now)) return@withTimeoutOrNull false
-                        (message.timestampMillis - now).coerceIn(0L, 500L)
-                    }
-                }
-                if (pause == 0L) break
-                delay(pause)
-            }
-            true
-        } == true
+    private fun retractionDelay(slot: OpenTimeline, account: String, id: String): Long? = synchronized(slot) {
+        val screen = state.value
+        if (slot.closed || screen.userId != account || screen.selectedRoomId != slot.room.id ||
+            screen.recovery != MessengerRecovery.Ready) return@synchronized null
+        val selected = screen.messages.firstOrNull { it.id == id }
+        val server = slot.items.firstOrNull { it?.message?.id == id && it.fromServer && it.visible }?.message
+        if (server != null && !safetyAllows(account, slot.room.id, server.sender, id, server.timestampMillis))
+            return@synchronized null
+        retractionWait(account, id, selected, server, System.currentTimeMillis())
     }
 
     internal suspend fun removeMessage(account: String, roomId: String, eventId: String?, everyone: Boolean): Boolean {
-        val confirmed = if (everyone && eventId != null) {
-            val source = gate.withLock {
-                val stateNow = state.value
-                val message = stateNow.messages.firstOrNull { it.id == eventId }
-                opened?.takeIf { it.room.id == roomId && stateNow.userId == account &&
-                    message?.sender == account && message.canRequestRetraction(System.currentTimeMillis()) }
-            }
-            source?.takeIf { confirmedForRetraction(it, account, eventId) }
+        val request = if (everyone) {
+            val id = eventId ?: return false
+            gate.withLock {
+                opened?.takeIf { it.room.id == roomId && retractionDelay(it, account, id) != null }
+            } ?: return false
         } else null
-        return operation(false, "Deletion could not be confirmed. Reopen the chat before retrying.") {
-            val c = safetySession(account)
-            val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
-            val visible = state.value.messages
-            val target = eventId?.let { id -> visible.firstOrNull { it.id == id } ?: return@operation false }
-            if (everyone) {
-                if (slot !== confirmed) fail("Wait for the message to sync, then try again in this chat.")
-                if (target == null || !target.canRetract(System.currentTimeMillis()) || target.sender != account) {
-                    fail("Only your own messages sent within 24 hours can be removed for everyone.")
+        // Use monotonic time for the wait budget. Keep the network write outside
+        // any timeout and only retry a preflight, never an attempted redaction.
+        val started = android.os.SystemClock.elapsedRealtime()
+        while (true) {
+            if (request != null && eventId != null) {
+                val pause = retractionDelay(request, account, eventId)
+                if (pause != null && pause > 0L && android.os.SystemClock.elapsedRealtime() - started < 32_000L) {
+                    delay(pause)
+                    continue
                 }
-                requireRoom(c, roomId).use { it.redact(target.id, null) }
             }
-            val policy = c.safety.policy
-            val next = if (target == null) {
-                if (visible.any { it.delivery == MessengerDelivery.Queued || it.delivery == MessengerDelivery.Failed }) {
-                    fail("Resolve unsent messages before clearing this conversation.")
+            var retryPreflight = false
+            val done = operation(false, "Deletion could not be confirmed. Reopen the chat before retrying.") {
+                val c = safetySession(account)
+                val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
+                val visible = state.value.messages
+                val target = eventId?.let { id -> visible.firstOrNull { it.id == id } ?: return@operation false }
+                if (everyone) {
+                    if (slot !== request || target == null) return@operation false
+                    // A sync update or a wall-clock correction can arrive between
+                    // the first check and the operation lock. Recheck both rows.
+                    requireRoom(c, roomId).use { room ->
+                        val pause = retractionDelay(slot, account, target.id)
+                            ?: fail("Only your own messages sent within 24 hours can be removed for everyone.")
+                        if (pause > 0L) {
+                            if (android.os.SystemClock.elapsedRealtime() - started >= 32_000L)
+                                fail("Wait for the message to sync, then try again in this chat.")
+                            retryPreflight = true
+                            return@operation false
+                        }
+                        room.redact(target.id, null)
+                    }
                 }
-                val through = visible.maxOfOrNull { it.timestampMillis } ?: return@operation false
-                policy.clear(roomId, through)
-            } else {
-                if (target.delivery !in setOf(MessengerDelivery.Sent, MessengerDelivery.Received)) return@operation false
-                policy.hide(roomId, target.id)
+                val policy = c.safety.policy
+                val next = if (target == null) {
+                    if (visible.any { it.delivery == MessengerDelivery.Queued || it.delivery == MessengerDelivery.Failed }) {
+                        fail("Resolve unsent messages before clearing this conversation.")
+                    }
+                    val through = visible.maxOfOrNull { it.timestampMillis } ?: return@operation false
+                    policy.clear(roomId, through)
+                } else {
+                    if (target.delivery !in setOf(MessengerDelivery.Sent, MessengerDelivery.Received)) return@operation false
+                    policy.hide(roomId, target.id)
+                }
+                c.safety.save(next)
+                synchronized(slot) {
+                    val rendered = visibleMessages(slot)
+                    mutableState.update { it.copy(messages = rendered) }
+                }
+                cancelSafetyPreview()
+                true
             }
-            c.safety.save(next)
-            synchronized(slot) {
-                val rendered = visibleMessages(slot)
-                mutableState.update { it.copy(messages = rendered) }
-            }
-            cancelSafetyPreview()
-            true
+            if (!retryPreflight) return done
         }
     }
 
