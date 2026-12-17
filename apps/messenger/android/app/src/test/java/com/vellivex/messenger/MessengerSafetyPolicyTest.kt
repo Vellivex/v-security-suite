@@ -54,4 +54,16 @@ class MessengerSafetyPolicyTest {
         assertFalse(own.copy(delivery = MessengerDelivery.Queued).canRetract(5000L))
         assertFalse(own.copy(delivery = MessengerDelivery.Failed).canRetract(5000L))
     }
+
+    @Test fun newServerEventCanWaitButCannotBeRetractedBeforeItsTimestamp() {
+        val sent = MessengerMessage("\$id", owner, "Hello", 50_000L, true, MessengerDelivery.Sent)
+        assertFalse(sent.canRequestRetraction(19_999L))
+        assertTrue(sent.canRequestRetraction(20_000L))
+        assertFalse(sent.canRetract(20_000L))
+        assertTrue(sent.canRetract(50_000L))
+        assertFalse(sent.canRequestRetraction(50_000L + MESSAGE_RETRACTION_MILLIS))
+        assertFalse(sent.copy(own = false).canRequestRetraction(49_999L))
+        assertFalse(sent.copy(delivery = MessengerDelivery.Queued).canRequestRetraction(49_999L))
+        assertFalse(sent.copy(id = "local").canRequestRetraction(49_999L))
+    }
 }

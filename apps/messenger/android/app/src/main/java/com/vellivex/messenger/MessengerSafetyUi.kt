@@ -78,7 +78,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                     Text(room.title)
                     if (message != null) {
                         TextButton(onClick = { choice = SafetyChoice.Hide }) { Text("Delete for me") }
-                        if (message.canRetract(System.currentTimeMillis())) {
+                        if (message.canRequestRetraction(System.currentTimeMillis())) {
                             TextButton(onClick = { choice = SafetyChoice.Retract }) { Text("Delete for everyone") }
                         }
                     } else {
@@ -104,6 +104,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                 }
                 SafetyChoice.Sent -> Text("The server accepted your report.")
             }
+            if (pending && action == SafetyChoice.Retract) Text("Waiting for confirmation from the messaging service…")
             if (failed) Text(state.error ?: "Could not confirm this action. Check your connection.", color = MaterialTheme.colorScheme.error)
         } },
         confirmButton = {

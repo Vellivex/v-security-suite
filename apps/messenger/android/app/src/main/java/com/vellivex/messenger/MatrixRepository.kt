@@ -2536,7 +2536,7 @@ class MatrixRepository internal constructor(
 
     private fun readMessage(slot: OpenTimeline, item: TimelineItem): TimelineEntry? {
         val event = item.asEvent() ?: return null
-        try {
+        fun decode(): TimelineEntry? {
             if (event.sender != slot.ownUserId) {
                 if (slot.room.isGroup) {
                     // Joined history can include messages sent before someone left. Matrix checks
@@ -2666,6 +2666,9 @@ class MatrixRepository internal constructor(
             val media = incomingMedia(type, slot.ownUserId.substringAfter(':')) ?: return null
             return TimelineEntry(MessengerMessage(id, event.sender, media.caption, event.timestamp.toLong(), event.isOwn,
                 delivery, media.meta, replyToId = replyToId, forwarded = forwarded), media.file)
+        }
+        try {
+            return decode()?.also { it.fromServer = event.isRemote }
         } finally {
             event.destroy()
         }
@@ -2873,13 +2876,46 @@ class MatrixRepository internal constructor(
             true
         }
 
-    internal suspend fun removeMessage(account: String, roomId: String, eventId: String?, everyone: Boolean): Boolean =
-        operation(false, "Deletion could not be confirmed. Reopen the chat before retrying.") {
+    // A local echo can acquire an event ID before its server-confirmed replacement is
+    // readable. Wait outside the operation lock so sync, sign-out and room changes still run.
+    private suspend fun confirmedForRetraction(slot: OpenTimeline, account: String, id: String): Boolean {
+        return withTimeoutOrNull(32_000L) {
+            while (true) {
+                val pause = synchronized(slot) {
+                    if (slot.closed || state.value.userId != account || state.value.selectedRoomId != slot.room.id)
+                        return@withTimeoutOrNull false
+                    val entry = slot.items.firstOrNull { it?.message?.id == id && it.fromServer }
+                    if (entry == null) 100L else {
+                        val message = entry.message
+                        val now = System.currentTimeMillis()
+                        if (message.sender != account || !message.canRequestRetraction(now)) return@withTimeoutOrNull false
+                        (message.timestampMillis - now).coerceIn(0L, 500L)
+                    }
+                }
+                if (pause == 0L) break
+                delay(pause)
+            }
+            true
+        } == true
+    }
+
+    internal suspend fun removeMessage(account: String, roomId: String, eventId: String?, everyone: Boolean): Boolean {
+        val confirmed = if (everyone && eventId != null) {
+            val source = gate.withLock {
+                val stateNow = state.value
+                val message = stateNow.messages.firstOrNull { it.id == eventId }
+                opened?.takeIf { it.room.id == roomId && stateNow.userId == account &&
+                    message?.sender == account && message.canRequestRetraction(System.currentTimeMillis()) }
+            }
+            source?.takeIf { confirmedForRetraction(it, account, eventId) }
+        } else null
+        return operation(false, "Deletion could not be confirmed. Reopen the chat before retrying.") {
             val c = safetySession(account)
             val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
             val visible = state.value.messages
             val target = eventId?.let { id -> visible.firstOrNull { it.id == id } ?: return@operation false }
             if (everyone) {
+                if (slot !== confirmed) fail("Wait for the message to sync, then try again in this chat.")
                 if (target == null || !target.canRetract(System.currentTimeMillis()) || target.sender != account) {
                     fail("Only your own messages sent within 24 hours can be removed for everyone.")
                 }
@@ -2904,6 +2940,7 @@ class MatrixRepository internal constructor(
             cancelSafetyPreview()
             true
         }
+    }
 
     private fun cancelSafetyPreview() {
         if (primarySession) appContext.getSystemService(android.app.NotificationManager::class.java)
@@ -2995,6 +3032,7 @@ class MatrixRepository internal constructor(
         val pin: MessagePin? = null,
         val pollEnd: String? = null,
     ) {
+        var fromServer = false
         val visible get() = deliveryTargets == null && reaction == null && ballot == null && pin == null && pollEnd == null
     }
     private class PrivateReaction(val target: String, val emoji: String, val active: Boolean)

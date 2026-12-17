@@ -9,6 +9,12 @@ internal fun MessengerMessage.canRetract(now: Long): Boolean =
     own && delivery == MessengerDelivery.Sent && id.startsWith('$') &&
         timestampMillis in (now - MESSAGE_RETRACTION_MILLIS + 1)..now
 
+// A new Matrix event may carry the server's clock before the phone reaches it.
+// This only permits a pending request. The action still requires canRetract at dispatch.
+internal fun MessengerMessage.canRequestRetraction(now: Long): Boolean =
+    canRetract(now) || (own && delivery == MessengerDelivery.Sent && id.startsWith('$') &&
+        timestampMillis > now && timestampMillis <= now + 30_000L)
+
 /** Per-installation policy. No message bodies or attachment keys are kept here. */
 internal data class MessengerSafetyPolicy(
     val blocked: Set<String> = emptySet(),
