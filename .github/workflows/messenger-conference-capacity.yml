@@ -7,7 +7,7 @@ permissions:
   actions: read
 env:
   SDK_SOURCE: 8f05e86d9a2b857d3ba7fe2abd8d5581349be8b6
-  CHECK_SHA: 5219ceda1ae078ad170ca3555efed2dbc7d155f9
+  CHECK_SHA: 80e9806a213cecbae7ee8128313b1aebe42f1348
 jobs:
   twenty:
     runs-on: ubuntu-24.04

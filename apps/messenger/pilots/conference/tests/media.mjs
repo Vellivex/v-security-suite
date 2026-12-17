@@ -59,9 +59,12 @@ async function startRelay() {
     const address = '192.0.2.2';
     assert.equal(process.env.VELLIVEX_ISOLATED_TEST_NIC, '1');
     assert(networkInterfaces().eth0.some(a => a.address === address));
-    assert.equal((await readFile('/sys/class/net/eth0/type', 'utf8')).trim(), '1');
-    execFileSync('ip', ['-d', 'link', 'show', 'dev', 'eth0'], { stdio: 'pipe' });
+    // sysfs may belong to the parent mount namespace. Netlink reports the
+    // interface in this process's network namespace, including its actual type.
+    const devices = JSON.parse(execFileSync('ip', ['-json', '-details', 'link', 'show']));
+    assert.deepEqual(devices.map(d => d.ifname).sort(), ['eth0', 'lo']);
     const description = JSON.parse(execFileSync('ip', ['-json', '-details', 'link', 'show', 'dev', 'eth0']));
+    assert.equal(description.length, 1);
     assert.equal(description[0]?.linkinfo?.info_kind, 'dummy');
     const config = join(scratch, 'relay.conf');
     await writeFile(config, [
