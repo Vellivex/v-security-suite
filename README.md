@@ -6,9 +6,13 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-[Download Vellivex Messenger Alpha22 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha22/Vellivex-Messenger-0.1.0-alpha22-universal.apk)
+**[Download Vellivex Messenger Alpha 26 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha26/Vellivex-Messenger-0.1.0-alpha26-universal.apk)**
 
-On Android 8 or later, open the APK. If you already have Messenger installed, choose **Update**. The [Vellivex release page](https://www.vellivex.com/blog/messenger-alpha22-android-download) includes the download QR code and SHA-256 checksum.
+This is a test release for supported 64-bit devices running Android 8 or later. If you already have Messenger, open the APK and choose **Update**. Keep your backup and recovery key. Stop if Android asks you to uninstall or clear storage.
+
+**SHA-256** `af9a2675fb9c9a454a8464e2dde1aff18c3ef24a6b1a2b9c2d9c07d23cdb878c`
+
+Previous release · [Download Vellivex Messenger Alpha22 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha22/Vellivex-Messenger-0.1.0-alpha22-universal.apk) · [Alpha 22 release notes](https://www.vellivex.com/blog/messenger-alpha22-android-download)
 
 ## Other tools
 
