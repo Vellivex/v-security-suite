@@ -6,6 +6,7 @@ import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { connect } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,7 +49,64 @@ async function installKeys(roster, waiting) {
 const scratch = await mkdtemp(join(tmpdir(), 'vellivex-conference-'));
 const pages = new Map();
 const browsers = [];
-let sfu, website;
+let sfu, website, turn;
+const relayMode = process.env.VELLIVEX_RELAY_TEST === '1';
+const turnSecret = randomBytes(32).toString('hex');
+
+// This synthetic service is only available in the test's private network namespace.
+// The signalling and administration endpoints stay bound to loopback.
+async function startRelay() {
+    const address = '192.0.2.2';
+    assert.equal(process.env.VELLIVEX_ISOLATED_TEST_NIC, '1');
+    assert(networkInterfaces().eth0.some(a => a.address === address));
+    assert.equal((await readFile('/sys/class/net/eth0/type', 'utf8')).trim(), '1');
+    execFileSync('ip', ['-d', 'link', 'show', 'dev', 'eth0'], { stdio: 'pipe' });
+    const description = JSON.parse(execFileSync('ip', ['-json', '-details', 'link', 'show', 'dev', 'eth0']));
+    assert.equal(description[0]?.linkinfo?.info_kind, 'dummy');
+    const config = join(scratch, 'relay.conf');
+    await writeFile(config, [
+        'listening-ip=' + address, 'relay-ip=' + address, 'listening-port=3478',
+        'min-port=58000', 'max-port=58255', 'total-quota=128', 'user-quota=6',
+        'realm=conference.test', 'use-auth-secret', 'static-auth-secret=' + turnSecret,
+        'no-tls', 'no-dtls', 'no-cli', 'no-tcp-relay', 'no-multicast-peers',
+        'relay-threads=2', 'pidfile=' + join(scratch, 'relay.pid'),
+        'log-file=' + join(scratch, 'relay.log'), 'simple-log',
+    ].join('\n') + '\n', { mode: 0o600 });
+    turn = spawn('turnserver', ['-c', config], { stdio: 'ignore' });
+    let error = false;
+    turn.on('error', () => { error = true; });
+    for (let i = 0; i < 60; i++) {
+        if (error || turn.exitCode !== null) break;
+        if (await new Promise(resolve => {
+            const probe = connect(3478, address);
+            probe.once('connect', () => { probe.destroy(); resolve(true); });
+            probe.once('error', () => resolve(false));
+        })) return;
+        await delay(100);
+    }
+    throw Error('Isolated relay unavailable');
+}
+
+function transport(id) {
+    // Both contenders use the same transport so the final roster has ten of each.
+    return Math.min(19, Number(id.split('-')[1])) % 2 ? 'tcp' : 'udp';
+}
+
+function credentials(id) {
+    const username = Math.floor(Date.now() / 1000) + 1200 + ':' + randomBytes(10).toString('hex');
+    return { urls: ['turn:192.0.2.2:3478?transport=' + transport(id)], username,
+        credential: createHmac('sha1', turnSecret).update(username).digest('base64') };
+}
+
+async function requireRelays(roster) {
+    const routes = await Promise.all(roster.map(id => pages.get(id).evaluate(() => phone.selectedRelays())));
+    routes.forEach((protocols, i) => {
+        assert(protocols.length && protocols.every(value => value === transport(roster[i])),
+            'Connection did not use the requested relay transport.');
+    });
+    assert.equal(routes.filter(r => r[0] === 'tcp').length, 10);
+    console.log('PASS all 20 clients used only relay candidates. Ten used UDP and ten used TCP.');
+}
 
 function token(identity, grants) {
     const now = Math.floor(Date.now() / 1000);
@@ -164,6 +222,7 @@ async function speak(roster, talking) {
 
 try {
     const origin = await startServer();
+    if (relayMode) await startRelay();
     const rpc = async (method, body) => {
         const response = await fetch(origin + '/twirp/livekit.RoomService/' + method, {
             method: 'POST', headers: { Authorization: 'Bearer ' + token('fixture-admin', {
@@ -190,13 +249,13 @@ try {
         await page.goto(localSite);
         pages.set(identity, page);
     }
-    const enter = identity => pages.get(identity).evaluate(async ({ url, ticket }) => {
+    const enter = identity => pages.get(identity).evaluate(async ({ url, ticket, relay }) => {
         try {
-            await phone.join(url, ticket);
+            await phone.join(url, ticket, relay);
         } catch {
             throw Error('SFU join failed: ' + JSON.stringify(window.iceDiagnostics));
         }
-    }, { url: origin.replace('http:', 'ws:'),
+    }, { url: origin.replace('http:', 'ws:'), relay: relayMode ? credentials(identity) : null,
         ticket: token(identity, { roomJoin: true, room, canSubscribe: true, canPublish: true,
             canPublishData: false, canPublishSources: ['camera', 'microphone'] }) });
     console.log('Private SFU room and 21 browser clients ready.');
@@ -224,6 +283,7 @@ try {
     for (let i = 0; i < capacity; i += 3) {
         await Promise.all(roster.slice(i, i + 3).map((id, j) => pages.get(id).evaluate(index => phone.microphone(index), i + j)));
     }
+    if (relayMode) await requireRelays(roster);
     const allDirections = capacity * (capacity - 1);
     const allTalking = await observe(roster, current => heardDirections(roster, current, roster) === allDirections, 45000);
     const sources = await Promise.all(roster.map(id => pages.get(id).evaluate(() => phone.outgoingAudio())));
@@ -259,6 +319,8 @@ try {
         console.log('Decoded encrypted speaker window', i / 4 + 1, positive, '/', target);
         if (!window.passed) logCounts('Receiver counts for the incomplete speaker window:', window.last);
     }
+    if (relayMode) await requireRelays(roster);
+    assert(allTalking.passed, 'All simultaneous speakers must be heard');
     assert.equal(verified, allDirections, 'Every speaker must reach all nineteen listeners with decoded audio');
     assert(allCameras.passed, 'Each of the twenty active cameras must be decoded by another member');
     assert.deepEqual(new Set((await rpc('ListParticipants', { room })).participants.map(p => p.identity)), new Set(roster));
@@ -266,6 +328,12 @@ try {
 } finally {
     await Promise.all(browsers.map(browser => browser.close()));
     website?.close();
+    if (turn && turn.exitCode === null && turn.pid) {
+        const ended = once(turn, 'exit');
+        turn.kill('SIGTERM');
+        await Promise.race([ended, delay(2500)]);
+        if (turn.exitCode === null) turn.kill('SIGKILL');
+    }
     if (sfu && sfu.exitCode === null && sfu.pid) {
         const ended = once(sfu, 'exit');
         sfu.kill('SIGTERM');

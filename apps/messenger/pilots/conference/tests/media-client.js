@@ -20,9 +20,11 @@ class ParticipantKeys extends BaseKeyProvider {
 
 // Only record enums and counts for diagnostics. SDP, IP addresses and credentials stay private.
 window.iceDiagnostics = [];
+const sessions = new Set();
 window.RTCPeerConnection = class extends RTCPeerConnection {
     constructor(...options) {
         super(...options);
+        sessions.add(this);
         const record = { ice: this.iceConnectionState, gathering: this.iceGatheringState, local: 0, remote: 0, localTypes: [], remoteTypes: [], successfulPairs: 0 };
         window.iceDiagnostics.push(record);
         this.safeCounts = record;
@@ -57,7 +59,31 @@ window.RTCPeerConnection = class extends RTCPeerConnection {
 };
 
 class TestPhone {
-    async join(url, token) {
+    async selectedRelays() {
+        const chosen = [];
+        for (const pc of sessions) {
+            if (pc.connectionState === 'closed') continue;
+            const stats = await pc.getStats();
+            for (const transport of stats.values()) {
+                if (transport.type !== 'transport' || !transport.selectedCandidatePairId) continue;
+                const pair = stats.get(transport.selectedCandidatePairId);
+                const local = stats.get(pair?.localCandidateId);
+                if (pair?.state !== 'succeeded' || local?.candidateType !== 'relay' ||
+                        pc.getConfiguration().iceTransportPolicy !== 'relay') {
+                    throw Error('A selected connection did not use an authenticated relay');
+                }
+                if (!['udp', 'tcp'].includes(local.relayProtocol)) throw Error('Missing relay transport');
+                chosen.push(local.relayProtocol);
+            }
+        }
+        if (chosen.length === 0) throw Error('No selected media connection');
+        if (window.iceDiagnostics.some(d => d.localTypes.some(t => !t.startsWith('relay/')))) {
+            throw Error('A non-relay local candidate was emitted');
+        }
+        return chosen;
+    }
+
+    async join(url, token, relay) {
         this.keyProvider = new ParticipantKeys();
         this.worker = new Worker('/worker.js');
         this.room = new Room({
@@ -74,8 +100,9 @@ class TestPhone {
             this.sinks.push(element);
         });
         await this.room.setE2EEEnabled(true);
-        // The isolated clients can reach one another directly. Never contact fallback STUN or TURN.
-        await this.room.connect(url, token, { autoSubscribe: false, rtcConfig: { iceServers: [] } });
+        // No direct candidate may be emitted during a relay-only test.
+        const rtcConfig = relay ? { iceServers: [relay], iceTransportPolicy: 'relay' } : { iceServers: [] };
+        await this.room.connect(url, token, { autoSubscribe: false, rtcConfig });
         if (!this.room.localParticipant.isE2EEEnabled) throw Error('E2EE was not enabled');
     }
 

@@ -1,4 +1,4 @@
-name: Messenger Alpha25 encrypted sender media
+name: Messenger Alpha25 relay-only conference
 on:
   push:
     branches: [qa/messenger-alpha25-sender-media]
@@ -7,7 +7,7 @@ permissions:
   actions: read
 env:
   SDK_SOURCE: 8f05e86d9a2b857d3ba7fe2abd8d5581349be8b6
-  CHECK_SHA: 177efb0b37afb29abf292b6f41f3a02391ca5169
+  CHECK_SHA: 5219ceda1ae078ad170ca3555efed2dbc7d155f9
 jobs:
   twenty:
     runs-on: ubuntu-24.04
@@ -107,7 +107,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/conference-sfu"
           tar -xzf "$archive" -C "$RUNNER_TEMP/conference-sfu"
           echo "LIVEKIT_SERVER=$RUNNER_TEMP/conference-sfu/livekit-server" >> "$GITHUB_ENV"
-      - name: Verify twenty encrypted senders, admission, audio and video
+      - name: Prepare a disposable media relay
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo systemctl mask --runtime coturn.service
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$sources"
+          options=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+          sudo apt-get "${options[@]}" update -qq
+          sudo apt-get "${options[@]}" install -y --no-install-recommends coturn
+          command -v turnserver
+      - name: Require twenty encrypted senders over relay-only UDP and TCP
         shell: bash
         run: |
           set -euo pipefail
@@ -118,6 +129,7 @@ jobs:
             ip link add eth0 type dummy
             ip link set eth0 up
             ip address add 192.0.2.1/24 dev eth0
+            ip address add 192.0.2.2/32 dev eth0
             ip route add default dev eth0
-            exec sudo -u "$1" env VELLIVEX_ISOLATED_TEST_NIC=1 HOME="$2" PATH="$3" LIVEKIT_SERVER="$4" LIVEKIT_CLIENT_DIST="$5" CHROME_EXECUTABLE="$6" TEST_CLASSES="$7" JAVA_BIN="$8" TEST_PYTHON="$9" node apps/messenger/pilots/conference/tests/media.mjs
+            exec sudo -u "$1" env VELLIVEX_ISOLATED_TEST_NIC=1 VELLIVEX_RELAY_TEST=1 HOME="$2" PATH="$3" LIVEKIT_SERVER="$4" LIVEKIT_CLIENT_DIST="$5" CHROME_EXECUTABLE="$6" TEST_CLASSES="$7" JAVA_BIN="$8" TEST_PYTHON="$9" node apps/messenger/pilots/conference/tests/media.mjs
           ' test "$(id -un)" "$HOME" "$PATH" "$LIVEKIT_SERVER" "$LIVEKIT_CLIENT_DIST" "$CHROME_EXECUTABLE" "$TEST_CLASSES" "$JAVA_BIN" "$TEST_PYTHON"
