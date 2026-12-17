@@ -21,9 +21,16 @@ class ParticipantKeys extends BaseKeyProvider {
 // Only record enums and counts for diagnostics. SDP, IP addresses and credentials stay private.
 window.iceDiagnostics = [];
 const sessions = new Set();
+// Pin the synthetic test's network profile at the browser boundary for every
+// transport, including those recreated when a contender retries admission.
+let fixtureRelay;
+function fixtureOptions(value) {
+    if (!fixtureRelay) return value;
+    return { ...value, iceServers: [fixtureRelay], iceTransportPolicy: 'relay' };
+}
 window.RTCPeerConnection = class extends RTCPeerConnection {
     constructor(...options) {
-        super(...options);
+        super(fixtureOptions(options[0]));
         sessions.add(this);
         const record = { ice: this.iceConnectionState, gathering: this.iceGatheringState, local: 0, remote: 0, localTypes: [], remoteTypes: [], successfulPairs: 0 };
         window.iceDiagnostics.push(record);
@@ -47,6 +54,10 @@ window.RTCPeerConnection = class extends RTCPeerConnection {
         });
     }
 
+    setConfiguration(value) {
+        return super.setConfiguration(fixtureOptions(value));
+    }
+
     addIceCandidate(candidate) {
         if (candidate?.candidate) {
             this.safeCounts.remote++;
@@ -59,6 +70,20 @@ window.RTCPeerConnection = class extends RTCPeerConnection {
 };
 
 class TestPhone {
+    async receivedMediaBytes() {
+        // Codec loss concealment can play synthetic audio after transport loss.
+        // Count actual received media here instead of decoder output.
+        let bytes = 0;
+        for (const pc of sessions) {
+            if (pc.connectionState === 'closed') continue;
+            const stats = await pc.getStats();
+            for (const s of stats.values()) {
+                if (s.type === 'inbound-rtp') bytes += s.bytesReceived || 0;
+            }
+        }
+        return bytes;
+    }
+
     async selectedRelays() {
         const chosen = [];
         for (const pc of sessions) {
@@ -68,10 +93,9 @@ class TestPhone {
                 if (transport.type !== 'transport' || !transport.selectedCandidatePairId) continue;
                 const pair = stats.get(transport.selectedCandidatePairId);
                 const local = stats.get(pair?.localCandidateId);
-                if (pair?.state !== 'succeeded' || local?.candidateType !== 'relay' ||
-                        pc.getConfiguration().iceTransportPolicy !== 'relay') {
-                    throw Error('A selected connection did not use an authenticated relay');
-                }
+                if (pc.getConfiguration().iceTransportPolicy !== 'relay') throw Error('Direct connection policy');
+                if (pair?.state !== 'succeeded') throw Error('Pair state ' + pair?.state);
+                if (local?.candidateType !== 'relay') throw Error('Local candidate type ' + local?.candidateType);
                 if (!['udp', 'tcp'].includes(local.relayProtocol)) throw Error('Missing relay transport');
                 chosen.push(local.relayProtocol);
             }
@@ -84,6 +108,7 @@ class TestPhone {
     }
 
     async join(url, token, relay) {
+        fixtureRelay = relay;
         this.keyProvider = new ParticipantKeys();
         this.worker = new Worker('/worker.js');
         this.room = new Room({

@@ -283,9 +283,11 @@ try {
     for (let i = 0; i < capacity; i += 3) {
         await Promise.all(roster.slice(i, i + 3).map((id, j) => pages.get(id).evaluate(index => phone.microphone(index), i + j)));
     }
-    if (relayMode) await requireRelays(roster);
     const allDirections = capacity * (capacity - 1);
     const allTalking = await observe(roster, current => heardDirections(roster, current, roster) === allDirections, 45000);
+    // WebRTC can select a candidate pair before it has finished its first
+    // connectivity check. Require a completed exchange before inspecting stats.
+    if (relayMode) await requireRelays(roster);
     const sources = await Promise.all(roster.map(id => pages.get(id).evaluate(() => phone.outgoingAudio())));
     console.log('Publishing twenty real audio sources:', JSON.stringify(sources));
     logCounts('Encrypted audio while twenty sources spoke:', allTalking.last);
@@ -319,16 +321,38 @@ try {
         console.log('Decoded encrypted speaker window', i / 4 + 1, positive, '/', target);
         if (!window.passed) logCounts('Receiver counts for the incomplete speaker window:', window.last);
     }
-    if (relayMode) await requireRelays(roster);
+    assert.deepEqual(new Set((await rpc('ListParticipants', { room })).participants.map(p => p.identity)), new Set(roster));
+    if (relayMode) {
+        await requireRelays(roster);
+        const traffic = () => Promise.all(roster.map(id => pages.get(id).evaluate(() => phone.receivedMediaBytes())));
+        const before = await traffic();
+        assert(before.every(n => n > 0), 'Every participant must receive media before the outage');
+        // Negative control. Stop only the namespace's disposable relay.
+        // No direct fallback may carry any fresh media packets afterwards.
+        const stopped = once(turn, 'exit');
+        turn.kill('SIGTERM');
+        await Promise.race([stopped, delay(3000)]);
+        if (turn.exitCode === null && turn.signalCode === null) {
+            turn.kill('SIGKILL');
+            await stopped;
+        }
+        await speak(roster, roster);
+        await delay(1800);
+        const afterStop = await traffic();
+        await delay(2500);
+        const final = await traffic();
+        assert(final.every((n, i) => n <= afterStop[i]),
+            'Media still arrived after stopping the isolated relay');
+        console.log('PASS relay cutoff stopped inbound media across the whole conference.');
+    }
     assert(allTalking.passed, 'All simultaneous speakers must be heard');
     assert.equal(verified, allDirections, 'Every speaker must reach all nineteen listeners with decoded audio');
     assert(allCameras.passed, 'Each of the twenty active cameras must be decoded by another member');
-    assert.deepEqual(new Set((await rpc('ListParticipants', { room })).participants.map(p => p.identity)), new Set(roster));
     console.log('PASS: each of twenty members could speak and be heard by the other nineteen, with new decoded samples and energy for all 380 directions.');
 } finally {
     await Promise.all(browsers.map(browser => browser.close()));
     website?.close();
-    if (turn && turn.exitCode === null && turn.pid) {
+    if (turn && turn.exitCode === null && turn.signalCode === null && turn.pid) {
         const ended = once(turn, 'exit');
         turn.kill('SIGTERM');
         await Promise.race([ended, delay(2500)]);
