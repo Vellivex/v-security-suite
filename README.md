@@ -6,15 +6,15 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 28 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha28/Vellivex-Messenger-0.1.0-alpha28-universal.apk)**
+**[Download Vellivex Messenger Alpha 29 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha29/Vellivex-Messenger-0.1.0-alpha29-universal.apk)**
 
-This test release adds combined chat backups, controls for hiding a message on linked devices, timed text files, group delivery details and camera-free entry to video calls. Use a test account on a supported 64-bit device running Android 8 or later. Live calls still support up to three people.
+Alpha 29 keeps one-to-one calls connecting if a screen turns off. The camera pauses until you turn it back on. To answer verified incoming calls while chats stay locked, go to **Your profile → App Lock → Answer calls without app PIN**. It starts off. Enabling it lets anyone holding your Android-unlocked phone answer voice or video calls. Use a test account on a supported 64-bit device running Android 8 or later. Live calls still support up to three people.
 
-To update, verify your chat backup and keep the account recovery key safe. Open the APK and choose **Update**. Stop if asked to uninstall or clear storage. Create fresh group invitation links after updating.
+To update, verify your chat backup and keep the account recovery key safe. Open the APK and choose **Update**. Stop if asked to uninstall or clear storage. Update both phones. Checks on physical devices, including GrapheneOS, are still needed.
 
-**SHA-256** `7b12466261067d47d437feae784fb340d2f1e4a3bc7136d5d02d660c20017b20`
+**SHA-256** `6e623767b27692d2e01fb76b334149c69b8933223ee4580a1db4d58823790bb7`
 
-Previous release · [Download Vellivex Messenger Alpha 27 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha27/Vellivex-Messenger-0.1.0-alpha27-universal.apk) · [Alpha 27 release notes](https://www.vellivex.com/blog/messenger-alpha27-android-download)
+Previous release · [Download Vellivex Messenger Alpha 28 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha28/Vellivex-Messenger-0.1.0-alpha28-universal.apk) · [Alpha 28 release notes](https://www.vellivex.com/blog/messenger-alpha28-android-download)
 
 ## Other tools
 
