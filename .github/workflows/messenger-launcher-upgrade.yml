@@ -1,0 +1,71 @@
+name: Verify signed Messenger updates through the Android launcher
+on:
+  push:
+    branches: [qa/messenger-alpha28-launcher]
+permissions: {}
+jobs:
+  launcher:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-alpha28-launcher'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [35, 36]
+        previous: [26, 27]
+    env:
+      QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      API_LEVEL: ${{ matrix.api }}
+      FROM: ${{ matrix.previous }}
+    steps:
+      - name: Get the public QA source and test detection of missing or disabled packages
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          git init --quiet .
+          git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD^)" = "c0589e1c83bf7ade7aa4a906b3a564cc1d160381"
+          python3 -I -B apps/messenger/scripts/tests/test-launcher-upgrade.py
+      - name: Verify the exact public APKs and signing certificate
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ ! -x "$bin/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+          fi
+          for release in "$FROM" 28; do
+            case "$release" in
+              26) sha=af9a2675fb9c9a454a8464e2dde1aff18c3ef24a6b1a2b9c2d9c07d23cdb878c ;;
+              27) sha=180f326e3b2dd2fcd1e527fb87b97874a032db6f08c5c1d8e8d4c9de22370aa1 ;;
+              28) sha=7b12466261067d47d437feae784fb340d2f1e4a3bc7136d5d02d660c20017b20 ;;
+              *) exit 1 ;;
+            esac
+            apk="$RUNNER_TEMP/alpha$release.apk"
+            build="0.1.0-alpha$release"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 \
+              "https://github.com/Vellivex/v-security-suite/releases/download/messenger-v$build/Vellivex-Messenger-$build-universal.apk" -o "$apk"
+            echo "$sha  $apk" | sha256sum -c -
+            "$bin/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 3aac05cadcd0cb90dff2474118586d537ce45cf177f237aa90a84a6ed3400df2' "$RUNNER_TEMP/cert"
+            "$bin/aapt" dump badging "$apk" > "$RUNNER_TEMP/manifest"
+            grep -F "package: name='com.vellivex.messenger.alpha' versionCode='$release'" "$RUNNER_TEMP/manifest"
+            grep -F "launchable-activity: name='com.vellivex.messenger.MainActivity'" "$RUNNER_TEMP/manifest"
+          done
+      - name: Check package visibility, real launcher taps and restart on a fresh emulator
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          tools="$sdk/cmdline-tools/latest/bin"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/launcher-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          image="system-images;android-$API_LEVEL;google_apis;x86_64"
+          "$tools/sdkmanager" --install emulator platform-tools "$image"
+          if [[ ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+          printf 'no\n' | "$tools/avdmanager" create avd --name launcher-test --package "$image" --device pixel_7
+          "$sdk/emulator/emulator" -avd launcher-test -port 5554 -accel on -gpu swiftshader -memory 3072 -cores 2 \
+            -no-window -no-audio -no-snapshot -no-boot-anim >"$RUNNER_TEMP/launcher-emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 -I -B apps/messenger/scripts/check-launcher-upgrade.py \
+            "$RUNNER_TEMP/alpha$FROM.apk" "$RUNNER_TEMP/alpha28.apk" "$FROM" 28
