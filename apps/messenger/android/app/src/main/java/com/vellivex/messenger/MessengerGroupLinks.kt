@@ -14,6 +14,20 @@ private const val GROUP_LINK_PATH = "https://www.vellivex.com/invite#/group/"
 private const val GROUP_REQUEST_BODY = "Request to join a group"
 internal const val GROUP_REQUEST_FIELD = "com.vellivex.group_request.v1"
 private const val LINK_LIFETIME = 7L * 24 * 60 * 60 * 1000
+internal enum class GroupLinkDuration(val label: String, val millis: Long) {
+    Hour("1 hour", 3_600_000L), Day("1 day", 86_400_000L), Week("7 days", LINK_LIFETIME)
+}
+
+// Bind to the exact events, not just to today's power levels. Losing invitation
+// rights and later regaining the same role must never reactivate a shared URL.
+internal fun groupLinkBinding(room: String, actor: String, power: String, membership: String): String {
+    val fields = listOf(room, actor, power, membership)
+    require(fields.all { it.isNotBlank() && '\u0000' !in it })
+    val input = fields.joinToString("\u0000").encodeToByteArray()
+    return linkEncoder.encodeToString(MessageDigest.getInstance("SHA-256").digest(input))
+}
+
+private val bindingPattern = Regex("[a-zA-Z0-9_-]{43}")
 private val codePattern = Regex("[a-zA-Z0-9_-]{32}")
 private val linkEncoder = Base64.getUrlEncoder().withoutPadding()
 
@@ -24,7 +38,7 @@ data class MessengerGroupRequest(internal val code: String) {
 internal data class GroupReview(val roomId: String, val title: String, val applicant: String, val eventId: String,
     val actor: String, val link: ActiveGroupLink)
 
-internal data class ActiveGroupLink(val code: String, val expires: Long, val once: Boolean) {
+internal data class ActiveGroupLink(val code: String, val expires: Long, val once: Boolean, val binding: String) {
     override fun toString() = "ActiveGroupLink"
 }
 
@@ -68,21 +82,26 @@ internal class GroupLinkStore(private val directory: File) {
 
     fun active(room: String, now: Long = System.currentTimeMillis()): ActiveGroupLink? {
         val path = file("group-link-", room)
-        if (!path.isFile || path.length() !in 34L..64L) return null
-        // Accept the prior two-field format as a reusable link until its original expiry.
+        if (!path.isFile || path.length() !in 78L..128L || now < 0L) return null
+        // Earlier links have no proof of which admin permissions issued them.
+        // Require a fresh link instead of rebinding one from before the update.
         val fields = path.readText().split(' ')
-        if (fields.size != 2 && !(fields.size == 3 && fields[2] == "once")) return null
-        val expiry = fields[0].toLongOrNull() ?: return null
-        if (now < 0L || expiry <= now || expiry - now > LINK_LIFETIME || !codePattern.matches(fields[1])) return null
-        return ActiveGroupLink(fields[1], expiry, fields.size == 3)
+        if (fields.size != 5 || fields[2] !in setOf("once", "reuse") ||
+            !bindingPattern.matches(fields[3]) || !codePattern.matches(fields[1])) return null
+        val issued = fields[0].toLongOrNull()?.takeIf { it in 0L..now } ?: return null
+        val duration = GroupLinkDuration.entries.singleOrNull { it.name == fields[4] } ?: return null
+        if (issued > Long.MAX_VALUE - duration.millis || now - issued >= duration.millis) return null
+        return ActiveGroupLink(fields[1], issued + duration.millis, fields[2] == "once", fields[3])
     }
 
-    fun issue(room: String, now: Long = System.currentTimeMillis(), once: Boolean = false): String {
+    fun issue(room: String, binding: String, now: Long = System.currentTimeMillis(), once: Boolean = false,
+        duration: GroupLinkDuration = GroupLinkDuration.Week): String {
+        require(bindingPattern.matches(binding) && now in 0L..Long.MAX_VALUE - duration.millis)
         val code = linkEncoder.encodeToString(ByteArray(24).also(SecureRandom()::nextBytes))
         val next = File.createTempFile("issuing-", ".tmp", directory)
         try {
-            val suffix = if (once) " once" else ""
-            next.outputStream().use { it.write("${now + LINK_LIFETIME} $code$suffix".encodeToByteArray()); it.fd.sync() }
+            val kind = if (once) "once" else "reuse"
+            next.outputStream().use { it.write("$now $code $kind $binding ${duration.name}".encodeToByteArray()); it.fd.sync() }
             Files.move(next.toPath(), file("group-link-", room).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { next.delete() }
         return code
@@ -90,8 +109,8 @@ internal class GroupLinkStore(private val directory: File) {
 
     // Serialized by the repository gate. Consume before attempting the network write,
     // so an ambiguous response or app restart cannot turn one approval into two.
-    fun claim(room: String, expected: ActiveGroupLink, now: Long = System.currentTimeMillis()): Boolean {
-        if (active(room, now) != expected) return false
+    fun claim(room: String, expected: ActiveGroupLink, binding: String, now: Long = System.currentTimeMillis()): Boolean {
+        if (expected.binding != binding || active(room, now) != expected) return false
         if (expected.once) Files.delete(file("group-link-", room).toPath())
         return true
     }
@@ -102,13 +121,16 @@ internal class GroupLinkStore(private val directory: File) {
 }
 
 internal fun mentionSuggestions(draft: String, room: MessengerRoom, ownId: String?): List<String> {
-    if (!room.isGroup || !room.peerVerified || draft.isEmpty()) return emptyList()
-    val search = draft.takeLast(256).substringAfterLast(' ').substringAfterLast('\n')
-    if (!search.startsWith("@") || ':' in search || search.drop(1).contains('@')) return emptyList()
-    return room.members.asSequence().filter {
+    if (!room.isGroup || !room.peerVerified || ownId == null || draft.isEmpty()) return emptyList()
+    val search = draft.substringAfterLast(' ').substringAfterLast('\n')
+    if (!search.startsWith("@") || search.length > 255 || ':' in search || search.drop(1).contains('@')) return emptyList()
+    val prefix = search.drop(1)
+    return room.members.filter {
         it.userId != ownId && it.verified && it.membership == MessengerMembership.Joined &&
-            it.userId.substringBefore(':').startsWith(search, true)
-    }.map { it.userId }.sorted().take(4).toList()
+            (it.userId.substringBefore(':').startsWith(search, true) ||
+                it.label?.let { label -> safeGroupLabel(label) && label.startsWith(prefix, true) } == true)
+    }.sortedWith(compareBy({ !it.userId.substringBefore(':').startsWith(search, true) }, { it.userId }))
+        .map { it.userId }.distinct().take(GROUP_MAX_MEMBERS)
 }
 
 internal fun hasGroupMention(text: String, userId: String): Boolean =

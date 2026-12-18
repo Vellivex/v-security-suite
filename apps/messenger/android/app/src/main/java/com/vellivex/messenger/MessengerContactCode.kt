@@ -30,7 +30,7 @@ internal class MessengerContactCode private constructor(
         latest?.qr != qr -> ContactCodeResult.Stale
         scanned == qr -> ContactCodeResult.Own
         scanned == "$PREFIX${1 - side}/$digits" -> ContactCodeResult.Match
-        scanned == null || scanned.length != qr.length || !pattern.matches(scanned) -> ContactCodeResult.Invalid
+        scanned == null || !isContactQr(scanned) -> ContactCodeResult.Invalid
         else -> ContactCodeResult.Mismatch
     }
 
@@ -40,6 +40,9 @@ internal class MessengerContactCode private constructor(
         private const val PREFIX = "VELLIVEX:CONTACT:1/"
         private val pattern = Regex(Regex.escape(PREFIX) + "[01]/[0-9A-F]{64}")
         private const val HEX = "0123456789ABCDEF"
+
+        // Ignore unrelated QR codes on the camera preview. In particular, never open a link.
+        fun isContactQr(value: String): Boolean = value.length == PREFIX.length + 66 && pattern.matches(value)
 
         private fun publicKey(s: String): ByteArray {
             require(s.length in 43..44)

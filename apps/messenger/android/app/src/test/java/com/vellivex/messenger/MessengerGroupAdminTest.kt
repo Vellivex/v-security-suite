@@ -9,6 +9,7 @@ class MessengerGroupAdminTest {
     private val owner = "@owner:chat.test"
     private val pat = "@pat:chat.test"
     private val lee = "@lee:chat.test"
+    private val binding = groupLinkBinding("!group:chat.test", owner, "power-one", "owner-first")
     private val users = listOf(owner, pat, lee).map { MessengerGroupMember(it, MessengerMembership.Joined, true) }
     private val power = JSONObject().put("state_default", 100).put("invite", 100)
         .put("events", JSONObject().put("org.matrix.msc3401.call.member", 0))
@@ -164,11 +165,11 @@ class MessengerGroupAdminTest {
         val group = "!group:test"
         try {
             val store = GroupLinkStore(root)
-            val first = store.issue(group, 2000)
+            val first = store.issue(group, binding, 2000)
             assertEquals(first, store.current(group, 2100))
             assertNull(store.current(group, 2000L + 7 * 24 * 60 * 60 * 1000))
             assertNull(store.current("!other:test", 2200))
-            val second = store.issue(group, 3000)
+            val second = store.issue(group, binding, 3000)
             assertNotEquals(first, second)
             assertEquals(second, store.current(group, 3100))
             assertFalse(store.decided("request"))
@@ -186,28 +187,74 @@ class MessengerGroupAdminTest {
         try {
             val group = "!private:chat.test"
             val store = GroupLinkStore(root)
-            store.issue(group, 2000, once = true)
+            store.issue(group, binding, 2000, once = true)
             val first = checkNotNull(store.active(group, 2100))
             assertTrue(first.once)
             assertFalse(first.toString().contains(first.code))
-            assertFalse(store.claim("!other:chat.test", first, 2200))
-            assertFalse(store.claim(group, first, first.expires))
-            assertFalse(store.claim(group, first.copy(once = false), 2200))
+            assertFalse(store.claim("!other:chat.test", first, binding, 2200))
+            assertFalse(store.claim(group, first, binding, first.expires))
+            assertFalse(store.claim(group, first.copy(once = false), binding, 2200))
             assertTrue(store.decide("declined"))
             assertEquals(first, GroupLinkStore(root).active(group, 2300))
-            assertTrue(store.claim(group, first, 2400))
-            assertFalse(GroupLinkStore(root).claim(group, first, 2500))
-            store.issue(group, 3000)
+            assertTrue(store.claim(group, first, binding, 2400))
+            assertFalse(GroupLinkStore(root).claim(group, first, binding, 2500))
+            store.issue(group, binding, 3000)
             val reusable = checkNotNull(store.active(group, 3100))
             assertFalse(reusable.once)
-            assertTrue(store.claim(group, reusable, 3200))
-            assertTrue(store.claim(group, reusable, 3300))
-            store.issue(group, 4000, once = true)
-            assertFalse(store.claim(group, reusable, 4100))
+            assertTrue(store.claim(group, reusable, binding, 3200))
+            assertTrue(store.claim(group, reusable, binding, 3300))
+            store.issue(group, binding, 4000, once = true)
+            assertFalse(store.claim(group, reusable, binding, 4100))
             val latest = checkNotNull(store.active(group, 4200))
             store.revoke(group)
-            assertFalse(store.claim(group, latest, 4300))
+            assertFalse(store.claim(group, latest, binding, 4300))
         } finally { root.deleteRecursively() }
+    }
+
+    @Test fun aNewPermissionOrMembershipEventRequiresANewLinkEvenIfTheRoleIsRestored() {
+        val root = Files.createTempDirectory("link-policy").toFile()
+        val group = "!group:chat.test"
+        try {
+            val store = GroupLinkStore(root)
+            for (duration in GroupLinkDuration.entries) {
+                store.issue(group, binding, 1200, once = true, duration = duration)
+                val link = checkNotNull(store.active(group, 1200))
+                assertEquals(1200 + duration.millis, link.expires)
+                assertNull(store.active(group, 1199))
+                assertNull(store.active(group, link.expires))
+                for (changed in listOf(
+                    groupLinkBinding(group, owner, "restored-power", "owner-first"),
+                    groupLinkBinding(group, owner, "power-one", "owner-rejoin"),
+                    groupLinkBinding(group, pat, "power-one", "owner-first"),
+                    groupLinkBinding("!other:chat.test", owner, "power-one", "owner-first"),
+                )) assertFalse(GroupLinkStore(root).claim(group, link, changed, 1250))
+                val saved = root.listFiles()!!.single().readText()
+                for (privateText in listOf(group, owner, "power-one", "owner-first"))
+                    assertFalse(saved.contains(privateText))
+                assertTrue(GroupLinkStore(root).claim(group, link, binding, link.expires - 1))
+            }
+            val old = store.issue(group, binding, 1200)
+            val file = root.listFiles()!!.single()
+            for (record in listOf("90000 $old", "90000 $old once", "1200 $old once $binding Forever",
+                "1200 $old reuse $binding Hour extra", "1200 $old invalid $binding Hour")) {
+                file.writeText(record)
+                assertNull(store.active(group, 1220))
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun groupLabelsHelpFindPeopleWithoutReplacingTheirVerifiedIds() {
+        val roster = users.map { it.copy(label = "Stewards") } +
+            (1..12).map { MessengerGroupMember("@helper$it:chat.test", MessengerMembership.Joined, true, label = "Stewards") } +
+            MessengerGroupMember("@notjoined:chat.test", MessengerMembership.Invited, true, label = "Stewards") +
+            MessengerGroupMember("@nobody:chat.test", MessengerMembership.Joined, false, label = "Stewards")
+        val room = MessengerRoom("!g:test", "Private", null, MessengerMembership.Joined, true, true, true, roster)
+        val matches = mentionSuggestions("Hi @stE", room, owner)
+        assertEquals(14, matches.size)
+        assertTrue(pat in matches && lee in matches && owner !in matches)
+        assertTrue(mentionSuggestions("@ste", room, null).isEmpty())
+        assertTrue(mentionSuggestions("@ste", room.copy(peerVerified = false), owner).isEmpty())
+        assertFalse(JSONObject().addGroupMentions(room, "@Stewards").has("m.mentions"))
     }
 
     @Test fun mentionsMatchFullVerifiedIdsAndDoNotDrawFromInvitations() {

@@ -131,7 +131,10 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         clearDraft(); clearPreview()
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
-    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (onceViewer != null || photosTarget != null) clearUi() }
+    val timedPreview = openedId?.let { id -> state.messages.firstOrNull { it.id == id }?.expiresAt }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        if (onceViewer != null || photosTarget != null || timedPreview != null) clearUi()
+    }
     LaunchedEffect(photosTarget, state.userId, state.selectedRoom, state.canSend) {
         if (photosTarget?.matches(state) == false) clearUi()
     }
@@ -142,7 +145,13 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     }
     LaunchedEffect(openedId, state.messages) {
         val id = openedId ?: return@LaunchedEffect
-        if (state.messages.none { it.id == id && it.attachment != null }) clearUi()
+        if (state.messages.none { it.id == id && it.liveAttachment() }) clearUi()
+    }
+    LaunchedEffect(openedId, timedPreview) {
+        val id = openedId ?: return@LaunchedEffect
+        val deadline = timedPreview ?: return@LaunchedEffect
+        kotlinx.coroutines.delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
+        if (openedId == id) clearUi()
     }
     fun task(label: String, operation: suspend () -> Unit) {
         if (runningJob?.isActive == true) return
@@ -184,12 +193,15 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 val current = repo.state.value
                 if (current.userId != owner || current.selectedRoomId != room || !current.selectedRoom.allowsMediaRead() ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
+                val latest = current.messages.firstOrNull { it.id == request.event.id } ?: return@task
+                if (latest.attachment != attachment || latest.expiresAt != request.event.expiresAt ||
+                    !latest.liveAttachment() || !request.event.liveAttachment()) return@task
                 if (destination == null) {
-                    if (openedId != request.event.id || !request.event.liveAttachment() ||
-                        current.messages.none { it.id == request.event.id && it.liveAttachment() }) return@task
+                    if (openedId != request.event.id) return@task
                     previewBytes = bytes
                     retained = true
                 } else {
+                    if (!latest.canExportAttachment()) return@task
                     withContext(Dispatchers.IO) {
                         context.contentResolver.openOutputStream(destination, "wt")?.use { it.write(bytes) }
                             ?: throw MessengerFailure("Android could not save this copy. Check the selected destination.")
@@ -327,6 +339,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     val pending = draft
     val operation = progress
     val once = onceViewer
+    val sharedDuration = state.selectedRoom?.takeUnless { it.sharedTimerUnavailable }
+        ?.let { ChatExpiry.fromMillis(it.sharedTextMillis) }
     val pane: (@Composable () -> Unit)? = when {
         once != null -> { {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -343,7 +357,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             }
         } }
         batch != null && operation == null -> { {
-            PhotoBatchReview(batch, expiry = mediaExpiry, setExpiry = { mediaExpiry = it }, online = batch.selection.matches(state) && !state.busy &&
+            PhotoBatchReview(batch, expiry = mediaExpiry, setExpiry = { mediaExpiry = it }, sharedDuration = sharedDuration,
+                online = batch.selection.matches(state) && !state.busy &&
                 state.connection == MessengerConnection.Synced && lifecycleState == Lifecycle.State.RESUMED,
                 close = ::clearUi, send = {
                     val total = batch.remaining.size
@@ -476,13 +491,19 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 Text("To ${state.selectedRoom?.title.orEmpty()} · ${state.selectedRoom?.peerId ?: "group"}")
                 reviewingShare?.let { Text("Shared file ${it.index + 1} of ${it.content.streams.size}") }
                 Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
-                MessengerMediaPreview(info, pending.bytes)
+                MessengerMediaPreview(info, pending.bytes) {
+                    MediaTimerPicker(mediaExpiry, progress == null, { mediaExpiry = it }, document = true, sharedDuration = sharedDuration)
+                }
+                if (info.kind == MessengerAttachmentKind.File && !info.isPrivateTextDocument()) {
+                    Text("Timers are available for UTF-8 text, Markdown, CSV and TSV files that open in Messenger.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
                 if (info.kind == MessengerAttachmentKind.Image) {
                     OutlinedButton(enabled = progress == null, onClick = { editing = true }) { Text("Edit photo or blur faces") }
                     Text("Apply edits to send a new JPEG without the original metadata.", style = MaterialTheme.typography.bodySmall)
                 }
-                if (info.supportsMediaTimer() && !sendOnce)
-                    MediaTimerPicker(mediaExpiry, progress == null) { mediaExpiry = it }
+                if (info.kind != MessengerAttachmentKind.File && info.supportsMediaTimer() && !sendOnce)
+                    MediaTimerPicker(mediaExpiry, progress == null, { mediaExpiry = it }, sharedDuration = sharedDuration)
                 if (info.allowsViewOnce() && state.selectedRoom?.selfNotes != true && mediaExpiry == null) {
                     Row(Modifier.fillMaxWidth().toggleable(value = sendOnce, enabled = progress == null, role = Role.Checkbox,
                         onValueChange = { sendOnce = it; copies = emptyList() }), verticalAlignment = Alignment.CenterVertically) {
@@ -588,7 +609,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             val request = confirmation
             val detail = notice
             val operation = progress
-            if (bytes != null && event.attachment != null) MessengerMediaPreview(event.attachment, bytes, revealInChat = true)
+            if (bytes != null && event.attachment != null && event.liveAttachment())
+                MessengerMediaPreview(event.attachment, bytes, revealInChat = true)
             if (request != null) {
                 Text("Download using mobile data?")
                 TextButton(onClick = { confirmation = null; read(request, approvedMobile = true) }) { Text("Download") }
@@ -631,13 +653,14 @@ internal fun MessengerMediaSettings(close: () -> Unit) {
 }
 
 @Composable
-internal fun MediaTimerPicker(choice: ChatExpiry?, enabled: Boolean, select: (ChatExpiry?) -> Unit) {
+internal fun MediaTimerPicker(choice: ChatExpiry?, enabled: Boolean, select: (ChatExpiry?) -> Unit,
+    document: Boolean = false, sharedDuration: ChatExpiry? = null) {
     var choosing by remember { mutableStateOf(false) }
     OutlinedButton(enabled = enabled, onClick = { choosing = true }, modifier = Modifier.testTag("media_timer")) {
         Text(choice?.let { "Hide media after ${it.label}" } ?: "Media timer · Off")
     }
     if (choice != null) Text("Each copy hides after ${choice.label} from the time the server receives it. " +
-        "Use Alpha 26 or later on both phones. Recipients can still capture a copy.", style = MaterialTheme.typography.bodySmall)
+        "Use Alpha ${if (document) 28 else 26} or later on all phones. Recipients can still capture a copy.", style = MaterialTheme.typography.bodySmall)
     if (choosing && enabled) {
         fun choose(duration: ChatExpiry?) {
             choosing = false
@@ -647,6 +670,12 @@ internal fun MediaTimerPicker(choice: ChatExpiry?, enabled: Boolean, select: (Ch
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Applies to this selection and its captions in each destination. The chat’s text timer stays the same.")
                 Text("Timed media can be opened in Messenger until it expires. Saving, forwarding and including it in a chat backup are disabled. Encrypted history can remain.")
+                // Copy only this duration. A later room update cannot change the reviewed selection.
+                if (sharedDuration != null && choice != sharedDuration) {
+                    TextButton(onClick = { choose(sharedDuration) }) {
+                        Text("Use shared text timer · " + sharedDuration.label)
+                    }
+                }
                 for (duration in listOf(null) + ChatExpiry.entries.sortedBy { it.millis }) {
                     TextButton(onClick = { choose(duration) }) {
                         Text((if (choice == duration) "✓ " else "") + (duration?.label ?: "Off"))

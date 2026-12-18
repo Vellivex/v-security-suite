@@ -77,17 +77,22 @@ private fun EncryptedHistoryPanel(
     var error by remember { mutableStateOf<String?>(null) }
     var completed by remember { mutableStateOf<HistoryOutcome?>(null) }
     var remove by remember { mutableStateOf(false) }
-    val exporting = selection?.action == HistoryAction.Export
+    val includeRestored = selection?.action == HistoryAction.ExportWithRestored
+    val exporting = selection?.action == HistoryAction.Export || includeRestored
     val generated = remember { if (exporting) newHistoryCode() else "" }
     val combining = selection?.action == HistoryAction.Combine
+    var savedCode by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     var localInput by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
     val key = if (exporting) generated else normalizeHistoryCode(input)
-    val archiveKey = if (combining) normalizeHistoryCode(localInput) else key
+    val archiveKey = if (combining || includeRestored) normalizeHistoryCode(localInput) else key
     fun complete(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
-    val valid = if (exporting) normalizeHistoryCode(input) == generated.takeLast(8)
-        else complete(key) && (!combining || complete(archiveKey))
+    val valid = when {
+        includeRestored -> savedCode && confirmedHistoryCode(generated, input) && complete(archiveKey) && archiveKey != key
+        exporting -> normalizeHistoryCode(input) == generated.takeLast(8)
+        else -> complete(key) && (!combining || complete(archiveKey))
+    }
     val result = completed
     val history = result?.history
     val access = LocalChatArchive.current
@@ -112,10 +117,11 @@ private fun EncryptedHistoryPanel(
             try {
                 if (request.action == HistoryAction.Import || combining) access?.unlocked = null
                 completed = repository.transferHistory(context.contentResolver, request, key,
-                    localCode = if (combining) archiveKey else null) { message ->
+                    localCode = if (combining || includeRestored) archiveKey else null) { message ->
                     scope.launch { progress = message }
                 }
                 if (combining) { input = ""; visible = false }
+                if (includeRestored) { input = ""; localInput = ""; visible = false }
                 if (completed?.history != null) access?.available = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -125,6 +131,7 @@ private fun EncryptedHistoryPanel(
                 error = when (request.action) {
                     HistoryAction.Combine -> "Could not combine. Check both codes, available space and access to every chat. Keep both original files."
                     HistoryAction.Export -> "No verified backup was saved. Check your connection, verified chats and free space. Choose a new file to retry."
+                    HistoryAction.ExportWithRestored -> "Could not verify the new backup. Check your existing code, connection, chat access and free space. Keep your originals and choose an empty file to retry."
                     HistoryAction.SaveAttachment -> "Could not save the file. Check the backup code, chat permissions and free space."
                     else -> "Could not open this history. Use the original account, complete file and 64-character backup code."
                 }
@@ -157,11 +164,14 @@ private fun EncryptedHistoryPanel(
                         Text("Media may use mobile data. Allow space for a temporary encrypted copy. A backup holds up to 50,000 entries, 16 MB of text and metadata, and 2 GB in total.")
                         Text("Anyone with the backup and code may read its contents. Later deletions cannot change a file you already saved.")
                         Button(onClick = { select(HistoryAction.Export) }, enabled = state.connection == MessengerConnection.Synced) {
-                            Text("Create encrypted backup")
+                            Text(if (local) "Back up live chats only" else "Create encrypted backup")
                         }
                         if (state.connection != MessengerConnection.Synced) Text("Connect to create a backup.")
                         if (local) {
-                            Text("Combine another backup with the history already on this phone. Keep both original files and their codes. New backups only include live chats.")
+                            Text("Save one new file with live chats and eligible restored messages and attachments. Current messages take priority. Keep your originals and their codes.")
+                            Button(onClick = { select(HistoryAction.ExportWithRestored) },
+                                enabled = state.connection == MessengerConnection.Synced) { Text("Back up live and restored chats") }
+                            Text("You can also combine a second backup with the restored history on this phone. This only changes the local copy.")
                             OutlinedButton(onClick = { select(HistoryAction.Combine) },
                                 enabled = state.connection == MessengerConnection.Synced) { Text("Combine with another backup") }
                             Text("Restoring instead replaces your local archive after verification. Current conversations stay unchanged.")
@@ -210,46 +220,77 @@ private fun EncryptedHistoryPanel(
                         if (exporting) {
                             Text("Backup saved and verified", style = MaterialTheme.typography.titleMedium)
                             Text("Saved " + result.summary.messages + " messages including " + result.summary.attachments + " attachments.")
-                            if (result.summary.unavailable > 0) Text("Unavailable media messages skipped: " + result.summary.unavailable)
+                            if (includeRestored) {
+                                Text("Messages from restored history · " + result.restoredAdded)
+                                Text("The original copy on this phone still uses its old code.")
+                                if (result.restoredExcluded > 0) Text("Skipped " + result.restoredExcluded + " restored messages because of privacy settings or chat access.")
+                            }
+                            if (result.summary.unavailable > 0) Text("Unavailable media messages skipped · " + result.summary.unavailable)
                             Text("Keep your backup code separate from the file. You will need it to read or restore this history.")
                         } else Text("Attachment saved to the selected location.")
                     }
                     else -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (exporting) {
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) entry@{
+                        if (exporting && (!includeRestored || !savedCode)) {
                             Text("Save this backup code separately", style = MaterialTheme.typography.titleMedium)
                             Text("This code opens only this backup. If you lose it, we cannot restore this file.")
                             Text(generated.chunked(8).chunked(2).joinToString("\n") { it.joinToString(" ") },
                                 fontFamily = FontFamily.Monospace)
+                            if (includeRestored) {
+                                Text("You’ll need all 64 characters to confirm the new code and your existing code to unlock the restored copy. This applies only to this export.")
+                                Button(onClick = { savedCode = true }) { Text("I saved the new code") }
+                                return@entry
+                            }
+                        } else if (includeRestored) {
+                            Text("Verify the archive on this phone and confirm the new 64-character code. The new file will open with the new code alone.")
+                            Text("Only eligible restored messages and files from verified chats are added. If a file no longer downloads, its matching archived copy can be included. Sender details come from your archive. Daily backups stay unchanged.")
                         } else {
                             if (combining) {
                                 Text("Enter both 64-character codes. The combined copy stays on this phone under the existing local code. For duplicate messages, this phone’s copy wins. Both external files stay unchanged.")
                                 Text("All chats must still be verified and accessible. Combining needs space for the incoming file and the combined copy.")
-                                OutlinedTextField(localInput, { if (it.length <= 96) localInput = it },
-                                    label = { Text("Current local archive code") },
-                                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                                    modifier = Modifier.fillMaxWidth())
                             } else Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
                             if (selection.action == HistoryAction.Import) Text("This replaces any restored archive on this phone after verification. Only verified chats you can still access are shown.")
                             if (selection.action == HistoryAction.SaveAttachment) Text("Saving this attachment makes an unencrypted copy outside Messenger.")
                         }
+                        if (combining || includeRestored) {
+                            OutlinedTextField(localInput, { if (it.length <= 96) localInput = it },
+                                label = { Text("Current local archive code") },
+                                visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                                modifier = Modifier.fillMaxWidth())
+                        }
                         OutlinedTextField(input, { if (it.length <= 96) input = it },
-                            label = { Text(if (exporting) "Last 8 characters" else if (combining) "Incoming backup code" else "Backup code") },
+                            label = { Text(when {
+                                includeRestored -> "Confirm new backup code"
+                                exporting -> "Last 8 characters"
+                                combining -> "Incoming backup code"
+                                else -> "Backup code"
+                            }) },
                             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                             modifier = Modifier.fillMaxWidth())
+                        if (includeRestored && normalizeHistoryCode(input).length >= 64 && !confirmedHistoryCode(generated, input))
+                            Text("The new code does not match.", color = MaterialTheme.colorScheme.error)
+                        if (includeRestored && archiveKey == key)
+                            Text("Enter the previous code for the archive on this phone.", color = MaterialTheme.colorScheme.error)
                         TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide code" else "Show code") }
                         Button(onClick = { transfer(selection) }, enabled = valid) {
                             Text(when (selection.action) {
                                 HistoryAction.Schedule -> "Enable daily backups"
                                 HistoryAction.Export -> "Encrypt and save"
+                                HistoryAction.ExportWithRestored -> "Verify and save both histories"
                                 HistoryAction.Import -> "Verify and restore"
                                 HistoryAction.Combine -> "Verify and combine"
                                 HistoryAction.SaveAttachment -> "Save decrypted copy"
                                 HistoryAction.Reopen -> "Read history"
                             })
                         }
+                        if (includeRestored) TextButton(onClick = {
+                            savedCode = false
+                            input = ""
+                            localInput = ""
+                            visible = false
+                        }) { Text("Back to new code") }
                     }
                 }
             }

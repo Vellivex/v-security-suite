@@ -52,6 +52,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
     var choice by remember { mutableStateOf<SafetyChoice?>(null) }
     var reason by remember { mutableStateOf<SafetyReport?>(null) }
     var accountWide by remember(account, room.id, person) { mutableStateOf(false) }
+    var linked by remember(account, room.id, target.eventId) { mutableStateOf(false) }
     var pending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val expired = target.eventId != null && message == null
@@ -65,7 +66,8 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                 SafetyChoice.Block -> person != null && repo.changeBlock(account, person, group = false, block = true, accountWide = accountWide)
                 SafetyChoice.Group -> repo.changeBlock(account, room.id, group = true, block = true, accountWide = accountWide)
                 SafetyChoice.Hide, SafetyChoice.Clear, SafetyChoice.Retract ->
-                    repo.removeMessage(account, room.id, target.eventId, action == SafetyChoice.Retract)
+                    repo.removeMessage(account, room.id, target.eventId, action == SafetyChoice.Retract,
+                        linked = action == SafetyChoice.Hide && linked)
                 SafetyChoice.Report -> reason?.let { repo.reportSafety(account, room.id, target.eventId, it) } == true
                 SafetyChoice.Sent -> true
             }
@@ -109,9 +111,22 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                     Text(if (accountWide) ACCOUNT_BLOCK_NOTICE + " If sync fails, this phone will still block them until sign-out."
                         else "This phone only. The block ends when you unblock or sign out.")
                 }
-                SafetyChoice.Hide, SafetyChoice.Clear -> Text(
-                    (if (action == SafetyChoice.Clear) "Hide this chat’s history through the latest visible message?" else "Hide this message on this phone?") +
-                        " Copies may remain in encrypted storage, on other devices and in backups. Signing in again after sign-out may restore them.")
+                SafetyChoice.Hide, SafetyChoice.Clear -> {
+                    if (action == SafetyChoice.Hide && message?.mayHideOnLinkedDevices() == true) {
+                        androidx.compose.foundation.layout.Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Checkbox(checked = linked, onCheckedChange = { linked = it }, enabled = enabled)
+                            Text("Also hide on my linked devices")
+                        }
+                    }
+                    when {
+                        action == SafetyChoice.Clear -> Text("Hide this chat’s history through the latest visible message on this phone?")
+                        linked -> Text("Hide this message here and send its chat and message IDs through encrypted Note to Self? " +
+                            "This sets up private notes if needed. Other participants keep their copy. " +
+                            "Compatible devices hide the message when they sync the request. Offline or older devices can miss it.")
+                        else -> Text("Hide this message on this phone only?")
+                    }
+                    Text("Copies may remain in encrypted storage, on other devices and in backups. Signing in again after sign-out may restore them.")
+                }
                 SafetyChoice.Retract -> Text("Ask the server to remove this message from the conversation for everyone? Previously saved copies, uploads and backups may remain.")
                 SafetyChoice.Report -> {
                     Text("Choose a reason. Your report shares your account, the conversation and any selected message ID with the server moderator. It does not include message text or attachments.")

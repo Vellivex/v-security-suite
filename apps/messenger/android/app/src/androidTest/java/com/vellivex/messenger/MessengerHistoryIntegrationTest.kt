@@ -40,16 +40,22 @@ class MessengerHistoryIntegrationTest {
             val attachment = "Example file $id".encodeToByteArray()
             assertTrue(peer.sendMessage(regular))
             assertTrue(peer.sendTimedText(room, timed, ChatExpiry.Hour))
+            assertTrue(peer.sendAttachment(room, "temporary.txt", "text/plain", timed.encodeToByteArray(),
+                mediaExpiry = ChatExpiry.Hour))
             assertTrue(peer.sendAttachment(room, "sample.txt", "text/plain", attachment))
-            withTimeout(60_000L) {
+            val received = withTimeout(60_000L) {
                 source.state.first { state ->
                     state.connection == MessengerConnection.Synced &&
                         state.messages.any { it.text == regular } &&
                         state.messages.any { it.text == timed && it.expiresAt != null } &&
+                        state.messages.any { it.attachment?.name == "temporary.txt" && it.expiresAt != null } &&
                         state.messages.any { it.attachment?.name == "sample.txt" }
                 }
             }
             source.closeRoom()
+            verifyPortableBackup(source, owner, room, received.messages.first { it.text == regular },
+                received.messages.first { it.text == timed },
+                received.messages.first { it.attachment?.name == "temporary.txt" })
             val historyCode = newHistoryCode()
             val saved = source.historyFile(owner)
             HistoryWriter(saved.outputStream(), owner, historyCode).use { writer ->
@@ -59,6 +65,8 @@ class MessengerHistoryIntegrationTest {
             val index = readHistoryIndex(saved, owner, historyCode)
             assertTrue(index.rows.any { it.body == regular })
             assertFalse(index.rows.any { it.body == timed })
+            assertFalse(index.rows.any { it.attachment?.name == "temporary.txt" })
+            assertFalse(index.rows.any { it.id == "\$archive-file" })
             assertEquals(1, index.counts.attachments)
             assertEquals(0, index.counts.unavailable)
             assertTrue(runCatching { peer.historyFile(owner) }.isFailure)
@@ -125,6 +133,73 @@ class MessengerHistoryIntegrationTest {
             recovery.fill('\u0000')
             clients.forEach { it.close() }
             names.forEach { MessengerSessionStore(context, it).clear() }
+        }
+    }
+
+    private suspend fun verifyPortableBackup(
+        source: MatrixRepository, owner: String, room: String, current: MessengerMessage, timed: MessengerMessage,
+        timedFile: MessengerMessage,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val resolver = context.contentResolver
+        val restoreCode = newHistoryCode()
+        val newCode = newHistoryCode()
+        val oldFile = "Only in the archive".encodeToByteArray()
+        val media = MessengerAttachment(MessengerAttachmentKind.File, "archive.txt", "text/plain", oldFile.size.toLong())
+        val local = source.historyFile(owner)
+        check(!local.exists())
+        val out = File.createTempFile("portable-", ".vxh", context.cacheDir)
+        try {
+            // An imported file cannot override a current edit or reintroduce a timed message.
+            HistoryWriter(local.outputStream(), owner, restoreCode).use { writer ->
+                writer.append(HistoryLine(room, "Old", current.id, current.sender, current.timestampMillis, "Earlier"), null)
+                writer.append(HistoryLine(room, "Old", timed.id, timed.sender, timed.timestampMillis, "Old timed copy"), null)
+                writer.append(HistoryLine(room, "Old", timedFile.id, timedFile.sender,
+                    timedFile.timestampMillis, "Old timed file", media), oldFile)
+                writer.append(HistoryLine(room, "Old", "\$archive-file", owner, 100, "Older file", media), oldFile)
+                writer.finish(0)
+            }
+            val sourceBytes = local.readBytes()
+            withTimeout(60_000L) { source.blockSync.first { it.current } }
+            val request = HistorySelection(owner, HistoryAction.ExportWithRestored, Uri.fromFile(out),
+                store = checkNotNull(source.historyStoreId(owner)))
+            assertTrue(runCatching { source.transferHistory(resolver, request, newCode) {} }.isFailure)
+            assertTrue(runCatching {
+                source.transferHistory(resolver, request, newCode, localCode = newHistoryCode()) {}
+            }.isFailure)
+            assertTrue(runCatching {
+                source.transferHistory(resolver, request, newCode, HistoryOutput({}, { Uri.fromFile(out) }), restoreCode) {}
+            }.isFailure)
+            assertEquals(0L, out.length())
+            val result = source.transferHistory(resolver, request, newCode, localCode = restoreCode) {}
+            assertEquals(1, result.restoredAdded)
+            assertArrayEquals(checkNotNull(result.written), checkNotNull(result.readBack))
+            val portable = readHistoryIndex(out, owner, newCode)
+            assertEquals(current.text, portable.rows.single { it.id == current.id }.body)
+            assertTrue(portable.rows.none { it.id == timed.id || it.id == timedFile.id || it.attachment?.name == "temporary.txt" })
+            assertArrayEquals(oldFile, readHistoryAttachment(out, owner, newCode, portable.rows.single { it.id == "\$archive-file" }))
+            assertTrue(runCatching { readHistoryIndex(out, owner, restoreCode) }.isFailure)
+            val first = out.readBytes()
+            assertTrue(runCatching {
+                source.transferHistory(resolver, request, newHistoryCode(), localCode = restoreCode) {}
+            }.isFailure)
+            assertArrayEquals(first, out.readBytes())
+            // Even a valid archive code cannot opt an ordinary export into adding old records.
+            val ordinary = File.createTempFile("live-only-", ".vxh", context.cacheDir)
+            try {
+                val liveCode = newHistoryCode()
+                val onlyLive = HistorySelection(owner, HistoryAction.Export, Uri.fromFile(ordinary), store = request.store)
+                val receipt = source.transferHistory(resolver, onlyLive, liveCode, localCode = restoreCode) {}
+                assertEquals(0, receipt.restoredAdded)
+                val live = readHistoryIndex(ordinary, owner, liveCode)
+                assertTrue(live.rows.any { it.id == current.id })
+                assertTrue(live.rows.none { it.id == "\$archive-file" || it.id == timedFile.id || it.id == timed.id })
+            } finally { ordinary.delete() }
+            assertArrayEquals(sourceBytes, local.readBytes())
+            assertNull(source.state.value.selectedRoomId)
+        } finally {
+            out.delete()
+            local.delete()
         }
     }
 }

@@ -4,6 +4,12 @@ const host=window.MessengerGroupCall;
 let seat, mesh, snapshot, updated=0, queue=Promise.resolve(), stopped=false, video=false;
 let mediaRelay, relayOnly = false;
 const streams=new Map();
+let focus=-1;
+function focusSeat(index){
+  if(![0,1,-1].includes(index))return;
+  focus=index;
+  for(const tile of streams.values()) tile.figure.classList.toggle('focus',tile.index===focus);
+}
 function stop(){
   if(stopped)return;
   stopped=true;
@@ -11,18 +17,29 @@ function stop(){
   mesh?.stop();
   seat?.close();
   for(const node of document.querySelectorAll('video'))node.srcObject=null;
+  streams.clear();
 }
 function failed(){if(!stopped){stop();host.failed();}}
 function refresh(room){snapshot=room;updated=performance.now();seat?.revalidate(room);}
 function streamFor(user,stream){
-  if(stopped||streams.get(user)===stream)return;
-  const figure=document.createElement('figure');
-  const player=document.createElement('video');
-  player.autoplay=true;player.playsInline=true;player.muted=false;
-  const name=document.createElement('figcaption');name.textContent=user;
-  figure.append(player,name);document.querySelector('main').append(figure);
-  streams.set(user,stream);player.srcObject=stream;
-  player.play().catch(failed);
+  if(stopped)return;
+  const index=seat.peers.indexOf(user);
+  if(index<0)return;
+  let tile=streams.get(user);
+  if(!tile){
+    const figure=document.createElement('figure'), player=document.createElement('video');
+    player.autoplay=true;player.playsInline=true;player.muted=false;
+    const name=document.createElement('figcaption');name.textContent=user;
+    figure.append(player,name);document.querySelector('main').append(figure);
+    figure.style.order=String(index);
+    tile={figure,player,index};streams.set(user,tile);
+    focusSeat(focus);
+  }
+  tile.figure.classList.toggle('audio',stream.getVideoTracks().length===0);
+  if(tile.player.srcObject!==stream){
+    tile.player.srcObject=stream;
+    tile.player.play().catch(failed);
+  }
 }
 async function handle(cmd){
   if(stopped)return;
@@ -46,12 +63,12 @@ async function handle(cmd){
     }
     case 'start': {
       if(!seat.ready||mesh)throw Error();
-      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,
+      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,onSpeaker:index=>host.activeSpeaker(index),
         onActivity:(index,token)=>host.callActivity(index,token),authority:{
         read:async()=>{if(stopped || performance.now()-updated>4200)throw Error();return snapshot;},
         subscribe:()=>()=>{},
       },send:box=>host.send(JSON.stringify(box)),onRemote:streamFor,
-        onLocal:stream=>{if(video)document.getElementById('self').srcObject=stream;},
+        onLocal:stream=>{if(video){const preview=document.getElementById('self');preview.srcObject=stream;preview.hidden=false;}},
         onState:value=>host.status(value),onClose:()=>{if(!stopped){stop();host.failed();}}});
       await mesh.start();if(!stopped)host.linksReady();
       break;
@@ -67,6 +84,7 @@ window.groupCommand = raw=>{
     if(stopped)return;
     if(cmd.op==='lease'){refresh(cmd.room);return;}
     if(cmd.op==='mute'){mesh?.setMuted(cmd.value===true);return;}
+    if(cmd.op==='focus'){focusSeat(cmd.value);return;}
     if(cmd.op==='gesture'){window.VellivexCallControls?.share(cmd.value);return;}
     if(cmd.op==='switchCamera'){
       mesh?.switchCamera().then(rear=>{

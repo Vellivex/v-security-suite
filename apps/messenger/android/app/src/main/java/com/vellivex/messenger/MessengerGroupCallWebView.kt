@@ -5,12 +5,17 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
 import androidx.annotation.Keep
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 
 internal class MessengerGroupCallWebView(val video:Boolean,private val stateChanged:(String)->Unit,private val failed:()->Unit) {
     val events = MessengerLiveCallEvents()
+    var speaker by mutableIntStateOf(-1)
+        private set
     val ready=CompletableDeferred<Unit>()
     val contribution=CompletableDeferred<JSONObject>()
     val verified=CompletableDeferred<Unit>()
@@ -27,6 +32,9 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
         private fun whenOpen(block:()->Unit){main.post { if(!closed) block() }}
         @JavascriptInterface fun callActivity(seat:Int,value:String) {
             if (seat in 0..1 && value.length <= 6) whenOpen { if (captureAllowed) events.receive(seat, value) }
+        }
+        @JavascriptInterface fun activeSpeaker(seat:Int) {
+            if (seat in -1..1) whenOpen { if (captureAllowed) speaker = seat }
         }
         @JavascriptInterface fun ready()=whenOpen { ready.complete(Unit) }
         @JavascriptInterface fun contribution(raw:String)=whenOpen {
@@ -57,6 +65,7 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
         if(closed)return
         closed=true
         captureAllowed=false
+        speaker=-1
         page.close("""if(window.groupCommand) window.groupCommand('{"op":"stop"}')""")
         ready.cancel();contribution.cancel();verified.cancel();linksReady.cancel();outgoing.close()
     }

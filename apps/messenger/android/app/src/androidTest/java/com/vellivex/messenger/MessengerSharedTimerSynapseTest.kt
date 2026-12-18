@@ -62,6 +62,7 @@ class MessengerSharedTimerSynapseTest {
             val sample = "synthetic media".encodeToByteArray()
             val mediaTimer = requireNotNull(ChatExpiry.fromMillis(12_000L))
             assertFalse(writer.sendAttachment(room, "note.pdf", "application/pdf", sample, mediaExpiry = mediaTimer))
+            assertFalse(writer.sendAttachment(room, "bad.txt", "text/plain", sample + byteArrayOf(0), mediaExpiry = mediaTimer))
             assertFalse(writer.sendAttachment(room, "once.png", "image/png", sample, viewOnce = true, mediaExpiry = mediaTimer))
             assertTrue(writer.sendAttachment(room, "note.png", "image/png", sample, caption = "Private sample",
                 mediaExpiry = mediaTimer))
@@ -73,9 +74,26 @@ class MessengerSharedTimerSynapseTest {
             assertFalse(timed.canExportAttachment() || timed.canForward() || timed.eligibleForHistory())
             val received = requireNotNull(owner.readAttachment(room, timed.id))
             try { assertArrayEquals(sample, received) } finally { received.fill(0) }
+            val text = ("Item\tQuantity\n".repeat(750) + "Complete").encodeToByteArray()
+            assertTrue(writer.sendAttachment(room, "list.tsv", "text/tab-separated-values", text,
+                caption = "Private document", mediaExpiry = mediaTimer))
+            val file = withTimeout(20_000) {
+                owner.state.first { it.messages.any { row -> row.text == "Private document" } }
+                    .messages.single { it.text == "Private document" }
+            }
+            assertEquals(file.timestampMillis + mediaTimer.millis, file.expiresAt)
+            assertFalse(file.canExportAttachment() || file.canForward() || file.eligibleForHistory())
+            val opened = requireNotNull(owner.readAttachment(room, file.id))
+            try {
+                assertArrayEquals(text, opened)
+                val doc = requireNotNull(PrivateTextDocument.inspect(requireNotNull(file.attachment), opened))
+                assertTrue(doc.page(opened, doc.pages - 1).endsWith("Complete"))
+            } finally { opened.fill(0) }
             withTimeout(20_000) {
+                for (client in listOf(owner, writer)) client.state.first { it.messages.none { m -> m.id == file.id } }
                 for (client in listOf(owner, writer)) client.state.first { it.messages.none { m -> m.id == timed.id } }
             }
+            assertNull(owner.readAttachment(room, file.id))
             assertNull(owner.readAttachment(room, timed.id))
             owner.closeRoom()
             assertTrue(owner.openRoom(room))
@@ -84,6 +102,8 @@ class MessengerSharedTimerSynapseTest {
                 owner.state.first { it.messages.any { m -> m.text == "Persistent message" && m.expiresAt == null } }
             }
             assertTrue(owner.state.value.messages.none { it.id == timed.id })
+            assertTrue(owner.state.value.messages.none { it.id == file.id })
+            assertNull(owner.readAttachment(room, file.id))
             assertNull(owner.readAttachment(room, timed.id))
         } finally {
             owner.close()

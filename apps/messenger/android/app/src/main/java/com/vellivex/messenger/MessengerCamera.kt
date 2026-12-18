@@ -5,6 +5,7 @@ package com.vellivex.messenger
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.Camera
 import android.media.MediaRecorder
@@ -46,7 +47,11 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import java.io.File
 import java.io.RandomAccessFile
 import kotlin.math.abs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 private const val CLIP_DURATION = 45_000
 
@@ -54,6 +59,7 @@ private const val CLIP_DURATION = 45_000
 private class ChatCamera(
     private val context: Context,
     private val front: Boolean,
+    private val contactScanner: Boolean,
     private val onCapture: (MessengerMediaDraft) -> Unit,
     private val onError: (String) -> Unit,
 ) : TextureView.SurfaceTextureListener {
@@ -63,6 +69,9 @@ private class ChatCamera(
     private var preview: TextureView? = null
     private var rotation = 0
     private var videoSize: Camera.Size? = null
+    private var previewPending = false
+    private var scanSize: Camera.Size? = null
+    var automaticScan by mutableStateOf(false); private set
     var previewRatio by mutableStateOf(0.75f); private set
     var ready by mutableStateOf(false); private set
     var started by mutableLongStateOf(0L); private set
@@ -116,6 +125,9 @@ private class ChatCamera(
             if (settings.supportedFocusModes?.contains(Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE) == true)
                 settings.focusMode = Camera.Parameters.FOCUS_MODE_CONTINUOUS_PICTURE
             active.parameters = settings
+            scanSize = size.takeIf { contactScanner && settings.previewFormat == ImageFormat.NV21 &&
+                it.width in 64..1920 && it.height in 64..1920 }
+            automaticScan = scanSize != null
             active.setPreviewTexture(texture)
             active.setErrorCallback { _, who ->
                 if (who === camera) { closeHardware(); onError("Camera unavailable. Try again after the other app releases it.") }
@@ -125,6 +137,37 @@ private class ChatCamera(
         } catch (_: Exception) {
             closeHardware()
             onError("This camera could not start. Try another lens or choose an existing photo.")
+        }
+    }
+
+    // Camera callbacks run on the thread that opened the camera (the UI thread).
+    // Keep at most one frame outstanding. An old lens or a paused, cancelled or
+    // manually captured preview must never deliver a result to the next screen.
+    fun scanContact(scope: CoroutineScope, onCode: (String) -> Unit) {
+        val active = camera ?: return
+        val size = scanSize ?: return
+        if (!ready || previewPending || !automaticScan || recorder != null || !scope.isActive) return
+        previewPending = true
+        try {
+            active.setOneShotPreviewCallback { data, source ->
+                if (source !== active || active !== camera || !ready || !scope.isActive || data == null) {
+                    data?.fill(0)
+                    if (active === camera) previewPending = false
+                } else {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        val code = try { decodeContactPreview(data, size.width, size.height) }
+                            finally { if (active === camera) previewPending = false }
+                        if (code != null && isActive && ready && active === camera) {
+                            closeHardware()
+                            onCode(code)
+                        }
+                    }
+                }
+            }
+        } catch (_: RuntimeException) {
+            // Some devices only support still capture. The manual button stays available.
+            previewPending = false
+            automaticScan = false
         }
     }
 
@@ -227,6 +270,9 @@ private class ChatCamera(
     }
     private fun closeHardware() {
         ready = false
+        previewPending = false
+        automaticScan = false
+        scanSize = null
         started = 0
         val capture = recorder
         recorder = null
@@ -245,7 +291,12 @@ private class ChatCamera(
 }
 
 @Composable
-internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly: Boolean = false, cancel: () -> Unit) {
+internal fun MessengerCamera(
+    onCapture: (MessengerMediaDraft) -> Unit,
+    scanOnly: Boolean = false,
+    onContactQr: ((String) -> Unit)? = null,
+    cancel: () -> Unit,
+) {
     val context = LocalContext.current
     var front by remember { mutableStateOf(false) }
     var hasCamera by remember { mutableStateOf(false) }
@@ -254,7 +305,10 @@ internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly:
     var error by remember { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasCamera = it }
     val microphone = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { sound = it }
-    val lens = remember(front, resumed, error) { ChatCamera(context, front, onCapture) { error = it } }
+    val contactScanner = scanOnly && onContactQr != null
+    val lens = remember(front, resumed, error, contactScanner) {
+        ChatCamera(context, front, contactScanner, onCapture) { error = it }
+    }
     DisposableEffect(lens) { onDispose { lens.close() } }
     val currentLens by rememberUpdatedState(lens)
     LifecycleResumeEffect(Unit) {
@@ -262,6 +316,15 @@ internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly:
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) sound = false
         resumed = true
         onPauseOrDispose { resumed = false; currentLens.close() }
+    }
+    val contactQr by rememberUpdatedState(onContactQr)
+    if (contactScanner && hasCamera && resumed && lens.ready && lens.automaticScan) {
+        LaunchedEffect(lens) {
+            while (isActive && lens.ready && lens.automaticScan) {
+                lens.scanContact(this) { value -> contactQr?.invoke(value) }
+                delay(350)
+            }
+        }
     }
     BackHandler(onBack = cancel)
     Column(Modifier.fillMaxSize().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally,
@@ -276,7 +339,10 @@ internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly:
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             when {
-                !hasCamera -> Button(onClick = { permission.launch(Manifest.permission.CAMERA) }) { Text("Allow camera") }
+                !hasCamera -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (contactScanner) Text("Allow the camera to scan on this phone, or cancel to compare by hand.")
+                    Button(onClick = { permission.launch(Manifest.permission.CAMERA) }) { Text("Allow camera") }
+                }
                 error != null -> Text(error.orEmpty())
                 resumed -> key(lens) {
                     AndroidView(factory = { TextureView(it).also(lens::attach) },
@@ -291,7 +357,9 @@ internal fun MessengerCamera(onCapture: (MessengerMediaDraft) -> Unit, scanOnly:
                 TextButton(onClick = { error = null }) { Text("Retry") }
             }
             hasCamera && scanOnly -> {
-                Text("Centre the QR code on the other phone. The image stays in memory for this check.")
+                Text(if (contactScanner && lens.automaticScan)
+                    "Centre their code for automatic scanning, or tap Scan code. Images stay on this phone."
+                else "Centre the QR code on the other phone. The image stays in memory for this check.")
                 Button(enabled = lens.ready, onClick = lens::photo) { Text("Scan code") }
             }
             hasCamera -> {

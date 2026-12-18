@@ -78,6 +78,37 @@ class MessengerLinkedDevicesTest {
             }
 
             val contact = checkNotNull(peer.state.value.userId)
+            // Delete for me defaults to this phone. An explicit linked request must only
+            // hide the selected event, never redact it in the original conversation.
+            val received = original.state.value.messages.first { it.text == peerMessage }
+            val localOnly = original.state.value.messages.first { it.text == linkedMessage }
+            peer.await("the peer to retain its sent copy") { it.messages.any { m -> m.id == received.id } }
+            assertTrue(original.removeMessage(oldSession.userId, room, localOnly.id, everyone = false))
+            assertFalse(original.removeMessage(oldSession.userId, room, null, everyone = false, linked = true))
+            assertFalse(original.removeMessage(oldSession.userId, room, received.id, everyone = true, linked = true))
+            val notes = original.personalNotesRoom() ?: original.await("the personal room to sync") {
+                it.rooms.any { r -> r.selfNotes }
+            }.rooms.single { it.selfNotes }.id
+            linked.await("the private Notes channel on the second phone") {
+                it.rooms.any { r -> r.id == notes && r.privateNotesForDeletion() } &&
+                    it.messages.any { m -> m.id == localOnly.id } && it.messages.any { m -> m.id == received.id }
+            }
+            val requested = original.removeMessage(oldSession.userId, room, received.id, everyone = false, linked = true)
+            assertTrue("Linked deletion failed. " + original.state.value.error.orEmpty(), requested)
+            linked.await("the exact encrypted deletion without opening Notes") {
+                it.selectedRoomId == room && it.messages.none { m -> m.id == received.id } &&
+                    it.messages.any { m -> m.id == localOnly.id } &&
+                    linked.safetyPolicy(newSession.userId)?.deleted(room, received.id, received.timestampMillis) == true
+            }
+            assertFalse(original.state.value.messages.any { it.id == received.id || it.id == localOnly.id })
+            assertTrue(peer.state.value.messages.any { it.id == received.id })
+            assertTrue(peer.state.value.rooms.none { it.id == notes })
+            assertTrue(linked.openRoom(notes))
+            assertTrue(linked.openRoom(room))
+            linked.await("the local-only event to survive reopening on the linked device") {
+                it.messages.any { m -> m.id == localOnly.id }
+            }
+            assertFalse(linked.state.value.messages.any { it.id == received.id })
             assertTrue(original.changeBlock(oldSession.userId, contact, group = false, block = true))
             assertTrue(linked.refreshBlocks(newSession.userId))
             assertTrue("Local-only rules must never be uploaded", linked.state.value.rooms.any { it.id == room })

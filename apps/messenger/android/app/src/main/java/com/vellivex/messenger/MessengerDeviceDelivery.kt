@@ -8,6 +8,11 @@ private const val DEVICE_DELIVERY_BODY = "Device delivery confirmation"
 private const val DELIVERY_BATCH = 16
 private const val DELIVERY_QUEUE = 64
 private const val DELIVERY_AGE = 10L * 60 * 1000
+// A group confirmation is broadcast to the whole room. Keep this optional traffic
+// to small groups, independently of the 100-member text and read indicator limit.
+internal const val GROUP_DELIVERY_LIMIT = 10
+internal const val GROUP_DELIVERY_BATCH_MS = 5_200L
+private const val DELIVERY_ROSTER = "com.vellivex.delivery.roster.v1"
 
 private fun isDeliveredEventId(id: String): Boolean = id.length in 2..255 && id.startsWith('$') &&
     id.all { it.code in 33..126 }
@@ -67,10 +72,40 @@ internal fun verifiedDeliveryPeer(room: MessengerRoom, own: String, sender: Stri
     own.isNotBlank() && sender.isNotBlank() && sender != own && !room.isGroup && !room.selfNotes && room.peerId == sender &&
         room.encrypted && room.peerVerified && !room.contactKeyChanged && room.membership == MessengerMembership.Joined
 
+// A rejoin (even by the same account) or membership update requires a fresh opt-in.
+// Persist only an account-scoped Keystore tag of this value. The wire format carries
+// the existing join IDs inside the encrypted notice and no names or device IDs.
+internal data class GroupDeliveryAudience(val room: String, private val joins: List<Pair<String, String>>) {
+    fun contains(user: String) = joins.any { it.first == user }
+    fun preferenceScope(): String = JSONArray().put(DELIVERY_ROSTER).put(room).apply {
+        joins.forEach { put(JSONArray().put(it.first).put(it.second)) }
+    }.toString()
+    fun revisions() = JSONArray(joins.map { it.second })
+    fun matches(values: JSONArray?): Boolean = values != null && values.length() == joins.size &&
+        joins.indices.all { values.opt(it) == joins[it].second }
+    override fun toString() = "GroupDeliveryAudience(private)"
+}
+
+internal fun MessengerRoom.groupDeliveryAudience(own: String?): GroupDeliveryAudience? {
+    if (!isGroup || selfNotes || peerId != null || !encrypted || !peerVerified || contactKeyChanged ||
+        !canReadHistory || membership != MessengerMembership.Joined || own == null ||
+        members.size !in 2..GROUP_DELIVERY_LIMIT || members.none { it.userId == own } ||
+        members.distinctBy { it.userId }.size != members.size ||
+        members.distinctBy { it.membershipEvent }.size != members.size ||
+        members.any { !it.verified || it.membership != MessengerMembership.Joined ||
+            it.membershipEvent?.let(::isDeliveredEventId) != true || matrixUserId(it.userId) != it.userId ||
+            it.userId.substringAfter(':') != own.substringAfter(':') }) return null
+    return GroupDeliveryAudience(id, members.sortedBy { it.userId }.map { it.userId to requireNotNull(it.membershipEvent) })
+}
+
 internal data class DeliveryCandidate(val room: String, val peer: String, val event: String, val at: Long,
-    val attachment: Boolean = false, val revision: ContactKeyRevision? = null) {
-    fun matchesKey(info: MessengerRoom): Boolean = room == info.id && peer == info.peerId && revision != null &&
+    val attachment: Boolean = false, val revision: ContactKeyRevision? = null, val group: GroupDeliveryAudience? = null) {
+    fun matchesKey(info: MessengerRoom): Boolean = group == null && !info.isGroup && room == info.id && peer == info.peerId && revision != null &&
         revision == info.contactKeyRevision && !info.contactKeyChanged
+
+    fun eligible(info: MessengerRoom, own: String): Boolean = if (group == null)
+        verifiedDeliveryPeer(info, own, peer) && matchesKey(info)
+    else room == info.id && info.canPost && peer != own && group.contains(peer) && group == info.groupDeliveryAudience(own)
 
     fun current(since: Long, now: Long = System.currentTimeMillis()): Boolean =
         since > 0 && now >= since && at >= since && at in (now - DELIVERY_AGE)..(now + 30_000L) &&
@@ -93,22 +128,27 @@ internal class DeviceDeliveryQueue {
 
     fun next(): List<DeliveryCandidate> {
         val first = waiting.values.firstOrNull() ?: run { active = false; return emptyList() }
-        val batch = waiting.values.asSequence().filter { it.room == first.room && it.peer == first.peer }.take(DELIVERY_BATCH).toList()
+        val batch = waiting.values.asSequence().filter {
+            it.room == first.room && it.peer == first.peer && it.group == first.group
+        }.take(DELIVERY_BATCH).toList()
         batch.forEach { waiting.remove(it.event) }
         return batch
     }
 }
 
 // A notice has no read marker, message text, sender/device name, link, count of unread messages or clock.
-internal fun encryptedDeliveryContent(ids: List<String>): JSONObject {
+internal fun encryptedDeliveryContent(ids: List<String>, group: GroupDeliveryAudience? = null): JSONObject {
     require(ids.size in 1..DELIVERY_BATCH && ids.all(::isDeliveredEventId) && ids.distinct().size == ids.size)
     return JSONObject().put("msgtype", "m.notice").put("body", DEVICE_DELIVERY_BODY)
         .put(DEVICE_DELIVERY_FIELD, JSONArray(ids))
+        .apply { if (group != null) put(DELIVERY_ROSTER, group.revisions()) }
 }
 
-internal fun deliveryTargets(content: JSONObject): Set<String>? {
+internal fun deliveryTargets(content: JSONObject, group: GroupDeliveryAudience? = null): Set<String>? {
     if (content.opt("msgtype") != "m.notice" || content.opt("body") != DEVICE_DELIVERY_BODY ||
-        content.keys().asSequence().any { it !in setOf("body", "msgtype", DEVICE_DELIVERY_FIELD, "m.mentions") }) return null
+        content.keys().asSequence().any { it !in setOf("body", "msgtype", DEVICE_DELIVERY_FIELD, DELIVERY_ROSTER, "m.mentions") }) return null
+    if (group == null && content.has(DELIVERY_ROSTER)) return null
+    if (group != null && !group.matches(content.optJSONArray(DELIVERY_ROSTER))) return null
     val targets = content.optJSONArray(DEVICE_DELIVERY_FIELD) ?: return null
     if (targets.length() !in 1..DELIVERY_BATCH) return null
     val result = mutableSetOf<String>()

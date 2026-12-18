@@ -81,12 +81,18 @@ export class GroupCallSeat {
   // The host calls accept only from a local user's explicit Answer/Start gesture after granting the requested media.
   static async accept(inviteEvent,snapshot,self,device,consent,clock = Date.now) {
     const invitation = checkedRoomInvitation(inviteEvent,snapshot,clock());
+    // Receiving video without publishing a camera is a local, explicit consent choice.
+    // Never change the invitation or the three devices' authenticated call context.
+    const receiveOnly = invitation.video && consent?.camera === false && consent?.receiveOnly === true;
     requireValue(invitation.binding[2].some(([id])=>id===self) && boundedString(device,'',128) &&
-      consent?.microphone === true && consent.camera === invitation.video && typeof consent.stun === 'boolean');
+      consent?.microphone === true && typeof consent.stun === 'boolean' &&
+      (consent.muted === undefined || typeof consent.muted === 'boolean') &&
+      (receiveOnly || (consent.camera === invitation.video &&
+        (consent.receiveOnly === undefined || consent.receiveOnly === false))));
     const seat = new GroupCallSeat();
     seat.#context = checkedInvite(invitation,snapshot,clock());
     seat.#user = self; seat.#device = device; seat.#clock = clock;
-    seat.#consent = Object.freeze({video:invitation.video,stun:consent.stun});
+    seat.#consent = Object.freeze({video:consent.camera,stun:consent.stun,receiveOnly,muted:consent.muted === true});
     const keys = await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},false,['deriveBits']);
     seat.#privateKey = keys.privateKey;
     const publicKey = b64(new Uint8Array(await crypto.subtle.exportKey('raw',keys.publicKey)));

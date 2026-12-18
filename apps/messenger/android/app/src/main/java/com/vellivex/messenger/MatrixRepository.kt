@@ -386,16 +386,19 @@ class MatrixRepository internal constructor(
         }
 
     internal suspend fun personalNotesRoom(): String? = operation(null, "Could not open your encrypted notes.") {
-        val c = requireConnection()
+        ensurePersonalNotes(requireConnection())
+    }
+
+    private suspend fun ensurePersonalNotes(c: Connection): String {
         refresh(c)
-        state.value.rooms.firstOrNull { it.selfNotes }?.id?.let { return@operation it }
+        state.value.rooms.firstOrNull { it.selfNotes }?.id?.let { return it }
         if (state.value.connection != MessengerConnection.Synced) fail("Connect to set up Note to Self.")
         val id = createPrivateRoom(c, SELF_ROOM_TITLE, emptyList())
         refresh(c)
         if (state.value.rooms.none { it.id == id && it.selfNotes }) {
             fail("Notes are syncing. Refresh Messages before trying again.")
         }
-        id
+        return id
     }
 
     internal suspend fun changeInboxStatus(roomId: String, archived: Boolean? = null, unread: Boolean? = null): Boolean =
@@ -478,7 +481,7 @@ class MatrixRepository internal constructor(
             true
         }
 
-    private suspend fun inviteVerified(c: Connection, roomId: String, userId: String, beforeInvite: () -> Unit = {}) {
+    private suspend fun inviteVerified(c: Connection, roomId: String, userId: String, beforeInvite: suspend (Room) -> Unit = {}) {
         requireVerifiedContact(c, userId)
         requireRoom(c, roomId).use { room ->
             val info = roomSnapshot(c, room)
@@ -486,7 +489,7 @@ class MatrixRepository internal constructor(
                 room.latestEncryptionState() != EncryptionState.ENCRYPTED) {
                 fail("Choose a group you administer with space for another verified contact.")
             }
-            beforeInvite()
+            beforeInvite(room)
             room.inviteUserById(userId)
         }
     }
@@ -596,7 +599,15 @@ class MatrixRepository internal constructor(
     internal suspend fun manageGroupLink(roomId: String, action: GroupLinkAction): String? =
         groupLinkStatus(roomId, action)?.url
 
-    internal suspend fun groupLinkStatus(roomId: String, action: GroupLinkAction): GroupLinkStatus? =
+    private suspend fun Room.linkBinding(roomId: String, user: String): String {
+        val power = stateEvents(StateEventType.RoomPowerLevels).single { it.stateKey.isEmpty() }
+        val own = stateEvents(StateEventType.RoomMember).single { it.stateKey == user }
+        check(own.sender == user && JSONObject(own.contentJson).optString("membership") == "join")
+        return groupLinkBinding(roomId, user, checkNotNull(power.eventId), checkNotNull(own.eventId))
+    }
+
+    internal suspend fun groupLinkStatus(roomId: String, action: GroupLinkAction,
+        duration: GroupLinkDuration = GroupLinkDuration.Week): GroupLinkStatus? =
         operation(null, "Could not update this invitation link.") {
             val c = requireConnection()
             val store = sessionStore.groupLinks(c.storeId)
@@ -605,17 +616,20 @@ class MatrixRepository internal constructor(
                 return@operation GroupLinkStatus()
             }
             if (state.value.selectedRoomId != roomId) fail("Open this group before managing its link.")
-            val fresh = requireRoom(c, roomId).use { room ->
-                roomSnapshot(c, room)?.takeIf { it.isGroup && it.membership == MessengerMembership.Joined &&
+            val (fresh, binding) = requireRoom(c, roomId).use { room ->
+                val snapshot = roomSnapshot(c, room)?.takeIf { it.isGroup && it.membership == MessengerMembership.Joined &&
                     it.encrypted && room.latestEncryptionState() == EncryptionState.ENCRYPTED }
-            } ?: fail("Open a joined encrypted group.")
+                    ?: fail("Open a joined encrypted group.")
+                snapshot to room.linkBinding(roomId, c.client.userId())
+            }
             val available = fresh.canInvite && state.value.connection == MessengerConnection.Synced &&
                 fresh.members.none { it.userId in c.safety.policy.blocked }
             if (action != GroupLinkAction.Read) {
                 if (!available) fail("Check group permissions, verified members and remaining places.")
-                store.issue(roomId, once = action == GroupLinkAction.CreateOnce)
+                store.issue(roomId, binding, once = action == GroupLinkAction.CreateOnce, duration = duration)
             }
             val link = store.active(roomId) ?: return@operation GroupLinkStatus()
+            if (link.binding != binding) return@operation GroupLinkStatus()
             // Even a demoted or paused admin can still disable an existing link on this phone.
             val url = if (available) GroupLink(c.client.userId(), link.code).url() else ""
             GroupLinkStatus(url, link.expires, link.once)
@@ -648,7 +662,9 @@ class MatrixRepository internal constructor(
         val group = state.value.rooms.singleOrNull { it.isGroup && it.canInvite && links.current(it.id) == proof.code }
             ?: fail("Use the phone that created this link. Check it is active and the group has space.")
         if (group.members.any { it.userId == applicant }) fail("This contact has already joined or been invited.")
-        val link = links.active(group.id)?.takeIf { it.code == proof.code } ?: fail("This link has expired.")
+        val binding = requireRoom(c, group.id).use { it.linkBinding(group.id, c.client.userId()) }
+        val link = links.active(group.id)?.takeIf { it.code == proof.code && it.binding == binding }
+            ?: fail("The link or group permissions changed. Create a new link.")
         return GroupReview(group.id, group.title, applicant, eventId, c.client.userId(), link)
     }
 
@@ -660,8 +676,10 @@ class MatrixRepository internal constructor(
             val c = requireConnection()
             if (expected != currentGroupRequest(c, expected.eventId)) fail("This request changed. Check the group before continuing.")
             val links = sessionStore.groupLinks(c.storeId)
-            if (approve) inviteVerified(c, expected.roomId, expected.applicant) {
-                if (!links.claim(expected.roomId, expected.link)) fail("This link has expired or changed.")
+            if (approve) inviteVerified(c, expected.roomId, expected.applicant) { room ->
+                val binding = room.linkBinding(expected.roomId, expected.actor)
+                if (state.value.connection != MessengerConnection.Synced ||
+                    !links.claim(expected.roomId, expected.link, binding)) fail("This link has expired or changed.")
             }
             check(links.decide(expected.eventId))
             refresh(c)
@@ -1331,6 +1349,9 @@ class MatrixRepository internal constructor(
         require(caption.encodeToByteArray().size <= 1024)
         require(!viewOnce || (meta.allowsViewOnce() && caption.isEmpty()))
         require(mediaExpiry == null || (!viewOnce && meta.supportsMediaTimer()))
+        if (mediaExpiry != null && meta.kind == MessengerAttachmentKind.File) {
+            require(PrivateTextDocument.inspect(meta, bytes) != null)
+        }
         val target = operation<Pair<Connection, OpenTimeline>?>(null, "Verify the conversation before attaching a file.") {
             val c = requireConnection()
             val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
@@ -1408,12 +1429,14 @@ class MatrixRepository internal constructor(
                 if (openingOnce != meta.viewOnce || (openingOnce &&
                         (message.message.own || slot.receipts.contains(roomId, messageId)))) return@operation null
                 val session = c.client.session()
-                MediaRead(c, slot, checkNotNull(message.file), checkNotNull(message.message.attachment).size,
+                MediaRead(c, slot, checkNotNull(message.file), meta, message.message.expiresAt,
                     session, auth.checkedBaseUrl(session.homeserverUrl), message.ticket?.claimFor(slot.ownUserId))
             } ?: return@mediaTransfer null
-            val bytes = downloadMedia(request.session, request.origin, request.file, request.size)
+            val bytes = downloadMedia(request.session, request.origin, request.file, request.meta.size)
             var released = false
             try {
+                if (request.expiresAt != null && request.meta.kind == MessengerAttachmentKind.File &&
+                    PrivateTextDocument.inspect(request.meta, bytes) == null) return@mediaTransfer null
                 if (openingOnce) {
                     val claim = request.claim ?: return@mediaTransfer null
                     val granted = claimForCurrentView(stillCurrent = {
@@ -1447,7 +1470,8 @@ class MatrixRepository internal constructor(
     private suspend fun currentMedia(request: MediaRead, messageId: String, openingOnce: Boolean): TimelineEntry? {
         if (connection !== request.connection || opened !== request.slot || state.value.recovery != MessengerRecovery.Ready) return null
         return checkedMediaMessage(request.connection, request.slot, messageId).takeIf { message ->
-            message.file?.sameAs(request.file) == true && message.message.attachment?.viewOnce == openingOnce &&
+            message.file?.sameAs(request.file) == true && message.message.attachment == request.meta &&
+                message.message.expiresAt == request.expiresAt && request.meta.viewOnce == openingOnce &&
                 (!openingOnce || !message.message.own)
         }
     }
@@ -1483,7 +1507,8 @@ class MatrixRepository internal constructor(
         }
 
     private class MediaRead(val connection: Connection, val slot: OpenTimeline, val file: MatrixMediaFile,
-        val size: Long, val session: org.matrix.rustcomponents.sdk.Session, val origin: String, val claim: JSONObject?)
+        val meta: MessengerAttachment, val expiresAt: Long?, val session: org.matrix.rustcomponents.sdk.Session,
+        val origin: String, val claim: JSONObject?)
 
     private fun fitsTextOrCipherPackage(text: String): Boolean =
         text.length <= MessengerCipherRelay.LIMIT &&
@@ -2137,6 +2162,7 @@ class MatrixRepository internal constructor(
     private suspend fun updateBackgroundSubscriptions(c: Connection, rooms: List<MessengerRoom>) {
         incomingCalls.retainOnly(rooms)
         groupInvitations.retainOnly(rooms)
+        updateLinkedDeletions(c, rooms)
         val eligible = rooms.filter(::isNotificationRoom).associateBy { it.id }
         for (roomId in c.backgroundSubscriptions.keys - eligible.keys) {
             c.backgroundSubscriptions.remove(roomId)?.apply { cancel(); close() }
@@ -2321,12 +2347,13 @@ class MatrixRepository internal constructor(
                     messengerTransferName(text) == null) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
                 else null
                 mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview, c.client.userId(), sender, event.timestamp.toLong()))
-                if (localExpiry == null && !room.isGroup && !encryption.senderDeviceId.isNullOrBlank() &&
+                if (localExpiry == null && !encryption.senderDeviceId.isNullOrBlank() &&
                     !encryption.senderCurve25519Key.isNullOrBlank() && !encryption.sessionId.isNullOrBlank()) {
+                    val audience = if (room.isGroup) room.groupDeliveryAudience(c.client.userId()) ?: return@withLock else null
                     val ordinary = if (textMessage) isOrdinaryDeliveryText(content) && messengerTransferName(text) == null
                         else isOrdinaryDeliveryMedia(content, c.client.userIdServerName())
                     if (ordinary) queueDelivery(c, room, DeliveryCandidate(roomId, sender, eventId,
-                        event.timestamp.toLong(), attachment = !textMessage, revision = room.contactKeyRevision))
+                        event.timestamp.toLong(), attachment = !textMessage, revision = room.contactKeyRevision, group = audience))
                 }
             }
         }
@@ -2335,15 +2362,17 @@ class MatrixRepository internal constructor(
     // Called only on a freshly decrypted live event, never while loading the timeline or scrolling.
     private fun queueDelivery(c: Connection, room: MessengerRoom, item: DeliveryCandidate) {
         val self = c.client.userId()
-        if (!verifiedDeliveryPeer(room, self, item.peer) || !item.matchesKey(room) ||
-            !item.current(chatPrivacy.deliverySince(self, room.id, item.attachment)) ||
-            !c.deliveries.offer(item)) return
+        // Throttle all groups together. A busy group cannot consume the queue for direct chats.
+        val queue = if (item.group == null) c.deliveries else c.groupDeliveries
+        if (!item.eligible(room, self) ||
+            !item.current(chatPrivacy.deliverySince(self, room.id, item.attachment, item.group)) ||
+            !queue.offer(item)) return
         scope.launch {
             while (isActive) {
-                delay(650)
+                delay(if (item.group == null) 650L else GROUP_DELIVERY_BATCH_MS)
                 gate.withLock {
                     if (closed || connection !== c) return@launch
-                    val batch = c.deliveries.next()
+                    val batch = queue.next()
                     if (batch.isEmpty()) return@launch
                     try {
                         withTimeoutOrNull(3_000) { sendDeliveries(c, batch) }
@@ -2361,22 +2390,22 @@ class MatrixRepository internal constructor(
         if (current.userId != self || current.recovery != MessengerRecovery.Ready ||
             current.connection != MessengerConnection.Synced || !erasure.permitsSessionAccess()) return
         val info = current.rooms.firstOrNull { it.id == first.room } ?: return
-        if (!verifiedDeliveryPeer(info, self, first.peer)) return
-        // Fresh cross-signing, complete joined pair, active encryption and safety checks before any outbound traffic.
+        if (!first.eligible(info, self)) return
+        // Recheck cross-signing, encryption, the exact consenting roster and posting permission.
         checkCanSendTo(c, info, requireJoinedPeer = true)
         val verified = requireRoom(c, info.id).use { roomSnapshot(c, it) } ?: return
-        if (!verifiedDeliveryPeer(verified, self, first.peer)) return
-        val textSince = chatPrivacy.deliverySince(self, info.id)
-        val mediaSince = chatPrivacy.deliverySince(self, info.id, attachment = true)
+        if (!first.eligible(verified, self)) return
+        val textSince = chatPrivacy.deliverySince(self, info.id, group = first.group)
+        val mediaSince = chatPrivacy.deliverySince(self, info.id, attachment = true, group = first.group)
         val ids = batch.filter { item ->
-            item.matchesKey(verified) && item.matchesKey(info) &&
+            item.eligible(verified, self) && item.eligible(info, self) &&
                 item.current(if (item.attachment) mediaSince else textSince) &&
                 (item.attachment || c.safety.policy.incomingTimers.deadline(item.room, item.at) == null) &&
                 c.safety.policy.allows(item.room, item.peer, item.event, item.at)
         }.map { it.event }
         if (ids.isEmpty() || closed || !erasure.permitsSessionAccess()) return
         requireRoom(c, info.id).use {
-            it.sendRaw("m.room.message", encryptedDeliveryContent(ids).toString(),
+            it.sendRaw("m.room.message", encryptedDeliveryContent(ids, first.group).toString(),
                 RequestConfigOverride(retryLimit = 0uL, timeout = null))
         }
     }
@@ -2767,14 +2796,19 @@ class MatrixRepository internal constructor(
         }
 
     internal suspend fun chatSharing(account: String, id: String) = withContext(Dispatchers.IO) {
-        chatPrivacy.chatSharing(account, id)
+        val audience = state.value.rooms.firstOrNull { it.id == id }?.groupDeliveryAudience(account)
+        chatPrivacy.chatSharing(account, id, audience)
     }
 
-    internal suspend fun setChatSharing(account: String, id: String, value: ChatSharing) = withContext(Dispatchers.IO) {
+    internal suspend fun setChatSharing(account: String, id: String, value: ChatSharing,
+        audience: GroupDeliveryAudience? = null) = withContext(Dispatchers.IO) {
         gate.withLock {
             val s = state.value
+            if (value.sharesGroupDelivery && (audience == null || audience != s.selectedRoom?.groupDeliveryAudience(account) ||
+                !s.canSend)) return@withLock false
+            if ((value.delivery || value.attachmentDelivery) && s.selectedRoom?.peerId == null) return@withLock false
             s.userId == account && s.selectedRoomId == id && !closed && erasure.permitsSessionAccess() &&
-                chatPrivacy.setChatSharing(account, id, value)
+                chatPrivacy.setChatSharing(account, id, value, audience)
         }
     }
 
@@ -2826,16 +2860,17 @@ class MatrixRepository internal constructor(
                     }
                 }
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (shareRead && now >= visit.refreshReceiptsAt) {
+                if (shareRead && (now >= visit.refreshReceiptsAt || visit.receiptPositions.keys != peers)) {
                     // The SDK serves these positions from the local sync store.
-                    visit.receiptPositions = peers.map { peer ->
+                    visit.receiptPositions = peers.associateWith { peer ->
                         setOfNotNull(room.loadUserReceipt(ReceiptType.READ, ReceiptThread.Unthreaded, peer)?.eventId,
                             room.loadUserReceipt(ReceiptType.READ, ReceiptThread.Main, peer)?.eventId)
                     }
                     visit.refreshReceiptsAt = now + 4_000
                 }
                 val typingCount = if (shareTyping && now < slot.typingUntil) slot.typingUsers.count { it in peers } else 0
-                ChatActivityStatus(typingCount, if (shareRead) readCounts(messages, visit.receiptPositions) else emptyMap())
+                if (shareRead && visit.visible) chatReadStatus(typingCount, messages, visit.receiptPositions, peers)
+                else ChatActivityStatus(typingCount)
             }
         }
     }
@@ -2937,22 +2972,24 @@ class MatrixRepository internal constructor(
     }
 
     internal suspend fun writeHistory(owner: String, writer: HistoryWriter, automatic: Boolean = false,
-        progress: (String) -> Unit): HistoryCount =
+        restored: RestoredHistoryExport? = null, progress: (String) -> Unit): HistoryCount =
         withContext(Dispatchers.IO) {
+            check(!automatic || restored == null)
+            val requireRoster = automatic || restored != null
             val session = gate.withLock { safetySession(owner) }
-            if (automatic) checkNotNull(withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } })
+            if (requireRoster) checkNotNull(withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } })
             val c = gate.withLock {
                 val current = requireConnection()
-                check(current === session && (!automatic || current.historyRoomsReady.value))
+                check(current === session && (!requireRoster || current.historyRoomsReady.value))
                 check(!closed && current.recoveryConfirmed && current.client.userId() == owner && erasure.permitsSessionAccess())
                 check(state.value.connection == MessengerConnection.Synced)
-                refresh(current, strictHistory = automatic)
+                refresh(current, strictHistory = requireRoster)
                 current
             }
             fun active() {
                 check(!closed && connection === c && erasure.permitsSessionAccess() && c.recoveryConfirmed &&
                     state.value.userId == owner && state.value.recovery == MessengerRecovery.Ready &&
-                    state.value.connection == MessengerConnection.Synced && (!automatic || c.historyRoomsReady.value))
+                    state.value.connection == MessengerConnection.Synced && (!requireRoster || c.historyRoomsReady.value))
             }
             val eligible = state.value.rooms.filter { it.canArchiveHistory() }
             var unavailable = 0
@@ -2967,6 +3004,7 @@ class MatrixRepository internal constructor(
                         OpenTimeline(current, owner, room.timeline(), c.groupCallOrigins,
                             sessionStore.viewOnceReceipts(c.storeId)).apply {
                             historyScan = true
+                            historyObserver = restored?.observer(chat.id)
                             if (automatic) historyKeys = HistoryKeyWait()
                         }
                     }
@@ -2984,7 +3022,7 @@ class MatrixRepository internal constructor(
                         // The SDK delivers timeline changes on an independent callback.
                         delay(75)
                     } while (!reached)
-                    val expectsEvents = automatic && slot.timeline.latestEventId() != null
+                    val expectsEvents = requireRoster && slot.timeline.latestEventId() != null
                     checkNotNull(withTimeoutOrNull(15_000L) {
                         while (true) {
                             val revision = slot.historyRevision
@@ -2997,7 +3035,7 @@ class MatrixRepository internal constructor(
                                 if (pending.isEmpty()) {
                                     // retryDecryption only queues work. Wait for the corresponding SDK diffs.
                                     val ready = synchronized(slot) {
-                                        slot.historyKeys?.ready(expectsEvents, slot.items.isNotEmpty()) != false
+                                        slot.historyReady(expectsEvents)
                                     }
                                     if (ready) break
                                 } else {
@@ -3010,7 +3048,7 @@ class MatrixRepository internal constructor(
                     var snapshot = 0L
                     val items = synchronized(slot) {
                         snapshot = slot.historyRevision
-                        check(!slot.historyFailed && slot.historyKeys?.ready(expectsEvents, slot.items.isNotEmpty()) != false)
+                        check(!slot.historyFailed && slot.historyReady(expectsEvents))
                         slot.visibleLimit = slot.items.size
                         val mapped = slot.items.filterNotNull().associateBy { it.message.id }
                         visibleMessages(slot).mapNotNull { msg ->
@@ -3048,7 +3086,7 @@ class MatrixRepository internal constructor(
                             }
                         }
                         try {
-                            if (row.attachment != null && payload == null) continue
+                            if (row.attachment != null && payload == null && restored == null) continue
                             if (row.attachment != null) gate.withLock { active() }
                             if (!historyAllowed(owner, row)) continue
                             // Suppress rows removed or replaced while an attachment was downloading.
@@ -3057,6 +3095,14 @@ class MatrixRepository internal constructor(
                                 snapshot = slot.historyRevision
                             }
                             if (retained?.contains(entry) == false) continue
+                            if (row.attachment != null && payload == null) {
+                                // A concurrent edit or redaction must also suppress the old file.
+                                val kept = restored != null && synchronized(slot) {
+                                    snapshot == slot.historyRevision && restored.retainUnavailableAttachment(row)
+                                }
+                                if (kept) unavailable--
+                                continue
+                            }
                             writer.append(row, payload)
                         } finally { payload?.fill(0) }
                     }
@@ -3068,11 +3114,12 @@ class MatrixRepository internal constructor(
                         }
                     }
                     synchronized(slot) {
-                        check(!slot.historyFailed && slot.historyKeys?.ready(expectsEvents, slot.items.isNotEmpty()) != false)
+                        check(!slot.historyFailed && slot.historyReady(expectsEvents))
                     }
                 } finally {
                     synchronized(slot) {
                         slot.closed = true
+                        slot.historyObserver = null
                         slot.expiryJob?.cancel()
                         slot.items.clear()
                     }
@@ -3082,7 +3129,7 @@ class MatrixRepository internal constructor(
             }
             gate.withLock {
                 active()
-                if (automatic) {
+                if (requireRoster) {
                     refresh(c, strictHistory = true)
                     // A cold sync can discover more rooms during pagination. Retry with the complete roster.
                     val current = state.value.rooms.filter { it.canArchiveHistory() }.associateBy { it.id }
@@ -3091,6 +3138,14 @@ class MatrixRepository internal constructor(
                     })
                     active()
                 }
+            }
+            if (restored != null) {
+                progress("Adding eligible restored messages and files…")
+                val permissions = restoredAccess(owner, c.storeId)
+                restored.appendTo(writer) { row ->
+                    permissions[row.room]?.allows(row) == true && historyAllowed(owner, row)
+                }
+                active()
             }
             writer.finish(unavailable)
         }
@@ -3238,13 +3293,18 @@ class MatrixRepository internal constructor(
                 entry.message.id, entry.message.timestampMillis) }?.let { pins.apply(it, entry.message.timestampMillis) }
         }
         pins.expire(now)
-        val delivered = entries.asSequence().mapNotNull { it.deliveryTargets }.flatten().toHashSet()
+        val delivered = mutableMapOf<String, MutableSet<String>>()
+        for (entry in entries) entry.deliveryTargets?.forEach { id ->
+            delivered.getOrPut(id) { mutableSetOf() }.add(entry.message.sender)
+        }
         val visible = entries.filter { it.visible }
         val messages = visible.filterIndexed { index, entry ->
             index >= visible.size - slot.visibleLimit || pins.contains(entry.message.id)
         }.map { entry ->
-            if (entry.message.id in delivered && entry.message.canShowDeviceDelivery())
-                return@map entry.message.copy(deviceDelivered = true)
+            val recipients = delivered[entry.message.id]
+            if (recipients != null && entry.message.canShowDeviceDelivery())
+                return@map if (slot.room.isGroup) entry.message.copy(groupDeliveredTo = recipients)
+                    else entry.message.copy(deviceDelivered = true)
             if (entry.message.attachment?.viewOnce == true && entry.message.id in slot.openedHere)
                 return@map entry.message.copy(openedHere = true)
             val control = entry.groupCall
@@ -3304,6 +3364,15 @@ class MatrixRepository internal constructor(
     private fun readMessage(slot: OpenTimeline, item: TimelineItem): TimelineEntry? {
         val event = item.asEvent() ?: return null
         fun decode(): TimelineEntry? {
+            val eventKind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind
+            // Observe before filtering, including redactions, expired media and control events.
+            slot.historyObserver?.let { observe ->
+                if (eventKind !is MsgLikeKind.UnableToDecrypt) {
+                    val id = (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId
+                        ?: (event.localSendState as? EventSendState.Sent)?.eventId
+                    if (id != null) observe(id)
+                }
+            }
             if (event.sender != slot.ownUserId) {
                 if (slot.room.isGroup) {
                     // Joined history can include messages sent before someone left. Matrix checks
@@ -3312,7 +3381,6 @@ class MatrixRepository internal constructor(
                         event.sender.substringAfter(':') != slot.ownUserId.substringAfter(':')) return null
                 } else if (event.sender != slot.room.peerId) return null
             }
-            val eventKind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind
             slot.historyKeys?.let { missing ->
                 val id = (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId
                 val encrypted = (eventKind as? MsgLikeKind.UnableToDecrypt)?.msg as? EncryptedMessage.MegolmV1AesSha2
@@ -3373,9 +3441,14 @@ class MatrixRepository internal constructor(
             }
             if (original?.has(DEVICE_DELIVERY_FIELD) == true) {
                 if (type !is MessageType.Notice || event.isOwn || !event.isRemote || kind.content.isEdited ||
-                    event.eventOrTransactionId !is EventOrTransactionId.EventId || originalContent(event) == null ||
-                    !verifiedDeliveryPeer(slot.room, slot.ownUserId, event.sender)) return null
-                val received = deliveryTargets(original) ?: return null
+                    event.eventOrTransactionId !is EventOrTransactionId.EventId || originalContent(event) == null) return null
+                val audience = if (slot.room.isGroup) {
+                    slot.deliveryAudience?.takeIf { it.contains(event.sender) && event.sender != slot.ownUserId } ?: return null
+                } else {
+                    if (!verifiedDeliveryPeer(slot.room, slot.ownUserId, event.sender)) return null
+                    null
+                }
+                val received = deliveryTargets(original, audience) ?: return null
                 return TimelineEntry(MessengerMessage(id, event.sender, "", event.timestamp.toLong(), false, delivery),
                     deliveryTargets = received)
             }
@@ -3572,6 +3645,8 @@ class MatrixRepository internal constructor(
             old.syncObserver?.apply { cancel(); close() }
             old.backgroundSubscriptions.values.forEach { it.cancel(); it.close() }
             old.backgroundSubscriptions.clear()
+            old.deletionWatches.values.forEach { it.close() }
+            old.deletionWatches.clear()
             runCatching { old.verification.setDelegate(null) }
             runCatching { withTimeoutOrNull(5_000) { old.sync.stop() } }
             old.verification.close()
@@ -3758,7 +3833,81 @@ class MatrixRepository internal constructor(
         retractionWait(account, id, selected, server, System.currentTimeMillis())
     }
 
-    internal suspend fun removeMessage(account: String, roomId: String, eventId: String?, everyone: Boolean): Boolean {
+    // Ordinarily there is one personal room. Two phones can create separate copies before
+    // they sync. Keep a small, deterministic set of observers and never use a namesake.
+    private suspend fun updateLinkedDeletions(c: Connection, rooms: List<MessengerRoom>) {
+        val personal = rooms.filter { it.privateNotesForDeletion() }.sortedBy { it.id }.take(4).associateBy { it.id }
+        for (id in c.deletionWatches.keys - personal.keys) c.deletionWatches.remove(id)?.close()
+        if (personal.isEmpty() || android.os.SystemClock.elapsedRealtime() < c.retryDeletionsAt) return
+        val account = c.client.userId()
+        for (id in personal.keys - c.deletionWatches.keys) {
+            try {
+                requireRoom(c, id).use { room ->
+                    c.deletionWatches[id] = LinkedDeletionWatch.start(room, personal.getValue(id), account) { batch ->
+                        scope.launch { applyLinkedDeletions(c, id, account, batch) }
+                    }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                c.retryDeletionsAt = android.os.SystemClock.elapsedRealtime() + 30_000L
+            }
+        }
+    }
+
+    private suspend fun applyLinkedDeletions(c: Connection, id: String, account: String, batch: Set<LinkedDeletion>) =
+        gate.withLock {
+            if (closed || connection !== c || !c.recoveryConfirmed || !erasure.permitsSessionAccess() ||
+                state.value.recovery != MessengerRecovery.Ready || state.value.userId != account ||
+                id !in c.deletionWatches) return@withLock
+            try {
+                val old = c.safety.policy
+                val next = old.withLinkedDeletions(batch)
+                if (next === old) return@withLock
+                val source = c.client.getRoom(id)?.use { roomSnapshot(c, it) }
+                if (source?.privateNotesForDeletion() != true || !erasure.permitsSessionAccess()) return@withLock
+                saveDeletion(c, next, opened?.takeIf { old.hidden[it.room.id] != next.hidden[it.room.id] })
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                mutableState.update { it.copy(error = "Could not apply a linked deletion. Check this phone’s storage and reopen Messenger.") }
+            }
+        }
+
+    private fun saveDeletion(c: Connection, next: MessengerSafetyPolicy, slot: OpenTimeline?) {
+        c.safety.save(next)
+        // Invalidate restored copies as well, even when the event is not on the live page.
+        mutableBlockSync.update { it.copy(revision = it.revision + 1) }
+        if (slot != null) synchronized(slot) {
+            if (!slot.closed) {
+                val rendered = visibleMessages(slot)
+                mutableState.update { if (it.selectedRoomId == slot.room.id) it.copy(messages = rendered) else it }
+            }
+        }
+        cancelSafetyPreview()
+    }
+
+    private suspend fun requestLinkedDeletion(c: Connection, slot: OpenTimeline, target: MessengerMessage) {
+        if (!target.mayHideOnLinkedDevices() || !c.recoveryConfirmed ||
+            state.value.connection != MessengerConnection.Synced) fail("Reconnect before requesting a linked deletion.")
+        val notesId = ensurePersonalNotes(c)
+        val account = c.client.userId()
+        requireRoom(c, notesId).use { room ->
+            val notes = roomSnapshot(c, room)?.takeIf { it.privateNotesForDeletion() && it.id in c.deletionWatches }
+                ?: fail("Private notes are unavailable. Keep this deletion on this phone or try again later.")
+            checkCanSendTo(c, notes, requireJoinedPeer = false)
+            val current = state.value
+            if (opened !== slot || current.selectedRoomId != slot.room.id || current.userId != account ||
+                current.connection != MessengerConnection.Synced || current.recovery != MessengerRecovery.Ready ||
+                !erasure.permitsSessionAccess() || current.messages.none {
+                    it.id == target.id && it.sender == target.sender && it.mayHideOnLinkedDevices()
+                }) fail("The chat changed. Check the message before trying again.")
+            val notice = LinkedDeletion(slot.room.id, target.id).notice(account, notes)
+            room.sendRaw("m.room.message", notice.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+        }
+    }
+
+    internal suspend fun removeMessage(account: String, roomId: String, eventId: String?, everyone: Boolean,
+        linked: Boolean = false): Boolean {
+        if (linked && (everyone || eventId == null)) return false
         val request = if (everyone) {
             val id = eventId ?: return false
             gate.withLock {
@@ -3798,6 +3947,7 @@ class MatrixRepository internal constructor(
                         room.redact(target.id, null)
                     }
                 }
+                if (linked) requestLinkedDeletion(c, slot, checkNotNull(target))
                 val policy = c.safety.policy
                 val next = if (target == null) {
                     if (visible.any { it.delivery == MessengerDelivery.Queued || it.delivery == MessengerDelivery.Failed }) {
@@ -3809,12 +3959,7 @@ class MatrixRepository internal constructor(
                     if (target.delivery !in setOf(MessengerDelivery.Sent, MessengerDelivery.Received)) return@operation false
                     policy.hide(roomId, target.id)
                 }
-                c.safety.save(next)
-                synchronized(slot) {
-                    val rendered = visibleMessages(slot)
-                    mutableState.update { it.copy(messages = rendered) }
-                }
-                cancelSafetyPreview()
+                saveDeletion(c, next, slot)
                 true
             }
             if (!retryPreflight) return done
@@ -3888,7 +4033,10 @@ class MatrixRepository internal constructor(
     ) {
         var pendingRecoveryKey: SecretStorageKey? = null
         val backgroundSubscriptions = mutableMapOf<String, TaskHandle>()
+        val deletionWatches = mutableMapOf<String, LinkedDeletionWatch>()
+        var retryDeletionsAt = 0L
         val deliveries = DeviceDeliveryQueue()
+        val groupDeliveries = DeviceDeliveryQueue()
         val profiles = GroupProfileSync()
         val labels = GroupLabelCache()
         val checkedTimers = mutableSetOf<String>()
@@ -3941,11 +4089,15 @@ class MatrixRepository internal constructor(
         val receipts: ViewOnceReceipts,
     ) {
         val openedHere = mutableSetOf<String>()
+        val deliveryAudience = room.groupDeliveryAudience(ownUserId)
         val pollVoters = eligiblePollVoters(room)
         fun matches(current: MessengerRoom) = sameRoomRoster(room, current)
 
         var historyScan = false
         var historyKeys: HistoryKeyWait? = null
+        var historyObserver: ((String) -> Unit)? = null
+        fun historyReady(expectsEvents: Boolean) =
+            historyKeys?.ready(expectsEvents, items.isNotEmpty()) ?: (!expectsEvents || items.isNotEmpty())
         @Volatile var historyRevision = 0L
         @Volatile var historyFailed = false
         var visibleLimit = MAX_VISIBLE_MESSAGES

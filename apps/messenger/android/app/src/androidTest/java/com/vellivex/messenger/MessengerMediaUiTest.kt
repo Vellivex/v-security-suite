@@ -61,6 +61,55 @@ class MessengerMediaUiTest {
         compose.onNodeWithText("Private notes").assertIsDisplayed()
     }
 
+    @Test fun fullDocumentPagesAndTimerStayInsideTheApp() {
+        val bytes = ("Row,1\n".repeat(256) + "Last row").toByteArray()
+        val attachment = MessengerAttachment(MessengerAttachmentKind.File, "rows.csv", "text/csv", bytes.size.toLong())
+        var timer: ChatExpiry? = null
+        compose.setContent { MaterialTheme {
+            androidx.compose.foundation.layout.Column {
+                MessengerMediaPreview(attachment, bytes) {
+                    MediaTimerPicker(null, true, { timer = it }, document = true, sharedDuration = ChatExpiry.fromMillis(37_000L))
+                }
+            }
+        } }
+        compose.waitUntil(5_000) {
+            runCatching { compose.onNodeWithText("Page 1 of 2").assertIsDisplayed() }.isSuccess
+        }
+        compose.onNodeWithText("Next").performClick()
+        compose.onNodeWithText("Last row").assertIsDisplayed()
+        compose.onNodeWithText("Media timer · Off").performClick()
+        compose.runOnIdle { assertNull(timer) }
+        compose.onNodeWithText("Use shared text timer · 37 seconds").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(37_000L, timer?.millis) }
+        compose.onNodeWithText("Save a copy…").assertDoesNotExist()
+        compose.onNodeWithText("Previous").performClick()
+        compose.onNodeWithText("Page 1 of 2").assertIsDisplayed()
+    }
+
+    @Test fun invalidTextTailCannotOfferADisappearingDocument() {
+        val bytes = ("a".repeat(8193) + "\u0000").encodeToByteArray()
+        val attachment = MessengerAttachment(MessengerAttachmentKind.File, "notes.txt", "text/plain", bytes.size.toLong())
+        compose.setContent { MaterialTheme {
+            MessengerMediaPreview(attachment, bytes) {
+                MediaTimerPicker(null, true, { error("Should never select a timer") }, document = true)
+            }
+        } }
+        compose.waitUntil(5_000) {
+            runCatching { compose.onNodeWithText("A private preview is unavailable for this file.").assertIsDisplayed() }.isSuccess
+        }
+        compose.onNodeWithText("Media timer · Off").assertDoesNotExist()
+    }
+
+    @Test fun timedDocumentInChatOnlyOffersToOpen() {
+        val timed = sample.copy(timestampMillis = System.currentTimeMillis(), expiresAt = System.currentTimeMillis() + 60_000L)
+        val events = mutableListOf<String>()
+        val media = ChatMediaActions({}, { events += it.id }, { error("Timed documents cannot be exported") })
+        compose.setContent { MaterialTheme { Chat(state.copy(messages = listOf(timed)), {}, { _, _ -> }, {}, {}, {}, media = media) } }
+        compose.onNodeWithText("Open").performClick()
+        compose.onNodeWithText("Save a copy…").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(timed.id), events) }
+    }
+
     @Test fun mobilePolicyPersistsOnlyTheSelectedDownloadChoice() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val previous = mediaPolicy(context)

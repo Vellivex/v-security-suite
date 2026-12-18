@@ -156,4 +156,102 @@ class MessengerHistoryArchiveTest {
         assertThrows(IllegalStateException::class.java) { readHistoryAttachment(original, owner, code, row) }
         assertArrayEquals(changed, readHistoryAttachment(original, owner, code, updated))
     }
+
+    @Test fun exportWithRestoredRekeysFilesAndUsesLiveEditsWithoutRevivingFilteredEvents() {
+        val redacted = HistoryLine(room, "Test", "\$removed", peer, 1010L, "Withdrawn")
+        val older = HistoryLine(room, "Test", "\$older", peer, 1020L, "Older")
+        val other = HistoryLine("!else:chat.example", "Else", sample.id, peer, 1023L, "Elsewhere")
+        val local = history(code, sample, media, redacted, older, other)
+        val before = local.readBytes()
+        val fresh = newHistoryCode()
+        val portable = folder.newFile()
+        val restored = RestoredHistoryExport(local, owner, code.chunked(8).joinToString("-"), fresh) {}
+        val observe = checkNotNull(restored.observer(room))
+        observe(sample.id)
+        observe(redacted.id)
+        assertNull(restored.observer("!unrelated"))
+        HistoryWriter(portable.outputStream(), owner, fresh).use { writer ->
+            writer.append(HistoryLine(room, "Test", sample.id, peer, sample.time, "Edited"), null)
+            writer.append(HistoryLine(room, "Test", "\$new", peer, 1100L, "New"), null)
+            restored.appendTo(writer) { true }
+            writer.finish(0)
+        }
+        val recovered = readHistoryIndex(portable, owner, fresh)
+        assertEquals(listOf("Edited", "New", "Photo", "Older", "Elsewhere"), recovered.rows.map { it.body })
+        assertEquals(3, restored.included)
+        assertEquals(0, restored.excluded)
+        assertArrayEquals(payload, readHistoryAttachment(portable, owner, fresh, recovered.rows.single { it.attachment != null }))
+        assertThrows(Exception::class.java) { readHistoryIndex(portable, owner, code) }
+        assertThrows(Exception::class.java) { readHistoryIndex(portable, peer, fresh) }
+        assertArrayEquals(before, local.readBytes())
+    }
+
+    @Test fun restoredExportRequiresCurrentSenderAccessAndRespectsHideClearAndTimerChoices() {
+        val hidden = HistoryLine(room, "Test", "\$hidden", peer, 1010L, "Hidden")
+        val cleared = HistoryLine(room, "Test", "\$cleared", peer, 1000L, "Cleared")
+        val stranger = HistoryLine(room, "Test", "\$stranger", "@other:chat.example", 1040L, "Unknown")
+        val local = history(code, hidden, cleared, stranger, sample, media)
+        val privacy = MessengerSafetyPolicy().hide(room, hidden.id).clear(room, cleared.time)
+            .copy(incomingTimers = IncomingTimers().change(room, ChatExpiry.Day, sample.time))
+        val verified = checkNotNull(RestoredRoomAccess.verified(owner,
+            MessengerRoom(room, "Test", peer, MessengerMembership.Joined, true, true), privacy))
+        val fresh = newHistoryCode()
+        val restored = RestoredHistoryExport(local, owner, code, fresh) {}
+        val portable = folder.newFile()
+        HistoryWriter(portable.outputStream(), owner, fresh).use {
+            restored.appendTo(it, verified::allows)
+            it.finish(0)
+        }
+        assertEquals(4, restored.excluded)
+        assertEquals(1, restored.included)
+        assertEquals(media.id, readHistoryIndex(portable, owner, fresh).rows.single().id)
+    }
+
+    @Test fun restoredExportRejectsMissingProofReusedCodesChangedInputsAndPartialOutput() {
+        val local = history(code, media)
+        val fresh = newHistoryCode()
+        assertThrows(Exception::class.java) { RestoredHistoryExport(local, owner, fresh, code) {} }
+        assertThrows(Exception::class.java) { RestoredHistoryExport(local, peer, code, fresh) {} }
+        assertThrows(IllegalArgumentException::class.java) {
+            RestoredHistoryExport(local, owner, code.uppercase().chunked(8).joinToString("-"), code) {}
+        }
+        val restored = RestoredHistoryExport(local, owner, code, fresh) {}
+        val portable = folder.newFile()
+        var permission = true
+        assertThrows(IllegalStateException::class.java) {
+            HistoryWriter(portable.outputStream(), owner, fresh).use {
+                restored.appendTo(it) { permission.also { permission = false } }
+            }
+        }
+        assertThrows(Exception::class.java) { readHistoryIndex(portable, owner, fresh) }
+        val switched = payload.clone().apply { this[lastIndex] = (last() + 1).toByte() }
+        HistoryWriter(local.outputStream(), owner, code).use { it.append(media, switched); it.finish(0) }
+        assertThrows(IllegalStateException::class.java) {
+            HistoryWriter(portable.outputStream(), owner, fresh).use { restored.appendTo(it) { true } }
+        }
+        assertThrows(Exception::class.java) { readHistoryIndex(portable, owner, fresh) }
+    }
+
+    @Test fun unavailableFilesRequireTheSameEventAndMetadataAndNeverSurviveALaterRedaction() {
+        val local = history(code, media)
+        val fresh = newHistoryCode()
+        val restored = RestoredHistoryExport(local, owner, code, fresh) {}
+        val observe = checkNotNull(restored.observer(room))
+        observe(media.id)
+        fun candidate(sender: String = owner, time: Long = media.time, body: String = media.body,
+            file: MessengerAttachment? = media.attachment) = HistoryLine(room, "Now", media.id, sender, time, body, file)
+        assertFalse(restored.retainUnavailableAttachment(candidate(sender = peer)))
+        assertFalse(restored.retainUnavailableAttachment(candidate(time = media.time + 1)))
+        assertFalse(restored.retainUnavailableAttachment(candidate(body = "Edited")))
+        assertFalse(restored.retainUnavailableAttachment(candidate(file = media.attachment!!.copy(viewOnce = true))))
+        assertTrue(restored.retainUnavailableAttachment(candidate()))
+        observe(media.id)
+        val portable = folder.newFile()
+        HistoryWriter(portable.outputStream(), owner, fresh).use {
+            it.append(sample, null)
+            restored.appendTo(it) { true }
+            it.finish(0)
+        }
+        assertEquals(0, readHistoryIndex(portable, owner, fresh).counts.attachments)
+    }
 }

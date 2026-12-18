@@ -71,6 +71,31 @@ class MessengerGroupUiTest {
     }
 
     @Test
+    fun messageStatusSeparatesArrivalFromReadAndClosesOnMembershipChange() {
+        var current by mutableStateOf(group.copy(peerVerified = true, canReadHistory = true, members =
+            listOf(self, alice, bob).mapIndexed { i, user -> MessengerGroupMember(user, MessengerMembership.Joined, true, "\$join$i") }))
+        val message = MessengerMessage("\$sent", self, "Check status", 1L, true, MessengerDelivery.Sent,
+            groupDeliveredTo = setOf(alice))
+        var activity by mutableStateOf(chatReadStatus(0, listOf(message), mapOf(bob to setOf(message.id)),
+            current.activityPeers(self)))
+        compose.setContent { MaterialTheme {
+            GroupReceiptCaption(self, current, message, activity, true, "Status", MaterialTheme.colorScheme.primary)
+        } }
+        compose.onNodeWithText("Status").performClick()
+        compose.onNodeWithText("Message status").assertIsDisplayed()
+        // As the dialog takes focus the original active visit stops.
+        compose.runOnIdle { activity = ChatActivityStatus() }
+        compose.onNodeWithText("Read by 1").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(bob).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Delivered to 1").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(alice).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(self).assertDoesNotExist()
+        compose.runOnIdle { current = current.copy(members = current.members.dropLast(1)) }
+        compose.onNodeWithText("Message status").assertDoesNotExist()
+        compose.onNodeWithText(bob).assertDoesNotExist()
+    }
+
+    @Test
     fun groupMessagesIdentifySenderAndRosterOffersVerificationForUnverifiedContact() {
         val room = group
         val state = MessengerState(userId = self, recovery = MessengerRecovery.Ready, connection = MessengerConnection.Synced,

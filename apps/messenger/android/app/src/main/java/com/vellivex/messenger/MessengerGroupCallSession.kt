@@ -20,8 +20,10 @@ internal suspend fun runMessengerGroupCall(
     relay: MessengerGroupCallTransport,
     browser: MessengerGroupCallWebView,
     relayOnly: Boolean = false,
+    startMuted: Boolean = false,
     onAccepted: (Int) -> Unit,
 ) {
+    require(video || !browser.video)
     withTimeout(10_000) { browser.ready.await() }
     val room = requireNotNull(repository.checkedGroupCallRoom(roomId))
     val device = withContext(Dispatchers.IO) { relay.deviceId() }
@@ -41,7 +43,9 @@ internal suspend fun runMessengerGroupCall(
             }
         }
         val call = invitation.call
-        val consent = JSONObject().put("microphone", true).put("camera", video).put("stun", allowStun && !relayOnly)
+        // The invitation identifies the call type. The WebView's own grant controls local capture.
+        val consent = JSONObject().put("microphone", true).put("camera", browser.video)
+            .put("receiveOnly", video && !browser.video).put("muted", startMuted).put("stun", allowStun && !relayOnly)
         browser.command("accept", JSONObject().put("invite", invitation.verifiedEnvelope())
             .put("room", call.binding.snapshot(room)).put("self", self).put("device", device).put("consent", consent)
             .put("mediaRelay", mediaRelay).put("relayOnly", relayOnly))

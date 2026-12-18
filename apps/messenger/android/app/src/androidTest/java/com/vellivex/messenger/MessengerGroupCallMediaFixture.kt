@@ -65,7 +65,8 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
         fun join(index: Int, incoming: MessengerGroupCallEvent?) {
             sessions += launch(Dispatchers.Main.immediate) {
                 try {
-                    runMessengerGroupCall(users[index], roomId, incoming, false, false, clients[index], relays[index], browsers[index]) {
+                    runMessengerGroupCall(users[index], roomId, incoming, false, false, clients[index], relays[index],
+                        browsers[index], startMuted = index == 1) {
                         counts[index] = it
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -109,6 +110,32 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
                 if (media.all { it == "true" }) break
                 delay(120)
             }
+        }
+        // Check both outgoing audio senders. The other two participants must still be unmuted.
+        for ((index, view) in views.withIndex()) {
+            check(groupJs(view, """
+                window.testLinks.every(pc => pc.getSenders().some(sender =>
+                    sender.track?.kind==='audio' && sender.track.enabled===${index != 1}))
+            """.trimIndent()) == "true") { "A seat started with the wrong microphone state" }
+        }
+        withContext(Dispatchers.Main) {
+            browsers[1].command("mute", org.json.JSONObject().put("value", false))
+            browsers[1].command("focus", org.json.JSONObject().put("value", 1))
+        }
+        val expected = users.filter { it != users[1] }.sorted().last()
+        withTimeout(5_000) {
+            while (groupJs(views[1], """
+                window.testLinks.every(pc => pc.getSenders().some(sender =>
+                    sender.track?.kind==='audio' && sender.track.enabled)) &&
+                    document.querySelectorAll('figure.focus').length===1 &&
+                    document.querySelector('figure.focus figcaption').textContent===${org.json.JSONObject.quote(expected)}
+            """.trimIndent()) != "true") delay(80)
+        }
+        withContext(Dispatchers.Main) {
+            browsers[1].command("focus", org.json.JSONObject().put("value", -1))
+        }
+        withTimeout(5_000) {
+            while (groupJs(views[1], "document.querySelectorAll('figure.focus').length===0") != "true") delay(80)
         }
         withContext(Dispatchers.Main) { hangingUp = true }
         sessions.first().cancelAndJoin()

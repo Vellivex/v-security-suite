@@ -2,6 +2,7 @@ package com.vellivex.messenger
 
 import android.os.SystemClock
 import android.view.ViewTreeObserver
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
@@ -16,11 +17,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.CancellationException
@@ -43,7 +49,9 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
         state.connection != MessengerConnection.Synced || (!sharing.read && !sharing.typing)) return ChatActivityStatus()
 
     var coverageRevision by remember { mutableIntStateOf(0) }
-    val visit = remember(repository, account, roomId, sharing, coverageRevision) { ChatVisit(account, roomId) }
+    val visit = remember(repository, account, roomId, state.selectedRoom?.members, sharing, coverageRevision) {
+        ChatVisit(account, roomId)
+    }
     val startedAt = remember(visit) { SystemClock.elapsedRealtime() }
     val messages by rememberUpdatedState(state.messages)
     val editTime by rememberUpdatedState(lastEditAt)
@@ -95,7 +103,8 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
 }
 
 @Composable
-internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharing) -> Boolean, close: () -> Unit, direct: Boolean = false) {
+internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharing) -> Boolean, close: () -> Unit,
+    direct: Boolean = false, group: Boolean = false, eligibleGroup: Boolean = false) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
@@ -127,7 +136,59 @@ internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharin
                     Text("Confirm delivery of new attachments")
                 }
                 Text("Encrypted confirmations tell your contact when this phone receives a message, even in the background. This can reveal when you’re online. For photos, files and voice notes this confirms message arrival only. It says nothing about downloads, viewing or playback. View-once media is excluded.")
+            } else if (group) {
+                Text("Tap an underlined status under a message you sent to see who confirmed delivery or shared a read receipt.")
+                if (eligibleGroup) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(setting.groupDelivery, { update(setting.copy(groupDelivery = it)) }, enabled = !busy)
+                        Text("Confirm delivery of new group texts")
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(setting.groupAttachmentDelivery, { update(setting.copy(groupAttachmentDelivery = it)) }, enabled = !busy)
+                        Text("Confirm delivery of new group attachments")
+                    }
+                    Text("Everyone in this group can see encrypted confirmations from this phone, even in the background. This can reveal when you’re online. The server can see the timing of encrypted events. Only ordinary messages qualify. A confirmation covers arrival, never opening or playback. Check these settings again after a membership change.")
+                } else {
+                    Text("Delivery confirmations require a fully verified group of up to $GROUP_DELIVERY_LIMIT people with no pending invitations.")
+                }
             }
             if (failed) Text("Could not save your settings. Try again.", Modifier.padding(top = 8.dp))
         } }, confirmButton = { TextButton(onClick = close, enabled = !busy) { Text("Done") } })
+}
+
+@Composable
+internal fun GroupReceiptCaption(account: String, room: MessengerRoom, message: MessengerMessage,
+    status: ChatActivityStatus, showReads: Boolean, caption: String, colour: Color) {
+    // The dialog takes focus away from the chat. Stop sharing while it is open
+    // and retain only the selected row's readers for the lifetime of this view.
+    var snapshot by remember(account, room.id, room.members, message.id, showReads) {
+        mutableStateOf<Set<String>?>(null)
+    }
+    val hasReaders = showReads && message.id in status.readCounts
+    val available = hasReaders || message.groupDeliveredTo.isNotEmpty()
+    val action = if (available) Modifier.clickable(role = Role.Button, onClickLabel = "Show message status") {
+        snapshot = if (hasReaders) status.readers(message.id) else emptySet()
+    }.padding(vertical = 6.dp) else Modifier
+    Text(caption, modifier = action, fontSize = 10.sp, color = colour,
+        textDecoration = if (available) TextDecoration.Underline else null)
+    val saved = snapshot ?: return
+    LifecycleResumeEffect(message.id) { onPauseOrDispose { snapshot = null } }
+    val peers = room.activityPeers(account)
+    val readers = saved.intersect(peers).sorted()
+    val delivered = message.groupDeliveredTo.intersect(peers).sorted()
+    if (readers.isEmpty() && delivered.isEmpty()) return
+    AlertDialog(onDismissRequest = { snapshot = null }, title = { Text("Message status") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (readers.isNotEmpty()) {
+                Text("Read by " + readers.size)
+                readers.forEach { Text(it) }
+                Text("These members shared a read position at or beyond this message.", Modifier.padding(vertical = 8.dp))
+            }
+            if (delivered.isNotEmpty()) {
+                Text("Delivered to " + delivered.size)
+                delivered.forEach { Text(it) }
+                Text("A device confirmed arrival. Files may still need to download.", Modifier.padding(vertical = 8.dp))
+            }
+            Text("Confirmations are optional. A missing name does not mean delivery failed.")
+        } }, confirmButton = { TextButton(onClick = { snapshot = null }) { Text("Done") } })
 }

@@ -63,7 +63,6 @@ import kotlin.math.max
 
 private const val PREVIEW_EDGE = 1280
 private const val MAX_SOURCE_PIXELS = 64_000_000L
-private const val MAX_TEXT_PREVIEW = 8192
 private const val MAX_VIDEO_MILLIS = 300_000L
 private const val MAX_VOICE_MILLIS = 600_000L
 private const val MAX_AUDIO_MILLIS = 600_000L
@@ -154,11 +153,12 @@ private sealed interface PreviewContent {
     data object Unavailable : PreviewContent
     data class Picture(val drawable: Drawable) : PreviewContent
     data class Playback(val tracks: MediaTracks) : PreviewContent
-    data class PlainText(val text: String, val truncated: Boolean) : PreviewContent
+    class PlainText(val document: PrivateTextDocument) : PreviewContent
 }
 
 @Composable
-internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray, revealInChat: Boolean = false) {
+internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray, revealInChat: Boolean = false,
+    documentControls: (@Composable () -> Unit)? = null): Unit = key(attachment, bytes) {
     val resources = LocalContext.current.resources
     val preview by produceState<PreviewContent>(PreviewContent.Loading, attachment, bytes) {
         value = withContext(Dispatchers.IO) {
@@ -170,7 +170,7 @@ internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteA
                     inspectTracks(bytes, attachment.kind == MessengerAttachmentKind.Video)
                         ?.takeIf { attachment.kind != MessengerAttachmentKind.Voice || it.durationMillis <= MAX_VOICE_MILLIS }
                         ?.let { PreviewContent.Playback(it) }
-                MessengerAttachmentKind.File -> previewText(bytes, attachment.mimeType)
+                MessengerAttachmentKind.File -> PrivateTextDocument.inspect(attachment, bytes)?.let { PreviewContent.PlainText(it) }
             } ?: PreviewContent.Unavailable
         }
     }
@@ -188,6 +188,7 @@ internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteA
         }
     } else {
         MediaPreviewContent(preview, attachment.name, bytes)
+        if (preview is PreviewContent.PlainText) documentControls?.invoke()
     }
 }
 
@@ -214,21 +215,33 @@ private fun MediaPreviewContent(p: PreviewContent, name: String, bytes: ByteArra
                 }
             }
         }
-        is PreviewContent.PlainText -> Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
-            Text(p.text)
-            if (p.truncated) Text("Preview limited to the first 8 KiB.")
-        }
+        is PreviewContent.PlainText -> DocumentPages(p.document, bytes)
         is PreviewContent.Playback -> key(bytes) { AttachmentPlayback(bytes, p.tracks) }
     }
 }
 
-private fun previewText(bytes: ByteArray, mime: String): PreviewContent.PlainText? {
-    if (mime.substringBefore(';') !in setOf("text/plain", "text/markdown", "text/csv")) return null
-    val length = minOf(bytes.size, MAX_TEXT_PREVIEW)
-    val text = String(bytes, 0, length, Charsets.UTF_8)
-    if (text.any { it == '\u0000' }) return null
-    val safe = text.filterNot { (it.isISOControl() && it !in "\t\r\n") || Character.getType(it) == Character.FORMAT.toInt() }
-    return PreviewContent.PlainText(safe, length < bytes.size)
+@Composable
+private fun DocumentPages(document: PrivateTextDocument, bytes: ByteArray) {
+    var page by remember(document) { mutableStateOf(0) }
+    // Plain Compose text only, with no link handling, scripts, clipboard action or saved text state.
+    Column(Modifier.fillMaxWidth()) {
+        if (document.pages > 1) {
+            Text("Page " + (page + 1) + " of " + document.pages)
+            Row {
+                TextButton(onClick = { if (page > 0) page-- }, enabled = page > 0) { Text("Previous") }
+                TextButton(onClick = { if (page + 1 < document.pages) page++ }, enabled = page + 1 < document.pages) { Text("Next") }
+            }
+            if (document.pages > 10) androidx.compose.material3.Slider(
+                value = page.toFloat(), valueRange = 0f..(document.pages - 1).toFloat(),
+                onValueChange = { page = it.toInt().coerceIn(0, document.pages - 1) },
+                modifier = Modifier.semantics { contentDescription = "Document page" },
+            )
+        }
+        key(page) {
+            Text(remember(document, page) { document.page(bytes, page) },
+                modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()))
+        }
+    }
 }
 
 private fun previewDrawable(bytes: ByteArray, resources: Resources): Drawable? {

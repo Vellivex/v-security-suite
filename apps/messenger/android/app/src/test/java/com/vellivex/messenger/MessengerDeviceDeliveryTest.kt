@@ -12,6 +12,74 @@ class MessengerDeviceDeliveryTest {
     private val room = MessengerRoom("!direct:test", "Test", peer, MessengerMembership.Joined, true, true)
     private val text = JSONObject().put("body", "hello").put("msgtype", "m.text")
 
+    private fun group(count: Int = 3) = room.copy(id = "!group:test", peerId = null, isGroup = true,
+        canReadHistory = true, members = List(count) { index ->
+            val user = when (index) { 0 -> own; 1 -> peer; else -> "@member$index:example.test" }
+            MessengerGroupMember(user, MessengerMembership.Joined, true, "\$join$index")
+        })
+
+    @Test fun groupDeliveryRequiresEveryVerifiedJoinedMemberAndTheOriginalMembershipRevision() {
+        assertFalse(ChatSharing().sharesGroupDelivery)
+        assertFalse(ChatSharing(true, true, delivery = true, attachmentDelivery = true).sharesGroupDelivery)
+        assertFalse(ChatSharing(groupDelivery = true).groupAttachmentDelivery)
+        assertFalse(ChatSharing(groupAttachmentDelivery = true).groupDelivery)
+        assertNotNull(group(GROUP_DELIVERY_LIMIT).groupDeliveryAudience(own))
+        assertTrue(GROUP_DELIVERY_BATCH_MS >= 5_000)
+        val original = group()
+        val audience = requireNotNull(original.groupDeliveryAudience(own))
+        val candidate = DeliveryCandidate(original.id, peer, id, 2_000, group = audience)
+        assertTrue(candidate.eligible(original, own))
+        assertTrue(candidate.eligible(original.copy(members = original.members.reversed()), own))
+        assertFalse(candidate.copy(peer = own).eligible(original, own))
+        assertFalse(candidate.copy(peer = "@stranger:example.test").eligible(original, own))
+        assertFalse(candidate.copy(group = null).eligible(original, own))
+        assertFalse(candidate.eligible(original.copy(canPost = false), own))
+        assertFalse(candidate.eligible(original.copy(id = "!other:test"), own))
+        assertFalse(candidate.eligible(group(2), own))
+        val last = original.members.last()
+        fun changed(member: MessengerGroupMember) = original.copy(members = original.members.dropLast(1) + member)
+        assertFalse(candidate.eligible(changed(last.copy(membershipEvent = "\$rejoined")), own))
+        for (invalid in listOf(room, group(1), group(GROUP_DELIVERY_LIMIT + 1), group(GROUP_MAX_MEMBERS),
+            original.copy(encrypted = false), original.copy(membership = MessengerMembership.Invited),
+            original.copy(peerVerified = false), original.copy(canReadHistory = false),
+            original.copy(selfNotes = true), original.copy(contactKeyChanged = true),
+            changed(last.copy(verified = false)), changed(last.copy(membershipEvent = null)),
+            changed(last.copy(membershipEvent = "\$join1")), changed(last.copy(membershipEvent = "local")),
+            changed(last.copy(userId = peer)), changed(last.copy(userId = "@x:other.test")),
+            changed(last.copy(membership = MessengerMembership.Invited)))) {
+            assertNull(invalid.groupDeliveryAudience(own))
+            assertFalse(candidate.eligible(invalid, own))
+        }
+        assertNull(original.groupDeliveryAudience("@other:example.test"))
+    }
+
+    @Test fun groupNoticesAreHiddenControlsBoundToTheSameRosterWithoutNamesOrReadMarkers() {
+        val original = group()
+        val audience = requireNotNull(original.groupDeliveryAudience(own))
+        val first = encryptedDeliveryContent(listOf(id), audience)
+        assertFalse(first.toString().contains(peer))
+        assertFalse(first.toString().contains("m.read"))
+        assertFalse(first.toString().contains(original.id))
+        assertFalse(isOrdinaryDeliveryText(first))
+        assertNull(deliveryTargets(first))
+        assertNull(deliveryTargets(encryptedDeliveryContent(listOf(id)), audience))
+        assertEquals(setOf(id), deliveryTargets(first, original.groupDeliveryAudience(peer)))
+        val after = group(2).groupDeliveryAudience(own)
+        assertNull(deliveryTargets(first, after))
+        val replacement = original.copy(members = original.members.map {
+            if (it.userId == peer) it.copy(membershipEvent = "\$new") else it
+        })
+        assertNull(deliveryTargets(first, replacement.groupDeliveryAudience(own)))
+        assertNull(deliveryTargets(first.put("m.relates_to", JSONObject()), audience))
+        val queue = DeviceDeliveryQueue()
+        val pending = DeliveryCandidate(original.id, peer, id, 1_000, group = audience)
+        assertTrue(queue.offer(pending))
+        assertFalse(queue.offer(pending.copy(event = "\$second", group = after)))
+        assertEquals(listOf(pending), queue.next())
+        assertEquals(after, queue.next().single().group)
+        assertTrue(queue.next().isEmpty())
+    }
+
     @Test fun sharingIsIndependentAndOffByDefault() {
         assertFalse(ChatSharing().delivery)
         assertFalse(ChatSharing(read = true, typing = true).delivery)

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {GroupCallSeat, rosterBinding, checkedRoomInvitation} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/protocol.mjs';
-import {GroupCallMesh} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/mesh.mjs';
+import {GroupCallMesh,GroupSpeaker,incomingVolume} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/mesh.mjs';
 import {fixture,users,bound,knownRoom} from './fixtures/group-call/fixture.mjs';
 
 test('consent is required from three distinct verified group devices',async()=>{
@@ -76,4 +76,85 @@ test('the optional STUN choice belongs only to the consenting device',async()=>{
     {microphone:true,camera:true,stun:i===1})));
   assert.deepEqual(peers.map(p=>p.mediaConsent.stun),[false,true,false]);
   for(const seat of peers) assert.deepEqual(Object.keys(seat.contribution).sort(),['context','seat']);
+});
+
+test('a muted video viewer joins the same verified call without granting a camera',async()=>{
+  const {room,announce,seats}=await fixture(true);
+  const options={microphone:true,camera:false,receiveOnly:true,muted:true,stun:false};
+  const viewer=await GroupCallSeat.accept(announce,room,users[1],'PHONE1',options);
+  assert.deepEqual(viewer.mediaConsent,{video:false,receiveOnly:true,muted:true,stun:false});
+  assert.equal(Object.isFrozen(viewer.mediaConsent),true);
+  assert.deepEqual(viewer.contribution.context,seats[0].contribution.context);
+  assert.deepEqual(Object.keys(viewer.contribution).sort(),['context','seat']);
+  const participants=[seats[0],viewer,seats[2]];
+  for(const peer of participants) {
+    for(const source of participants) {
+      await peer.addVerifiedAcceptance({ ...announce,sender:source.self,content:source.contribution },
+        bound(source.self,source.contribution),room);
+    }
+    assert.equal(peer.ready,true);
+  }
+  const audio=await fixture(false);
+  for(const invalid of [{microphone:false},{camera:true},{receiveOnly:false},{muted:'yes'}]) {
+    await assert.rejects(GroupCallSeat.accept(announce,room,users[1],'PHONE1',{...options,...invalid}));
+  }
+  await assert.rejects(GroupCallSeat.accept(audio.announce,audio.room,users[1],'PHONE1',options));
+  await assert.rejects(GroupCallSeat.accept(audio.announce,audio.room,users[1],'PHONE1',
+    {...options,receiveOnly:false,camera:true}));
+  for(const seat of [...seats,...audio.seats,viewer]) seat.close();
+});
+
+test('speaker indication uses only fresh incoming audio levels and clears on silence',()=>{
+  const track={kind:'audio',readyState:'live',muted:false};
+  const receiver={track,getSynchronizationSources:()=>[
+    {timestamp:0,audioLevel:1},{timestamp:999,audioLevel:0.2},{timestamp:999,audioLevel:5},
+    {timestamp:999,audioLevel:NaN},{timestamp:1200,audioLevel:1},
+  ]};
+  const pc={iceConnectionState:'connected',getReceivers:()=>[receiver]};
+  assert.equal(incomingVolume(pc,1000),0.2);
+  assert.equal(incomingVolume(pc,3000),0);
+  assert.equal(incomingVolume({...pc,iceConnectionState:'disconnected'},1000),0);
+  receiver.getSynchronizationSources=()=>[{timestamp:performance.timeOrigin+960,audioLevel:0.14}];
+  assert.equal(incomingVolume(pc,1000),0.14);
+  assert.equal(incomingVolume(pc,2000),0);
+  track.muted=true;
+  assert.equal(incomingVolume(pc,1000),0);
+  track.muted=false;
+  receiver.getSynchronizationSources=undefined;
+  assert.equal(incomingVolume(pc,1000),0);
+  const speaker=new GroupSpeaker();
+  assert.equal(speaker.update([0.005,0],0),-1);
+  assert.equal(speaker.update([0.1,0],250),0);
+  assert.equal(speaker.update([0.1,0.11],500),0);
+  assert.equal(speaker.update([0.1,0.4],750),1);
+  assert.equal(speaker.update([0,0],1000),1);
+  assert.equal(speaker.update([0,0],1750),-1);
+  assert.equal(new GroupSpeaker().update([0,0],1000),-1);
+});
+
+test('unexpected camera capture ends an audio-only session before preview or negotiation',async t=>{
+  const {room,seats,agree}=await fixture(false);
+  await agree();
+  const tracks=['audio','video'].map(kind=>({kind,enabled:true,stop(){this.stopped=true;}}));
+  const browser={
+    document:{visibilityState:'visible',addEventListener(){}},
+    window:{addEventListener(){}},
+    navigator:{mediaDevices:{async getUserMedia(options){
+      assert.equal(options.video,false);
+      return {getTracks:()=>tracks,getVideoTracks:()=>[tracks[1]],getAudioTracks:()=>[tracks[0]]};
+    }}},
+  };
+  for(const [key,value] of Object.entries(browser)) {
+    const prior=Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,key,prior);else delete globalThis[key];});
+  }
+  t.after(()=>seats.forEach(s=>s.close()));
+  const mesh=new GroupCallMesh(seats[0],{
+    authority:{subscribe:()=>()=>{},read:async()=>room},
+    onClose:()=>{},onLocal:()=>assert.fail('Preview opened'),send:()=>assert.fail('Signalling started'),
+  });
+  await assert.rejects(mesh.start(),/Unexpected camera track/);
+  assert.equal(seats[0].signal.aborted,true);
+  assert.ok(tracks.every(track=>track.stopped));
 });

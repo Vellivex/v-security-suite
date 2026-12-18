@@ -220,13 +220,14 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var active by remember(room.id, state.userId) { mutableStateOf(GroupLinkStatus()) }
+    var duration by remember(room.id, state.userId) { mutableStateOf(GroupLinkDuration.Week) }
     val link = active.url
     var reset by remember(room.id, state.userId) { mutableStateOf<GroupLinkAction?>(null) }
     var notice by remember(room.id) { mutableStateOf("Loading…") }
     var ready by remember(room.id) { mutableStateOf(false) }
     suspend fun update(action: GroupLinkAction) {
         ready = false
-        val next = repository.groupLinkStatus(room.id, action)
+        val next = repository.groupLinkStatus(room.id, action, duration)
         active = next ?: GroupLinkStatus()
         notice = when {
             next == null -> "Could not update this link. Check your group permissions."
@@ -252,7 +253,7 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
     val replacement = reset
     if (replacement != null) {
         AlertDialog(onDismissRequest = { reset = null }, title = { Text("Replace group link?") },
-            text = { Text("The old link and outstanding requests made with it will stop working. Invitations already sent remain valid.") },
+            text = { Text("The new link lasts ${duration.label}. Pending requests made with the old link will stop working. Invitations already sent remain valid.") },
             confirmButton = { TextButton(enabled = ready && room.canInvite && !state.busy, onClick = {
                 reset = null
                 scope.launch { update(replacement) }
@@ -285,6 +286,14 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
                 }
             }
             if (room.canInvite) {
+                Text("New link expires in", style = MaterialTheme.typography.labelLarge)
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    GroupLinkDuration.entries.forEach { option ->
+                        androidx.compose.material3.FilterChip(selected = option == duration,
+                            onClick = { duration = option }, enabled = ready && !state.busy,
+                            label = { Text(option.label) })
+                    }
+                }
                 for (mode in listOf(GroupLinkAction.CreateOnce, GroupLinkAction.Create)) {
                     OutlinedButton(enabled = ready && !state.busy && state.connection == MessengerConnection.Synced,
                         onClick = {
@@ -296,6 +305,8 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
                 }
             }
             Text(notice, style = MaterialTheme.typography.bodySmall)
+            Text("Create a fresh link after updating from Alpha 27, changing group permissions or editing your own group label.",
+                style = MaterialTheme.typography.bodySmall)
             if (!room.canInvite) Text("Check membership, permissions and available space before sending more invitations.")
         }
     }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
@@ -366,13 +377,20 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
 
 @Composable
 internal fun GroupMentionSuggestions(room: MessengerRoom, account: String?, draft: String, insert: (String) -> Unit) {
-    val matches = remember(room.members, account, draft) { mentionSuggestions(draft, room, account) }
+    val matches = remember(room.id, room.members, room.peerVerified, account, draft) { mentionSuggestions(draft, room, account) }
     if (matches.isNotEmpty()) {
         androidx.compose.foundation.lazy.LazyRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             items(matches.size) { index ->
                 val item = matches[index]
                 val replacement = draft.substringBeforeLast('@') + item + " "
-                TextButton(enabled = replacement.encodeToByteArray().size <= 4096, onClick = { insert(replacement) }) { Text(item) }
+                val label = room.members.singleOrNull { it.userId == item }?.label
+                    ?.takeIf { it.isNotBlank() && safeGroupLabel(it) }
+                TextButton(enabled = replacement.encodeToByteArray().size <= 4096, onClick = { insert(replacement) }) {
+                    Column {
+                        if (label != null) Text(label, style = MaterialTheme.typography.labelSmall)
+                        Text(item)
+                    }
+                }
             }
         }
     }

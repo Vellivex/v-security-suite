@@ -34,6 +34,7 @@ internal fun HistoryScheduleSettings(repository: MatrixRepository, owner: String
         catch (_: Exception) { problem = true }
     }
     Text("Daily encrypted backups", style = MaterialTheme.typography.titleMedium)
+    Text("Daily copies contain live chats only. Use a manual backup to include restored history.")
     val status = setting
     if (problem) Text("Unable to check this phone’s schedule. Stop it before setting up a new folder.",
         color = MaterialTheme.colorScheme.error)
@@ -89,7 +90,7 @@ internal fun HistoryScheduleSetup(repository: MatrixRepository, request: History
         Text("Provider · " + request.uri?.authority.orEmpty())
         Text("Messenger will keep read and write access to the selected folder and work in the background, including while App Lock is on.")
         Text("The three newest verified copies from this schedule are kept. Messenger removes only older matching copies it created after it has verified a new file.")
-        Text("Eligible chats and media use the same rules as manual backups. Signing out or deleting the account stops future backups. Copies outside Messenger remain.")
+        Text("Daily copies include eligible live chats and media. Restored copies stay on this phone. Signing out or deleting the account stops future backups. Copies outside Messenger remain.")
         if (!saved) {
             Text("Save the entire code separately", style = MaterialTheme.typography.titleMedium)
             Text("This phone protects the code using Android Keystore. Each backup in this schedule uses it. Anyone with a file and this code may read it.")

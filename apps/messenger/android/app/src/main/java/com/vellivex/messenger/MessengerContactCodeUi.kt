@@ -22,6 +22,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -84,6 +86,9 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
             if (status != null || working || confirming) close()
         }
     }
+    // A permission prompt can pause the activity. After leaving the app, require
+    // a fresh comparison and another explicit request before reopening the camera.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { close() }
     // Do not let a stale result linger on an unattended screen.
     LaunchedEffect(current, status) {
         if (current != null) {
@@ -95,24 +100,36 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
         Surface(shape = MaterialTheme.shapes.large) {
             val code = current
             if (scanning && code != null) {
-                MessengerCamera(onCapture = { frame ->
+                fun compare(captured: String?, frame: MessengerMediaDraft?) {
+                    if (working || !scanning || current !== code) {
+                        frame?.bytes?.fill(0)
+                        return
+                    }
                     working = true
                     scanning = false
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                        val captured = try {
+                        val value = if (frame == null) captured else try {
                             withContext(Dispatchers.Default) {
                                 try {
                                     val picture = editorBitmap(frame.bytes)
                                     try { readContactQr(picture) } finally { picture.recycle() }
-                                } catch (_: IllegalArgumentException) { null }
+                                } catch (_: RuntimeException) { null }
                                 catch (_: java.io.IOException) { null }
                             }
                         } finally { frame.bytes.fill(0) }
-                        status = code.check(captured, repository.contactCode(account, room.id, peer))
+                        // Compare locally against a fresh reading of both identities.
+                        // Neither a camera frame nor its decoded value is sent to the service.
+                        status = code.check(value, repository.contactCode(account, room.id, peer))
                         if (status == ContactCodeResult.Stale) current = null
                         working = false
                     }
-                }, scanOnly = true, cancel = { scanning = false })
+                }
+                MessengerCamera(
+                    onCapture = { compare(null, it) },
+                    scanOnly = true,
+                    onContactQr = { compare(it, null) },
+                    cancel = { scanning = false },
+                )
             } else Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -127,25 +144,32 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                             color = MaterialTheme.colorScheme.error)
                         ContactComparison.Disagreement -> Text("This phone and the service reported different keys. Compare again in person before saving, even if the previous code has returned.",
                             color = MaterialTheme.colorScheme.error)
-                        ContactComparison.Same -> Text("Matches the comparison saved on this phone.")
+                        ContactComparison.Same -> if (status == null || status == ContactCodeResult.Match)
+                            Text("Matches the comparison saved on this phone.")
                         else -> Unit
                     }
-                    val bitmap = remember(code) { renderContactCode(code.qr).asImageBitmap() }
-                    Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
-                    Text(code.display, fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 21.sp)
                     Text(when (status) {
                         ContactCodeResult.Match -> "The displayed codes match. This check uses the keys known to each phone."
                         ContactCodeResult.Own -> "That’s your own code. Scan the other phone."
-                        ContactCodeResult.Mismatch -> "The codes differ. Stop and check the contact in person before continuing."
+                        ContactCodeResult.Mismatch -> "The codes differ. Stop and check that both phones have the right conversation open before trying again."
                         ContactCodeResult.Invalid -> "No contact code found. Open this same screen on the other phone and try again."
                         else -> "Scan the code on the other phone in person, or compare all four lines over a trusted channel."
                     }, fontWeight = FontWeight.SemiBold,
                         color = if (status == ContactCodeResult.Mismatch) MaterialTheme.colorScheme.error
                             else MaterialTheme.colorScheme.onSurface)
+                    if (!confirming) {
+                        Button(onClick = {
+                            // Cancelling a rescan must not erase a mismatch or revive an old match.
+                            if (status == ContactCodeResult.Match) status = null
+                            scanning = true
+                        }) { Text("Scan their code") }
+                    }
+                    val bitmap = remember(code) { renderContactCode(code.qr).asImageBitmap() }
+                    Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
+                    Text(code.display, fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 21.sp)
                     Text("This compares the two account keys. It never changes who you trust. Use Verify contact to approve a new identity.",
                         style = MaterialTheme.typography.bodySmall)
                     if (!confirming) {
-                        Button(onClick = { scanning = true; status = null }) { Text("Scan their code") }
                         if (room.contactComparison != ContactComparison.Same &&
                             (status == null || status == ContactCodeResult.Match)) {
                             TextButton(onClick = { confirming = true }) {

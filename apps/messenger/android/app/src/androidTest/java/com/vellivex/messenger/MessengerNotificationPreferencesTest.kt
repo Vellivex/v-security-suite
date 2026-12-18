@@ -74,6 +74,40 @@ class MessengerNotificationPreferencesTest {
         assertEquals(0L, prefs.deliverySince(account, room))
     }
 
+    @Test fun groupDeliveryDoesNotInheritOldSettingsOrConsentForAnotherRoster() {
+        val prefs = reopenPrefs()
+        val peer = "@bob:example.test"
+        val first = GroupDeliveryAudience(room, listOf(account to "\$alice-joined", peer to "\$bob-joined"))
+        val changed = GroupDeliveryAudience(room, listOf(account to "\$alice-joined", peer to "\$rejoined"))
+        assertTrue(prefs.setChatSharing(account, room, ChatSharing(delivery = true, attachmentDelivery = true)))
+        assertEquals(ChatSharing(), prefs.chatSharing(account, room, first))
+        assertEquals(0L, prefs.deliverySince(account, room, group = first))
+        val group = ChatSharing(groupDelivery = true)
+        assertFalse(prefs.setChatSharing(account, room, group))
+        assertFalse(prefs.setChatSharing(peer, "!wrong:example.test", group, first))
+        assertTrue(prefs.setChatSharing(account, room, group, first))
+        assertEquals(group, reopenPrefs().chatSharing(account, room, first))
+        val since = prefs.deliverySince(account, room, group = first)
+        assertTrue(since > 0L)
+        assertEquals(0L, prefs.deliverySince(account, room))
+        assertEquals(0L, prefs.deliverySince(account, room, attachment = true, group = first))
+        assertEquals(0L, prefs.deliverySince(peer, room, group = first))
+        assertEquals(0L, prefs.deliverySince(account, room, group = changed))
+        assertEquals(ChatSharing(), prefs.chatSharing(account, room, changed))
+        assertTrue(prefs.setChatSharing(account, room, group.copy(groupAttachmentDelivery = true), first))
+        assertEquals(since, prefs.deliverySince(account, room, group = first))
+        assertTrue(prefs.deliverySince(account, room, attachment = true, group = first) > 0L)
+        assertTrue(prefs.setChatSharing(account, room, ChatSharing(groupAttachmentDelivery = true), changed))
+        assertEquals(0L, prefs.deliverySince(account, room, attachment = true, group = first))
+        assertEquals(0L, prefs.deliverySince(account, room, group = changed))
+        for (id in listOf(account, peer, room, "\$rejoined", "\$bob-joined")) assertFalse(raw.all.toString().contains(id))
+        assertTrue(prefs.setChatSharing(account, room, ChatSharing()))
+        assertEquals(0L, prefs.deliverySince(account, room, attachment = true, group = changed))
+        assertTrue(prefs.setChatSharing(account, room, group, changed))
+        assertTrue(prefs.clearForEmergency())
+        assertEquals(ChatSharing(), reopenPrefs().chatSharing(account, room, changed))
+    }
+
     @Test fun upgradeKeepsOptInAndPreviewsRequireSeparateConsentAndAnUnlockedApp() {
         assertTrue(raw.edit().putBoolean("enabled", true).commit())
         val prefs = reopenPrefs()

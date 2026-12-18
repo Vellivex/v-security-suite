@@ -50,7 +50,7 @@ const relayFixture=process.env.MESSENGER_LOCAL_TURN_FIXTURE
 try {
   for(let i=0;i<3;i++)browsers.push(await chromium.launch({executablePath:process.env.CHROME_EXECUTABLE||undefined,
     args:['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required']}));
-  for(const video of [false,true]){
+  for(const [video,viewer] of [[false,-1],[true,-1],[true,1]]){
     const room=knownRoom(), fixture=[];
     const id=randomBytes(16).toString('base64url');
     const [boundRoom,epoch,members]=await rpc('create',id,0);
@@ -62,7 +62,9 @@ try {
     try {
       const events=[];
       for(const [i,browser] of browsers.entries()){
-        const ctx=await browser.newContext({permissions:['microphone','camera']});
+        // The middle seat is both an offerer and an answerer, exercising both video directions.
+        const receiveOnly=i===viewer;
+        const ctx=await browser.newContext({permissions:receiveOnly?['microphone']:['microphone','camera']});
         const page=await ctx.newPage();fixture.push({ctx,page});
         await page.route('**/*',route=>new URL(route.request().url()).origin===origin ? route.continue():route.abort());
         await page.exposeFunction('fixtureLease',()=>rpc('lease',id,i));
@@ -72,7 +74,7 @@ try {
         });
         await page.goto(origin);
         await page.addScriptTag({url:origin+'/controls.js'});
-        const content=await page.evaluate(async ({announcement,room,user,device,video,relay})=>{
+        const content=await page.evaluate(async ({announcement,room,user,device,video,relay,receiveOnly})=>{
           const {GroupCallSeat}=await import('/protocol.mjs');
           const {GroupCallMesh}=await import('/mesh.mjs');
           const connections=[],tracks=[],watchers=new Set();
@@ -85,13 +87,19 @@ try {
               }else if(opts.iceServers.length)throw Error('Unexpected external ICE');
               super(opts);connections.push(this);
             }
+            addTrack(track,...args){
+              if(receiveOnly && (track.kind!=='audio'||track.enabled))throw Error('Seat published before unmute');
+              return super.addTrack(track,...args);
+            }
           };
           const get=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
           navigator.mediaDevices.getUserMedia=async options=>{
+            if(receiveOnly && options.video!==false)throw Error('Unexpected camera request');
             window.fixture.captureCount++;
             const stream=await get(options);tracks.push(...stream.getTracks());return stream;
           };
-          const seat=await GroupCallSeat.accept(announcement,room,user,device,{microphone:true,camera:video,stun:Boolean(relay)});
+          const seat=await GroupCallSeat.accept(announcement,room,user,device,
+            {microphone:true,camera:video&&!receiveOnly,stun:Boolean(relay),receiveOnly,muted:receiveOnly});
           window.fixture={seat,connections,tracks,watchers,room,captureCount:0,remote:new Map(),ended:false,activities:[],
             init(){
               const f=window.fixture;
@@ -107,7 +115,7 @@ try {
                 }});
             }};
           return seat.contribution;
-        },{announcement,room,user:users[i],device:'PHONE'+i,video,relay:relayFixture?.[i]});
+        },{announcement,room,user:users[i],device:'PHONE'+i,video,relay:relayFixture?.[i],receiveOnly});
         await rpc('accept',id,i,{publicKey:content.seat[2]});
         events.push(envelope(users[i],room,content));
       }
@@ -147,12 +155,22 @@ try {
           return {ended:fixture.ended,captures:fixture.captureCount,streams:fixture.remote.size,links};
         })));
         if(endpoints.some(p=>p.ended))break;
-        connected=endpoints.every(p=>p.captures===1&&p.streams===2&&p.links.length===2&&
-          p.links.every(link=>link.audio&&(!video||link.video)&&(!relayFixture||link.relayed)));
+        connected=endpoints.every((p,i)=>p.captures===1&&p.streams===2&&p.links.length===2&&
+          p.links.every((link,j)=>link.audio&&link.video===(video&&users.filter(u=>u!==users[i])[j]!==users[viewer])&&
+            (!relayFixture||link.relayed)));
         if(connected)break;
         await new Promise(resolve=>setTimeout(resolve,100));
       }
       assert.equal(connected,true,'Expected received RTP and decoded media at all six links: '+JSON.stringify(endpoints));
+      if(viewer>=0)assert.equal(await fixture[viewer].page.evaluate(async()=>{
+        const f=fixture;
+        if(f.tracks.length!==1||f.tracks[0].kind!=='audio'||f.tracks[0].enabled)return false;
+        f.mesh.setCamera(true);
+        await f.mesh.switchCamera();
+        f.mesh.setMuted(false);
+        return f.tracks[0].enabled && f.captureCount===1 && f.connections.every(pc=>
+          pc.getSenders().every(sender=>!sender.track||sender.track.kind==='audio'));
+      }),true);
       await Promise.all(fixture.map(({page})=>page.waitForFunction(()=>
         fixture.activities.filter(([,token])=>token==='ready').length===2,undefined,{timeout:8000})));
       await fixture[0].page.evaluate(()=>window.VellivexCallControls.share('heart'));
@@ -170,7 +188,9 @@ try {
       await Promise.all(fixture.map(({page})=>page.waitForFunction(()=>fixture.ended&&
         fixture.tracks.every(t=>t.readyState==='ended')&&fixture.connections.every(pc=>pc.signalingState==='closed'),
         undefined,{timeout:8000})));
-      console.log('PASS: three independent '+(video?'audio/video':'audio')+' endpoints, six received RTP streams and roster-triggered capture release.');
+      console.log('PASS: three independent '+(video?'audio/video':'audio')+' endpoints'+
+        (viewer>=0?' including one muted camera-free viewer':'')+
+        ', six received RTP links and roster-triggered capture release.');
     } finally {await Promise.all(fixture.map(({ctx})=>ctx.close()));}
   }
 } finally {

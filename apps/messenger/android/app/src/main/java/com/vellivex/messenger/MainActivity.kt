@@ -1271,16 +1271,18 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             timerError = if (defaultTimer == null) "Couldn’t read the timer for this conversation." else null
         }
     }
-    var privacyOpen by remember(account, roomId) { mutableStateOf(false) }
-    var sharing by remember(account, roomId) { mutableStateOf<ChatSharing?>(null) }
+    val deliveryAudience = remember(account, room) { room?.groupDeliveryAudience(account) }
+    var privacyOpen by remember(account, roomId, deliveryAudience) { mutableStateOf(false) }
+    var sharing by remember(account, roomId, deliveryAudience) { mutableStateOf<ChatSharing?>(null) }
     var lastEditAt by remember(account, roomId) { mutableLongStateOf(0L) }
-    LaunchedEffect(activityRepository, account, roomId) {
+    LaunchedEffect(activityRepository, account, roomId, deliveryAudience) {
         if (activityRepository != null && account != null && roomId != null)
             sharing = activityRepository.chatSharing(account, roomId)
     }
     if (privacyOpen && activityRepository != null && account != null && roomId != null && sharing != null) {
-        ChatSharingDialog(requireNotNull(sharing), direct = room?.isGroup == false && room.peerId != null, change = { new ->
-            activityRepository.setChatSharing(account, roomId, new).also { saved -> if (saved) sharing = new }
+        ChatSharingDialog(requireNotNull(sharing), direct = room?.isGroup == false && room.peerId != null,
+            group = room?.isGroup == true, eligibleGroup = deliveryAudience != null, change = { new ->
+            activityRepository.setChatSharing(account, roomId, new, deliveryAudience).also { saved -> if (saved) sharing = new }
         }, close = { privacyOpen = false })
     }
     if (showContactCode && activityRepository != null && account != null && room?.peerId != null &&
@@ -1522,7 +1524,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 if (msg.forwarded) Text("Forwarded · ", fontSize = 10.sp, color = Muted)
                                 if (msg.edited) Text("Edited · ", fontSize = 10.sp, color = Muted)
                                 val readers = activity.readCounts[msg.id] ?: 0
-                                Text(messageCaption(msg, readers, room?.isGroup == true), fontSize = 10.sp, color = Muted)
+                                val caption = messageCaption(msg, readers, room?.isGroup == true)
+                                if (room?.isGroup == true && msg.own && account != null && msg.delivery == MessengerDelivery.Sent)
+                                    GroupReceiptCaption(account, room, msg, activity, sharing?.read == true, caption, Muted)
+                                else Text(caption, fontSize = 10.sp, color = Muted)
                                 val safety = activityRepository != null && !state.busy &&
                                     msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)
                                 if (canAct || safety) MessageActionsMenu(msg, reply = {
@@ -1853,6 +1858,7 @@ private fun messageCaption(message: MessengerMessage, readers: Int = 0, group: B
         MessengerDelivery.Queued -> "Queued"
         MessengerDelivery.Sent -> when {
             readers > 0 -> if (group) "Read by $readers" else "Read"
+            group && message.groupDeliveredTo.isNotEmpty() -> "Delivered to " + message.groupDeliveredTo.size
             !group && message.deviceDelivered -> if (message.attachment == null) "Delivered" else "Message delivered"
             else -> "Sent to server"
         }

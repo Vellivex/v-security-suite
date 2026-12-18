@@ -93,6 +93,69 @@ class MessengerSafetyPolicyTest {
         assertTrue(reload.allows(group.id, peer, "later", 20))
     }
 
+    @Test fun linkedDeletionIsOneExactMarkerInAnOwnerOnlyNotice() {
+        val notes = dm.copy(id = "!personal:example.test", peerId = null, selfNotes = true, canReadHistory = true)
+        val request = LinkedDeletion(dm.id, "\$event")
+        val notice = request.notice(owner, notes)
+        assertEquals(request, LinkedDeletion.read(notice, owner, owner, notes))
+        assertEquals(3, notice.length())
+        assertEquals("m.notice", notice.opt("msgtype"))
+        assertFalse(notice.toString().contains(peer))
+        assertFalse(request.toString().contains(request.event))
+        val original = MessengerSafetyPolicy().phoneBlock(peer, false, true).clear(group.id, 100L).hide(dm.id, "\$local")
+        val batch = setOf(request, LinkedDeletion(group.id, "\$different"), LinkedDeletion(dm.id, "\$second"))
+        val applied = original.withLinkedDeletions(batch)
+        assertSame(applied, applied.withLinkedDeletions(batch))
+        assertEquals(applied, MessengerSafetyPolicy.decode(applied.encode()))
+        assertTrue(applied.deleted(dm.id, "\$local", 101L))
+        assertTrue(applied.deleted(dm.id, "\$second", 101L))
+        assertTrue(applied.deleted(group.id, "\$different", 101L))
+        assertEquals(original.blocked, applied.blocked)
+        assertEquals(original.clearedThrough, applied.clearedThrough)
+        assertTrue(applied.deleted(dm.id, request.event, 101L))
+        assertFalse(applied.deleted(group.id, request.event, 101L))
+        assertFalse(applied.deleted(dm.id, "\$earlier", 99L))
+        assertFalse(applied.deleted(dm.id, "\$later", 102L))
+    }
+
+    @Test fun linkedDeletionRejectsForeignNotesWrongAccountsAndMalformedRequests() {
+        val notes = dm.copy(id = "!personal:example.test", peerId = null, selfNotes = true, canReadHistory = true)
+        val request = LinkedDeletion(dm.id, "\$event")
+        val notice = request.notice(owner, notes)
+        assertNull(LinkedDeletion.read(notice, owner, peer, notes))
+        assertNull(LinkedDeletion.read(notice, peer, peer, notes))
+        assertNull(LinkedDeletion.read(notice, owner, owner, notes.copy(id = "!else:example.test")))
+        for (other in listOf(dm, group, notes.copy(selfNotes = false), notes.copy(isGroup = true),
+            notes.copy(peerId = peer), notes.copy(members = group.members), notes.copy(encrypted = false),
+            notes.copy(peerVerified = false), notes.copy(contactKeyChanged = true),
+            notes.copy(canReadHistory = false), notes.copy(membership = MessengerMembership.Invited))) {
+            assertNull(LinkedDeletion.read(notice, owner, owner, other))
+            assertTrue(runCatching { request.notice(owner, other) }.isFailure)
+        }
+        for (entry in listOf("msgtype" to "m.text", "body" to "Different", "m.relates_to" to "edit",
+            "com.vellivex.hide.v1" to 2, "com.vellivex.unexpected" to true)) {
+            val changed = request.notice(owner, notes).put(entry.first, entry.second)
+            assertNull(LinkedDeletion.read(changed, owner, owner, notes))
+        }
+        for (entry in listOf("room" to "not-a-room", "event" to "\$x\n", "event" to "local-id",
+            "through" to 10, "owner" to peer, "notes" to dm.id, "event" to 42)) {
+            val changed = request.notice(owner, notes)
+            changed.getJSONObject("com.vellivex.hide.v1").put(entry.first, entry.second)
+            assertNull(LinkedDeletion.read(changed, owner, owner, notes))
+        }
+    }
+
+    @Test fun pendingMessagesAndCallControlsCannotRequestLinkedDeletion() {
+        val delivered = MessengerMessage("\$event", peer, "Private", 100L, false, MessengerDelivery.Received)
+        val own = delivered.copy(sender = owner, own = true, delivery = MessengerDelivery.Sent)
+        assertTrue(delivered.mayHideOnLinkedDevices())
+        assertTrue(own.mayHideOnLinkedDevices())
+        assertFalse(own.copy(id = "local").mayHideOnLinkedDevices())
+        assertFalse(own.copy(delivery = MessengerDelivery.Queued).mayHideOnLinkedDevices())
+        assertFalse(own.copy(delivery = MessengerDelivery.Failed).mayHideOnLinkedDevices())
+        assertFalse(delivered.copy(callRecord = true).mayHideOnLinkedDevices())
+    }
+
     @Test fun retractOnlyOwnDeliveredMessageWithinTwentyFourHours() {
         val own = MessengerMessage("\$id", owner, "Hello", 5000L, true, MessengerDelivery.Sent)
         assertTrue(own.canRetract(5000L))

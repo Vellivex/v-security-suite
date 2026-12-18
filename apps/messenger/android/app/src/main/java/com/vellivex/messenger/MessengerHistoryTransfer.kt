@@ -22,7 +22,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-internal enum class HistoryAction { Export, Import, Combine, Reopen, SaveAttachment, Schedule }
+internal enum class HistoryAction { Export, ExportWithRestored, Import, Combine, Reopen, SaveAttachment, Schedule }
 
 // An import, combination and explicit removal must not race to replace the same local archive.
 internal val historyArchiveChanges = Mutex()
@@ -73,7 +73,7 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
             HistoryAction.Schedule -> Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
-            HistoryAction.Export -> Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
+            HistoryAction.Export, HistoryAction.ExportWithRestored -> Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
                 .putExtra(Intent.EXTRA_TITLE, "Vellivex-" + System.currentTimeMillis() + ".vxh")
             HistoryAction.Import, HistoryAction.Combine -> Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
             HistoryAction.SaveAttachment -> {
@@ -95,6 +95,7 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
 
 internal class HistoryOutcome(
     val summary: HistoryCount, val history: HistoryIndex? = null, val written: ByteArray? = null, val readBack: ByteArray? = null,
+    val restoredAdded: Int = 0, val restoredExcluded: Int = 0,
 )
 
 internal class HistoryOutput(val checkActive: () -> Unit, val create: () -> Uri)
@@ -102,6 +103,20 @@ internal class HistoryOutput(val checkActive: () -> Unit, val create: () -> Uri)
 internal suspend fun MatrixRepository.transferHistory(
     resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput? = null,
     localCode: String? = null, progress: (String) -> Unit,
+): HistoryOutcome {
+    if (request.action == HistoryAction.ExportWithRestored) {
+        // A picker result is bound to this sign-in. A schedule never inherits this consent or source key.
+        require(request.store != null && background == null && localCode != null)
+        return historyArchiveChanges.withLock {
+            transferCheckedHistory(resolver, request, code, null, localCode, progress)
+        }
+    }
+    return transferCheckedHistory(resolver, request, code, background, localCode, progress)
+}
+
+private suspend fun MatrixRepository.transferCheckedHistory(
+    resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput?,
+    localCode: String?, progress: (String) -> Unit,
 ): HistoryOutcome = withContext(Dispatchers.IO) {
     val owner = request.owner
     val saved = historyFile(owner)
@@ -111,7 +126,9 @@ internal suspend fun MatrixRepository.transferHistory(
     // Pin this consent and safety snapshot until the provider's final readback completes.
     val erasureRevision = MessengerErasure.revision.value
     val combining = request.action == HistoryAction.Combine
-    val export = if (request.action == HistoryAction.Export || combining)
+    val includeRestored = request.action == HistoryAction.ExportWithRestored
+    val exporting = request.action == HistoryAction.Export || includeRestored
+    val export = if (exporting || combining)
         HistoryExportGuard(checkNotNull(safetyPolicy(owner)), erasureRevision) else null
     fun active() {
         context.ensureActive()
@@ -148,14 +165,22 @@ internal suspend fun MatrixRepository.transferHistory(
         } finally { data.fill(0) }
     }
 
+    var restoredAdded = 0
+    var restoredExcluded = 0
     val stage = File.createTempFile("history-", ".partial", checkNotNull(saved.parentFile))
     try {
-        if (request.action == HistoryAction.Export) {
+        if (exporting) {
+            val restored = if (includeRestored) {
+                progress("Verifying the archive on this phone…")
+                RestoredHistoryExport(saved, owner, checkNotNull(localCode), code, ::active)
+            } else null
             stage.outputStream().use { output ->
                 HistoryWriter(output, owner, code).use { writer ->
-                    writeHistory(owner, writer, automatic = background != null, progress = progress)
+                    writeHistory(owner, writer, automatic = background != null, restored = restored, progress = progress)
                 }
             }
+            restoredAdded = restored?.included ?: 0
+            restoredExcluded = restored?.excluded ?: 0
         } else {
             checkNotNull(resolver.openInputStream(checkNotNull(request.uri))).use { input ->
                 stage.outputStream().use { copyHistory(input, it, ::active) }
@@ -185,21 +210,44 @@ internal suspend fun MatrixRepository.transferHistory(
         }
         val index = readHistoryIndex(stage, owner, code, ::active)
         checkSession()
-        if (request.action == HistoryAction.Export) {
+        if (exporting) {
             // Re-read both account block lists before handing any bytes to a document provider.
             confirmHistoryBlocks(owner, checkNotNull(export))
             active()
-            check(index.rows.all { historyAllowed(owner, it) })
+            var verifiedRooms = state.value.rooms
+            fun verifyRows() {
+                val latest = if (includeRestored) restoredAccess(owner, store) else null
+                check(index.rows.all { row ->
+                    active()
+                    historyAllowed(owner, row) && (latest == null || latest[row.room]?.allows(row) == true)
+                })
+            }
+            verifyRows()
+            fun publishing() {
+                active()
+                val current = state.value.rooms
+                if (includeRestored && current !== verifiedRooms) {
+                    verifiedRooms = current
+                    verifyRows()
+                    active()
+                }
+            }
             // Automatic runs never rotate a known good backup after an attachment failed to download.
             if (background != null) check(index.counts.unavailable == 0)
             active()
             val uri = background?.create?.invoke() ?: checkNotNull(request.uri)
             active()
+            if (includeRestored) {
+                // Refuse to truncate an older backup if a provider returns a populated document.
+                checkNotNull(resolver.openInputStream(uri)).use { check(it.read() == -1) }
+                active()
+            }
             val (sent, received) = publishHistory(stage,
                 openOutput = { checkNotNull(resolver.openOutputStream(uri, "wt")) },
-                openInput = { checkNotNull(resolver.openInputStream(uri)) }, active = ::active)
+                openInput = { checkNotNull(resolver.openInputStream(uri)) }, active = ::publishing)
             checkSession()
-            HistoryOutcome(index.counts, written = sent, readBack = received)
+            HistoryOutcome(index.counts, written = sent, readBack = received,
+                restoredAdded = restoredAdded, restoredExcluded = restoredExcluded)
         } else {
             // Same directory and filesystem. Keep the previous local copy if authentication fails.
             historyArchiveChanges.withLock {

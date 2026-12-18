@@ -217,6 +217,70 @@ private fun indexedAttachment(decrypted: SeekableByteChannel, owner: String, row
     }
 }
 
+/**
+ * One user-requested export. Authenticate the entire private archive before scanning live chats.
+ * Only event IDs are passed to the timeline listener. A live event takes precedence even when
+ * it is redacted, timed, filtered out or removed while loading. An undecryptable placeholder
+ * alone supplies no updated content and can still have a readable copy in the archive.
+ */
+internal class RestoredHistoryExport(
+    private val file: File, private val owner: String, private val localCode: String,
+    newCode: String, private val active: () -> Unit,
+) {
+    init { require(!confirmedHistoryCode(normalizeHistoryCode(localCode), newCode)) }
+    private val index = readHistoryIndex(file, owner, localCode, active)
+    private val remaining = buildMap<String, MutableSet<String>> {
+        for (row in index.rows) getOrPut(row.room) { hashSetOf() }.add(row.id)
+    }
+    private val files by lazy(LazyThreadSafetyMode.NONE) {
+        index.rows.asSequence().filter { it.attachment != null }.associateBy { it.room to it.id }
+    }
+    var included = 0
+        private set
+    var excluded = 0
+        private set
+
+    fun observer(room: String): ((String) -> Unit)? = remaining[room]?.let { ids ->
+        { event: String ->
+            ids.remove(event)
+            Unit
+        }
+    }
+
+    /** Only after an eligible, unchanged live file failed to download. Keep the archive row
+     * as a read-only copy, never use its contents to populate a live event or its media cache. */
+    fun retainUnavailableAttachment(live: HistoryLine): Boolean {
+        val archived = files[live.room to live.id] ?: return false
+        if (archived.sender != live.sender || archived.time != live.time || archived.body != live.body ||
+            archived.attachment != live.attachment) return false
+        return checkNotNull(remaining[live.room]).add(live.id)
+    }
+
+    /** Called after every room listener has stopped. Keep the live export's row and byte limits. */
+    fun appendTo(writer: HistoryWriter, allowed: (HistoryLine) -> Boolean) {
+        active()
+        file.inputStream().use { input ->
+            streamCipher(localCode).newSeekableDecryptingChannel(input.channel, binding(owner)).use { decrypted ->
+                for (row in index.rows) {
+                    active()
+                    if (remaining[row.room]?.contains(row.id) != true) continue
+                    if (!allowed(row)) {
+                        excluded++
+                        continue
+                    }
+                    val payload = row.attachment?.let { indexedAttachment(decrypted, owner, row) }
+                    try {
+                        active()
+                        check(allowed(row))
+                        writer.append(row, payload)
+                        included++
+                    } finally { payload?.fill(0) }
+                }
+            }
+        }
+    }
+}
+
 internal class HistoryAlreadyCombined : IllegalStateException()
 
 /**

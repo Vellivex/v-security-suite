@@ -152,6 +152,10 @@ class MessengerGroupSynapseTest {
                 "audio/mp4" to MessengerAttachmentKind.Voice,
             )
             for ((mime, kind) in media) {
+                if (kind == MessengerAttachmentKind.File) {
+                    val joined = requireNotNull(carol.state.value.selectedRoom?.groupDeliveryAudience(carol.userId))
+                    assertTrue(carol.setChatSharing(carol.userId, group, ChatSharing(groupAttachmentDelivery = true), joined))
+                }
                 // Keep synthetic sends within Synapse's default 0.2 messages/second token refill.
                 // The same account also sends invitations, controls and a group alert in this test.
                 delay(5_200)
@@ -161,12 +165,25 @@ class MessengerGroupSynapseTest {
                 val item = carol.await("group attachment") { state -> state.messages.any { it.attachment?.name == name } }
                     .messages.single { it.attachment?.name == name }
                 assertEquals(kind, item.attachment?.kind)
+                if (kind == MessengerAttachmentKind.File) {
+                    // The device has only received the message. No file fetch has been requested.
+                    alice.await("group attachment arrival before opening") { state ->
+                        state.messages.any { it.id == item.id && it.groupDeliveredTo == setOf(carol.userId) }
+                    }
+                    assertTrue(carol.setChatSharing(carol.userId, group, ChatSharing()))
+                }
                 assertArrayEquals(binary, carol.readAttachment(group, item.id))
                 assertEquals("m.room.encrypted", fixture.readEvent(auditToken, group, item.id).getString("type"))
             }
             assertFalse(alice.sendAttachment(group, "empty", "application/octet-stream", byteArrayOf()))
             assertFalse(alice.sendAttachment(group, "oversize", "audio/ogg", ByteArray(MAX_ATTACHMENT_BYTES + 1)))
             checkGroupReplyForwardAndExpiry(clients, group, aliceBob, run)
+            // One member opts in to arrival only. The other will separately share a read position.
+            val deliveryRoster = requireNotNull(carol.state.value.selectedRoom?.groupDeliveryAudience(carol.userId))
+            assertEquals(ChatSharing(), carol.chatSharing(carol.userId, group))
+            assertFalse(carol.setChatSharing(carol.userId, group, ChatSharing(groupDelivery = true)))
+            assertTrue(carol.setChatSharing(carol.userId, group, ChatSharing(groupDelivery = true), deliveryRoster))
+            delay(5_200)
             for ((index, sender) in clients.withIndex()) {
                 val sample = "Synthetic group message $run $index"
                 if (sender === alice) {
@@ -202,6 +219,17 @@ class MessengerGroupSynapseTest {
                 assertEquals(sender.userId, raw.getString("sender"))
                 assertTrue(raw.getJSONObject("content").getString("ciphertext").isNotBlank())
                 assertFalse("Plaintext appeared in the server event", raw.toString().contains(sample))
+                if (sender === alice) {
+                    val report = alice.await("encrypted group arrival from one opted-in member") { state ->
+                        state.messages.any { it.id == sent.id && it.groupDeliveredTo == setOf(carol.userId) }
+                    }
+                    assertFalse(report.messages.single { it.id == sent.id }.deviceDelivered)
+                    assertFalse(report.messages.any { it.text == "Device delivery confirmation" })
+                    assertFalse(report.messages.any { it.id != sent.id && it.attachment?.name != "fixture-File" &&
+                        it.groupDeliveredTo.isNotEmpty() })
+                    assertTrue(carol.setChatSharing(carol.userId, group, ChatSharing()))
+                    checkNamedGroupRead(alice, bob, group, sent.id)
+                }
             }
 
             checkGroupLeaveAndRejoin(clients, group, run, originalBinding, fixture, auditToken)
@@ -313,6 +341,16 @@ class MessengerGroupSynapseTest {
             .messages.single { it.text == ephemeral }
         assertEquals(timed.timestampMillis + ChatExpiry.Hour.millis, timed.expiresAt)
         assertFalse("Do not duplicate timed content into another chat", alice.forwardMessage(group, timed.id, aliceBob))
+        val temporary = "private,group\nsample,1\n".encodeToByteArray()
+        assertTrue(bob.sendAttachment(group, "sample.csv", "text/csv", temporary, caption = ephemeral + " file",
+            mediaExpiry = ChatExpiry.Hour))
+        val file = alice.await("timed group document") { it.messages.any { m -> m.text == ephemeral + " file" } }
+            .messages.single { it.text == ephemeral + " file" }
+        assertEquals(file.timestampMillis + ChatExpiry.Hour.millis, file.expiresAt)
+        assertFalse(file.canExportAttachment() || file.eligibleForHistory())
+        assertFalse(alice.forwardMessage(group, file.id, aliceBob))
+        val opened = requireNotNull(alice.readAttachment(group, file.id))
+        try { assertArrayEquals(temporary, opened) } finally { opened.fill(0) }
     }
 
     private suspend fun checkGroupLeaveAndRejoin(
@@ -405,6 +443,10 @@ class MessengerGroupSynapseTest {
         // A profile label change also creates a new membership event. Never automatically
         // reuse the creator's old private details after that revision.
         paceSynapseWrites(reissuedAt, writes = 2)
+        val link = checkNotNull(alice.groupLinkStatus(group, GroupLinkAction.CreateOnce, GroupLinkDuration.Hour))
+        assertEquals(alice.userId, parseGroupLink(link.url)?.owner)
+        assertTrue(link.once)
+        assertEquals(link, alice.groupLinkStatus(group, GroupLinkAction.Read))
         val original = checkNotNull(alice.groupDetails(group))
         assertTrue(alice.editGroup(original, GroupChange(GroupEdit.Label, alice.userId, "Host")))
         val labelAt = SystemClock.elapsedRealtime()
@@ -415,6 +457,8 @@ class MessengerGroupSynapseTest {
         }
         val unavailable = checkNotNull(alice.groupDetails(group))
         assertTrue(unavailable.unavailable)
+        assertEquals(GroupLinkStatus(), alice.groupLinkStatus(group, GroupLinkAction.Read))
+        assertEquals(GroupLinkStatus(), alice.groupLinkStatus(group, GroupLinkAction.Revoke))
         assertEquals(original.profile?.reference, unavailable.profile?.reference)
         val memberEvent = fixture.readEvent(auditToken, group, checkNotNull(unavailable.ownMembership))
         assertEquals("m.room.member", memberEvent.getString("type"))

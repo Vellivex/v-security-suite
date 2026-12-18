@@ -1,6 +1,12 @@
 package com.vellivex.messenger
 
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import java.util.Base64
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.*
@@ -12,6 +18,68 @@ class MessengerContactCodeTest {
     private fun key(n: Int) = Base64.getEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + n).toByte() })
     private val a = MessengerContactCode.from(alice, key(0), bob, key(1))
     private val b = MessengerContactCode.from(bob, key(1), alice, key(0))
+
+    // NV21 with the QR in the middle of an otherwise uninteresting viewfinder.
+    private fun preview(value: String, rotations: Int = 0): ByteArray {
+        val bits = QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, 320, 320)
+        val frame = ByteArray(640 * 480 * 3 / 2) { if (it < 640 * 480) 110 else 127 }
+        for (y in 0 until 320) for (x in 0 until 320) {
+            val black = when (rotations) {
+                1 -> bits[y, 319 - x]
+                2 -> bits[319 - x, 319 - y]
+                3 -> bits[319 - y, x]
+                else -> bits[x, y]
+            }
+            frame[(y + 80) * 640 + x + 160] = if (black) 16 else 235.toByte()
+        }
+        return frame
+    }
+
+    @Test fun autoScanReadsEitherOrientationAndWipesTheWholePreview() = runBlocking {
+        for (rotation in 0..3) {
+            val frame = preview(b.qr, rotation)
+            val read = decodeContactPreview(frame, 640, 480)
+            assertTrue(frame.all { it == 0.toByte() })
+            assertEquals(b.qr, read)
+            assertEquals(ContactCodeResult.Match, a.check(read, a))
+            assertEquals(ContactCodeResult.Own, b.check(read, b))
+            assertEquals(ContactCodeResult.Stale, a.check(read, null))
+            val changed = MessengerContactCode.from(alice, key(2), bob, key(1))
+            assertEquals(ContactCodeResult.Stale, a.check(read, changed))
+        }
+    }
+
+    @Test fun autoScanRejectsOtherAccountsAndIgnoresLinksAndUnrelatedCodes() = runBlocking {
+        val other = MessengerContactCode.from("@else:example.test", key(1), alice, key(0))
+        val third = decodeContactPreview(preview(other.qr), 640, 480)
+        assertEquals(ContactCodeResult.Mismatch, a.check(third, a))
+        for (unrelated in listOf("https://example.test", b.qr.lowercase(), b.qr + " ",
+            "VELLIVEX:CONTACT:1/2/" + b.digits, b.qr.dropLast(1) + "Z")) {
+            val frame = preview(unrelated)
+            assertNull(decodeContactPreview(frame, 640, 480))
+            assertTrue(frame.all { it == 0.toByte() })
+        }
+    }
+
+    @Test fun autoScanDiscardsMalformedAndCancelledFrames() = runBlocking {
+        for (width in listOf(0, 640, Int.MAX_VALUE)) {
+            val truncated = ByteArray(320) { 127 }
+            assertNull(decodeContactPreview(truncated, width, 480))
+            assertTrue(truncated.all { it == 0.toByte() })
+        }
+        val blank = ByteArray(640 * 480) { 90 }
+        assertNull(decodeContactPreview(blank, 640, 480))
+        assertTrue(blank.all { it == 0.toByte() })
+        val frame = preview(b.qr)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            cancel()
+            decodeContactPreview(frame, 640, 480)
+            fail("A cancelled camera session returned a code")
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(frame.all { it == 0.toByte() })
+    }
 
     @Test fun onlyAnUnavailableSavedCheckCanRecoverAfterOpeningDuringRestore() {
         val transient = ContactComparison.Unavailable

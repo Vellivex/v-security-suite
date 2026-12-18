@@ -26,19 +26,56 @@ async function fullDescription(pc,description,relayOnly) {
   return {type:d.type,sdp:d.sdp};
 }
 
+// Read only incoming RTP volume. Do not sample the microphone, retain audio or send
+// activity reports. Missing source levels simply leave both tiles neutral.
+export function incomingVolume(pc,now) {
+  if(!['connected','completed'].includes(pc.iceConnectionState)) return 0;
+  try {
+    const receiver=pc.getReceivers().find(r=>r.track?.kind==='audio' && r.track.readyState==='live');
+    if(!receiver || receiver.track.muted) return 0;
+    let level=0;
+    for(const source of receiver.getSynchronizationSources()) {
+      // WebViews report either an epoch timestamp or one relative to this page.
+      const age=source.timestamp>=1e12 ? performance.timeOrigin+now-source.timestamp : now-source.timestamp;
+      if(age>=-20 && age<=500 && Number.isFinite(source.audioLevel) && source.audioLevel<=1) {
+        level=Math.max(level,source.audioLevel);
+      }
+    }
+    return level;
+  } catch { return 0; }
+}
+
+// Hysteresis prevents tiny changes between two equally loud voices from flipping the layout.
+export class GroupSpeaker {
+  #active=-1; #heard=0;
+  update(levels,now) {
+    const current=this.#active;
+    const candidate=levels[1]>levels[0]?1:0;
+    if(levels[candidate]>=0.014) {
+      if(current<0 || levels[current]<0.009 || levels[candidate]>1.6*levels[current]) this.#active=candidate;
+      this.#heard=now;
+    } else if(now-this.#heard>=900) this.#active=-1;
+    return this.#active;
+  }
+}
+
 export class GroupCallMesh {
   #seat; #authority; #send; #remote; #localView; #state; #scope; #links=new Map(); #local;
   #lease; #startTimer; #started=false; #renewing=false; #unsubscribe;
-  #mediaRelay; #relayOnly; #onActivity; #rear = false; #changing = false; #camera = true;
-  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,onActivity=()=>{}}) {
+  #mediaRelay; #relayOnly; #onActivity; #rear = false; #changing = false; #camera = true; #muted = false;
+  #speakerTimer; #onSpeaker;
+  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,onActivity=()=>{},onSpeaker}) {
     if (!seat.ready) fail('All three verified seats must consent first');
     this.#seat=seat; this.#authority=authority; this.#send=send; this.#remote=onRemote; this.#localView=onLocal; this.#state=onState;
     this.#scope=seat.signal;
+    this.#muted=seat.mediaConsent.muted;
+    this.#camera=seat.mediaConsent.video;
+    this.#onSpeaker=onSpeaker;
     this.#mediaRelay=mediaRelay;
     this.#relayOnly=relayOnly===true; this.#onActivity=onActivity;
     if(this.#relayOnly && !mediaRelay)fail('Relay unavailable');
     this.#scope.addEventListener('abort',()=>{
-      clearInterval(this.#lease);clearTimeout(this.#startTimer);this.#unsubscribe?.();
+      clearInterval(this.#speakerTimer);clearInterval(this.#lease);clearTimeout(this.#startTimer);this.#unsubscribe?.();
       this.#local?.getTracks().forEach(track=>track.stop());
       for (const {pc,timer} of this.#links.values()) { clearTimeout(timer); pc.close(); }
       this.#links.clear(); onClose();
@@ -51,10 +88,13 @@ export class GroupCallMesh {
     this.#seat.revalidate(snapshot);
     return snapshot;
   }
-  setMuted(muted) { for(const track of this.#local?.getAudioTracks()??[]) track.enabled=!muted; }
+  setMuted(muted) {
+    this.#muted=muted;
+    for(const track of this.#local?.getAudioTracks()??[]) track.enabled=!muted;
+  }
   setCamera(enabled) {
-    this.#camera=enabled;
-    for(const track of this.#local?.getVideoTracks()??[]) track.enabled=enabled;
+    this.#camera=enabled===true && this.#seat.mediaConsent.video;
+    for(const track of this.#local?.getVideoTracks()??[]) track.enabled=this.#camera;
   }
   async switchCamera() {
     if(this.#changing || !this.#camera || this.#scope.aborted || !this.#seat.mediaConsent.video) return this.#rear;
@@ -101,6 +141,10 @@ export class GroupCallMesh {
       });
       this.#local=await timeout(capture,CAPTURE_LIMIT_MS);
       if(this.#scope.aborted) {this.#local.getTracks().forEach(track=>track.stop());fail('Call ended');}
+      if(!consent.video && this.#local.getVideoTracks().length) fail('Unexpected camera track');
+      // Set privacy choices before previewing, negotiating or attaching tracks to either peer.
+      this.setMuted(this.#muted);
+      this.setCamera(this.#camera);
       this.#localView(this.#local);
       for(const track of this.#local.getTracks()) track.onended=()=>this.stop();
       await this.#fresh();
@@ -124,6 +168,22 @@ export class GroupCallMesh {
           }else if(state==='connected'||state==='completed') clearTimeout(link.timer);
         };
         for(const track of this.#local.getTracks()) pc.addTrack(track,this.#local);
+        // The offering side must request a video section even when it publishes no camera.
+        // An answer automatically receives the existing offer's video section.
+        if(consent.receiveOnly && link.stage==='offer') pc.addTransceiver('video',{direction:'recvonly'});
+      }
+      if(this.#onSpeaker) {
+        const speaker=new GroupSpeaker();
+        let previous=-1;
+        this.#speakerTimer=setInterval(()=>{
+          if(this.#scope.aborted) return;
+          const now=performance.now();
+          const current=speaker.update(this.#seat.peers.map(peer=>incomingVolume(this.#links.get(peer).pc,now)),now);
+          if(current!==previous) {
+            previous=current;
+            this.#onSpeaker(current);
+          }
+        },250);
       }
       this.#startTimer=setTimeout(()=>{
         if ([...this.#links.values()].some(({pc})=>!['connected','completed'].includes(pc.iceConnectionState))) this.stop();

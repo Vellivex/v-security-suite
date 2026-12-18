@@ -6,6 +6,7 @@ import android.os.PowerManager
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
@@ -52,7 +55,24 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private data class GroupCallRequest(val room: MessengerRoom, val video: Boolean, val invitation: MessengerGroupCallEvent? = null)
-private data class GroupCallConsent(val request: GroupCallRequest, val allowStun: Boolean, val relayOnly: Boolean)
+private data class GroupCallConsent(
+    val request: GroupCallRequest,
+    val allowStun: Boolean,
+    val relayOnly: Boolean,
+    val startMuted: Boolean,
+    val publishCamera: Boolean,
+)
+
+@Composable
+private fun GroupCallChoice(label: String, selected: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().toggleable(selected, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = selected, onCheckedChange = null)
+        Text(label)
+    }
+}
 
 @Composable
 internal fun MessengerGroupCallControls(state: MessengerState, start: (Boolean) -> Unit) {
@@ -92,14 +112,15 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         context.getSystemService(PowerManager::class.java)?.isInteractive == true
     fun permissions(video: Boolean) = if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
         else arrayOf(Manifest.permission.RECORD_AUDIO)
-    fun granted(request: GroupCallRequest) = permissions(request.video).all {
+    fun granted(consent: GroupCallConsent) = permissions(consent.publishCamera).all {
         ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
     }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val consent = pending
         pending = null
-        if (consent != null && granted(consent.request)) confirmed = consent
-        else onStatus("Allow microphone access to join. Video calls also need camera access.")
+        if (consent != null && granted(consent)) confirmed = consent
+        else if (consent?.publishCamera == true) onStatus("Allow microphone and camera access or choose Join without my camera.")
+        else onStatus("Allow microphone access to join.")
     }
     LaunchedEffect(confirmed, foreground) {
         val consent = confirmed ?: return@LaunchedEffect
@@ -115,7 +136,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         try {
             val verified = if (invitation != null) repository.openGroupCallInvitation(invitation)
                 else repository.checkedGroupCallRoom(request.room.id)?.takeIf { state.selectedRoomId == it.id }
-            if (verified == null || !unlocked()) onStatus("This verified group call is no longer available.")
+            if (verified == null || !unlocked() || !granted(consent)) onStatus("This verified group call is no longer available.")
             else {
                 active = consent.copy(request = request.copy(room = verified), relayOnly = consent.relayOnly || app.alertPreferences.relayOnly)
                 admitted = true
@@ -142,6 +163,8 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         val invite = request.invitation
         val mode = if (request.video) "video" else "voice"
         var discover by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
+        var startMuted by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
+        var withoutCamera by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
         var retry by remember(invite?.call?.id, request.room.id) { mutableStateOf(0) }
         val offered = checkCallRelay(self, relayOnly, retry)
         fun dismiss() {
@@ -154,21 +177,25 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                 Text(request.room.title, style = MaterialTheme.typography.titleLarge)
                 if (invite != null) Text("Calling from ${invite.sender}")
                 Text(request.room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
-                Text("${if (request.video) "Your microphone and camera turn on" else "Your microphone turns on"} once all three people accept. Keep the group chat open.")
+                Text("The call starts once all three people accept. Keep the group chat open.")
+                GroupCallChoice("Start muted", startMuted) { startMuted = it }
+                if (request.video) GroupCallChoice("Join without my camera", withoutCamera) { withoutCamera = it }
+                Text(buildString {
+                    append(if (startMuted) "Your microphone starts muted." else "Your microphone turns on.")
+                    if (request.video) append(if (withoutCamera)
+                        " You can watch others. Your camera stays off for this call." else " Your camera turns on.")
+                }, style = MaterialTheme.typography.bodySmall)
                 if (relayOnly) CallRelayNotice(offered) { retry++ } else {
                     Text("Each phone can see the other phones’ network addresses.")
-                    Row(Modifier.fillMaxWidth().toggleable(discover, role = Role.Checkbox) { discover = it },
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = discover, onCheckedChange = null)
-                        Text("Help connect across networks")
-                    }
+                    GroupCallChoice("Help connect across networks", discover) { discover = it }
                     if (discover) Text("Cloudflare sees your IP address for discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.")
                 }
             } }, confirmButton = { Button(enabled = !relayOnly || offered == true, onClick = {
                 if (foreground && unlocked()) {
                     clearOutgoing()
-                    val consent = GroupCallConsent(request, discover, relayOnly)
-                    if (granted(request)) confirmed = consent else { pending = consent; launcher.launch(permissions(request.video)) }
+                    val consent = GroupCallConsent(request, discover, relayOnly, startMuted, request.video && !withoutCamera)
+                    if (granted(consent)) confirmed = consent
+                    else { pending = consent; launcher.launch(permissions(consent.publishCamera)) }
                 }
             }) { Text(if (invite != null) "Join" else "Start call") } },
             dismissButton = { OutlinedButton(onClick = ::dismiss) { Text(if (invite != null) "Decline" else "Cancel") } })
@@ -192,15 +219,16 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
     var completed by remember(consent) { mutableStateOf(false) }
     var connectedAt by remember(consent) { mutableStateOf<Long?>(null) }
     var started by remember(consent) { mutableStateOf(false) }
-    var muted by remember(consent) { mutableStateOf(false) }
-    var camera by remember(consent) { mutableStateOf(video) }
+    var muted by remember(consent) { mutableStateOf(consent.startMuted) }
+    var camera by remember(consent) { mutableStateOf(consent.publishCamera) }
+    val peers = remember(room, self) { room.members.map { it.userId }.filter { it != self }.sorted() }
     fun finish(reason: String) {
         if (!completed) {
             completed = true
             onFinish(reason)
         }
     }
-    val browser = remember(consent) { MessengerGroupCallWebView(video, { connection ->
+    val browser = remember(consent) { MessengerGroupCallWebView(consent.publishCamera, { connection ->
         if (connection == "connected" && connectedAt == null) {
             connectedAt = android.os.SystemClock.elapsedRealtime()
             recents.connected(self, room.id)
@@ -213,7 +241,8 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
     LaunchedEffect(browser) {
         try {
             lifecycle.withResumed {}
-            runMessengerGroupCall(self, room.id, consent.request.invitation, video, consent.allowStun, repository, relay, browser, consent.relayOnly) {
+            runMessengerGroupCall(self, room.id, consent.request.invitation, video, consent.allowStun,
+                repository, relay, browser, consent.relayOnly, consent.startMuted) {
                 stage = if (it < 3) "Waiting for answers · $it of 3 verified" else "Connecting the three phones…"
             }
         } catch (_: MissingGroupRelay) {
@@ -230,22 +259,59 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(if (video) "Group video call" else "Group voice call") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
+            GroupCallPeople(peers, browser, video && started)
             Text(if (consent.relayOnly) "$stage · Relay only" else stage)
             AndroidView(factory = browser::create, modifier = Modifier.fillMaxWidth().height(if (video) 205.dp else 2.dp))
-            if (started) Row {
+            if (started && video && !consent.publishCamera) Text("Your camera is off for this call.",
+                style = MaterialTheme.typography.bodySmall)
+            if (started) Row(Modifier.horizontalScroll(rememberScrollState())) {
                 TextButton(onClick = { muted = !muted; browser.command("mute", JSONObject().put("value", muted)) }) {
                     Text(if (muted) "Unmute" else "Mute")
                 }
-                if (video) TextButton(onClick = { camera = !camera; browser.command("camera", JSONObject().put("value", camera)) }) {
+                if (consent.publishCamera) TextButton(onClick = { camera = !camera; browser.command("camera", JSONObject().put("value", camera)) }) {
                     Text(if (camera) "Camera off" else "Camera on")
                 }
                 if (camera) TextButton(onClick = { browser.command("switchCamera") }) { Text("Flip") }
             }
             connectedAt?.let { CallTimer(it) }
             if (started && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput { !completed }
-            if (started) CallGestures(browser.events, room.members.map { it.userId }.filter { it != self }.sorted()) {
+            if (started) CallGestures(browser.events, peers) {
                 browser.command("gesture", JSONObject().put("value", it))
             }
         } }, confirmButton = { TextButton(onClick = { browser.close(); finish("Group call ended.") }) { Text("End call") } })
+}
+
+/** Seat indices follow the verified roster, regardless of the order in which streams arrive. */
+@Composable
+private fun GroupCallPeople(peers: List<String>, browser: MessengerGroupCallWebView, video: Boolean) {
+    var pinned by remember(browser) { mutableStateOf<Int?>(null) }
+    var follow by remember(browser) { mutableStateOf(false) }
+    val speaking = browser.speaker
+    val focused = pinned ?: if (follow) speaking else -1
+    LaunchedEffect(browser, video, focused) {
+        if (video) browser.command("focus", JSONObject().put("value", focused))
+    }
+    for ((index, user) in peers.withIndex()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(user, style = MaterialTheme.typography.bodyMedium)
+                // Reserve the line so a change of speaker cannot move the call controls under a tap.
+                Text(if (speaking == index) "Speaking" else "", color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelMedium)
+            }
+            if (video) {
+                val action = if (pinned == index) "Unpin" else "Pin"
+                TextButton(
+                    onClick = { pinned = if (pinned == index) null else index },
+                    modifier = Modifier.semantics { contentDescription = "$action $user" },
+                ) { Text(action) }
+            }
+        }
+    }
+    if (video) {
+        GroupCallChoice("Follow speaker", follow && pinned == null) {
+            pinned = null
+            follow = it
+        }
+    }
 }

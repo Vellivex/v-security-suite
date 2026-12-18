@@ -44,7 +44,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Unit, close: () -> Unit,
-    expiry: ChatExpiry? = null, setExpiry: ((ChatExpiry?) -> Unit)? = null) {
+    expiry: ChatExpiry? = null, setExpiry: ((ChatExpiry?) -> Unit)? = null, sharedDuration: ChatExpiry? = null) {
     val photos = batch.remaining
     if (photos.isEmpty()) return
     var requested by remember(batch) { mutableIntStateOf(0) }
@@ -93,7 +93,7 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
         }
         Text("Each photo sends as a separate still JPEG without the original filename or location tags.",
             style = MaterialTheme.typography.bodySmall)
-        if (!batch.viewOnce && setExpiry != null) MediaTimerPicker(expiry, true, setExpiry)
+        if (!batch.viewOnce && setExpiry != null) MediaTimerPicker(expiry, true, setExpiry, sharedDuration = sharedDuration)
         if (!room.selfNotes && expiry == null) {
             val noCaptions = photos.all { it.caption.isEmpty() }
             Row(Modifier.fillMaxWidth().toggleable(batch.viewOnce, enabled = noCaptions, role = Role.Checkbox,

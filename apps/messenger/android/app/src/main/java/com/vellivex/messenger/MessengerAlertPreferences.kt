@@ -132,21 +132,42 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     }
 
     // Reuse the account/room-scoped Keystore tag and the existing sign-out/emergency cleanup.
-    @Synchronized fun chatSharing(account: String, room: String): ChatSharing = try {
+    private var sharingWriteFailed = false
+
+    private fun groupConsentMatches(account: String, id: String, room: String, group: GroupDeliveryAudience?): Boolean {
+        if (group == null || group.room != room || !group.contains(account)) return false
+        val saved = store.getString("delivery_roster_$id", null) ?: return false
+        return saved == token(account, group.preferenceScope(), false)
+    }
+
+    @Synchronized fun chatSharing(account: String, room: String, group: GroupDeliveryAudience? = null): ChatSharing = try {
         val id = token(account, room, false)
-        if (id == null) ChatSharing() else ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false),
-            store.getLong("delivery_$id", 0L) > 0L, store.getLong("delivery_file_$id", 0L) > 0L)
+        if (id == null || sharingWriteFailed) ChatSharing() else {
+            val agreed = groupConsentMatches(account, id, room, group)
+            ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false),
+                group == null && store.getLong("delivery_$id", 0L) > 0L, group == null && store.getLong("delivery_file_$id", 0L) > 0L,
+                agreed && store.getLong("delivery_group_$id", 0L) > 0L, agreed && store.getLong("delivery_group_file_$id", 0L) > 0L)
+        }
     } catch (_: Exception) { ChatSharing() }
 
-    @Synchronized fun deliverySince(account: String, room: String, attachment: Boolean = false): Long = try {
-        val prefix = if (attachment) "delivery_file_" else "delivery_"
-        token(account, room, false)?.let { store.getLong(prefix + it, 0L) } ?: 0L
+    @Synchronized fun deliverySince(account: String, room: String, attachment: Boolean = false,
+        group: GroupDeliveryAudience? = null): Long = try {
+        val id = token(account, room, false)
+        when {
+            id == null || sharingWriteFailed -> 0L
+            group == null -> store.getLong(if (attachment) "delivery_file_$id" else "delivery_$id", 0L)
+            !groupConsentMatches(account, id, room, group) -> 0L
+            else -> store.getLong(if (attachment) "delivery_group_file_$id" else "delivery_group_$id", 0L)
+        }
     } catch (_: Exception) { 0L }
 
-    @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing): Boolean {
+    @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing,
+        group: GroupDeliveryAudience? = null): Boolean {
         if (account.isBlank() || room.isBlank()) return false
+        if (setting.sharesGroupDelivery && (group == null || group.room != room || !group.contains(account) ||
+            setting.delivery || setting.attachmentDelivery)) return false
         return try {
-            val any = setting.read || setting.typing || setting.delivery || setting.attachmentDelivery
+            val any = setting.read || setting.typing || setting.delivery || setting.attachmentDelivery || setting.sharesGroupDelivery
             val id = token(account, room, any) ?: return !any
             val edit = store.edit()
             if (setting.read) edit.putBoolean("read_$id", true) else edit.remove("read_$id")
@@ -156,7 +177,18 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
             // Earlier releases only offered text delivery. Never infer consent for attachments from it.
             if (!setting.attachmentDelivery) edit.remove("delivery_file_$id")
             else if (!store.contains("delivery_file_$id")) edit.putLong("delivery_file_$id", System.currentTimeMillis())
-            edit.commit()
+            val audience = if (setting.sharesGroupDelivery)
+                token(account, requireNotNull(group).preferenceScope(), false) ?: return false else null
+            val changed = audience != store.getString("delivery_roster_$id", null)
+            if (audience == null) edit.remove("delivery_roster_$id") else edit.putString("delivery_roster_$id", audience)
+            if (!setting.groupDelivery) edit.remove("delivery_group_$id")
+            else if (changed || !store.contains("delivery_group_$id")) edit.putLong("delivery_group_$id", System.currentTimeMillis())
+            if (!setting.groupAttachmentDelivery) edit.remove("delivery_group_file_$id")
+            else if (changed || !store.contains("delivery_group_file_$id")) edit.putLong("delivery_group_file_$id", System.currentTimeMillis())
+            // SharedPreferences can change its in-memory copy even if the disk write fails.
+            sharingWriteFailed = true
+            sharingWriteFailed = !edit.commit()
+            !sharingWriteFailed
         } catch (_: Exception) { false }
     }
 
