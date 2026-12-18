@@ -6,15 +6,15 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 27 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha27/Vellivex-Messenger-0.1.0-alpha27-universal.apk)**
+**[Download Vellivex Messenger Alpha 28 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha28/Vellivex-Messenger-0.1.0-alpha28-universal.apk)**
 
-This Android test release updates locked calls, background alerts and encrypted chat backups. Live calls support up to three people. Use a supported 64-bit device with Android 8 or later and a test account.
+This test release adds combined chat backups, controls for hiding a message on linked devices, timed text files, group delivery details and camera-free entry to video calls. Use a test account on a supported 64-bit device running Android 8 or later. Live calls still support up to three people.
 
-If you already have Messenger, check your backup and keep your account recovery key safe. Open the APK and choose **Update**. Stop if Android asks you to uninstall or clear storage.
+To update, verify your chat backup and keep the account recovery key safe. Open the APK and choose **Update**. Stop if asked to uninstall or clear storage. Create fresh group invitation links after updating.
 
-**SHA-256** `180f326e3b2dd2fcd1e527fb87b97874a032db6f08c5c1d8e8d4c9de22370aa1`
+**SHA-256** `7b12466261067d47d437feae784fb340d2f1e4a3bc7136d5d02d660c20017b20`
 
-Previous release · [Download Vellivex Messenger Alpha 26 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha26/Vellivex-Messenger-0.1.0-alpha26-universal.apk) · [Alpha 26 release notes](https://www.vellivex.com/blog/messenger-alpha26-android-download)
+Previous release · [Download Vellivex Messenger Alpha 27 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha27/Vellivex-Messenger-0.1.0-alpha27-universal.apk) · [Alpha 27 release notes](https://www.vellivex.com/blog/messenger-alpha27-android-download)
 
 ## Other tools
 
