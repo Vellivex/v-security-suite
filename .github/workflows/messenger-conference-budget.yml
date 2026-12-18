@@ -1,0 +1,54 @@
+name: Messenger Alpha 28 synthetic shared traffic budget
+on:
+  push:
+    branches: [qa/messenger-alpha28-budget]
+permissions:
+  contents: read
+env:
+  CHECK_SHA: c0589e1c83bf7ade7aa4a906b3a564cc1d160381
+jobs:
+  quota:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-alpha28-budget'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fetch public QA fixtures without a credential and check the sole parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin https://github.com/Vellivex/v-security-suite.git
+          git fetch --quiet --depth=2 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git show -s --format=%P HEAD)" = "$CHECK_SHA"
+          test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+          diff -u <(printf '%s\n' .github/workflows/messenger-conference-budget.yml apps/messenger/pilots/budget/budget_fixture.py apps/messenger/pilots/budget/conference_capacity.py apps/messenger/pilots/budget/conference_free_guard.py apps/messenger/pilots/budget/test_conference_budget_netns.py apps/messenger/pilots/budget/test_conference_free_guard.py scripts/source-manifest.json) <(git diff --name-only HEAD^ HEAD)
+          echo '65d10c5d7eae568e8057576d469b0b52418bc691270beceb8e7ff555ec326406  apps/messenger/pilots/budget/conference_free_guard.py' | sha256sum -c -
+          echo 'beb159a246e9cf44fd018dee6f70622d9e1a20ec9deb01a22013516d6c935626  apps/messenger/pilots/budget/conference_capacity.py' | sha256sum -c -
+          echo 'f3ff030cedd4c5342ae7b8bc316881ba14fd24778a89154f15904f59377e00ee  apps/messenger/pilots/budget/test_conference_free_guard.py' | sha256sum -c -
+          echo 'e3a34bc6b8a461736d10d6a4a1301819b9626c512945353edc91a4a4dbfc8ac0  apps/messenger/pilots/budget/budget_fixture.py' | sha256sum -c -
+          echo 'd7531f70c0a160a88bccb6c17a19b3657a28cdb76ee1e76d351ea1175a9d2368  apps/messenger/pilots/budget/test_conference_budget_netns.py' | sha256sum -c -
+          (cd apps/messenger/pilots/budget && /usr/bin/python3 -B -m unittest -v test_conference_free_guard test_conference_budget_netns)
+      - name: Check disposable runner and prepare Linux test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_OS" = Linux
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:24.04
+          if ! command -v nft >/dev/null || ! command -v ip >/dev/null; then
+            options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+            sudo apt-get "${options[@]}" update -qq
+            sudo apt-get "${options[@]}" install -y --no-install-recommends nftables iproute2
+          fi
+      - name: Verify default drop, shared IP quota, reconnect denial and independent expiry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$GITHUB_REPOSITORY" = Vellivex/v-security-suite
+          test "$GITHUB_REF_NAME" = qa/messenger-alpha28-budget
+          sudo unshare --net -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            VX_LAB="$GITHUB_REPOSITORY:$GITHUB_REF_NAME:${{ runner.environment }}" \
+            /usr/bin/python3 -I -B apps/messenger/pilots/budget/test_conference_budget_netns.py
