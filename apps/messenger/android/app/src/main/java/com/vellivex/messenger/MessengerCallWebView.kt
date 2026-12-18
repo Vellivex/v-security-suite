@@ -2,11 +2,13 @@ package com.vellivex.messenger
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
@@ -29,6 +31,10 @@ import java.io.ByteArrayInputStream
 private const val CALL_ORIGIN = "https://appassets.androidplatform.net"
 private const val CALL_DOCUMENT = "$CALL_ORIGIN/call.html"
 
+internal fun callScreenUnlocked(context: Context): Boolean =
+    context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
+        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+
 /** Only the shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
     val onFailure: (String) -> Unit, private val onCameraUnavailable: () -> Unit = {}) {
@@ -43,7 +49,11 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     @Volatile private var closed = false
 
     @Keep
-    private inner class Bridge {
+    private inner class Bridge(private val app: Context) {
+        // Read synchronously around capture. A queued camera-off command can otherwise
+        // trail completion of the initial permission request on the renderer thread.
+        @JavascriptInterface fun canCaptureCamera(): Boolean =
+            !closed && started && cameraAllowed && callScreenUnlocked(app)
         @JavascriptInterface fun callActivity(seat: Int, value: String) {
             if (seat == 0 && value.length <= 6) handler.post { if (!closed && started) events.receive(seat, value) }
         }
@@ -56,18 +66,25 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         @JavascriptInterface fun status(value: String) { handler.post {
             if (!closed && value in setOf("connected", "connecting", "reconnecting")) onStatus(value)
         } }
-        @JavascriptInterface fun cameraUnavailable() { handler.post { if (!closed) onCameraUnavailable() } }
+        @JavascriptInterface fun cameraUnavailable() { handler.post {
+            if (!closed && cameraAllowed) {
+                cameraAllowed = false
+                onCameraUnavailable()
+            }
+        } }
         @JavascriptInterface fun failure(reason: String) { handler.post {
             if (!closed) onFailure(if (reason == "route") "route" else "media")
         } }
     }
 
     @MainThread
-    fun create(context: Context): FrameLayout = FrameLayout(context).also { frame ->
-        check(Looper.myLooper() === handler.looper)
-        try { frame.addView(createWebView(context)) }
-        catch (_: RuntimeException) { handler.post { if (!closed) onFailure("media") } }
+    fun prepare(context: Context) {
+        check(Looper.myLooper() === handler.looper && !closed)
+        if (view == null) createWebView(context.applicationContext)
     }
+
+    @MainThread
+    fun create(context: Context): FrameLayout = attach(context)
 
     @MainThread
     fun attach(context: Context): FrameLayout = FrameLayout(context).also { frame ->
@@ -125,7 +142,8 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 val allowed = buildSet {
                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
                         add(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
-                    if (cameraAllowed && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+                    if (cameraAllowed && isShown && callScreenUnlocked(context) &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
                         add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
                 }
                 if (!closed && started && trusted && request.resources.isNotEmpty() && request.resources.all { it in allowed })
@@ -133,7 +151,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 else request.deny()
             }
         }
-        addJavascriptInterface(Bridge(), "MessengerCall")
+        addJavascriptInterface(Bridge(context.applicationContext), "MessengerCall")
         loadUrl(CALL_DOCUMENT)
     }
 
@@ -142,7 +160,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         require(!relayOnly || mediaRelay != null)
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly)")
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))")
     fun mute(value: Boolean) = run("window.callMute($value)")
@@ -152,7 +170,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     fun gesture(value: String) = run("window.VellivexCallControls.share(${JSONObject.quote(value)})")
     fun camera(value: Boolean) {
         cameraAllowed = video && value
-        run("window.callCamera($cameraAllowed)")
+        if (started) run("window.callCamera($cameraAllowed)")
     }
     private fun run(js: String) {
         // Network and permission continuations can resume off the View thread. Post every
@@ -168,6 +186,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     @Synchronized fun close() {
         if (closed) return
         closed = true
+        cameraAllowed = false
         ready.cancel()
         outgoing.close()
         if (Looper.myLooper() === handler.looper) destroyView() else handler.post { destroyView() }

@@ -31,6 +31,7 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
     val enabled: Boolean get() = guarded(onError = true) { read() != null }
     val relayAllowed: Boolean get() = guarded(false) { read()?.pending == false }
     val biometricEnabled: Boolean get() = guarded(false) { read()?.let { it.biometric && !it.pending } == true }
+    val allowCallAnswer: Boolean get() = guarded(false) { read()?.let { it.allowCallAnswer && !it.pending } == true }
     val emergencyEnabled: Boolean get() = guarded(false) { read()?.emergency != null }
     // Only an authenticated, committed record can start the emergency operation.
     val emergencyPending: Boolean get() = guarded(false) { read()?.pending == true }
@@ -62,7 +63,8 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
     fun changePin(currentPin: String, newPin: String): Boolean =
         validPin(newPin) && authenticate(currentPin) { state, secret ->
             require(!matchesEmergency(state, secret, newPin))
-            freshState(secret, newPin).copy(biometric = state.biometric, emergency = state.emergency)
+            freshState(secret, newPin).copy(biometric = state.biometric, emergency = state.emergency,
+                allowCallAnswer = state.allowCallAnswer)
         }
 
     fun setEmergencyPin(currentPin: String, emergencyPin: String, confirmation: String): Boolean =
@@ -92,6 +94,9 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
     fun setBiometricEnabled(currentPin: String, enabled: Boolean): Boolean =
         authenticate(currentPin) { state, _ -> state.copy(biometric = enabled) }
 
+    fun setAllowCallAnswer(currentPin: String, enabled: Boolean): Boolean =
+        authenticate(currentPin) { state, _ -> state.copy(allowCallAnswer = enabled) }
+
     fun retryAfterMillis(): Long = guarded(0L) { read()?.let(::remainingDelay) ?: 0L }
 
     private fun authenticate(pin: String, update: (State, SecretKey) -> State?): Boolean =
@@ -114,7 +119,7 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         }
         val cleared = state.copy(failures = 0, boot = -1, elapsed = 0L)
         if (emergency) {
-            write(cleared.copy(pending = true), secret)
+            write(cleared.copy(pending = true, allowCallAnswer = false), secret)
             return@guarded MessengerUnlockResult.Emergency
         }
         val next = update(cleared, secret)
@@ -176,28 +181,39 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         check(MessageDigest.isEqual(expected, bytes.copyOfRange(size, bytes.size)))
         val data = ByteBuffer.wrap(bytes, 0, size)
         val format = data.get()
-        check((format == FORMAT && (size == 1 || size == STATE_SIZE)) ||
-            (format == EMERGENCY_FORMAT && size == EMERGENCY_STATE_SIZE))
+        check(when (size) {
+            1 -> format == FORMAT
+            STATE_SIZE -> format == FORMAT || format == CALL_FORMAT
+            EMERGENCY_STATE_SIZE -> format == EMERGENCY_FORMAT || format == EMERGENCY_CALL_FORMAT
+            else -> false
+        })
         if (size == 1) return null
         val salt = ByteArray(SALT_SIZE).also { data.get(it) }
         val verifier = ByteArray(TAG_SIZE).also { data.get(it) }
         val biometric = data.get()
         check(biometric == 0.toByte() || biometric == 1.toByte())
-        val state = State(salt, verifier, biometric == 1.toByte(), data.int, data.int, data.long)
+        val state = State(salt, verifier, biometric == 1.toByte(), data.int, data.int, data.long,
+            allowCallAnswer = format == CALL_FORMAT || format == EMERGENCY_CALL_FORMAT)
             .also { check(it.failures in 0..MAX_FAILURES) }
-        if (format == FORMAT) return state
+        if (size == STATE_SIZE) return state
         val emergency = EmergencyCredential(ByteArray(SALT_SIZE).also { data.get(it) },
             ByteArray(TAG_SIZE).also { data.get(it) })
         val pending = data.get()
         check(pending == 0.toByte() || pending == 1.toByte())
+        check(pending == 0.toByte() || !state.allowCallAnswer)
         return state.copy(emergency = emergency, pending = pending == 1.toByte())
     }
 
     private fun write(state: State?, secret: SecretKey) {
         val size = if (state?.emergency != null) EMERGENCY_STATE_SIZE else STATE_SIZE
         val payload = if (state == null) byteArrayOf(FORMAT) else ByteBuffer.allocate(size).apply {
-            check(!state.pending || state.emergency != null)
-            put(if (state.emergency != null) EMERGENCY_FORMAT else FORMAT)
+            check(!state.pending || (state.emergency != null && !state.allowCallAnswer))
+            put(when {
+                state.emergency != null && state.allowCallAnswer -> EMERGENCY_CALL_FORMAT
+                state.emergency != null -> EMERGENCY_FORMAT
+                state.allowCallAnswer -> CALL_FORMAT
+                else -> FORMAT
+            })
             put(state.salt)
             put(state.verifier)
             put(if (state.biometric) 1.toByte() else 0.toByte())
@@ -254,12 +270,17 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         val salt: ByteArray, val verifier: ByteArray, val biometric: Boolean = false,
         val failures: Int = 0, val boot: Int = -1, val elapsed: Long = 0,
         val emergency: EmergencyCredential? = null, val pending: Boolean = false,
+        val allowCallAnswer: Boolean = false,
     )
 
     private companion object {
         val mutex = Any()
         const val FORMAT: Byte = 1
         const val EMERGENCY_FORMAT: Byte = 2
+        // The format byte is part of the authenticated payload. Existing records and
+        // disabled tombstones never grant the call exception. Only opt-in changes it.
+        const val CALL_FORMAT: Byte = 3
+        const val EMERGENCY_CALL_FORMAT: Byte = 4
         const val PIN_DOMAIN: Byte = 1
         const val RECORD_DOMAIN: Byte = 2
         const val EMERGENCY_DOMAIN: Byte = 3

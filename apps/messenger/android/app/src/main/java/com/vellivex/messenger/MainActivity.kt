@@ -517,7 +517,22 @@ class MainActivity : FragmentActivity() {
                         onPauseOrDispose { }
                     }
                 } else {
-                    val alertsEnabled by (application as MessengerApplication).alertPreferences.enabled.collectAsStateWithLifecycle()
+                    val app = application as MessengerApplication
+                    val alertsEnabled by app.alertPreferences.enabled.collectAsStateWithLifecycle()
+                    val incoming by app.repository.incomingCall.collectAsStateWithLifecycle()
+                    val current = app.calls.current
+                    val callOnly = locked && (incoming != null || current != null) &&
+                        remember(gateGeneration, incoming?.callId, current?.ticket) { appLock.allowCallAnswer }
+                    val answering = incoming != null && incoming?.callId == callGesture.id
+                    // Hold the display only during an intentional call interaction. The power
+                    // button still works. A connected voice call can continue screen-off.
+                    val stayAwake = resumed && (answering || (incoming != null && (!locked || (callOnly && alertsEnabled))) ||
+                        (current != null && (current.connectedAt == null || (current.invite.video &&
+                            (!locked || (callOnly && current.invite.callee == current.self))))))
+                    if (stayAwake) DisposableEffect(window) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                    }
                     if (!locked || alertsEnabled) RestoreBackgroundAlerts(model)
                     if (locked) {
                         val generation = gateGeneration
@@ -537,6 +552,18 @@ class MainActivity : FragmentActivity() {
                                 biometricMessage = biometricMessage,
                                 lockNote = lockNote,
                             )
+                        }
+                        // Answer never calls unlock(), never constructs an inbox, and never
+                        // carries a new grant to another call. Android's keyguard still applies.
+                        if (callOnly) {
+                            val state by app.repository.state.collectAsStateWithLifecycle()
+                            val self = state.userId
+                            if (self != null && state.recovery == MessengerRecovery.Ready) key(self) {
+                                MessengerCallHost(self, emptyList(), app.repository, resumed,
+                                    outgoing = null, clearOutgoing = {}, answerCallId = callGesture.id,
+                                    clearAnswer = { callGesture.id = null },
+                                    onStatus = { lockNote = it }, restricted = true)
+                            }
                         }
                     } else {
                         MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },

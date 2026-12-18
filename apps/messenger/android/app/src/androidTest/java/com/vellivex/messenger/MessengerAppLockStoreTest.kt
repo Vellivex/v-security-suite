@@ -47,12 +47,59 @@ class MessengerAppLockStoreTest {
         assertFalse(store().biometricEnabled)
     }
 
+    @Test fun answeringWithoutAppPinIsExplicitAndBoundToTheEnrolledLock() {
+        assertFalse(store().allowCallAnswer)
+        assertFalse(store().setAllowCallAnswer(NORMAL, true))
+        assertTrue(store().enroll(NORMAL))
+        assertEquals(1, file.readBytes().first().toInt())
+        assertFalse(store().allowCallAnswer)
+        assertFalse(store().setAllowCallAnswer(OTHER, true))
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        assertEquals(2, file.readBytes().first().toInt())
+        assertFalse(store().allowCallAnswer)
+        assertFalse(store().setAllowCallAnswer(EMERGENCY, true))
+        assertFalse(store().emergencyPending)
+        assertFalse(store().allowCallAnswer)
+        assertTrue(store().setAllowCallAnswer(NORMAL, true))
+        assertTrue(store().allowCallAnswer)
+        assertTrue(store().emergencyEnabled)
+        assertFalse(store().biometricEnabled)
+        assertTrue(store().setBiometricEnabled(NORMAL, true))
+        assertTrue(store().changePin(NORMAL, OTHER))
+        assertTrue(store().allowCallAnswer)
+        assertFalse(store().setAllowCallAnswer(NORMAL, false))
+        assertTrue(store().allowCallAnswer)
+        assertTrue(store().setAllowCallAnswer(OTHER, false))
+        assertFalse(store().allowCallAnswer)
+        assertTrue(store().biometricEnabled)
+        assertTrue(store().removeEmergencyPin(OTHER))
+        assertTrue(store().setAllowCallAnswer(OTHER, true))
+        assertTrue(store().allowCallAnswer)
+        assertTrue(store().disable(OTHER))
+        assertFalse(store().allowCallAnswer)
+        assertTrue(store().enroll(NORMAL))
+        assertFalse(store().allowCallAnswer)
+    }
+
+    @Test fun changingTheRecordTypeAloneCannotEnableCallAnswering() {
+        assertTrue(store().enroll(NORMAL))
+        val bytes = file.readBytes()
+        bytes[0] = 3
+        file.writeBytes(bytes)
+        assertTrue(store().enabled)
+        assertFalse(store().allowCallAnswer)
+        assertFalse(store().setAllowCallAnswer(NORMAL, true))
+        assertFalse(store().verify(NORMAL))
+    }
+
     @Test fun correctPinCannotBypassPersistedThrottle() {
         assertTrue(store().enroll("654321"))
         repeat(5) { assertFalse(store().verify("111111")) }
         assertTrue(store().retryAfterMillis() in 1L..30_000L)
         assertFalse(store().verify("654321"))
         assertFalse(store().setBiometricEnabled("654321", true))
+        assertFalse(store().setAllowCallAnswer("654321", true))
+        assertFalse(store().allowCallAnswer)
         assertFalse(store().disable("654321"))
         assertTrue(store().enabled)
     }
@@ -60,15 +107,18 @@ class MessengerAppLockStoreTest {
     @Test fun corruptOrMissingVerifierFailsClosed() {
         assertTrue(store().enroll("012345"))
         assertTrue(store().setBiometricEnabled("012345", true))
+        assertTrue(store().setAllowCallAnswer("012345", true))
         val bytes = file.readBytes()
         bytes[5] = (bytes[5].toInt() xor 1).toByte()
         file.writeBytes(bytes)
         assertTrue(store().enabled)
         assertFalse(store().biometricEnabled)
+        assertFalse(store().allowCallAnswer)
         assertFalse(store().verify("012345"))
         assertFalse(store().enroll("111111"))
         assertTrue(file.delete())
         assertTrue(store().enabled)
+        assertFalse(store().allowCallAnswer)
         assertFalse(store().enroll("111111"))
     }
 
@@ -101,7 +151,9 @@ class MessengerAppLockStoreTest {
     @Test fun onlyLockScreenCommitsEmergencyAndPendingSurvivesRestart() {
         assertTrue(store().enroll(NORMAL))
         assertTrue(store().setBiometricEnabled(NORMAL, true))
+        assertTrue(store().setAllowCallAnswer(NORMAL, true))
         assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        assertTrue(store().allowCallAnswer)
         assertFalse(store().verify(EMERGENCY))
         assertFalse(store().emergencyPending)
         assertEquals(MessengerUnlockResult.Unlocked, store().unlock(NORMAL))
@@ -109,6 +161,8 @@ class MessengerAppLockStoreTest {
         assertTrue(store().emergencyPending)
         assertTrue(store().enabled)
         assertFalse(store().biometricEnabled)
+        assertFalse(store().allowCallAnswer)
+        assertFalse(store().setAllowCallAnswer(NORMAL, true))
         assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
         assertFalse(store().removeEmergencyPin(NORMAL))
         assertFalse(store().verify(NORMAL))
@@ -116,6 +170,7 @@ class MessengerAppLockStoreTest {
         assertTrue(store().clearAfterEmergencyHandoff())
         assertTrue(store().clearAfterEmergencyHandoff())
         assertFalse(store().enabled)
+        assertFalse(store().allowCallAnswer)
         assertFalse(store().emergencyPending)
     }
 

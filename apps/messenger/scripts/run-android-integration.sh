@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-compact|call-lock-tall|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -277,7 +277,7 @@ if (( $# >= 3 )); then
   fi
 elif [[ $suite == standard-upgrade ]]; then
   upgrade_source=${MESSENGER_UPGRADE_SOURCE:-22}
-  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 || $upgrade_source == 25 || $upgrade_source == 26 || $upgrade_source == 27 ]] || exit 2
+  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 || $upgrade_source == 25 || $upgrade_source == 26 || $upgrade_source == 27 || $upgrade_source == 28 ]] || exit 2
   previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built previous debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
 else
@@ -335,11 +335,13 @@ run_incoming_call() {
   case "$mode" in
     call-voice) method=voiceCanBeAnsweredFromInboxAndExchangesAudio ;;
     call-video) method=videoCanBeAnsweredFromInboxAndExchangesVideo ;;
+    call-lock-opt-in) method=notificationAnswerWithOptInKeepsMessengerLocked ;;
+    call-setup-sleep) method=screenOffBeforeConnectionKeepsVideoCallAudio ;;
     call-background) method=notificationAnswerWaitsForPinAndDeclineEndsTheCall ;;
     call-card|call-card-denied) method=notificationRowOpensRingingScreenAndAnswerRespectsPin ;;
     *) return 2 ;;
   esac
-  if [[ $mode == call-background || $mode == call-card* ]]; then
+  if [[ $mode == call-background || $mode == call-card* || $mode == call-lock-opt-in ]]; then
     [[ "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] || return 1
     # A fresh system image can still suppress ordinary apps' notifications during setup.
     local provisioned setup zen
@@ -432,7 +434,7 @@ case "$suite" in
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 28
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 29
     exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot
@@ -474,7 +476,7 @@ case "$suite" in
     done
     run_instrumentation 'MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer' || result=1
     exit "$result" ;;
-  call-voice|call-video|call-background|call-card|call-card-denied)
+  call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep)
     result=0
     if [[ $suite == call-voice ]]; then
       "${adb[@]}" shell pm revoke "$test_app" android.permission.RECORD_AUDIO

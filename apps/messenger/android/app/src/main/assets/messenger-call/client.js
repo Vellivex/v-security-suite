@@ -5,13 +5,15 @@
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
   let watchdog, deadline, videoSender, mediaRelay;
-  let cameraChange = 0, rear = false, relayOnly = false;
+  let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
   function stop() {
     if (closed) return;
     closed = true;
+    cameraWanted = false;
+    cameraChange++;
     clearTimeout(watchdog);
     clearTimeout(deadline);
     if (stream) stream.getTracks().forEach(track => track.stop());
@@ -33,16 +35,52 @@
       if (!closed) bridge.cameraUnavailable();
     };
   }
+  function foregroundCamera() {
+    if (closed || !video || document.hidden || document.visibilityState === 'hidden') return false;
+    try { return !bridge.canCaptureCamera || bridge.canCaptureCamera() === true; }
+    catch { return false; }
+  }
+  function releaseVideo(source) {
+    for (const track of source.getVideoTracks()) {
+      track.onended = null;
+      track.enabled = false;
+      track.stop();
+      source.removeTrack(track);
+    }
+    local.hidden = true;
+  }
+  function pauseVideo() {
+    const notify = cameraWanted && video && !closed;
+    window.callCamera(false);
+    if (notify) bridge.cameraUnavailable?.();
+  }
   async function makePeer() {
     if (pc || closed) throw Error();
     if (relayOnly && !mediaRelay) return fail('route');
     if (!navigator.mediaDevices || !window.RTCPeerConnection) throw Error();
-    const acquired = await navigator.mediaDevices.getUserMedia({
-      audio: {echoCancellation:true, noiseSuppression:true},
-      video: video ? videoConstraints : false
+    // A screen-off transition can precede callStart, acceptance, the native
+    // permission callback or resolution of the capture promise.
+    if (cameraWanted && !foregroundCamera()) pauseVideo();
+    const generation = cameraChange;
+    const withCamera = video && cameraWanted;
+    const capture = enabled => navigator.mediaDevices.getUserMedia({
+      audio: {echoCancellation:true, noiseSuppression:true}, video: enabled ? videoConstraints : false
     });
+    let acquired;
+    try { acquired = await capture(withCamera); }
+    catch (error) {
+      // A revoked camera can cause WebView to deny the combined request.
+      // Retry only the already-consented microphone, and only on a privacy transition.
+      if (closed || !withCamera || (cameraWanted && generation === cameraChange && foregroundCamera())) throw error;
+      pauseVideo();
+      acquired = await capture(false);
+    }
     if (closed) { acquired.getTracks().forEach(track => track.stop()); throw Error(); }
     stream = acquired;
+    if (!withCamera || !cameraWanted || generation !== cameraChange || !foregroundCamera()) {
+      releaseVideo(stream);
+      if (cameraWanted) pauseVideo();
+    }
     local.srcObject = acquired;
     const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
     if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
@@ -50,10 +88,13 @@
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
     window.VellivexCallControls?.attach(pc,caller,0,(seat,token)=>bridge.callActivity(seat,token));
     pc.ontrack = event => {
-      if (event.streams.length && remote.srcObject !== event.streams[0]) {
-        remote.srcObject = event.streams[0];
+      if (closed || (event.track.kind === 'video' && !video)) return;
+      // A camera negotiated without a live track may arrive without a stream
+      // association. Never replace the microphone's player when video resumes.
+      if (!remote.srcObject) {
+        remote.srcObject = new MediaStream([event.track]);
         remote.play().catch(() => fail('media'));
-      }
+      } else remote.srcObject.addTrack(event.track);
     };
     pc.oniceconnectionstatechange = () => {
       if (closed) return;
@@ -75,6 +116,11 @@
       else track.onended = () => fail('media');
       const sender = pc.addTrack(track, stream);
       if (track.kind === 'video') videoSender = sender;
+    }
+    if (video && caller && !videoSender) {
+      // Reserve a send slot without opening the camera. A subsequent explicit
+      // Camera on can then replace the null track without a second offer.
+      videoSender = pc.addTransceiver('video', {direction:'sendrecv', streams:[stream]}).sender;
     }
     bridge.status('connecting');
     deadline = setTimeout(() => fail('route'), 35000);
@@ -103,13 +149,15 @@
     if (relayOnly && !window.VellivexCallControls?.relayDescription(desc.sdp)) return fail('route');
     bridge.send(JSON.stringify({type:desc.type,sdp:desc.sdp}));
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
     relayOnly = requireRelay === true;
     mediaRelay = useStun || relayOnly ? relay : undefined;
     if (relayOnly && !mediaRelay) return fail('route');
-    local.hidden = remote.hidden = !video;
+    cameraWanted = cameraWanted && video && enableCamera === true;
+    local.hidden = !cameraWanted;
+    remote.hidden = !video;
     if (!caller) {
       stage = 'awaitOffer';
       bridge.send(JSON.stringify({type:'accept'}));
@@ -130,6 +178,15 @@
     if (offer) await makePeer();
     if (closed) return;
     await pc.setRemoteDescription({type:event.type,sdp:event.sdp});
+    if (closed) return;
+    if (offer && video && !videoSender) {
+      // Use the caller's video section, not a second unmatched transceiver.
+      const slot = pc.getTransceivers().find(t => t.receiver.track.kind === 'video' && t.mid !== null);
+      if (!slot) throw Error();
+      slot.direction = 'sendrecv';
+      videoSender = slot.sender;
+      videoSender.setStreams?.(stream);
+    }
     if (offer) await sendDescription(await pc.createAnswer());
   });
   window.callMute = value => {
@@ -142,19 +199,18 @@
     window.callCamera(true);
   };
   window.callCamera = value => {
-    if (!videoSender || !stream || closed) return;
-    const change = ++cameraChange;
+    if (closed) return;
     if (!value) {
-      // Stop capture at the device, including while the PIN or lock screen is shown.
-      for (const track of stream.getVideoTracks()) {
-        track.onended = null;
-        track.enabled = false;
-        track.stop();
-        stream.removeTrack(track);
-      }
-      videoSender.replaceTrack(null).catch(() => {});
+      cameraWanted = false;
+      cameraChange++;
+      if (stream) releaseVideo(stream);
+      if (videoSender) videoSender.replaceTrack(null).catch(() => {});
       return;
     }
+    if (!video || !videoSender || !stream || cameraWanted) return;
+    if (!foregroundCamera()) { bridge.cameraUnavailable?.(); return; }
+    cameraWanted = true;
+    const change = ++cameraChange;
     // Keep the negotiated video sender; replacing its track does not require a new offer.
     (async () => {
       let track;
@@ -162,21 +218,30 @@
         const constraints = rear ? {...videoConstraints, facingMode:{exact:'environment'}} : videoConstraints;
         const acquired = await navigator.mediaDevices.getUserMedia({audio:false, video:constraints});
         track = acquired.getVideoTracks()[0];
-        if (closed || change !== cameraChange) { track.stop(); return; }
+        if (closed || change !== cameraChange || !foregroundCamera()) {
+          track.stop();
+          if (!closed && change === cameraChange) pauseVideo();
+          return;
+        }
         // Attach before awaiting replaceTrack so an intervening lock releases this track immediately.
         stream.addTrack(track);
         await videoSender.replaceTrack(track);
         if (!closed && change === cameraChange) {
+          if (!foregroundCamera()) { pauseVideo(); return; }
+          local.hidden = false;
           if (local.style) local.style.transform = rear ? 'none' : 'scaleX(-1)';
           watchCamera(track);
         }
       } catch (_) {
         if (track) { track.stop(); stream.removeTrack(track); }
-        if (!closed && change === cameraChange) { rear = false; bridge.cameraUnavailable(); }
+        if (!closed && change === cameraChange) { rear = false; pauseVideo(); }
       }
     })();
   };
   window.callStop = stop;
+  document.addEventListener?.('visibilitychange', () => {
+    if (document.hidden && ready && video) pauseVideo();
+  });
   window.addEventListener('pagehide', stop);
   bridge.ready();
 })();

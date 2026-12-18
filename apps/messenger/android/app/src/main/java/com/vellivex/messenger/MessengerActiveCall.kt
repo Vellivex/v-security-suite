@@ -1,6 +1,8 @@
 package com.vellivex.messenger
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import androidx.annotation.MainThread
 import androidx.compose.runtime.getValue
@@ -44,7 +46,10 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
 
     @MainThread fun start(invite: MessengerCallInvite, self: String, allowStun: Boolean) {
         if (current != null || groupCallActive || app.emergency.phase().blocksMessenger ||
-            app.repository.state.value.userId != self || self !in listOf(invite.caller, invite.callee)) return
+            app.repository.state.value.userId != self || self !in listOf(invite.caller, invite.callee) ||
+            !invite.isCurrent(invite.roomId, invite.caller, invite.callee) || !callScreenUnlocked(app) ||
+            ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
+            (invite.video && ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)) return
         val call = MessengerActiveCall(app, invite, self, allowStun, ::finished)
         result = null
         current = call
@@ -150,7 +155,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     }
 
     fun toggleCamera() {
-        if (completed || !invite.video || !continuity.established || (!connected && !camera)) return
+        if (completed || !invite.video || !continuity.established || (!camera && (!connected || !callScreenUnlocked(app)))) return
         cameraMessage = null
         camera = !camera
         browser.camera(camera)
@@ -161,11 +166,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     }
 
     fun leaveScreen() {
-        if (!continuity.established) {
-            end()
-            return
-        }
-        if (camera) {
+        // An explicit start or answer already owns this session. Losing the activity
+        // revokes video even before the renderer is ready, without renewing any deadline.
+        if (!completed && invite.video) {
             camera = false
             browser.camera(false)
         }
@@ -197,6 +200,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
                 repository.checkCallPeer(invite.roomId, peer, refreshSavedCode = true))
             step = CallStep.StartMedia
+            // The activity may have paused before Compose ever attached the renderer.
+            if (!callScreenUnlocked(app)) leaveScreen()
+            browser.prepare(app)
             withTimeout(10_000) { browser.ready.await() }
             val mediaRelay = if (allowStun || relayOnly) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
             if (relayOnly && mediaRelay == null) {
@@ -205,10 +211,12 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             }
             if (caller) {
                 // The relay exists before publishing the invitation; a missing service can't ring a contact.
+                if (!canAnswer()) return expired()
                 relayStarted = true
                 step = CallStep.CreateSession
                 withContext(Dispatchers.IO) { relay.create(invite) }
                 step = CallStep.Invite
+                if (!canAnswer()) return expired()
                 check(repository.sendCallInvite(invite.roomId, invite))
                 stage = "Waiting for $peer to answer…"
             } else {

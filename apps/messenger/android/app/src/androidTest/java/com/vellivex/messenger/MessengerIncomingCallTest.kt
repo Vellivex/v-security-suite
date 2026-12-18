@@ -20,6 +20,7 @@ import android.widget.FrameLayout
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
@@ -315,6 +316,146 @@ class MessengerIncomingCallTest {
         context.getSystemService(NotificationManager::class.java).activeNotifications
             .firstOrNull { it.id == MessengerActiveCallService.ID }?.notification
 
+    @Test fun screenOffBeforeConnectionKeepsVideoCallAudio() = runBlocking<Unit> {
+        grant(Manifest.permission.POST_NOTIFICATIONS)
+        grant(Manifest.permission.RECORD_AUDIO)
+        grant(Manifest.permission.CAMERA)
+        withAccounts { pair ->
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                awaitText("Messages")
+                exerciseSleepingSetup(scenario, pair, outgoing = false)
+                exerciseSleepingSetup(scenario, pair, outgoing = true)
+            }
+        }
+    }
+
+    private suspend fun exerciseSleepingSetup(scenario: ActivityScenario<MainActivity>, pair: CallPair, outgoing: Boolean) {
+        val role = if (outgoing) "caller" else "recipient"
+        val fault = AtomicReference<String?>()
+        val peer = MessengerCallWebView(true, {}, fault::set)
+        lateinit var frame: FrameLayout
+        lateinit var peerWeb: WebView
+        scenario.onActivity { activity ->
+            frame = peer.create(activity)
+            peerWeb = frame.getChildAt(0) as WebView
+            activity.findViewById<ViewGroup>(android.R.id.content).addView(frame,
+                FrameLayout.LayoutParams(8, 8, android.view.Gravity.BOTTOM or android.view.Gravity.END))
+        }
+        try {
+            withTimeout(12_000) { peer.ready.await() }
+            check(evaluate(peerWeb, TEST_TRACKS) == "true")
+            val invite = if (outgoing) {
+                // Use the actual app controls. Only the second, isolated Matrix account is scripted.
+                assertTrue(pair.recipient.openRoom(pair.room))
+                awaitText("Video call")
+                compose.onNodeWithText("Video call").performClick()
+                awaitText("Call")
+                compose.onNodeWithText("Call").performClick()
+                awaitText("End call")
+                val sent = requireNotNull(app.calls.current).invite
+                val delivered = withTimeout(35_000) {
+                    pair.caller.incomingCall.first { it?.callId == sent.callId }
+                }
+                assertTrue(delivered == sent && sent.video && sent.caller == pair.calleeId)
+                assertTrue(pair.caller.consumeIncomingCall(sent.callId))
+                sent
+            } else {
+                val incoming = pair.ring(true)
+                awaitText("Incoming video call")
+                compose.onNodeWithTag("incoming_call_answer").performClick()
+                awaitText("End call")
+                incoming
+            }
+            val call = requireNotNull(app.calls.current)
+            assertTrue(call.invite == invite && call.connectedAt == null)
+            val appWeb = observeRecipient(peerWeb)
+            val cipher = MessengerCallCipher(invite, pair.callerId)
+            try {
+                // Hold the next genuine peer signal, so the emulator cannot establish
+                // ICE or open the app's microphone/camera before screen-off.
+                withContext(Dispatchers.Main) { peer.start(!outgoing, false) }
+                if (!outgoing) {
+                    val accept = awaitPeerSignal(pair, invite, cipher, 0, "accept")
+                    withContext(Dispatchers.Main) { peer.receive(accept) }
+                }
+                val held = withTimeout(20_000) { peer.outgoing.receive() }
+                assertEquals(if (outgoing) "accept" else "offer", JSONObject(held).getString("type"))
+                assertTrue("The call must still be negotiating", call.connectedAt == null && app.calls.current === call)
+                sleepDisplay()
+                withTimeout(10_000) {
+                    while (call.camera && app.calls.current === call) delay(75)
+                }
+                assertTrue("The $role lost its invitation before the peer responded",
+                    app.calls.current === call && call.connectedAt == null && !call.camera && ongoingCallNotification() != null)
+                mark("$role still negotiating with display asleep and camera paused")
+                withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(held)) }
+                val response = if (outgoing) awaitPeerSignal(pair, invite, cipher, 0, "offer")
+                    else awaitPeerSignal(pair, invite, cipher, 1, "answer")
+                withContext(Dispatchers.Main) { peer.receive(response) }
+                if (outgoing) {
+                    val answer = withTimeout(20_000) { peer.outgoing.receive() }
+                    assertEquals("answer", JSONObject(answer).getString("type"))
+                    withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(answer)) }
+                }
+                proveSleepingAudio(call, appWeb, peerWeb, fault)
+                mark("$role exchanged two-way audio before wake with no camera request")
+                wakeDisplay()
+                awaitText("Connected")
+                awaitText("Camera on")
+                assertSame(call, app.calls.current)
+                assertSame(appWeb, observeRecipient(peerWeb))
+                assertCameraStayedOff(call, appWeb)
+                compose.onNodeWithText("Camera on").performClick()
+                withTimeout(25_000) {
+                    while (evaluate(peerWeb, "window.inspectFixtureMedia(true)") != "true") delay(250)
+                }
+                assertTrue(call.camera && call.connected)
+                mark("$role resumed sending video only after an explicit tap")
+                compose.onNodeWithText("End call").performClick()
+                awaitCallClosed()
+                withTimeout(10_000) { while (ongoingCallNotification() != null || app.calls.current != null) delay(100) }
+            } finally {
+                cipher.close()
+                runCatching { withContext(Dispatchers.IO) { pair.relay.end(invite.callId) } }
+            }
+        } finally {
+            withContext(Dispatchers.Main) {
+                app.calls.end()
+                peer.close()
+                (frame.parent as? ViewGroup)?.removeView(frame)
+            }
+            wakeDisplay()
+        }
+    }
+
+    private fun assertCameraStayedOff(call: MessengerActiveCall, appWeb: WebView) {
+        assertFalse(call.camera)
+        assertEquals("The app requested or attached a camera before Camera on", "true", evaluate(appWeb,
+            "window.fixtureCameraRequests === 0 && window.fixturePeer.getSenders().every(s => s.track?.kind !== 'video')"))
+    }
+
+    private suspend fun proveSleepingAudio(call: MessengerActiveCall, appWeb: WebView, peer: WebView,
+        failure: AtomicReference<String?>) {
+        val power = context.getSystemService(PowerManager::class.java)
+        var baseline: Pair<Long, Long>? = null
+        withTimeout(30_000) {
+            while (true) {
+                delay(300)
+                check(!power.isInteractive) { "Display woke before verifying audio" }
+                check(app.calls.current === call && failure.get() == null) { "A peer ended during screen-off negotiation" }
+                val ready = evaluate(peer, "window.inspectFixtureMedia(false)") == "true"
+                val received = JSONObject(evaluate(appWeb, "window.fixtureReadLocal()")).optLong("audioRx")
+                val other = evaluate(peer, "window.fixtureAudioRx || 0").toLong()
+                if (!call.connected || !ready || received <= 0 || other <= 0) continue
+                assertCameraStayedOff(call, appWeb)
+                assertEquals(0L, evaluate(peer, "window.fixtureVideoRx || 0").toLong())
+                val before = baseline
+                if (before == null) baseline = received to other
+                else if (received > before.first && other > before.second) break
+            }
+        }
+    }
+
     private suspend fun verifyBackgroundMedia(scenario: ActivityScenario<MainActivity>, peer: WebView, recipient: WebView, video: Boolean) {
         val lock = MessengerAppLockStore(context)
         val pin = "483926"
@@ -403,6 +544,112 @@ class MessengerIncomingCallTest {
 
     @Test fun notificationAnswerWaitsForPinAndDeclineEndsTheCall() = backgroundAdmission(tapRow = false)
     @Test fun notificationRowOpensRingingScreenAndAnswerRespectsPin() = backgroundAdmission(tapRow = true)
+
+    @Test fun notificationAnswerWithOptInKeepsMessengerLocked() = runBlocking<Unit> {
+        grant(Manifest.permission.POST_NOTIFICATIONS)
+        grant(Manifest.permission.RECORD_AUDIO)
+        withAccounts { pair ->
+            val lock = app.emergency.lock
+            val pin = "482619"
+            assertTrue(lock.enroll(pin))
+            try {
+                assertFalse(lock.allowCallAnswer)
+                assertTrue(lock.setAllowCallAnswer(pin, true))
+                assertTrue(lock.allowCallAnswer)
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    // No Messenger unlock anywhere in this scenario. Only Android is unlocked.
+                    awaitPinWindow()
+                    scenario.onActivity { assertTrue(MessengerBackgroundSyncService.start(it)) }
+                    withTimeout(10_000) { MessengerBackgroundSyncService.running.first { it } }
+                    assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+                    compose.waitUntil(12_000) { scenario.state == Lifecycle.State.CREATED }
+                    sleepDisplay()
+                    wakeDisplay()
+                    val invite = pair.ring(false)
+                    val cipher = MessengerCallCipher(invite, pair.callerId)
+                    try {
+                        val card = awaitNotification()
+                        assertPrivateCall(card, pair, invite)
+                        assertNull("Receiving a notification cannot answer it", app.calls.current)
+                        assertTrue(callScreenUnlocked(context))
+                        chooseCallAction(card, answer = true, allowAlreadyVisibleCard = false)
+                        awaitText("End call")
+                        compose.onNodeWithText("Chats stay locked").assertIsDisplayed()
+                        assertTrue(invite.callId == app.calls.current?.invite?.callId)
+                        assertNoChatDetails(pair, invite)
+                        awaitPeerSignal(pair, invite, cipher, 0, "accept")
+                        assertTrue(lock.enabled)
+                        assertNull(pair.recipient.state.value.selectedRoomId)
+                        assertNoChatDetails(pair, invite)
+                        val ongoing = requireNotNull(ongoingCallNotification())
+                        assertEquals("Vellivex call", ongoing.extras.getCharSequence(Notification.EXTRA_TITLE))
+                        assertEquals("End call", ongoing.actions.single().title.toString())
+                        compose.onNodeWithText("End call").performClick()
+                        awaitCallClosed()
+                        awaitPinWindow()
+                        compose.onNodeWithTag("app_lock_pin").assertIsDisplayed()
+                        compose.onNodeWithTag("app_lock_submit").assertIsNotEnabled()
+                        assertNoChatDetails(pair, invite)
+                        withTimeout(15_000) {
+                            while (app.calls.current != null || ongoingCallNotification() != null || callNotification() != null) delay(100)
+                            while (!withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, 1).getBoolean("ended") }) delay(250)
+                        }
+                        mark("notification answer accepted a verified call with no Messenger unlock and returned to PIN")
+                    } finally {
+                        cipher.close()
+                        withContext(Dispatchers.Main) { app.calls.end() }
+                        runCatching { withContext(Dispatchers.IO) { pair.relay.end(invite.callId) } }
+                    }
+                }
+            } finally {
+                wakeDisplay()
+                MessengerBackgroundSyncService.stop(context)
+                assertTrue(lock.disable(pin))
+            }
+        }
+    }
+
+    private fun assertNoChatDetails(pair: CallPair, invite: MessengerCallInvite) {
+        val title = pair.recipient.state.value.rooms.single { it.id == pair.room }.title
+        val hidden = listOf(pair.callerId, pair.calleeId, pair.room, title, invite.secret, invite.callId)
+        for (value in hidden.filter { it.isNotBlank() }) {
+            val matches = hasText(value, substring = true) or hasContentDescription(value, substring = true)
+            assertTrue("The locked call revealed private account or invitation details",
+                compose.onAllNodes(matches, useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+        }
+        for (value in listOf("Messages", "Write a message", "Incoming voice call", "Answer")) {
+            compose.onNodeWithText(value).assertDoesNotExist()
+        }
+    }
+
+    private suspend fun sleepDisplay() {
+        shell("input keyevent KEYCODE_SLEEP")
+        val power = context.getSystemService(PowerManager::class.java)
+        withTimeout(10_000) { while (power.isInteractive) delay(100) }
+    }
+
+    private suspend fun wakeDisplay() {
+        shell("input keyevent KEYCODE_WAKEUP")
+        shell("wm dismiss-keyguard")
+        withTimeout(10_000) { while (!callScreenUnlocked(context)) delay(100) }
+    }
+
+    // Validate the authenticated direction and sequence without printing any SDP or call identifiers.
+    private suspend fun awaitPeerSignal(pair: CallPair, invite: MessengerCallInvite, cipher: MessengerCallCipher,
+        after: Int, expected: String): String = withTimeout(35_000) {
+        var signal: String? = null
+        while (signal == null) {
+            val result = withContext(Dispatchers.IO) { pair.relay.poll(invite.callId, after) }
+            check(!result.getBoolean("ended")) { "Call ended before $expected" }
+            val event = result.getJSONArray("events").optJSONObject(0)
+            if (event == null) delay(250) else {
+                assertEquals(after + 1, event.getInt("seq"))
+                signal = cipher.open(event.getString("data"))
+                assertEquals(expected, JSONObject(signal).getString("type"))
+            }
+        }
+        requireNotNull(signal)
+    }
 
     private fun backgroundAdmission(tapRow: Boolean) = runBlocking<Unit> {
         grant(Manifest.permission.POST_NOTIFICATIONS)
@@ -865,7 +1112,9 @@ class MessengerIncomingCallTest {
                     return receive(data);
                 };
                 const mic = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                window.fixtureCameraRequests = 0;
                 navigator.mediaDevices.getUserMedia = async function(...args) {
+                    if (args[0]?.video) window.fixtureCameraRequests++;
                     window.fixtureCapture = 'requesting';
                     const stream = await mic(...args);
                     window.fixtureCapture = 'live';

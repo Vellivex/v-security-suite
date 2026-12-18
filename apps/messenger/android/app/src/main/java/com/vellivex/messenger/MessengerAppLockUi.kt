@@ -161,7 +161,10 @@ internal fun MessengerLockedScreen(
 private enum class LockAction(val label: String) {
     Enroll("Set up PIN"), Change("Change PIN"), Disable("Turn off App Lock"),
     EnableBiometric("Enable biometric unlock"), DisableBiometric("Turn off biometric unlock"),
+    EnableCallAnswer("Allow calls without app PIN?"), DisableCallAnswer("Require App Lock for calls?"),
 }
+
+private data class LockSummary(val enabled: Boolean, val biometric: Boolean, val emergency: Boolean, val calls: Boolean)
 
 @Composable
 internal fun MessengerAppLockSettings(
@@ -180,16 +183,13 @@ internal fun MessengerAppLockSettings(
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var revision by remember { mutableIntStateOf(0) }
-    var enabled by remember { mutableStateOf<Boolean?>(null) }
-    var usesBiometric by remember { mutableStateOf(false) }
-    var hasEmergencyPin by remember { mutableStateOf(false) }
+    var summary by remember(store) { mutableStateOf<LockSummary?>(null) }
     var showEmergency by remember { mutableStateOf(false) }
     val seconds = retrySeconds(store, revision)
     LaunchedEffect(store, revision) {
-        val state = withContext(Dispatchers.IO) { Triple(store.enabled, store.biometricEnabled, store.emergencyEnabled) }
-        enabled = state.first
-        usesBiometric = state.second
-        hasEmergencyPin = state.third
+        summary = withContext(Dispatchers.IO) {
+            LockSummary(store.enabled, store.biometricEnabled, store.emergencyEnabled, store.allowCallAnswer)
+        }
     }
     fun select(next: LockAction?) {
         current = ""
@@ -219,14 +219,16 @@ internal fun MessengerAppLockSettings(
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (selected == null) {
-                    when (enabled) {
-                        null -> Text("Checking App Lock…")
-                        false -> {
+                    val settings = summary
+                    when {
+                        settings == null -> Text("Checking App Lock…")
+                        !settings.enabled -> {
                             Text("App Lock is off")
                             Text("Set a separate six-digit PIN to open Messenger on this phone.")
                             OutlinedButton(onClick = { select(LockAction.Enroll) }) { Text(LockAction.Enroll.label) }
                         }
-                        true -> {
+                        else -> {
+                            val usesBiometric = settings.biometric
                             Text("App Lock is on")
                             Text("Messenger locks when you leave the app or lock this phone. Background alerts can still arrive.")
                             OutlinedButton(onClick = { select(LockAction.Change) }) { Text(LockAction.Change.label) }
@@ -238,6 +240,14 @@ internal fun MessengerAppLockSettings(
                                     Switch(checked = usesBiometric, onCheckedChange = null)
                                 }
                             }
+                            Row(Modifier.fillMaxWidth().toggleable(value = settings.calls, role = Role.Switch,
+                                onValueChange = { select(if (it) LockAction.EnableCallAnswer else LockAction.DisableCallAnswer) }),
+                                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Answer calls without app PIN", Modifier.weight(1f))
+                                Switch(checked = settings.calls, onCheckedChange = null)
+                            }
+                            Text("Only verified incoming one-to-one voice and video calls. Android must be unlocked. Chats stay locked.",
+                                style = MaterialTheme.typography.bodySmall)
                             if (emergency != null) {
                                 if (emergency.canEnroll || emergency.phase in setOf(ErasurePhase.Armed, ErasurePhase.Preparing)) {
                                     OutlinedButton(onClick = { showEmergency = true }) { Text("Emergency deletion") }
@@ -246,7 +256,7 @@ internal fun MessengerAppLockSettings(
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                             }
-                            val canDisable = !hasEmergencyPin && (emergency == null || emergency.phase == ErasurePhase.Off)
+                            val canDisable = !settings.emergency && (emergency == null || emergency.phase == ErasurePhase.Off)
                             if (canDisable) TextButton(onClick = { select(LockAction.Disable) }) { Text(LockAction.Disable.label) }
                             else Text("Finish or turn off emergency deletion before turning off App Lock.", style = MaterialTheme.typography.bodySmall)
                         }
@@ -258,6 +268,8 @@ internal fun MessengerAppLockSettings(
                         LockAction.Disable -> Text("Turning off App Lock clears this phone’s stored relay packages. Enter your current PIN to confirm.")
                         LockAction.EnableBiometric -> Text("Allow an enrolled fingerprint or another strong biometric on this phone to unlock Messenger. Enter your PIN to confirm.")
                         LockAction.DisableBiometric -> Text("Enter your PIN to switch to PIN-only access.")
+                        LockAction.EnableCallAnswer -> Text("Anyone holding this phone while Android is unlocked can answer verified incoming one-to-one voice and video calls. They can hear or see the call. Chats stay locked. Enter your current PIN to allow this.")
+                        LockAction.DisableCallAnswer -> Text("Enter your current PIN to require unlocking Messenger before answering calls again.")
                     }
                     if (needsCurrent) PinField("Current PIN", current, { current = it; error = null }, !busy && seconds == 0L)
                     if (needsNewPin) {
@@ -288,6 +300,7 @@ internal fun MessengerAppLockSettings(
                             busy = false
                             revision++
                             if (failure == null) {
+                                summary = null
                                 select(null)
                                 onSettingsChanged()
                             } else {
@@ -317,6 +330,8 @@ private fun applyLockChange(action: LockAction, store: MessengerAppLockStore, bi
             store.setBiometricEnabled(current, true).also { if (!it) biometric.clear() }
         }
         LockAction.DisableBiometric -> store.setBiometricEnabled(current, false).also { if (it) biometric.clear() }
+        LockAction.EnableCallAnswer -> store.setAllowCallAnswer(current, true)
+        LockAction.DisableCallAnswer -> store.setAllowCallAnswer(current, false)
     }
     return when {
         success -> null

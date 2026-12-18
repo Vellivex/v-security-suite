@@ -42,7 +42,13 @@ try {
     args: ['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--autoplay-policy=no-user-gesture-required'],
   }));
   const cases=turnFixture?[[false,[true,true]],[true,[true,true]]]:[[false,[false,false]],[true,[true,false]],[false,[false,true]]];
-  for (const [video, consent] of cases) {
+  if (!turnFixture) cases.push(
+    [true,[false,false],['ringing',null]],
+    [true,[false,false],[null,'awaitOffer']],
+    [true,[false,false],['prestart','prestart']],
+    [true,[false,false],['racing','denied']],
+  );
+  for (const [video, consent, pauses = [null,null]] of cases) {
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
     try {
@@ -53,12 +59,23 @@ try {
           await pages[1-i].evaluate(data => window.callReceive(JSON.parse(data)),message);
         });
         await page.exposeFunction('testFailure', reason => failures.push(reason));
-        await page.addInitScript(({stunPort,turn}) => {
+        await page.addInitScript(({stunPort,turn,pause}) => {
           window.testTracks = [];
+          window.testForeground = pause !== 'prestart';
+          window.testCaptures = [];
+          window.testPause = () => { window.testForeground = false; window.callCamera(false); };
           const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
           navigator.mediaDevices.getUserMedia = async (...args) => {
+            const camera = Boolean(args[0].video);
+            if (camera && !window.testForeground) throw Error('Background camera request');
+            window.testCaptures.push(camera);
+            if (camera && window.testCaptures.length === 1 && pause === 'denied') {
+              window.testPause();
+              throw new DOMException('Simulated privacy transition', 'NotAllowedError');
+            }
             const stream = await get(...args);
             window.testTracks.push(...stream.getTracks());
+            if (camera && window.testCaptures.length === 1 && pause === 'racing') window.testPause();
             return stream;
           };
           const Peer = window.RTCPeerConnection;
@@ -78,14 +95,20 @@ try {
             }
           };
           window.receivedGestures = [];
-          window.MessengerCall = {ready:()=>{},callActivity:(seat,token)=>window.receivedGestures.push([seat,token]),send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
-        }, {stunPort:stun.address().port,turn:turnFixture?.[i]});
+          window.MessengerCall = {ready:()=>{},callActivity:(seat,token)=>window.receivedGestures.push([seat,token]),
+            canCaptureCamera:()=>window.testForeground, cameraUnavailable:()=>{},
+            send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
+        }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i]});
         await page.goto(origin);
       }
-      await pages[0].evaluate(([v,stun,turn]) => window.callStart(true,v,stun,turn,Boolean(turn)),[video,consent[0],turnFixture?.[0]]);
+      const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause]) => {
+        window.callStart(outgoing,v,stun,turn,Boolean(turn),pause !== 'prestart');
+        if (pause === 'ringing' || pause === 'awaitOffer') window.testPause();
+      },[i===0,video,consent[i],turnFixture?.[i],pauses[i]]);
+      await start(0);
       assert.equal(await pages[0].evaluate(()=>window.testTracks.length),0,'no capture before answer');
       assert.equal(stunRequests,previousRequests,'no STUN before acceptance');
-      await pages[1].evaluate(([v,stun,turn]) => window.callStart(false,v,stun,turn,Boolean(turn)),[video,consent[1],turnFixture?.[1]]);
+      await start(1);
       const deadline = Date.now() + 45_000;
       let endpoints;
       do {
@@ -96,12 +119,32 @@ try {
             .map(report => report.kind) : [];
           return {status:window.testStatus ?? 'waiting', inbound};
         })));
-        const kinds = video ? ['audio','video'] : ['audio'];
-        if (endpoints.every(endpoint => endpoint.status === 'connected' && kinds.every(kind => endpoint.inbound.includes(kind)))) break;
+        if (endpoints.every((endpoint,i) => endpoint.status === 'connected' && endpoint.inbound.includes('audio') &&
+            (!video || pauses[1-i] || endpoint.inbound.includes('video')))) break;
         if (Date.now() >= deadline) assert.fail('No bidirectional media before timeout: '+JSON.stringify(endpoints));
         await new Promise(resolve => setTimeout(resolve,100));
       } while (true);
       assert.deepEqual(failures,[]);
+      for (const [i,pause] of pauses.entries()) if (pause) {
+        const page = pages[i];
+        assert(!endpoints[1-i].inbound.includes('video'),'Video leaked during audio negotiation');
+        const requested = await page.evaluate(()=>window.testCaptures);
+        assert.deepEqual(requested,pause==='racing'?[true]:pause==='denied'?[true,false]:[false]);
+        assert.equal(await page.evaluate(() => {
+          window.testForeground = true;
+          return window.testTracks.every(t=>t.kind==='audio'||t.readyState==='ended') &&
+            window.testPeer.getSenders().every(s=>s.track?.kind!=='video');
+        }),true,'An interrupted camera remained active');
+        await page.waitForTimeout(300);
+        assert.deepEqual(await page.evaluate(()=>window.testCaptures),requested,'Wake restarted the camera');
+        await page.evaluate(()=>window.callCamera(true));
+        await pages[1-i].waitForFunction(async()=> {
+          const stats = await window.testPeer.getStats();
+          const tracks = [...stats.values()].filter(x=>x.type==='inbound-rtp' && x.bytesReceived>0);
+          return tracks.some(x=>x.kind==='video'&&x.framesDecoded>0) && tracks.some(x=>x.kind==='audio') &&
+            document.getElementById('remote').srcObject?.getAudioTracks().some(t=>t.readyState==='live');
+        },undefined,{timeout:12000});
+      }
       await Promise.all(pages.map(p=>p.waitForFunction(()=>window.receivedGestures.some(([s,v])=>s===0&&v==='ready'),undefined,{timeout:8000})));
       await pages[0].evaluate(()=>window.VellivexCallControls.share('up'));
       await pages[1].evaluate(()=>window.VellivexCallControls.share('clap'));
@@ -127,16 +170,18 @@ try {
         assert.equal(await page.evaluate(()=>{window.callMute(true);return window.testTracks.find(t=>t.kind==='audio').enabled;}),false);
         if (video) {
           assert.equal(await page.evaluate(() => {
+            window.previousVideo = window.testPeer.getSenders().find(s=>s.track?.kind==='video').track;
             window.callCamera(false);
-            return window.testTracks.find(t => t.kind === 'video').readyState;
+            return window.previousVideo.readyState;
           }), 'ended', 'camera device released while audio remains active');
           await page.evaluate(() => window.callCamera(true));
           await page.waitForFunction(() => window.testPeer.getSenders().some(s => s.track?.kind === 'video' &&
-            s.track.readyState === 'live' && s.track !== window.testTracks.find(t => t.kind === 'video')));
+            s.track.readyState === 'live' && s.track !== window.previousVideo));
         }
         assert.equal(await page.evaluate(()=>{window.callStop();return window.testTracks.every(t=>t.readyState==='ended');}),true);
       }
       console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.'+
+        (pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
         (turnFixture?' Both selected ICE candidates were authenticated TURN allocations.':''));
     } finally { await Promise.all(contexts.map(context=>context.close())); }
   }

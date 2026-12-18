@@ -42,7 +42,7 @@ class MessengerRingingActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         if (!bindCall(intent)) return
         if (Build.VERSION.SDK_INT >= 27) {

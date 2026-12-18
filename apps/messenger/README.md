@@ -4,6 +4,8 @@ Messenger is an Android source alpha for one-to-one and private group text conve
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
 
+See the [Alpha 29 Android guide](docs/alpha29-android.md) to choose whether answering needs the Messenger PIN and check calls during screen-off.
+
 See [disappearing media in Alpha 26](docs/alpha26-android.md) and the [Alpha 25 guide](docs/alpha25-android.md) for Standard features, limitations and phone checks. The production website can still offer an earlier version.
 
 See the [Alpha 28 Android guide](docs/alpha28-android.md) for transferring restored files, linked deletion requests, timed documents, group receipts and camera controls. Create new group invitation links after upgrading.

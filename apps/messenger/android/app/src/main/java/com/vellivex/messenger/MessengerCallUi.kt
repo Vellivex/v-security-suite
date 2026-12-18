@@ -75,7 +75,7 @@ private fun callPermissions(invite: MessengerCallInvite) = if (invite.video) {
 @Composable
 internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, repository: MatrixRepository, foreground: Boolean,
     outgoing: MessengerCallInvite?, clearOutgoing: () -> Unit, answerCallId: String?, clearAnswer: () -> Unit,
-    onStatus: (String) -> Unit) {
+    onStatus: (String) -> Unit, restricted: Boolean = false) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val calls = (context.applicationContext as MessengerApplication).calls
@@ -96,6 +96,14 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     }
     fun deviceUnlocked() = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false &&
         context.getSystemService(PowerManager::class.java)?.isInteractive == true
+    fun permitted(invite: MessengerCallInvite): Boolean {
+        val app = context.applicationContext as MessengerApplication
+        if (app.emergency.phase().blocksMessenger || !deviceUnlocked()) return false
+        if (!restricted) return true
+        return invite.callee == self && repository.incomingCall.value == invite &&
+            settings.enabled.value && !settings.isMuted(self, invite.roomId) &&
+            app.emergency.lock.allowCallAnswer && repository.state.value.permitsIncomingAnswer(invite)
+    }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val request = waitingPermission
         waitingPermission = null
@@ -108,7 +116,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         }
     }
     fun begin(invite: MessengerCallInvite, allowStun: Boolean) {
-        if (!foreground || !deviceUnlocked() || calls.groupCallActive || active != null || accepted != null || waitingPermission != null) return
+        if (!foreground || !permitted(invite) || calls.groupCallActive || active != null || accepted != null || waitingPermission != null) return
         val request = AcceptedCall(invite, allowStun)
         if (hasPermission(invite)) accepted = request else {
             waitingPermission = request
@@ -120,7 +128,9 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         if (!foreground || !deviceUnlocked()) return@LaunchedEffect
         val invite = request.invite
         withContext(Dispatchers.Main.immediate) {
-            if (calls.current != null || calls.groupCallActive) {
+            if (!permitted(invite) || !hasPermission(invite)) {
+                onStatus("Couldn't answer. Check call permissions and try again.")
+            } else if (calls.current != null || calls.groupCallActive) {
                 if (invite.callee == self) repository.declineIncomingCall(invite.callId)
                 clearOutgoing()
                 onStatus("Another call is already in progress.")
@@ -146,17 +156,19 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         if (calls.groupCallActive) repository.declineIncomingCall(other.callId)
     }
 
-    val ring = incoming?.takeIf { it.callee == self && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null }
+    val ring = incoming?.takeIf { it.callee == self && !calls.groupCallActive && active == null &&
+        accepted == null && waitingPermission == null && (!restricted || (settings.enabled.value &&
+        !settings.isMuted(self, it.roomId) && repository.state.value.permitsIncomingAnswer(it))) }
     val muted = remember(ring?.roomId, preferencesRevision) { ring?.let { settings.isMuted(self, it.roomId) } ?: true }
-    MessengerIncomingRingtone(ring?.callId?.takeIf { foreground && !muted })
+    MessengerIncomingRingtone(ring?.callId?.takeIf { foreground && !muted && !restricted })
     if (ring != null && foreground) {
         var discover by remember(ring.callId) { mutableStateOf(false) }
         val callerName = rooms.firstOrNull { it.id == ring.roomId && it.peerId == ring.caller }?.title
-        MessengerIncomingCallDialog(ring, callerName, discover, relayOnly, onDiscovery = { discover = it }, message = permissionMessage,
+        MessengerIncomingCallDialog(ring, callerName, discover, relayOnly, restricted, onDiscovery = { discover = it }, message = permissionMessage,
             answer = { begin(ring, discover) }, decline = {
                 scope.launch { repository.declineIncomingCall(ring.callId) }
             })
-    } else if (outgoing != null && foreground && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null) {
+    } else if (!restricted && outgoing != null && foreground && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null) {
         var discover by remember(outgoing.callId) { mutableStateOf(false) }
         var retry by remember(outgoing.callId) { mutableStateOf(0) }
         val relay = checkCallRelay(self, relayOnly, retry)
@@ -179,7 +191,8 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             dismissButton = { TextButton(onClick = clearOutgoing) { Text("Cancel") } })
     }
 
-    if (active != null && active.self == self && foreground) MessengerCallDialog(active)
+    if (active != null && active.self == self && foreground &&
+        (!restricted || (active.invite.callee == self && deviceUnlocked()))) MessengerCallDialog(active, restricted)
 }
 
 // Only keep a boolean in the open dialog. The call must still fetch and enforce its own configuration.
@@ -237,7 +250,7 @@ private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) 
 }
 
 @Composable
-private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean, relayOnly: Boolean, onDiscovery: (Boolean) -> Unit,
+private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean, relayOnly: Boolean, restricted: Boolean, onDiscovery: (Boolean) -> Unit,
     message: String?, answer: () -> Unit, decline: () -> Unit) {
     var retry by remember(invite.callId) { mutableStateOf(0) }
     val relay = checkCallRelay(invite.callee, relayOnly, retry)
@@ -246,8 +259,11 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
         title = { Text(if (invite.video) "Incoming video call" else "Incoming voice call") },
         text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(callerName?.takeIf { it.isNotBlank() } ?: invite.caller, style = MaterialTheme.typography.titleLarge)
-            if (!callerName.isNullOrBlank() && callerName != invite.caller) Text(invite.caller, style = MaterialTheme.typography.bodyMedium)
+            if (restricted) Text("Verified caller · Chats stay locked")
+            else {
+                Text(callerName?.takeIf { it.isNotBlank() } ?: invite.caller, style = MaterialTheme.typography.titleLarge)
+                if (!callerName.isNullOrBlank() && callerName != invite.caller) Text(invite.caller, style = MaterialTheme.typography.bodyMedium)
+            }
             Text(if (invite.video) "Answering turns on your microphone and camera." else "Answering turns on your microphone.")
             if (relayOnly) CallRelayNotice(relay) { retry++ }
             else {
@@ -267,13 +283,13 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
 }
 
 @Composable
-private fun MessengerCallDialog(call: MessengerActiveCall) {
+private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) {
     AlertDialog(
         onDismissRequest = { call.end() },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        properties = DialogProperties(dismissOnClickOutside = false, securePolicy = SecureFlagPolicy.SecureOn),
         title = { Text(if (call.invite.video) "Video call" else "Voice call") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(call.peer)
+            Text(if (restricted) "Chats stay locked" else call.peer)
             Text(if (call.relayOnly) "${call.stage} · Relay only" else call.stage)
             call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },
@@ -291,7 +307,7 @@ private fun MessengerCallDialog(call: MessengerActiveCall) {
             }
             call.connectedAt?.let { CallTimer(it) }
             if (call.connected && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput(call.output) { call.connected }
-            if (call.connected) CallGestures(call.browser.events, listOf(call.peer), call.browser::gesture)
+            if (call.connected && !restricted) CallGestures(call.browser.events, listOf(call.peer), call.browser::gesture)
         } },
         confirmButton = { TextButton(onClick = call::end) { Text("End call") } },
     )

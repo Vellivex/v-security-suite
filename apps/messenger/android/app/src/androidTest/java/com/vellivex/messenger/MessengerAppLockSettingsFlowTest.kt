@@ -3,6 +3,8 @@ package com.vellivex.messenger
 import android.util.AtomicFile
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -86,6 +88,41 @@ class MessengerAppLockSettingsFlowTest {
         submit("Confirm")
         waitFor("App Lock is off")
         assertFalse(MessengerAppLockStore(context, namespace).enabled)
+    }
+
+    @Test
+    fun callAnswerSwitchRequiresTheNormalPinInBothDirections() {
+        val store = MessengerAppLockStore(context, namespace)
+        assertTrue(store.enroll(FIRST))
+        val biometric = compose.runOnUiThread { MessengerBiometricUnlock(compose.activity, namespace) }
+        compose.setContent {
+            MaterialTheme {
+                MessengerAppLockSettings(store, biometric, canUseBiometrics = false,
+                    onSettingsChanged = {}, onClose = {})
+            }
+        }
+        val label = "Answer calls without app PIN"
+        waitFor(label)
+        compose.onNodeWithText(label).assertIsOff()
+        choose(label)
+        waitFor("Allow calls without app PIN?")
+        setField("Current PIN", WRONG)
+        submit("Confirm")
+        waitFor(FAILED_CHANGE)
+        assertFalse(store.allowCallAnswer)
+        setField("Current PIN", FIRST)
+        submit("Confirm")
+        waitFor(label)
+        compose.onNodeWithText(label).assertIsOn()
+        assertTrue(MessengerAppLockStore(context, namespace).allowCallAnswer)
+        choose(label)
+        waitFor("Require App Lock for calls?")
+        setField("Current PIN", FIRST)
+        submit("Confirm")
+        waitFor(label)
+        compose.onNodeWithText(label).assertIsOff()
+        assertFalse(store.allowCallAnswer)
+        assertTrue(store.enabled)
     }
 
     private fun choose(label: String) {

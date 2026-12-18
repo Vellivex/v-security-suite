@@ -123,3 +123,113 @@ test('backgrounding releases the camera, including a pending restart, while audi
     assert.equal(failure, undefined);
   } finally { window.callStop(); }
 });
+
+// Simulate the Android grant separately from WebView command delivery. The
+// renderer can receive the foreground transition after capture has resolved.
+function sleepingEndpoint() {
+  const captures=[], sent=[], failures=[], published=[], listeners={};
+  let allowed=true, pending, created=0;
+  const createTrack=kind=>({kind,enabled:true,readyState:'live',stop(){this.readyState='ended';}});
+  const audio=createTrack('audio'), camera=createTrack('video');
+  const makeStream=tracks=>({
+    getTracks:()=>[...tracks],getVideoTracks:()=>tracks.filter(t=>t.kind==='video'),
+    getAudioTracks:()=>tracks.filter(t=>t.kind==='audio'),addTrack:t=>tracks.push(t),
+    removeTrack:t=>{const i=tracks.indexOf(t);if(i>=0)tracks.splice(i,1);},
+  });
+  const sdp='a=fingerprint:sha-256 synthetic\r\na=candidate:1\r\n';
+  const slot={mid:'1',direction:'recvonly',receiver:{track:{kind:'video'}},
+    sender:{track:null,async replaceTrack(t){this.track=t;}}};
+  class Peer {
+    constructor(){created++;}
+    addTrack(t){published.push(t.kind);return t.kind==='video'?slot.sender:{};}
+    addTransceiver(kind, options){
+      assert.equal(kind,'video');assert.equal(options.direction,'sendrecv');
+      slot.direction=options.direction;
+      return slot;
+    }
+    getTransceivers(){return [slot];}
+    async createOffer(){return {type:'offer',sdp};}
+    async createAnswer(){return {type:'answer',sdp};}
+    async setRemoteDescription(){}
+    async setLocalDescription(d){this.localDescription=d;this.iceGatheringState='complete';}
+    close(){}
+  }
+  const document={hidden:false,addEventListener:(name,callback)=>{listeners[name]=callback;},getElementById:()=>({})};
+  const window={RTCPeerConnection:Peer,addEventListener(){},MessengerCall:{
+    ready(){},status(){},send:value=>sent.push(JSON.parse(value)),failure:reason=>failures.push(reason),
+    canCaptureCamera:()=>allowed,cameraUnavailable(){},
+  }};
+  const navigator={mediaDevices:{getUserMedia(request){
+    captures.push([Boolean(request.audio),Boolean(request.video)]);
+    if(!request.audio)return Promise.resolve(makeStream([createTrack('video')]));
+    if(!request.video)return Promise.resolve(makeStream([audio]));
+    return new Promise((resolve,reject)=>{pending=ok=>ok?resolve(makeStream([audio,camera])):reject(Error('denied'));});
+  }}};
+  vm.runInNewContext(script,{window,document,navigator,RTCPeerConnection:Peer,setTimeout,clearTimeout});
+  return {window,captures,sent,failures,published,audio,camera,slot,created:()=>created,
+    allow:value=>{allowed=value;},finish:value=>pending(value),hide:value=>{document.hidden=value;listeners.visibilitychange();},
+    receive:caller=>window.callReceive(caller?{type:'accept'}:{type:'offer',sdp})};
+}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+
+for(const caller of [true,false]) for(const pause of ['before setup','while ringing','hidden before permission']) {
+  test((caller?'caller':'callee')+' keeps voice and reserves a paused camera '+pause,async()=>{
+    const p=sleepingEndpoint();
+    try {
+      if(pause==='before setup')p.window.callCamera(false);
+      p.window.callStart(caller,true,false);
+      if(pause==='while ringing')p.window.callCamera(false);
+      if(pause==='hidden before permission')p.hide(true);
+      assert.equal(p.created(),0);assert.deepEqual(p.captures,[]);
+      p.receive(caller);await settle();
+      assert.deepEqual(p.failures,[]);
+      assert.equal(p.sent.at(-1)?.type,caller?'offer':'answer');
+      assert.deepEqual(p.captures,[[true,false]]);
+      assert.deepEqual(p.published,['audio']);
+      assert.equal(p.slot.direction,'sendrecv');
+      assert.equal(p.slot.sender.track,null);
+      p.hide(false);await settle();
+      assert.equal(p.captures.length,1);
+      p.window.callMute(true);
+      p.window.callCamera(true);await settle();
+      assert.equal(p.slot.sender.track?.kind,'video');
+      assert.equal(p.audio.enabled,false);
+      const resumed=p.slot.sender.track;
+      p.hide(true);
+      assert.equal(resumed.readyState,'ended');
+      assert.equal(p.slot.sender.track,null);
+      p.window.callCamera(true);await settle();
+      assert.equal(p.captures.length,2);
+      assert.equal(p.audio.readyState,'live');
+    } finally {p.window.callStop();}
+  });
+}
+
+for(const transition of ['native grant lost','pause delivered','combined permission revoked','ended','ordinary denial']) {
+  test('initial video acquisition race: '+transition,async()=>{
+    const p=sleepingEndpoint();
+    try {
+      p.window.callStart(true,true,false);
+      p.receive(true);await settle();
+      assert.deepEqual(p.captures,[[true,true]]);
+      if(transition==='native grant lost')p.allow(false);
+      if(transition==='pause delivered'||transition==='combined permission revoked')p.window.callCamera(false);
+      if(transition==='ended')p.window.callStop();
+      p.finish(!['ordinary denial','combined permission revoked'].includes(transition));await settle();
+      if(transition==='ended'){
+        assert.equal(p.audio.readyState,'ended');assert.equal(p.camera.readyState,'ended');
+        assert.deepEqual(p.sent,[]);assert.equal(p.created(),0);
+      } else if(transition==='ordinary denial') {
+        assert.deepEqual(p.failures,['media']);assert.equal(p.captures.length,1);assert.equal(p.created(),0);
+      } else {
+        assert.deepEqual(p.failures,[]);assert.deepEqual(p.published,['audio']);
+        assert.equal(p.audio.readyState,'live');assert.equal(p.slot.sender.track,null);
+        if(transition==='combined permission revoked')assert.deepEqual(p.captures,[[true,true],[true,false]]);
+        else assert.equal(p.camera.readyState,'ended');
+        p.allow(true);await settle();
+        assert.equal(p.slot.sender.track,null);
+        assert.equal(p.sent[0].type,'offer');
+      }
+    } finally {p.window.callStop();}
+  });
+}
