@@ -1,0 +1,49 @@
+name: Messenger Alpha 27 synthetic shared traffic budget
+on:
+  push:
+    branches: [qa/messenger-alpha27-budget]
+permissions:
+  contents: read
+env:
+  CHECK_SHA: 9a4ec3e85268e23a0185ecf6fb70d6de1da679e9
+jobs:
+  quota:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-alpha27-budget'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fetch public QA fixtures without a credential and check the sole parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin https://github.com/Vellivex/v-security-suite.git
+          git fetch --quiet --depth=2 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git show -s --format=%P HEAD)" = "$CHECK_SHA"
+          test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+          diff -u <(printf '%s\n' .github/workflows/messenger-conference-budget.yml apps/messenger/server/tests/test_conference_budget_netns.py scripts/source-manifest.json) <(git diff --name-only HEAD^ HEAD)
+          echo '738c6c5cc8ca87a9ffdd8f4dbebddd57bd42efc86c7fe3b507766630e103ec1a  apps/messenger/server/tests/test_conference_budget_netns.py' | sha256sum -c -
+      - name: Check disposable runner and prepare Linux test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_OS" = Linux
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:24.04
+          if ! command -v nft >/dev/null || ! command -v ip >/dev/null; then
+            options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
+            sudo apt-get "${options[@]}" update -qq
+            sudo apt-get "${options[@]}" install -y --no-install-recommends nftables iproute2
+          fi
+      - name: Verify default drop, shared IP quota, reconnect denial and independent expiry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$GITHUB_REPOSITORY" = Vellivex/v-security-suite
+          test "$GITHUB_REF_NAME" = qa/messenger-alpha27-budget
+          sudo unshare --net -- /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            VX_LAB="$GITHUB_REPOSITORY:$GITHUB_REF_NAME:${{ runner.environment }}" \
+            /usr/bin/python3 -I -B apps/messenger/server/tests/test_conference_budget_netns.py
