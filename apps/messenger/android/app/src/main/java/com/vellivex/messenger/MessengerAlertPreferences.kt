@@ -12,7 +12,34 @@ import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 
-internal class MessengerAlertPreferences(context: Context, namespace: String = "primary") {
+internal enum class MutePeriod(val label: String, private val hours: Long) {
+    Hour("1 hour", 1), EightHours("8 hours", 8), Day("24 hours", 24), Week("7 days", 168);
+
+    fun deadline(now: Long): Long {
+        require(now > 0L)
+        return Math.addExact(now, hours * 3_600_000L)
+    }
+}
+
+internal sealed interface ChatSilence {
+    data object Off : ChatSilence
+    data object Permanent : ChatSilence
+    data class Until(val end: Long) : ChatSilence
+    data object Unavailable : ChatSilence
+
+    companion object {
+        fun read(inMutedSet: Boolean, end: Long?, now: Long): ChatSilence = when {
+            !inMutedSet -> Off
+            end == null -> Permanent // Previously saved switches have no expiry.
+            end <= 0 || now <= 0 -> Unavailable
+            now >= end -> Off
+            else -> Until(end)
+        }
+    }
+}
+
+internal class MessengerAlertPreferences(context: Context, namespace: String = "primary",
+    private val clock: () -> Long = System::currentTimeMillis) {
     init { require(namespace.matches(Regex("[A-Za-z0-9_-]{1,48}"))) }
     private val app = context.applicationContext
     private val store = app.getSharedPreferences(if (namespace == "primary") "message_alert_settings"
@@ -80,22 +107,37 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         return clean.toString().trim().takeIf { it.isNotEmpty() }
     }
 
-    @Synchronized fun isMuted(account: String, room: String): Boolean {
-        if (account.isBlank() || room.isBlank()) return true
-        if (muted.isEmpty()) return false
-        // If the device keystore is temporarily unavailable, retain the user's silence preference.
-        val key = try { token(account, room, false) } catch (_: Exception) { null } ?: return true
-        return key in muted
+    fun isMuted(account: String, room: String): Boolean = silence(account, room) != ChatSilence.Off
+
+    @Synchronized fun silence(account: String, room: String): ChatSilence {
+        if (account.isBlank() || room.isBlank()) return ChatSilence.Unavailable
+        return try {
+            val current = muted
+            if (current.isEmpty()) return ChatSilence.Off
+            val id = token(account, room, false) ?: return ChatSilence.Unavailable
+            if (id !in current) return ChatSilence.Off
+            val key = "mute_end_$id"
+            val end = if (store.contains(key)) store.getLong(key, 0L) else null
+            // Read-only here. An alert check must never overwrite a newer choice.
+            ChatSilence.read(true, end, clock())
+        } catch (_: Exception) { ChatSilence.Unavailable }
     }
 
-    @Synchronized fun setMuted(account: String, room: String, value: Boolean): Boolean {
-        if (account.isBlank() || room.isBlank()) return false
+    fun setMuted(account: String, room: String, value: Boolean): Boolean =
+        updateMute(account, room, value, null)
+
+    @Synchronized fun updateMute(account: String, room: String, value: Boolean, duration: MutePeriod?,
+        currentScope: () -> Boolean = { true }): Boolean {
+        if (account.isBlank() || room.isBlank() || (!value && duration != null) || !currentScope()) return false
         return try {
             val current = muted
             if (!value && current.isEmpty()) return true
+            val until = duration?.deadline(clock())
             val id = token(account, room, current.isEmpty() && value) ?: return false
-            val next = if (value) current + id else current - id
-            if (!store.edit().putStringSet("muted", next).commit()) return false
+            val key = "mute_end_$id"
+            val edit = store.edit().putStringSet("muted", if (value) current + id else current - id)
+            if (until == null) edit.remove(key) else edit.putLong(key, until)
+            if (!currentScope() || !edit.commit()) return false
             changes.value++
             true
         } catch (_: Exception) { false }

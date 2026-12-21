@@ -8,6 +8,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MessengerEverydayTest {
+    @Test fun timedMutesExpirePreciselyWithoutChangingPermanentMutes() {
+        val now = 1_800_000_000_000L
+        val expected = listOf(3_600_000L, 28_800_000L, 86_400_000L, 604_800_000L)
+        assertEquals(expected, MutePeriod.entries.map { it.deadline(now) - now })
+        MutePeriod.entries.forEach {
+            val end = it.deadline(now)
+            assertEquals(ChatSilence.Until(end), ChatSilence.read(true, end, end - 1))
+            assertEquals(ChatSilence.Off, ChatSilence.read(true, end, end))
+            assertEquals(ChatSilence.Off, ChatSilence.read(true, end, end + 1))
+            assertEquals(ChatSilence.Permanent, ChatSilence.read(true, null, end + 1))
+            assertEquals(ChatSilence.Off, ChatSilence.read(false, end, now))
+        }
+    }
+
+    @Test fun muteTimingRejectsInvalidClockOverflowAndDamagedState() {
+        assertTrue(runCatching { MutePeriod.Day.deadline(0) }.isFailure)
+        assertTrue(runCatching { MutePeriod.Week.deadline(Long.MAX_VALUE) }.isFailure)
+        assertEquals(ChatSilence.Unavailable, ChatSilence.read(true, 0L, 100L))
+        assertEquals(ChatSilence.Unavailable, ChatSilence.read(true, 100L, -1L))
+    }
+
     private val text = MessengerMessage("\$test", "@peer:test", "Look here", 50L, false, MessengerDelivery.Received)
     private val plan = ScheduledText(UUID.randomUUID(), "!test:local", 1000L, "Coffee?", "fingerprint", ChatExpiry.Day, 0L)
 

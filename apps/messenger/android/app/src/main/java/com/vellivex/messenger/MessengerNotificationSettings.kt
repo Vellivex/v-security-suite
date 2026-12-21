@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -115,17 +117,55 @@ internal fun MessengerChatMuteOption(roomId: String) {
     val prefs = app.alertPreferences
     val account = app.repository.state.value.userId ?: return
     val revision by prefs.revision.collectAsStateWithLifecycle()
-    var muted by remember(account, roomId) { mutableStateOf<Boolean?>(null) }
-    var error by remember(account, roomId) { mutableStateOf<String?>(null) }
+    var status by remember(account, roomId) { mutableStateOf<ChatSilence?>(null) }
+    var saving by remember(account, roomId) { mutableStateOf(false) }
+    var error by remember(account, roomId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(account, roomId, revision) { muted = withContext(Dispatchers.IO) { prefs.isMuted(account, roomId) } }
-    MessengerAlertSwitch("Mute this conversation", muted == true, muted != null) { value ->
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) { prefs.setMuted(account, roomId, value) }
-            error = if (ok) null else "Could not save this conversation’s notification setting."
+    LaunchedEffect(account, roomId, revision) {
+        while (true) {
+            val latest = withContext(Dispatchers.IO) { prefs.silence(account, roomId) }
+            status = latest
+            if (latest !is ChatSilence.Until) break
+            kotlinx.coroutines.delay((latest.end - System.currentTimeMillis()).coerceIn(100L, 60_000L))
         }
     }
-    error?.let { Text(it) }
+    fun save(mute: Boolean, period: MutePeriod? = null) {
+        if (saving || status == null || status == ChatSilence.Unavailable) return
+        saving = true
+        scope.launch {
+            try {
+                error = !withContext(Dispatchers.IO) {
+                    prefs.updateMute(account, roomId, mute, period) {
+                        val state = app.repository.state.value
+                        state.userId == account && state.selectedRoomId == roomId
+                    }
+                }
+            } finally { saving = false }
+        }
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        val ready = !saving && status != null && status != ChatSilence.Unavailable
+        Text(when (val state = status) {
+            null -> "Checking alerts…"
+            ChatSilence.Unavailable -> "Cannot read the setting. Alerts will stay silent until it can be checked."
+            ChatSilence.Off -> "This conversation is unmuted."
+            ChatSilence.Permanent -> "Muted until you turn alerts back on."
+            is ChatSilence.Until -> "Muted until " + java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(state.end))
+        })
+        Text("Mute message and incoming call notifications for this chat on this phone. Timed mutes use the phone clock.")
+        if (status != null && status != ChatSilence.Off && status != ChatSilence.Unavailable) {
+            OutlinedButton(onClick = { save(false) }, enabled = ready, modifier = Modifier.fillMaxWidth()) { Text("Unmute") }
+        }
+        MutePeriod.entries.forEach { period ->
+            OutlinedButton(onClick = { save(true, period) }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+                Text("Mute for " + period.label)
+            }
+        }
+        OutlinedButton(onClick = { save(true) }, enabled = ready && status != ChatSilence.Permanent,
+            modifier = Modifier.fillMaxWidth()) { Text("Mute until I turn it off") }
+        if (error) Text("Could not save this setting. Close and check again.")
+    }
 }
 
 @Composable

@@ -30,6 +30,35 @@ class MessengerNotificationPreferencesTest {
     private val room = "!fictional:example.test"
     private fun reopenPrefs() = MessengerAlertPreferences(context, namespace)
 
+    @Test fun timedMuteSurvivesRestartAndStaysLocalUntilItsDeadline() {
+        var now = 1_800_000_000_000L
+        fun fresh() = MessengerAlertPreferences(context, namespace) { now }
+        assertTrue(fresh().updateMute(account, room, true, MutePeriod.Hour))
+        now += 3_599_999L
+        assertTrue(fresh().isMuted(account, room))
+        assertFalse(fresh().isMuted("@other:example.test", room))
+        assertFalse(fresh().isMuted(account, "!other:example.test"))
+        assertFalse(raw.all.toString().contains(account) || raw.all.toString().contains(room))
+        now++
+        assertFalse(fresh().isMuted(account, room))
+        assertTrue(fresh().updateMute(account, room, true, MutePeriod.Week))
+        assertTrue(fresh().setMuted(account, room, true))
+        now += 605_000_000L
+        assertEquals(ChatSilence.Permanent, fresh().silence(account, room))
+        assertTrue(fresh().updateMute(account, room, true, MutePeriod.Day))
+        assertFalse(fresh().updateMute(account, room, false, null) { false })
+        assertTrue(fresh().isMuted(account, room))
+        assertTrue(fresh().setMuted(account, room, false))
+        assertFalse(fresh().isMuted(account, room))
+        assertFalse(raw.all.keys.any { it.startsWith("mute_end_") })
+        assertTrue(fresh().updateMute(account, room, true, MutePeriod.Day))
+        assertTrue(fresh().clearForSignOut())
+        assertTrue(raw.all.isEmpty())
+        assertTrue(fresh().updateMute(account, room, true, MutePeriod.Day))
+        assertTrue(fresh().clearForEmergency())
+        assertTrue(raw.all.isEmpty())
+    }
+
     @After fun removeTestSettings() {
         assertTrue(reopenPrefs().clearForEmergency())
     }
