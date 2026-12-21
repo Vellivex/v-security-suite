@@ -7,6 +7,9 @@ import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -99,6 +102,73 @@ class MessengerPhotoBatchDeviceTest {
         compose.runOnIdle { assertNull(sent) }
         compose.onNodeWithText("Send now").performClick()
         compose.runOnIdle { assertEquals(30_000L, sent?.millis); batch.clear() }
+    }
+
+    @Test fun editingABatchPreservesTheOtherImageAndRequiresSeparateSendConfirmation() {
+        val first = BatchPhoto(jpeg(Color.RED)).apply { updateCaption("Red") }
+        val second = BatchPhoto(jpeg(Color.BLUE))
+        val otherBytes = second.jpeg.copyOf()
+        val batch = PhotoBatch(target, listOf(first, second))
+        var sends = 0
+        compose.setContent { MaterialTheme {
+            PhotoBatchReview(batch, online = true, send = { sends++ }, close = {},
+                expiry = ChatExpiry.Hour, setExpiry = { error("The photo editor cannot change expiry") })
+        } }
+        fun tapReady(label: String) {
+            val enabled = hasText(label) and isEnabled()
+            compose.waitUntil(10_000) { compose.onAllNodes(enabled).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(enabled).performScrollTo().performClick()
+        }
+        tapReady("Edit photo 1")
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertSame(first, batch.remaining.first()); assertEquals(0, sends) }
+        tapReady("Edit photo 1")
+        tapReady("Rotate")
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasText("Undo") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Apply edits").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodes(hasText("Edit photo 1")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Hide media after 1 hour").assertExists()
+        compose.runOnIdle {
+            val updated = batch.remaining.first()
+            assertNotSame(first, updated)
+            assertEquals("Red", updated.caption)
+            assertTrue(first.jpeg.all { it == 0.toByte() })
+            assertSame(second, batch.remaining.last())
+            assertArrayEquals(otherBytes, second.jpeg)
+            val image = editorBitmap(updated.jpeg)
+            try {
+                assertEquals(40, image.width)
+                assertEquals(60, image.height)
+                assertTrue(updated.jpeg.size in 1..BATCH_JPEG_LIMIT)
+            } finally { image.recycle() }
+            assertEquals(0, sends)
+        }
+        tapReady("Send 2 photos")
+        compose.runOnIdle { assertEquals(0, sends) }
+        compose.onNodeWithText("Send now").performClick()
+        compose.runOnIdle { assertEquals(1, sends); batch.clear(); otherBytes.fill(0) }
+    }
+
+    @Test fun drawnMarksAreFlattenedIntoTheReviewedJpegAndUndoLeavesTheSourceIntact() {
+        val source = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.WHITE)
+        try {
+            val mark = requireNotNull(photoStroke(640, 480,
+                listOf(Offset(20f, 240f), Offset(600f, 240f)), PhotoInk.Black))
+            val edited = renderPhoto(source, listOf(mark))
+            val encoded = try { encodeBatchPhoto(edited) } finally { edited.recycle() }
+            val raster = editorBitmap(encoded)
+            try {
+                assertTrue(Color.red(raster.getPixel(320, 240)) < 64)
+                assertTrue(Color.red(raster.getPixel(320, 16)) > 192)
+                assertNull(ExifInterface(encoded.inputStream()).getAttribute(ExifInterface.TAG_GPS_LATITUDE))
+                assertEquals(Color.WHITE, source.getPixel(320, 240))
+            } finally { raster.recycle(); encoded.fill(0) }
+            val undone = renderPhoto(source, emptyList())
+            try { assertEquals(Color.WHITE, undone.getPixel(320, 240)) } finally { undone.recycle() }
+        } finally { source.recycle() }
     }
 
     @Test fun reviewMovesTheCaptionWithItsImageAndRequiresConfirmation() {

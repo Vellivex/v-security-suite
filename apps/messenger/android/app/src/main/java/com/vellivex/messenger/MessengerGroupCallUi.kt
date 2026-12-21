@@ -177,7 +177,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                 Text(request.room.title, style = MaterialTheme.typography.titleLarge)
                 if (invite != null) Text("Calling from ${invite.sender}")
                 Text(request.room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
-                Text("The call starts once all three people accept. Keep the group chat open.")
+                Text("The call starts once all three people accept. The screen stays on. Locking your phone or leaving Messenger ends the call.")
                 GroupCallChoice("Start muted", startMuted) { startMuted = it }
                 if (request.video) GroupCallChoice("Join without my camera", withoutCamera) { withoutCamera = it }
                 Text(buildString {

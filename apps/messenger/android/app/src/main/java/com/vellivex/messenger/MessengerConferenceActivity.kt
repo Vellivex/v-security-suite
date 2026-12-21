@@ -41,12 +41,16 @@ internal data class ConferenceGesture(val code: String, val sequence: Int, val s
     }
 }
 
+internal class ConferenceJoinTimeout : IllegalStateException()
+
 internal data class ConferenceAttendance(
     val participants: List<String> = emptyList(),
     val hands: List<String> = emptyList(),
     val reactions: Map<String, String> = emptyMap(),
     val busy: Boolean = false,
     val notice: String? = null,
+    val checkingSeat: Boolean = false,
+    val showReactions: Boolean = true,
 )
 
 internal data class ConferenceCommand(val audience: ConferenceAudience, val gesture: ConferenceGesture)
@@ -72,6 +76,24 @@ internal class ConferenceActivity(
     private var cooldown = 0L
     private var closed = false
     private var notice: Pair<String, Long>? = null
+    private var showReactions = true
+    private var joinDeadline: Long? = null
+
+    // The signed ticket has a 30-second join window. Time in the lobby does not count.
+    @Synchronized fun ticketIssued() {
+        if (closed || previous != null || joinDeadline != null) return
+        joinDeadline = now() + 30_000L
+        tick()
+    }
+
+    @Synchronized fun joinTimedOut() = !closed && joinDeadline?.let { now() >= it } == true
+
+    @Synchronized fun showReactions(enabled: Boolean) {
+        if (closed || audience == null) return
+        showReactions = enabled
+        if (!enabled) reactions.clear()
+        tick()
+    }
 
     @Synchronized fun update(next: ConferenceAudience?) {
         if (closed) return
@@ -80,6 +102,7 @@ internal class ConferenceActivity(
         fun stillHere(user: String) = same && user in next.seats && old.seats[user] == next.seats[user]
         if (next != null) {
             if (!same) received.clear()
+            joinDeadline = null
             previous = next
         }
         hands.keys.removeAll { !stillHere(it) }
@@ -97,7 +120,9 @@ internal class ConferenceActivity(
         reactions.entries.removeAll { it.value.second <= clock }
         if ((notice?.second ?: 0L) <= clock) notice = null
         mutable.value = ConferenceAttendance(audience?.seats?.keys?.sorted().orEmpty(), hands.keys.toList(),
-            reactions.mapValues { it.value.first }, inFlight != null || clock < cooldown, notice?.first)
+            reactions.mapValues { it.value.first }, inFlight != null || clock < cooldown, notice?.first,
+            checkingSeat = audience == null && (joinDeadline != null || previous != null),
+            showReactions = showReactions)
     }
 
     @Synchronized fun request(code: String): Boolean {
@@ -138,7 +163,7 @@ internal class ConferenceActivity(
         when (code) {
             "up" -> hands[user] = now() + HAND_MS
             "down" -> hands.remove(user)
-            else -> reactions[user] = callEmoji.getValue(code) to (now() + REACTION_MS)
+            else -> if (showReactions) reactions[user] = callEmoji.getValue(code) to (now() + REACTION_MS)
         }
     }
 
@@ -146,6 +171,7 @@ internal class ConferenceActivity(
         closed = true
         audience = null
         previous = null
+        joinDeadline = null
         inFlight = null
         notice = null
         outgoing.cancel()

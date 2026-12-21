@@ -22,10 +22,13 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.withLock
 
 @Composable
@@ -76,6 +79,9 @@ private fun EncryptedHistoryPanel(
     var progress by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var completed by remember { mutableStateOf<HistoryOutcome?>(null) }
+    var copies by remember { mutableStateOf<List<HistoryChoice>?>(null) }
+    var transferJob by remember { mutableStateOf<Job?>(null) }
+    var missingMedia by remember { mutableStateOf<Pair<HistoryCount, CompletableDeferred<Boolean>>?>(null) }
     var remove by remember { mutableStateOf(false) }
     val includeRestored = selection?.action == HistoryAction.ExportWithRestored
     val exporting = selection?.action == HistoryAction.Export || includeRestored
@@ -96,7 +102,18 @@ private fun EncryptedHistoryPanel(
     val result = completed
     val history = result?.history
     val access = LocalChatArchive.current
-    if (history != null) androidx.lifecycle.compose.LifecycleResumeEffect(history) {
+    val checkedCopies = copies
+    if (selection?.action == HistoryAction.Import) androidx.lifecycle.compose.LifecycleResumeEffect(selection) {
+        // Picker URIs can survive rotation. Verified results and the source code cannot.
+        onPauseOrDispose {
+            transferJob?.cancel()
+            transferJob = null
+            copies = null
+            completed = null
+            input = ""
+            visible = false
+        }
+    } else if (history != null) androidx.lifecycle.compose.LifecycleResumeEffect(history) {
         onPauseOrDispose { completed = null; input = ""; localInput = ""; visible = false }
     }
     fun select(action: HistoryAction, item: HistoryLine? = null) {
@@ -108,27 +125,48 @@ private fun EncryptedHistoryPanel(
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { error = "Finish account recovery first." }
     }
-    fun transfer(request: HistorySelection) {
-        if (busy || !valid) return
+    suspend fun confirmOmissions(counts: HistoryCount) = withContext(Dispatchers.Main.immediate) {
+        val decision = CompletableDeferred<Boolean>()
+        missingMedia = counts to decision
+        try { withTimeoutOrNull(120_000L) { decision.await() } == true }
+        finally { missingMedia = null }
+    }
+    fun transfer(request: HistorySelection, chosen: HistoryChoice? = null) {
+        if (busy || !valid || (chosen != null && copies?.contains(chosen) != true)) return
         busy = true
         error = null
         progress = "Preparing encrypted history…"
-        scope.launch {
+        transferJob = scope.launch {
             try {
-                if (request.action == HistoryAction.Import || combining) access?.unlocked = null
+                if (request.action == HistoryAction.Import && chosen == null) {
+                    visible = false
+                    copies = repository.checkHistoryCopies(context.contentResolver, request, key) { message ->
+                        scope.launch { progress = message }
+                    }
+                    return@launch
+                }
+                if (chosen != null || combining) access?.unlocked = null
                 completed = repository.transferHistory(context.contentResolver, request, key,
-                    localCode = if (combining || includeRestored) archiveKey else null) { message ->
+                    localCode = if (combining || includeRestored) archiveKey else null, choice = chosen,
+                    confirmMissingMedia = ::confirmOmissions) { message ->
                     scope.launch { progress = message }
                 }
+                copies = null
                 if (combining) { input = ""; visible = false }
                 if (includeRestored) { input = ""; localInput = ""; visible = false }
                 if (completed?.history != null) access?.available = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (stopped: HistoryExportStopped) {
+                error = stopped.problem.explanation
             } catch (_: HistoryAlreadyCombined) {
                 error = "This file adds no new messages. Your saved history is unchanged."
             } catch (_: Exception) {
+                if (chosen != null) copies = null
                 error = when (request.action) {
+                    HistoryAction.Import -> if (chosen == null)
+                        "Could not check these backups. Reopen the picker and check the account and available storage."
+                    else "Restore stopped. The file may have changed or become unavailable. Check it again before restoring."
                     HistoryAction.Combine -> "Could not combine. Check both codes, available space and access to every chat. Keep both original files."
                     HistoryAction.Export -> "No verified backup was saved. Check your connection, verified chats and free space. Choose a new file to retry."
                     HistoryAction.ExportWithRestored -> "Could not verify the new backup. Check your existing code, connection, chat access and free space. Keep your originals and choose an empty file to retry."
@@ -149,6 +187,10 @@ private fun EncryptedHistoryPanel(
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 when {
+                    busy && missingMedia != null -> {
+                        val (counts, answer) = checkNotNull(missingMedia)
+                        HistoryMediaConfirmation(counts) { answer.complete(it) }
+                    }
                     busy -> {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
                         Text(progress)
@@ -176,8 +218,9 @@ private fun EncryptedHistoryPanel(
                                 enabled = state.connection == MessengerConnection.Synced) { Text("Combine with another backup") }
                             Text("Restoring instead replaces your local archive after verification. Current conversations stay unchanged.")
                         }
+                        Text("Check up to $HISTORY_KEEP files that use the same backup code. You can check them without restoring anything.")
                         OutlinedButton(onClick = { select(HistoryAction.Import) }) {
-                            Text(if (local) "Replace restored history" else "Restore from file")
+                            Text("Check or restore backups")
                         }
                         if (local) {
                             if (access?.unlocked != null) TextButton(onClick = { access.unlocked = null }) {
@@ -204,6 +247,14 @@ private fun EncryptedHistoryPanel(
                         }
                     }
                     selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, local, close)
+                    selection.action == HistoryAction.Import && selection.copies.isEmpty() -> {
+                        Text("Choose one to $HISTORY_KEEP readable backup files in Android’s file picker.")
+                        OutlinedButton(onClick = { select(HistoryAction.Import) }) { Text("Choose files again") }
+                    }
+                    checkedCopies != null -> HistoryRecoveryResults(checkedCopies,
+                        retry = { input = ""; error = null; copies = null },
+                        chooseFiles = { select(HistoryAction.Import) },
+                        restore = { chosen -> transfer(selection, chosen) })
                     history != null -> {
                         if (combining) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
                         if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {
@@ -218,7 +269,8 @@ private fun EncryptedHistoryPanel(
                     }
                     result != null -> {
                         if (exporting) {
-                            Text("Backup saved and verified", style = MaterialTheme.typography.titleMedium)
+                            Text(if (result.summary.unavailable == 0) "Backup saved and verified"
+                                else "Partial backup saved", style = MaterialTheme.typography.titleMedium)
                             Text("Saved " + result.summary.messages + " messages including " + result.summary.attachments + " attachments.")
                             if (includeRestored) {
                                 Text("Messages from restored history · " + result.restoredAdded)
@@ -249,7 +301,10 @@ private fun EncryptedHistoryPanel(
                                 Text("Enter both 64-character codes. The combined copy stays on this phone under the existing local code. For duplicate messages, this phone’s copy wins. Both external files stay unchanged.")
                                 Text("All chats must still be verified and accessible. Combining needs space for the incoming file and the combined copy.")
                             } else Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
-                            if (selection.action == HistoryAction.Import) Text("This replaces any restored archive on this phone after verification. Only verified chats you can still access are shown.")
+                            if (selection.action == HistoryAction.Import) {
+                                Text("Files selected · " + selection.copies.size)
+                                Text("This checks each file for this account and code. Your chats and restored copy stay unchanged. Allow room for one encrypted file at a time. A cloud provider may use mobile data.")
+                            }
                             if (selection.action == HistoryAction.SaveAttachment) Text("Saving this attachment makes an unencrypted copy outside Messenger.")
                         }
                         if (combining || includeRestored) {
@@ -279,7 +334,7 @@ private fun EncryptedHistoryPanel(
                                 HistoryAction.Schedule -> "Enable daily backups"
                                 HistoryAction.Export -> "Encrypt and save"
                                 HistoryAction.ExportWithRestored -> "Verify and save both histories"
-                                HistoryAction.Import -> "Verify and restore"
+                                HistoryAction.Import -> "Check backups"
                                 HistoryAction.Combine -> "Verify and combine"
                                 HistoryAction.SaveAttachment -> "Save decrypted copy"
                                 HistoryAction.Reopen -> "Read history"
@@ -295,6 +350,64 @@ private fun EncryptedHistoryPanel(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun HistoryMediaConfirmation(counts: HistoryCount, answer: (Boolean) -> Unit) {
+    androidx.lifecycle.compose.LifecycleResumeEffect(counts) {
+        onPauseOrDispose { answer(false) }
+    }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Some attachments could not be saved", style = MaterialTheme.typography.titleMedium)
+        Text("Missing media messages · ${counts.unavailable}")
+        Text("Messages ready · ${counts.messages}   Attachments ready · ${counts.attachments}")
+        Text("Stop and try again for a complete copy. If you save now, the missing media messages will be left out. Keep your original chats and earlier backups.")
+        Button(onClick = { answer(false) }) { Text("Stop backup") }
+        OutlinedButton(onClick = { answer(true) }) { Text("Save partial backup") }
+    }
+}
+
+@Composable
+internal fun HistoryRecoveryResults(
+    choices: List<HistoryChoice>, retry: () -> Unit, chooseFiles: () -> Unit, restore: (HistoryChoice) -> Unit,
+) {
+    var selected by remember(choices) { mutableStateOf<HistoryChoice?>(null) }
+    val valid = choices.count { it.check != null }
+    val dates = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(if (choices.size == 1) (if (valid == 1) "Backup verified" else "Backup could not be verified")
+            else "Verified $valid of ${choices.size} backups", style = MaterialTheme.typography.titleMedium)
+        Text("Nothing has been restored. Close to finish checking or choose one verified file. Only eligible messages in verified chats will appear.")
+        choices.forEachIndexed { index, choice ->
+            val counts = choice.check?.counts
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Copy ${index + 1}", style = MaterialTheme.typography.titleSmall)
+                    choice.label?.let { label ->
+                        Text(label, style = MaterialTheme.typography.bodySmall)
+                        backupTimeInName(label)?.let { Text("Date in filename · " + dates.format(Date(it))) }
+                    }
+                    if (counts == null) {
+                        Text("Could not verify. Check the code, account, file and free space.", color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Text("Messages · ${counts.messages}   Attachments · ${counts.attachments}")
+                        if (counts.unavailable > 0) Text("Unavailable when backed up · " + counts.unavailable)
+                        Button(onClick = { selected = choice }) { Text("Restore copy ${index + 1}") }
+                    }
+                }
+            }
+        }
+        OutlinedButton(onClick = retry) { Text("Check with another code") }
+        TextButton(onClick = chooseFiles) { Text("Choose other files") }
+    }
+    selected?.let { chosen ->
+        AlertDialog(onDismissRequest = { selected = null },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Restore copy ${choices.indexOf(chosen) + 1}?") },
+            text = { Text("Messenger will check the same file again and replace any restored archive on this phone. Live chats and external files stay unchanged. If daily backups include the previous archive, set up that schedule again.") },
+            confirmButton = { Button(onClick = { selected = null; restore(chosen) }) { Text("Restore now") } },
+            dismissButton = { TextButton(onClick = { selected = null }) { Text("Cancel") } })
     }
 }
 

@@ -19,6 +19,78 @@ class MessengerContactCodeTest {
     private val a = MessengerContactCode.from(alice, key(0), bob, key(1))
     private val b = MessengerContactCode.from(bob, key(1), alice, key(0))
 
+    @Test fun localContinuityCannotGrantTrustReplaceManualChecksOrClearWarnings() {
+        val fresh = ComparedContactCodes()
+        val changed = MessengerContactCode.from(alice, key(0), bob, key(2))
+        assertSame(fresh, fresh.observeVerified(bob, a, false, null))
+        assertSame(fresh, fresh.observeVerified(bob, null, true, null))
+        for (hold in ContactComparison.entries) assertSame(fresh, fresh.observeVerified(bob, a, true, hold))
+        val saved = ComparedContactCodes.decode(fresh.observeVerified(bob, a, true, null).encode())
+        assertTrue(saved.automatic(bob))
+        assertEquals(ContactComparison.Same, saved.compare(bob, a))
+        assertSame(saved, saved.observeVerified(bob, changed, true, null))
+        assertEquals(ContactComparison.Changed, saved.compare(bob, changed))
+        val warned = ComparedContactCodes.decode(saved.flag(bob, ContactComparison.Changed).encode())
+        assertFalse(warned.automatic(bob))
+        assertSame(warned, warned.observeVerified(bob, a, true, null))
+        assertEquals(ContactComparison.Changed, warned.compare(bob, a))
+        val manual = saved.remember(bob, a, a)
+        assertFalse(manual.automatic(bob))
+        assertSame(manual, manual.observeVerified(bob, changed, true, null))
+        assertEquals(ContactComparison.Changed, manual.compare(bob, changed))
+        for (bad in listOf(false, "true", 1)) {
+            val invalid = JSONObject().put(bob, JSONObject().put("automatic", bad).put("digest", a.digits))
+            assertTrue(runCatching { ComparedContactCodes.decode(invalid.toString().encodeToByteArray()) }.isFailure)
+        }
+    }
+
+    @Test fun automaticChecksRecoverOfflineWithoutOptingIntoDirectoryQueries() {
+        val local = ComparedContactCodes().observeVerified(bob, a, true, null)
+        assertFalse(local.permitsDirectoryRefresh(alice))
+        assertFalse(local.permitsDirectoryRefresh(bob))
+        assertEquals(ContactComparison.Unavailable, local.compare(bob, null))
+        val restored = ComparedContactCodes.decode(local.encode())
+        assertFalse(restored.permitsDirectoryRefresh(bob))
+        assertEquals(ContactComparison.Same, restored.compare(bob, a))
+        val manual = restored.remember(bob, a, a)
+        assertTrue(manual.permitsDirectoryRefresh(bob))
+        for (problem in listOf(ContactComparison.Changed, ContactComparison.Disagreement))
+            for (prior in listOf(restored, manual)) {
+                val warning = ComparedContactCodes.decode(prior.flag(bob, problem).encode())
+                assertFalse(warning.permitsDirectoryRefresh(bob))
+                assertEquals(problem, warning.compare(bob, a))
+                assertTrue(warning.remember(bob, a, a).permitsDirectoryRefresh(bob))
+            }
+    }
+
+    @Test fun privateNotesStayOutOfSharedProfilesAndFailClosedOnKeyChange() {
+        val rev = ContactKeyRevision(key(1))
+        val chat = MessengerRoom("!dm:example.test", "Visible", bob, MessengerMembership.Joined,
+            encrypted = true, peerVerified = true, contactKeyRevision = rev)
+        val card = PrivateContact(rev.localReference(), "North", "Private reminder")
+        val inbox = PersonalInbox(name = "Public", privateContacts = mapOf(bob to card))
+        val contacts = PersonalInbox.parse(inbox.serialize()).privateContacts
+        assertEquals(card, chat.privateContact(contacts))
+        assertEquals("North", chat.privateNickname(contacts))
+        assertFalse(card.toString().contains("North"))
+        assertTrue(ProfileCopy(name = "Public").matchesSaved(inbox))
+        assertFalse(ProfileCopy(name = "North").matchesSaved(inbox))
+        fun search(item: MessengerRoom, query: String) = visibleInboxRooms(listOf(item), InboxView.All, emptySet(), query, contacts = contacts)
+        assertEquals(listOf(chat), search(chat, "norTh"))
+        assertTrue(search(chat, "reminder").isEmpty())
+        for (unavailable in listOf(chat.copy(peerVerified = false), chat.copy(encrypted = false),
+            chat.copy(contactKeyRevision = ContactKeyRevision(key(2))), chat.copy(membership = MessengerMembership.Invited),
+            chat.copy(contactComparison = ContactComparison.Changed), chat.copy(isGroup = true), chat.copy(selfNotes = true),
+            chat.copy(contactKeyChanged = true), chat.copy(peerId = alice))) {
+            assertNull(unavailable.privateContact(contacts))
+            assertTrue(search(unavailable, "North").isEmpty())
+        }
+        for (bad in listOf("fake\u202E", "@other", "tab\tname", "n".repeat(51)))
+            assertTrue(runCatching { card.copy(nickname = bad) }.isFailure)
+        assertTrue(runCatching { card.copy(note = "x".repeat(501)) }.isFailure)
+        assertTrue(PersonalInbox.parse(inbox.copy(privateContacts = emptyMap()).serialize()).privateContacts.isEmpty())
+    }
+
     // NV21 with the QR in the middle of an otherwise uninteresting viewfinder.
     private fun preview(value: String, rotations: Int = 0): ByteArray {
         val bits = QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, 320, 320)

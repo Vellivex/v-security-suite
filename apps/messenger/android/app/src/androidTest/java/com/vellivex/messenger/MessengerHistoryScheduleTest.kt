@@ -1,5 +1,7 @@
 package com.vellivex.messenger
 
+import android.content.ClipData
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
@@ -17,7 +19,10 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -29,6 +34,98 @@ import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 @RunWith(AndroidJUnit4::class)
 class MessengerHistoryScheduleTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun multiFilePickerRejectsMixedSchemesAndExcessFilesWithoutTruncatingTheSelection() {
+        val uris = List(4) { Uri.parse("content://documents.test/document/$it") }
+        val selected = Intent().apply {
+            data = uris[0]
+            clipData = ClipData.newRawUri("Backups", uris[0]).also { clip ->
+                clip.addItem(ClipData.Item(uris[1]))
+                clip.addItem(ClipData.Item(uris[2]))
+            }
+        }
+        assertEquals(uris.take(3), historyPickerCopies(selected))
+        selected.data = null
+        assertEquals(uris.take(3), historyPickerCopies(selected))
+        selected.data = uris[3]
+        assertTrue(historyPickerCopies(selected).isEmpty())
+        selected.data = null
+        checkNotNull(selected.clipData).addItem(ClipData.Item(uris[3]))
+        assertTrue(historyPickerCopies(selected).isEmpty())
+        selected.data = uris.first()
+        selected.clipData = ClipData.newRawUri("Invalid", Uri.parse("file:///unsupported.vxh"))
+        assertTrue(historyPickerCopies(selected).isEmpty())
+        selected.clipData = null
+        assertEquals(listOf(uris.first()), historyPickerCopies(selected))
+        assertTrue(historyPickerCopies(null).isEmpty())
+    }
+
+    @Test fun missingMediaRequiresAnExplicitDecisionAndLeavingThePanelDeclines() {
+        var visible by mutableStateOf(true)
+        var decision by mutableStateOf(CompletableDeferred<Boolean>())
+        compose.setContent {
+            MaterialTheme {
+                val current = decision
+                if (visible) androidx.compose.runtime.key(current) {
+                    HistoryMediaConfirmation(HistoryCount(4, 1, 2)) { current.complete(it) }
+                }
+            }
+        }
+        compose.onNodeWithText("Missing media messages · 2").assertExists()
+        compose.runOnIdle { assertFalse(decision.isCompleted) }
+        compose.onNodeWithText("Stop backup").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(decision.isCompleted)
+            assertFalse(runBlocking { decision.await() })
+            decision = CompletableDeferred()
+        }
+        compose.onNodeWithText("Save partial backup").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(decision.isCompleted)
+            assertTrue(runBlocking { decision.await() })
+            decision = CompletableDeferred()
+        }
+        compose.runOnIdle {
+            assertFalse(decision.isCompleted)
+            visible = false
+        }
+        compose.runOnIdle {
+            assertTrue(decision.isCompleted)
+            assertFalse(runBlocking { decision.await() })
+        }
+    }
+
+    @Test fun onlyVerifiedBackupsOfferRestoreAndChoosingOneRequiresConfirmation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val owner = "@archive:chat.example"
+        val code = newHistoryCode()
+        val fixture = File.createTempFile("checked-history-", ".vxh", context.cacheDir)
+        val check = try {
+            HistoryWriter(fixture.outputStream(), owner, code).use { writer ->
+                writer.append(HistoryLine("!private:chat.example", "Chat", "\$checked",
+                    owner, 100L, "Sensitive verified body"), null)
+                writer.finish(0)
+            }
+            CheckedHistory.inspect(context.cacheDir, owner, code, fixture::inputStream) {}
+        } finally { fixture.delete() }
+        val files = List(2) { Uri.parse("content://documents.test/document/$it") }
+        val request = HistorySelection(owner, HistoryAction.Import, store = UUID.randomUUID().toString(), copies = files)
+        val broken = HistoryChoice(request, files[0], "unreadable.vxh", null)
+        val good = HistoryChoice(request, files[1], "second.vxh", check)
+        var restored: HistoryChoice? = null
+        compose.setContent {
+            MaterialTheme { HistoryRecoveryResults(listOf(broken, good), {}, {}) { restored = it } }
+        }
+        compose.onNodeWithText("Verified 1 of 2 backups").assertExists()
+        compose.onNodeWithText("Sensitive verified body").assertDoesNotExist()
+        compose.onNodeWithText("Restore copy 1").assertDoesNotExist()
+        compose.onNodeWithText("Restore copy 2").performScrollTo().performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertNull(restored) }
+        compose.onNodeWithText("Restore copy 2").performScrollTo().performClick()
+        compose.onNodeWithText("Restore now").performClick()
+        compose.runOnIdle { assertSame(good, restored) }
+    }
 
     @Test fun includingARestoredArchiveIsExplicitAndCannotOutliveTheSelection() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as MessengerApplication

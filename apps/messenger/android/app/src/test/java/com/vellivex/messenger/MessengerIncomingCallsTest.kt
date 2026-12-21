@@ -7,12 +7,44 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
 class MessengerIncomingCallsTest {
     private fun invite() = newMessengerCallInvite("!chat:example.org", "@a:example.org", "@b:example.org", true)
+
+    @Test fun cameraFreeAnswerPreservesTheInvitationAndOnlyAsksForMicrophone() {
+        val video = invite()
+        val answer = AcceptedCall(video, allowStun = false, withoutCamera = true)
+        assertSame(video, answer.invite)
+        assertTrue(answer.invite.video)
+        assertFalse(answer.wantsCamera)
+        assertFalse(answer.allowStun)
+        assertArrayEquals(arrayOf(android.Manifest.permission.RECORD_AUDIO), answer.permissions())
+        val next = AcceptedCall(invite(), allowStun = true)
+        assertTrue(next.wantsCamera)
+        assertArrayEquals(arrayOf(android.Manifest.permission.RECORD_AUDIO, android.Manifest.permission.CAMERA),
+            next.permissions())
+        assertArrayEquals(answer.permissions(), AcceptedCall(video.copy(video = false), false).permissions())
+        assertThrows(IllegalArgumentException::class.java) {
+            AcceptedCall(video.copy(video = false), false, withoutCamera = true)
+        }
+    }
+
+    @Test fun aRestartWakesTheIdleSignalLoopBeforeTheNextPoll() = runBlocking<Unit> {
+        val signals = kotlinx.coroutines.channels.Channel<String>(4)
+        val reply = CompletableDeferred<String?>()
+        val receiver = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            reply.complete(awaitCallDescription(signals, 3_000L))
+        }
+        signals.send("restart")
+        assertEquals("restart", withTimeout(1_000L) { reply.await() })
+        receiver.join()
+        assertTrue(signals.tryReceive().isFailure)
+        signals.close()
+    }
 
     @Test fun callDescriptionSurvivesAnExpiredReplyWaitAndIsConsumedOnce() = runBlocking {
         val signals = kotlinx.coroutines.channels.Channel<String>(4)

@@ -1,8 +1,11 @@
 package com.vellivex.messenger
 
-import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.MainThread
 import androidx.compose.runtime.getValue
@@ -12,6 +15,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -19,6 +23,7 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -56,13 +61,15 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
 
     @MainThread fun releaseGroupCall() { groupCallActive = false }
 
-    @MainThread fun start(invite: MessengerCallInvite, self: String, allowStun: Boolean) {
+    @MainThread fun start(request: AcceptedCall, self: String) {
+        val invite = request.invite
         if (current != null || groupCallActive || app.emergency.phase().blocksMessenger ||
             app.repository.state.value.userId != self || self !in listOf(invite.caller, invite.callee) ||
             !invite.isCurrent(invite.roomId, invite.caller, invite.callee) || !callScreenUnlocked(app) ||
-            ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
-            (invite.video && ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)) return
-        val call = MessengerActiveCall(app, invite, self, allowStun && !app.alertPreferences.relayOnly, ::finished)
+            (request.withoutCamera && invite.callee != self) ||
+            request.permissions().any { ContextCompat.checkSelfPermission(app, it) != PackageManager.PERMISSION_GRANTED }) return
+        val call = MessengerActiveCall(app, invite, self, request.allowStun && !app.alertPreferences.relayOnly,
+            request.withoutCamera, ::finished)
         result = null
         current = call
         try {
@@ -84,7 +91,8 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
 }
 
 internal class MessengerActiveCall(private val app: MessengerApplication, val invite: MessengerCallInvite,
-    val self: String, internal val allowStun: Boolean, private val finished: (MessengerActiveCall, String) -> Unit) {
+    val self: String, internal val allowStun: Boolean, val withoutCamera: Boolean,
+    private val finished: (MessengerActiveCall, String) -> Unit) {
     val ticket = UUID.randomUUID().toString()
     val relayOnly = app.alertPreferences.relayOnly
     private val caller = invite.caller == self
@@ -101,7 +109,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         private set
     var muted by mutableStateOf(false)
         private set
-    var camera by mutableStateOf(invite.video)
+    var camera by mutableStateOf(invite.video && !withoutCamera)
         private set
     var cameraMessage by mutableStateOf<String?>(null)
         private set
@@ -109,13 +117,39 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private var completed = false
     private var begun = false
     private var relayStarted = !caller
-    val browser = MessengerCallWebView(invite.video, { value ->
-        connected = value == "connected"
+    private var networkMonitor: ConnectivityManager.NetworkCallback? = null
+    private var recovery: Job? = null
+    private var onMuted: ((Boolean) -> Unit)? = null
+    val browser = MessengerCallWebView(invite.video, status@ { value ->
         val now = SystemClock.elapsedRealtime()
+        if (continuity.mediaTimeLeft(now) == 0L) {
+            finish("Call disconnected. Check your connection and try again.")
+            return@status
+        }
+        connected = value == "connected"
         continuity.mediaChanged(connected, now)
+        if (connected) {
+            recovery?.cancel()
+            recovery = null
+        } else if (continuity.established && recovery == null) {
+            // A stalled server poll or a sleeping WebView cannot keep an
+            // interrupted microphone alive past the first recovery deadline.
+            recovery = scope.launch {
+                while (!completed) {
+                    val left = continuity.mediaTimeLeft(SystemClock.elapsedRealtime()) ?: break
+                    if (left == 0L) {
+                        finish("Call disconnected. Check your connection and try again.")
+                        break
+                    }
+                    delay(left)
+                }
+            }
+        }
         if (connected && connectedAt == null) {
             connectedAt = now
             app.calls.recents.connected(self, invite.roomId)
+            observeNetwork()
+            onMuted?.invoke(muted)
         }
         stage = when (value) {
             "connected" -> "Connected"
@@ -131,23 +165,49 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             reason == "route" -> routeFailure()
             else -> "Couldn’t start the call. Check microphone, camera and Android System WebView access."
         })
-    }, onCameraUnavailable = {
+    }, audioOnly = withoutCamera, onCameraUnavailable = {
         camera = false
         cameraMessage = "Camera unavailable. Tap Camera on to try again."
     })
+
+    @MainThread private fun observeNetwork() {
+        if (completed || networkMonitor != null) return
+        val manager = app.getSystemService(ConnectivityManager::class.java) ?: return
+        val changes = CallNetworkChanges<Network>()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (networkMonitor !== this || completed || !changes.available(network)) return
+                continuity.networkChanged(SystemClock.elapsedRealtime())
+                // A hint only. Do not bind sockets, expose the network handle to
+                // the renderer, or change this call's relay and consent policy.
+                browser.networkChanged()
+            }
+
+            override fun onLost(network: Network) {
+                if (networkMonitor !== this || completed || !changes.lost(network)) return
+                continuity.networkChanged(SystemClock.elapsedRealtime())
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+            networkMonitor = callback
+        } catch (_: RuntimeException) {
+            // WebRTC observes its own connection states even without Android hints.
+        }
+    }
 
     private fun routeFailure(): String = if (allowStun)
         "No media connection. Check network help on both phones. Some Wi-Fi networks isolate devices and need a working relay."
     else "No direct connection. Check for guest Wi-Fi or try Help connect across networks in Calls on both phones."
 
-    @MainThread fun serviceStarted() {
+    @MainThread fun serviceStarted(microphoneStatus: (Boolean) -> Unit) {
         if (completed || begun) return
         begun = true
+        onMuted = microphoneStatus
         scope.launch {
             val accountReady = repository.state.map { state ->
                 state.userId == self && state.recovery == MessengerRecovery.Ready && state.rooms.any {
-                    it.id == invite.roomId && !it.isGroup && it.peerId == peer && it.encrypted && it.peerVerified &&
-                        it.membership == MessengerMembership.Joined
+                    it.permitsVerifiedDirectCall(invite.roomId, peer)
                 }
             }.distinctUntilChanged()
             combine(accountReady, MessengerErasure.revision) { ready, _ ->
@@ -169,21 +229,28 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
 
     fun serviceFailed() = finish("Android could not keep the call open. Reopen Messenger and try again.")
     fun end() = finish("Call ended.")
-    fun toggleMute() {
-        if (completed || !continuity.established || (!connected && muted)) return
+    // The ongoing notification is visible on a locked device. Neither a
+    // duplicate gesture nor an old PendingIntent can turn the microphone on.
+    @MainThread fun muteFromNotification() {
+        if (!muted) toggleMute()
+    }
+
+    @MainThread fun toggleMute() {
+        if (completed || !continuity.established || (muted && (!connected || !callScreenUnlocked(app)))) return
         muted = !muted
         browser.mute(muted)
+        onMuted?.invoke(muted)
     }
 
     fun toggleCamera() {
-        if (completed || !invite.video || !continuity.established || (!camera && (!connected || !callScreenUnlocked(app)))) return
+        if (completed || withoutCamera || !invite.video || !continuity.established || (!camera && (!connected || !callScreenUnlocked(app)))) return
         cameraMessage = null
         camera = !camera
         browser.camera(camera)
     }
 
     fun switchCamera() {
-        if (connected && camera && invite.video && !completed) browser.switchCamera()
+        if (connected && camera && invite.video && !withoutCamera && !completed) browser.switchCamera()
     }
 
     fun leaveScreen() {
@@ -199,6 +266,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         if (completed) return
         completed = true
         connected = false
+        onMuted = null
+        networkMonitor?.let { callback ->
+            networkMonitor = null
+            runCatching { app.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
+        }
         if (android.os.Build.VERSION.SDK_INT >= 31) output.clear(app.getSystemService(android.media.AudioManager::class.java))
         scope.cancel()
         browser.close()
@@ -261,6 +333,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             var nextTrustCheck = started + 12_000
             var answered = !caller
             var waitingForDescription = false
+            var queuedDescription: String? = null
             while (!completed) {
                 val now = SystemClock.elapsedRealtime()
                 if (now - started > 3_600_000L || (!answered && !canAnswer())) {
@@ -277,6 +350,16 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 }
                 if (now >= nextTrustCheck) {
                     step = CallStep.VerifyPeer
+                    // An interrupted call may briefly lose sync during handoff.
+                    // No further signal leaves before the normal full peer check.
+                    // Local trust changes still end the session immediately.
+                    val left = continuity.mediaTimeLeft(now)
+                    if (left != null && left > 0 && repository.state.value.connection != MessengerConnection.Synced) {
+                        withTimeout(left) {
+                            repository.state.first { it.connection == MessengerConnection.Synced ||
+                                it.connection == MessengerConnection.SignedOut }
+                        }
+                    }
                     check(repository.checkCallPeer(invite.roomId, peer))
                     nextTrustCheck = now + 12_000
                 }
@@ -284,7 +367,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     // An accept or offer needs a local SDP reply before the other
                     // phone can advance. Give it a short head start instead of
                     // blocking the ready reply behind a second long poll.
-                    val outgoing = if (waitingForDescription) {
+                    val outgoing = queuedDescription?.also { queuedDescription = null } ?: if (waitingForDescription) {
                         waitingForDescription = false
                         awaitCallDescription(browser.outgoing)
                     } else browser.outgoing.tryReceive().getOrNull()
@@ -298,8 +381,12 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 val response = try {
                     withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
                 } catch (error: IOException) {
-                    val pause = continuity.retryPollAfter(error) ?: throw error
-                    stage = if (connected) "Reconnecting to call service…" else "Retrying call setup…"
+                    val pause = continuity.retryPollAfter(error, SystemClock.elapsedRealtime()) ?: throw error
+                    stage = when {
+                        connected -> "Reconnecting to call service…"
+                        continuity.established -> "Reconnecting…"
+                        else -> "Retrying call setup…"
+                    }
                     // Return via the normal session and peer checks. Keep the cursor, keys,
                     // relay policy and media state unchanged while the network settles.
                     delay(pause)
@@ -330,7 +417,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     waitingForDescription = type == "accept" || type == "offer"
                     after = seq
                 }
-                if (!waitingForDescription) delay(if (connected) 3000 else 700)
+                // Wake immediately for an ICE restart, including when Android
+                // changes its route while the previous connection still looks up.
+                if (!waitingForDescription) {
+                    queuedDescription = awaitCallDescription(browser.outgoing, if (connected) 3_000L else 700L)
+                }
             }
         } catch (error: CancellationException) {
             if (error !is kotlinx.coroutines.TimeoutCancellationException) throw error

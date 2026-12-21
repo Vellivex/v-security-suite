@@ -134,7 +134,7 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
         val label = if (choice.video) "video" else "voice"
         AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Join group $label call?") },
-            text = { Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. Check your microphone and camera in the lobby before joining. The conference server at ${java.net.URI(endpoint.sfu).host} receives your IP address and forwards end-to-end encrypted media.") },
+            text = { Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. Check your microphone and camera in the lobby before joining. The screen stays on during this call. Locking your phone or leaving Messenger ends it for you. The conference server at ${java.net.URI(endpoint.sfu).host} receives your IP address and forwards end-to-end encrypted media.") },
             confirmButton = { Button(onClick = {
                 asking = null
                 if (unlocked()) {
@@ -221,6 +221,8 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
                             current.run(page::send) { latestFinish(null) }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: ConferenceJoinTimeout) {
+                            latestFinish("Couldn’t join the group call in time. Check your connection and try again.")
                         } catch (_: Exception) {
                             latestFinish("The group call could not continue.")
                         }

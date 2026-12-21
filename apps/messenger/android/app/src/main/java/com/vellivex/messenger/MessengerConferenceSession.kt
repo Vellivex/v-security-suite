@@ -163,7 +163,9 @@ internal class MessengerConferenceSession private constructor(
             }
             launch {
                 issued.await()
+                activity.ticketIssued()
                 while (!end.isCompleted) {
+                    if (activity.joinTimedOut()) throw ConferenceJoinTimeout()
                     activity.tick()
                     delay(250)
                 }

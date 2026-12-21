@@ -714,10 +714,14 @@ class MatrixRepository internal constructor(
             true
         }
 
-    suspend fun declineInvitation(roomId: String): Boolean = operation(false, "Could not decline this invitation.") {
+    suspend fun declineInvitation(roomId: String): Boolean = declineInvitation(roomId, null)
+
+    internal suspend fun declineInvitation(roomId: String, expected: InboxRequest?): Boolean = operation(false, "Could not decline this invitation.") {
         val c = requireConnection()
         requireRoom(c, roomId).use { room ->
-            if (roomSnapshot(c, room)?.membership != MessengerMembership.Invited) {
+            val pending = roomSnapshot(c, room)
+            if (pending?.membership != MessengerMembership.Invited ||
+                (expected != null && expected != pending.inboxRequest(c.client.userId()))) {
                 fail("This invitation is no longer pending.")
             }
             room.leave()
@@ -760,8 +764,11 @@ class MatrixRepository internal constructor(
             val info = if (joined && !initial.isGroup && !initial.selfNotes) {
                 val peer = requireNotNull(initial.peerId)
                 // Avoid a remote lookup during general inbox refresh or for an unaccepted invitation.
-                if (initial.contactComparison == ContactComparison.None) {
-                    preparePeerIdentity(c, peer)
+                if (comparisons(c)?.permitsDirectoryRefresh(peer) != true) {
+                    // An unavailable locally monitored key can recover through SDK sync.
+                    // Never turn a transient miss into a sticky directory lookup.
+                    if (initial.contactComparison == ContactComparison.None && !initial.peerVerified)
+                        preparePeerIdentity(c, peer)
                     initial
                 } else {
                     if (state.value.connection == MessengerConnection.Synced && hasJoinedPair(it)) {
@@ -1552,9 +1559,15 @@ class MatrixRepository internal constructor(
         }
     }
 
-    private suspend fun contactComparison(c: Connection, encryption: Encryption, peer: String, peerKey: String?): ContactComparison {
-        val baseline = comparisons(c) ?: return ContactComparison.Unavailable
-        if (peer !in baseline) return c.comparisonHolds[peer] ?: ContactComparison.None
+    private suspend fun contactComparison(c: Connection, encryption: Encryption, peer: String,
+        peerKey: String?, verifiedDirect: Boolean = false): ContactComparison {
+        var baseline = comparisons(c) ?: return ContactComparison.Unavailable
+        val hold = c.comparisonHolds[peer]
+        val first = peer !in baseline
+        // Only retain a first fingerprint from an already trusted, encrypted direct chat.
+        // Reading a group roster or an invitation must never enrol a contact.
+        if (first && (!verifiedDirect || hold != null || !c.recoveryConfirmed || peer in c.safety.policy.blocked ||
+                encryption.verificationState() != VerificationState.VERIFIED)) return hold ?: ContactComparison.None
         val me = c.client.userId()
         val myKey = encryption.userIdentity(me, false)?.use {
             if (it.isVerified() && !it.hasVerificationViolation()) it.masterKey() else null
@@ -1562,7 +1575,25 @@ class MatrixRepository internal constructor(
         val current = if (myKey == null || peerKey == null) null else try {
             MessengerContactCode.from(me, myKey, peer, peerKey)
         } catch (_: IllegalArgumentException) { null }
-        val result = baseline.compare(peer, current, c.comparisonHolds[peer])
+        if (first) {
+            val observed = baseline.observeVerified(peer, current, verifiedDirect, hold)
+            if (observed === baseline) return ContactComparison.Unavailable
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now < c.comparisonWriteRetryAt) return ContactComparison.Unavailable
+            try {
+                sessionStore.saveComparisons(c.storeId, observed)
+                c.comparisons = observed
+                c.comparisonWriteRetryAt = 0L
+                baseline = observed
+            } catch (_: Exception) {
+                c.comparisonWriteRetryAt = now + 10_000L
+                return ContactComparison.Unavailable
+            }
+        }
+        val result = baseline.compare(peer, current, hold)
+        // Automatic checks stay local. Only an explicitly saved manual comparison
+        // opts the user into a further server query before a call or on chat open.
+        if (result == ContactComparison.Same && baseline.automatic(peer)) return ContactComparison.None
         if (result == ContactComparison.Changed || result == ContactComparison.Disagreement) flagContact(c, peer, result)
         return result
     }
@@ -1583,7 +1614,8 @@ class MatrixRepository internal constructor(
     private suspend fun queryContactCode(c: Connection, peer: String): MessengerContactCode? {
         var reason = ContactComparison.Unavailable
         // A cancelled refresh must not leave the previous success in force.
-        if (comparisons(c)?.contains(peer) == true && c.comparisonHolds[peer] != ContactComparison.Disagreement)
+        if (comparisons(c)?.permitsDirectoryRefresh(peer) == true &&
+            c.comparisonHolds[peer] != ContactComparison.Disagreement)
             c.comparisonHolds[peer] = reason
         val checked = try {
             withTimeoutOrNull(E2EE_SETUP_TIMEOUT_MS) {
@@ -2022,7 +2054,7 @@ class MatrixRepository internal constructor(
         if (closed || connection !== c || screen.userId != c.client.userId() ||
             screen.recovery != MessengerRecovery.Ready || !erasure.permitsSessionAccess() ||
             !snapshot.retrySavedComparison(screen.selectedRoomId, screen.connection == MessengerConnection.Synced,
-                comparisons(c)?.contains(peer) == true, c.comparisonHolds[peer], peer in c.safety.policy.blocked)
+                comparisons(c)?.permitsDirectoryRefresh(peer) == true, c.comparisonHolds[peer], peer in c.safety.policy.blocked)
         ) return snapshot
         val now = android.os.SystemClock.elapsedRealtime()
         if (now < c.comparisonRetryAt || !hasJoinedPair(room)) return snapshot
@@ -2452,10 +2484,12 @@ class MatrixRepository internal constructor(
                 val identity = encryption.userIdentity(peer, false)
                 identity.use {
                     val key = it?.masterKey()
-                    comparison = contactComparison(c, encryption, peer, key)
                     val changed = it?.hasVerificationViolation() == true ||
                         (it != null && !it.isVerified() && it.wasPreviouslyVerified())
-                    Triple(it?.isVerified() == true && !changed && !comparison.requiresCheck, changed, key?.let(::ContactKeyRevision))
+                    val trusted = it?.isVerified() == true && !changed
+                    comparison = contactComparison(c, encryption, peer, key, trusted &&
+                        info.encryptionState == EncryptionState.ENCRYPTED && info.joinedMembersCount == 2uL)
+                    Triple(trusted && !comparison.requiresCheck, changed, key?.let(::ContactKeyRevision))
                 }
             }
         } else null
@@ -2472,6 +2506,7 @@ class MatrixRepository internal constructor(
             contactKeyChanged = trust?.second == true,
             contactKeyRevision = trust?.third,
             contactComparison = comparison,
+            automaticContactCheck = trust?.first == true && c.comparisons?.automatic(peer) == true,
         )
     }
 
@@ -2992,24 +3027,28 @@ class MatrixRepository internal constructor(
         }
     }
 
-    internal suspend fun writeHistory(owner: String, writer: HistoryWriter, automatic: Boolean = false,
+    internal suspend fun writeHistory(owner: String, writer: HistoryWriter,
         restored: RestoredHistoryExport? = null, progress: (String) -> Unit): HistoryCount =
         withContext(Dispatchers.IO) {
-            val requireRoster = automatic || restored != null
+            // A one-off transfer needs the same complete chat list and key checks as a daily copy.
             val session = gate.withLock { safetySession(owner) }
-            if (requireRoster) checkNotNull(withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } })
+            progress("Checking the synced chat list…")
+            withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } }
+                ?: throw HistoryExportStopped(HistoryProblem.Rooms)
             val c = gate.withLock {
                 val current = requireConnection()
-                check(current === session && (!requireRoster || current.historyRoomsReady.value))
+                check(current === session)
+                if (!current.historyRoomsReady.value) throw HistoryExportStopped(HistoryProblem.Rooms)
                 check(!closed && current.recoveryConfirmed && current.client.userId() == owner && erasure.permitsSessionAccess())
                 check(state.value.connection == MessengerConnection.Synced)
-                refresh(current, strictHistory = requireRoster)
+                refresh(current, strictHistory = true)
                 current
             }
             fun active() {
                 check(!closed && connection === c && erasure.permitsSessionAccess() && c.recoveryConfirmed &&
                     state.value.userId == owner && state.value.recovery == MessengerRecovery.Ready &&
-                    state.value.connection == MessengerConnection.Synced && (!requireRoster || c.historyRoomsReady.value))
+                    state.value.connection == MessengerConnection.Synced)
+                if (!c.historyRoomsReady.value) throw HistoryExportStopped(HistoryProblem.Rooms)
             }
             val eligible = state.value.rooms.filter { it.canArchiveHistory() }
             var unavailable = 0
@@ -3025,7 +3064,7 @@ class MatrixRepository internal constructor(
                             sessionStore.viewOnceReceipts(c.storeId)).apply {
                             historyScan = true
                             historyObserver = restored?.observer(chat.id)
-                            if (automatic) historyKeys = HistoryKeyWait()
+                            historyKeys = HistoryKeyWait()
                         }
                     }
                 }
@@ -3037,13 +3076,18 @@ class MatrixRepository internal constructor(
                     var pages = 0
                     do {
                         gate.withLock { active() }
-                        check(++pages <= 500 && !slot.historyFailed)
-                        val reached = checkNotNull(withTimeoutOrNull(60_000L) { slot.timeline.paginateBackwards(100u) })
+                        if (++pages > 500) throw HistoryExportStopped(HistoryProblem.Limit)
+                        if (slot.historyFailed) throw HistoryExportStopped(HistoryProblem.Timeline)
+                        val reached = withTimeoutOrNull(60_000L) { slot.timeline.paginateBackwards(100u) }
+                            ?: throw HistoryExportStopped(HistoryProblem.Timeline)
                         // The SDK delivers timeline changes on an independent callback.
                         delay(75)
                     } while (!reached)
-                    val expectsEvents = requireRoster && slot.timeline.latestEventId() != null
-                    checkNotNull(withTimeoutOrNull(15_000L) {
+                    val expectsEvents = slot.timeline.latestEventId() != null
+                    fun incomplete() = HistoryExportStopped(synchronized(slot) {
+                        checkNotNull(slot.historyKeys).problem()
+                    })
+                    withTimeoutOrNull(15_000L) {
                         while (true) {
                             val revision = slot.historyRevision
                             delay(350)
@@ -3064,11 +3108,11 @@ class MatrixRepository internal constructor(
                                 }
                             }
                         }
-                    })
+                    } ?: throw incomplete()
                     var snapshot = 0L
                     val items = synchronized(slot) {
                         snapshot = slot.historyRevision
-                        check(!slot.historyFailed && slot.historyReady(expectsEvents))
+                        if (slot.historyFailed || !slot.historyReady(expectsEvents)) throw incomplete()
                         slot.visibleLimit = slot.items.size
                         val mapped = slot.items.filterNotNull().associateBy { it.message.id }
                         visibleMessages(slot).mapNotNull { msg ->
@@ -3134,7 +3178,7 @@ class MatrixRepository internal constructor(
                         }
                     }
                     synchronized(slot) {
-                        check(!slot.historyFailed && slot.historyReady(expectsEvents))
+                        if (slot.historyFailed || !slot.historyReady(expectsEvents)) throw incomplete()
                     }
                 } finally {
                     synchronized(slot) {
@@ -3149,15 +3193,13 @@ class MatrixRepository internal constructor(
             }
             gate.withLock {
                 active()
-                if (requireRoster) {
-                    refresh(c, strictHistory = true)
-                    // A cold sync can discover more rooms during pagination. Retry with the complete roster.
-                    val current = state.value.rooms.filter { it.canArchiveHistory() }.associateBy { it.id }
-                    check(eligible.size == current.size && eligible.all { room ->
-                        current[room.id]?.let { sameRoomRoster(room, it) } == true
-                    })
-                    active()
-                }
+                refresh(c, strictHistory = true)
+                // A cold sync can discover more rooms during pagination. Retry with the complete roster.
+                val current = state.value.rooms.filter { it.canArchiveHistory() }.associateBy { it.id }
+                if (eligible.size != current.size || !eligible.all { room ->
+                    current[room.id]?.let { sameRoomRoster(room, it) } == true
+                }) throw HistoryExportStopped(HistoryProblem.Rooms)
+                active()
             }
             if (restored != null) {
                 progress("Adding eligible restored messages and files…")

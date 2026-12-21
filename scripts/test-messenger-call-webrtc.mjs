@@ -51,7 +51,8 @@ try {
     [false,[false,false],[null,null],false,0],
     [true,[false,false],[null,null],false,1],
   );
-  for (const [video, consent, pauses = [null,null], loseRoutes = false, hideCandidates = -1] of cases) {
+  cases.push([true,[Boolean(turnFixture),Boolean(turnFixture)],[null,'audioOnly'],false,-1,true]);
+  for (const [video, consent, pauses = [null,null], loseRoutes = false, hideCandidates = -1, handoff = false] of cases) {
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
     try {
@@ -71,6 +72,7 @@ try {
         await page.exposeFunction('testFailure', reason => failures.push(reason));
         await page.addInitScript(({stunPort,turn,pause,hide}) => {
           window.testTracks = [];
+          window.testStates = [];
           window.testForeground = pause !== 'prestart';
           window.testCaptures = [];
           window.testPause = () => { window.testForeground = false; window.callCamera(false); };
@@ -120,12 +122,12 @@ try {
           window.receivedGestures = [];
           window.MessengerCall = {ready:()=>{},callActivity:(seat,token)=>window.receivedGestures.push([seat,token]),
             canCaptureCamera:()=>window.testForeground, cameraUnavailable:()=>{},
-            send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
+            send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;window.testStates.push(status);}};
         }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i],hide:hideCandidates===i});
         await page.goto(origin);
       }
       const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause]) => {
-        window.callStart(outgoing,v,stun,turn,Boolean(turn),pause !== 'prestart');
+        window.callStart(outgoing,v,stun,turn,Boolean(turn),pause !== 'prestart',pause === 'audioOnly');
         if (pause === 'ringing' || pause === 'awaitOffer') window.testPause();
       },[i===0,video,consent[i],turnFixture?.[i],pauses[i]]);
       await start(0);
@@ -172,12 +174,73 @@ try {
         await page.waitForTimeout(300);
         assert.deepEqual(await page.evaluate(()=>window.testCaptures),requested,'Wake restarted the camera');
         await page.evaluate(()=>window.callCamera(true));
-        await pages[1-i].waitForFunction(async()=> {
+        if (pause === 'audioOnly') {
+          await page.evaluate(()=>window.callSwitchCamera());
+          assert.deepEqual(await page.evaluate(()=>window.testCaptures),[false]);
+          continue;
+        }
+        const resumeLimit=Date.now()+12000;
+        while (!await pages[1-i].evaluate(async()=> {
           const stats = await window.testPeer.getStats();
           const tracks = [...stats.values()].filter(x=>x.type==='inbound-rtp' && x.bytesReceived>0);
           return tracks.some(x=>x.kind==='video'&&x.framesDecoded>0) && tracks.some(x=>x.kind==='audio') &&
             document.getElementById('remote').srcObject?.getAudioTracks().some(t=>t.readyState==='live');
-        },undefined,{timeout:12000});
+        })) {
+          assert.deepEqual(failures,[]);
+          if (Date.now()>=resumeLimit) assert.fail('No decoded video after the explicit camera restart');
+          await new Promise(resolve=>setTimeout(resolve,100));
+        }
+      }
+      if (handoff) {
+        // Stop sending audio on the answerer's actual RTP sender while ICE
+        // still looks connected. Exercise the same no-data hint as Android
+        // on a default network switch. The test uses only local transports.
+        await Promise.all(pages.map(page=>page.evaluate(() => {
+          window.originalPeer = window.testPeer;
+          window.audioPackets = async () => [...(await window.testPeer.getStats()).values()]
+            .filter(row=>row.type==='inbound-rtp' && row.kind==='audio')
+            .reduce((total,row)=>total+row.packetsReceived,0);
+        })));
+        await pages[0].evaluate(()=>window.callMute(true));
+        await pages[1].evaluate(async()=>{
+          window.sender = window.testPeer.getSenders().find(sender=>sender.track?.kind==='audio');
+          window.originalMic = window.sender.track;
+          await window.sender.replaceTrack(null);
+        });
+        // Drain packets in flight before sending the network hint.
+        await pages[0].waitForTimeout(650);
+        await pages[0].evaluate(()=>{window.callNetworkChanged(); window.callNetworkChanged();});
+        const until = Date.now()+20000;
+        while (!signals[1].includes('answer-restart')) {
+          assert.deepEqual(failures,[]);
+          if (Date.now()>=until) assert.fail('A stale established path did not complete ICE recovery');
+          await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        assert.deepEqual(signals,[['offer','offer-restart'],['accept','answer','answer-restart']]);
+        assert.equal(await pages[0].evaluate(()=>window.testStatus),'reconnecting',
+          'Old packet counts must not end recovery while incoming audio is absent');
+        for (const page of pages) await page.evaluate(async()=>{window.beforeRestore = await window.audioPackets();});
+        await pages[1].evaluate(()=>window.sender.replaceTrack(window.originalMic));
+        const recoveryDeadline=Date.now()+12000;
+        while (true) {
+          const resumed = await Promise.all(pages.map(page=>page.evaluate(async()=>
+            window.testStatus==='connected' && window.testStates.filter(s=>s==='connected').length>=2 &&
+            await window.audioPackets()>window.beforeRestore)));
+          if (resumed.every(Boolean)) break;
+          assert.deepEqual(failures,[]);
+          if (Date.now()>=recoveryDeadline) assert.fail('Audio did not resume on both peers after handoff');
+          await new Promise(resolve=>setTimeout(resolve,100));
+        }
+        assert.deepEqual(failures,[]);
+        assert.equal(await pages[0].evaluate(()=>window.testTracks.find(t=>t.kind==='audio').enabled),false);
+        assert.equal(await pages[0].evaluate(()=>window.testStates.includes('reconnecting')),true);
+        for (const [i,page] of pages.entries()) {
+          assert.equal(await page.evaluate(()=>window.testPeer===window.originalPeer),true);
+          assert.deepEqual(await page.evaluate(()=>window.testCaptures),[i===0]);
+        }
+        await pages[1].evaluate(()=>{window.callCamera(true); window.callSwitchCamera();});
+        assert.deepEqual(await pages[1].evaluate(()=>window.testCaptures),[false]);
+        assert.equal(await pages[1].evaluate(()=>window.testPeer.getSenders().every(s=>s.track?.kind!=='video')),true);
       }
       await Promise.all(pages.map(p=>p.waitForFunction(()=>window.receivedGestures.some(([s,v])=>s===0&&v==='ready'),undefined,{timeout:8000})));
       await pages[0].evaluate(()=>window.VellivexCallControls.share('up'));
@@ -200,9 +263,9 @@ try {
       if (turnFixture) assert.equal(stunRequests,previousRequests,'relay-only fixture does not need STUN');
       else if (consent.some(Boolean)) assert.ok(stunRequests > previousRequests, 'consented local STUN contact');
       else assert.equal(stunRequests,previousRequests,'STUN off by default');
-      for (const page of pages) {
+      for (const [i,page] of pages.entries()) {
         assert.equal(await page.evaluate(()=>{window.callMute(true);return window.testTracks.find(t=>t.kind==='audio').enabled;}),false);
-        if (video) {
+        if (video && pauses[i] !== 'audioOnly') {
           assert.equal(await page.evaluate(() => {
             window.previousVideo = window.testPeer.getSenders().find(s=>s.track?.kind==='video').track;
             window.callCamera(false);
@@ -215,7 +278,8 @@ try {
         assert.equal(await page.evaluate(()=>{window.callStop();return window.testTracks.every(t=>t.readyState==='ended');}),true);
       }
       console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.'+
-        (pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
+        (handoff?' Recovered an established audio interruption with mute and camera-free answer intact.':
+        pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
         (hideCandidates>=0?' Recovered after temporarily hiding local candidates on endpoint '+hideCandidates+'.':'')+
         (loseRoutes?' Recovered from initial route loss with one ICE restart and no new capture.':'')+
         (turnFixture?' Both selected ICE candidates were authenticated TURN allocations.':''));

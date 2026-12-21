@@ -14,7 +14,21 @@ LIVEKIT_SERVER=/absolute/path/to/livekit-server \
   python apps/messenger/pilots/conference/test_admission.py ConferenceMatrixIntegration -v
 ```
 
-This test starts isolated Synapse and LiveKit instances, signs in disposable Matrix accounts, joins 100 ordinary accounts to an encrypted group, registers actual Matrix device and cross-signing keys for a subset, and checks admission, private-room restrictions, power migration, token grants and removal after membership loss. A separate check opens an authenticated LiveKit signaling connection and reads the actual ICE server URLs supplied to a caller. It requires exactly `stun:localhost:3478`. A separate media load test must verify 20 encrypted senders and receivers and the rejection of a 21st join.
+This test starts isolated Synapse and LiveKit instances, signs in disposable Matrix accounts, joins 100 ordinary accounts to an encrypted group, registers actual Matrix device and cross-signing keys for a subset, and checks admission, private-room restrictions, power migration, token grants and removal after membership loss. A separate check opens an authenticated LiveKit signaling connection and reads the actual ICE server URLs supplied to a caller. It requires exactly `stun:localhost:3478`.
+
+### Exercise 20 encrypted media clients
+
+Prepare Python 3.12 with `apps/messenger/server/requirements.txt` and `apps/messenger/pilots/conference/requirements-media.txt`. Provide the verified LiveKit executable above and coturn’s `turnserver` on PATH. Leave the system coturn service disabled. Inside a fresh Linux network namespace with only the loopback interface enabled, run this command from the repository root.
+
+```sh
+LIVEKIT_SERVER=/absolute/path/to/livekit-server OPENBLAS_NUM_THREADS=1 \
+  PYTHONPATH=apps/messenger/server timeout 165s \
+  python apps/messenger/pilots/conference/test_media.py
+```
+
+The check starts a loopback-only STUN responder with TURN disabled, then a disposable SFU using the conference configuration. Twenty synthetic callers publish distinct tones and moving video patterns with per-sender keys. Every caller subscribes to the other 19 microphones and two neighbouring cameras. The test requires GCM on every selected track, verifies 40 moving video paths and checks the expected tone on all 380 audio paths in batches while subscriptions stay active. It also checks that the original 20 connections survive a refused extra join, then retries the same ticket after one caller leaves.
+
+All test identities, grants and media sources are disposable. This check supplies the synthetic sender keys directly in the client process. Run the separate Matrix admission and Android device checks for authenticated key distribution and handset interoperability. The small video frames and isolated network cannot establish public capacity, data allowances or real-world call quality.
 
 ## Local application wiring
 

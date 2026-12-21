@@ -237,8 +237,13 @@ for(const transition of ['native grant lost','pause delivered','combined permiss
 // A deterministic clock simulates unavailable and late Wi-Fi routes without
 // contacting a resolver, a discovery provider or the authenticated service.
 function routeEndpoint({empty=0, relay=false}={}) {
-  const peers=[], sent=[], failures=[], captures=[], statuses=[];
+  const peers=[], sent=[], failures=[], captures=[], statuses=[], listeners={};
   const timers=new Map();
+  const incoming={kind:'audio',readyState:'live',muted:false};
+  class MediaStream {
+    constructor(tracks){this.tracks=tracks;}
+    getAudioTracks(){return this.tracks.filter(track=>track.kind==='audio');}
+  }
   const sdp='a=fingerprint:sha-256 synthetic\r\n';
   const host='a=candidate:1 1 udp 1 local-test.local 42000 typ host\r\n';
   const audio={kind:'audio',enabled:true,stop(){this.enabled=false;}};
@@ -249,6 +254,15 @@ function routeEndpoint({empty=0, relay=false}={}) {
     removeEventListener(name){this.events.delete(name);}
     getConfiguration(){return this.config;}
     async setRemoteDescription(d){this.remoteDescription=d;}
+    packets=0;
+    async getStats(){return new Map([['audio',{type:'inbound-rtp',kind:'audio',packetsReceived:this.packets}]]);}
+    receive(count=1){
+      this.packets=count;
+      this.iceConnectionState='connected';
+      this.connectionState='connected';
+      this.ontrack({track:incoming});
+      this.onconnectionstatechange();
+    }
     async createOffer(options){this.offers.push(options);return {type:'offer',sdp};}
     async createAnswer(){return {type:'answer',sdp};}
     async setLocalDescription(d){
@@ -260,12 +274,12 @@ function routeEndpoint({empty=0, relay=false}={}) {
     lateCandidate(){this.localDescription.sdp+=host;this.events.get('icecandidate')?.();}
     fail(){this.iceConnectionState='failed';this.oniceconnectionstatechange();}
   }
-  const window={RTCPeerConnection:Peer,addEventListener(){},MessengerCall:{
+  const window={RTCPeerConnection:Peer,addEventListener(key,fn){listeners[key]=fn;},MessengerCall:{
     ready(){},status:v=>statuses.push(v),failure:r=>failures.push(r),send:s=>sent.push(JSON.parse(s)),
   }};
   const navigator={mediaDevices:{async getUserMedia(options){captures.push(options);return stream;}}};
   const setTimer=(fn,ms)=>{timers.set(fn,ms);return fn;};
-  vm.runInNewContext(script,{window,navigator,document:{getElementById:()=>({})},
+  vm.runInNewContext(script,{window,navigator,MediaStream,document:{getElementById:()=>({play:async()=>{}})},
     RTCPeerConnection:Peer,setTimeout:setTimer,clearTimeout:id=>timers.delete(id)});
   async function start(caller){
     window.callStart(caller,false,false,relay?{urls:'turn:example.test'}:null,relay);
@@ -277,7 +291,8 @@ function routeEndpoint({empty=0, relay=false}={}) {
     assert.ok(callback,'expected active timer for '+ms+' ms');
     timers.delete(callback);callback();await settle();
   }
-  return {window,start,tick,sent,captures,peers,failures,statuses,timers,audio,sdp:sdp+host};
+  return {window,start,tick,sent,captures,peers,failures,statuses,timers,audio,sdp:sdp+host,
+    incoming,navigator,listeners};
 }
 
 test('a late Wi-Fi candidate survives an early gathering-complete event and stop cancels gathering',async()=>{
@@ -393,4 +408,192 @@ test('a proven direct ICE pair survives a late WebView address list, while a rel
     p.window.callStop();
     assert.equal(p.timers.size,0);
   }
+});
+
+async function establishedRoute(caller=true, allowRestart=true) {
+  const p=routeEndpoint();
+  await p.start(caller);
+  if(caller) p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart});
+  await settle();
+  const peer=p.peers[0];
+  peer.receive(0);
+  await settle();
+  assert.equal(p.statuses.includes('connected'),false,'Do not count an empty RTP receiver as answered media');
+  peer.packets=12;
+  await p.tick(300);
+  assert.equal(p.statuses.at(-1),'connected');
+  assert.equal(p.timers.size,0);
+  return {...p,peer};
+}
+
+test('a network callback with flowing audio preserves the restart and the current call',async()=>{
+  const p=await establishedRoute();
+  p.window.callNetworkChanged();
+  p.listeners.online();
+  await settle();
+  p.peer.packets++;
+  await p.tick(300);
+  assert.deepEqual(p.statuses,['connecting','connected']);
+  assert.equal(p.sent.length,1);
+  assert.equal(p.timers.size,0);
+  p.window.callStop();
+});
+
+test('a brief interruption recovers on the same pair only after fresh audio arrives',async()=>{
+  const p=await establishedRoute();
+  p.peer.iceConnectionState='disconnected';
+  p.peer.oniceconnectionstatechange();
+  const watchdog=[...p.timers].find(([,delay])=>delay===25000)[0];
+  p.peer.oniceconnectionstatechange();
+  p.window.callNetworkChanged();
+  assert.deepEqual(p.statuses,['connecting','connected','reconnecting']);
+  assert.equal(p.timers.get(watchdog),25000);
+  p.peer.iceConnectionState='connected';
+  p.peer.oniceconnectionstatechange();
+  await settle();
+  await p.tick(300);
+  assert.equal(p.statuses.at(-1),'reconnecting','Old packet totals alone cannot confirm a new path');
+  p.peer.packets++;
+  await p.tick(300);
+  assert.equal(p.statuses.at(-1),'connected');
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sent.length,1);
+  assert.equal(p.captures.length,1);
+  p.window.callStop();
+});
+
+test('network handover with stale audio renegotiates exactly once and preserves mute',async()=>{
+  const p=await establishedRoute();
+  p.window.callMute(true);
+  p.window.callNetworkChanged();
+  await settle();
+  await p.tick(1500);
+  await p.tick(1800);
+  assert.equal(p.statuses.at(-1),'reconnecting');
+  assert.equal(p.sent.length,2);
+  assert.equal(p.sent[1].restart,true);
+  assert.equal(p.peer.offers[1].iceRestart,true);
+  assert.equal(p.peer.config.iceServers.length,0);
+  p.window.callReceive({type:'answer',sdp:p.sdp,restart:true});
+  await settle();
+  p.peer.packets++;
+  await p.tick(300);
+  assert.equal(p.statuses.at(-1),'connected');
+  assert.equal(p.audio.enabled,false);
+  assert.equal(p.captures.length,1);
+  assert.equal(p.timers.size,0);
+  p.peer.fail();
+  p.peer.fail();
+  assert.deepEqual([...p.timers.values()],[25000]);
+  await p.tick(25000);
+  assert.deepEqual(p.failures,['route']);
+  assert.equal(p.sent.length,2);
+  assert.equal(p.timers.size,0);
+});
+
+test('an offline caller defers the restart and a closed call ignores later network callbacks',async()=>{
+  const p=await establishedRoute();
+  p.navigator.onLine=false;
+  p.peer.fail();
+  assert.deepEqual([...p.timers.values()],[25000]);
+  p.navigator.onLine=true;
+  p.listeners.online();
+  await p.tick(1800);
+  assert.equal(p.sent.length,2);
+  p.window.callStop();
+  p.listeners.online();
+  p.window.callNetworkChanged();
+  await settle();
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sent.length,2);
+  assert.deepEqual(p.failures,[]);
+});
+
+test('the recipient and an older peer never originate an unsupported offer after connection',async()=>{
+  for (const caller of [false,true]) {
+    const p=await establishedRoute(caller,false);
+    p.peer.fail();
+    p.window.callNetworkChanged();
+    assert.deepEqual([...p.timers.values()],[25000]);
+    assert.equal(p.sent.length,caller?1:2);
+    p.window.callStop();
+  }
+});
+
+test('an audio-only answer stays receive-only across restarts, camera commands and unlock',async()=>{
+  const p=sleepingEndpoint();
+  p.window.callStart(false,true,false,null,false,true,true);
+  p.receive(false);
+  await settle();
+  assert.deepEqual(p.captures,[[true,false]]);
+  assert.equal(p.slot.direction,'recvonly');
+  p.window.callCamera(true);
+  p.window.callSwitchCamera();
+  p.hide(true);
+  p.hide(false);
+  p.window.callReceive({type:'offer',restart:true,sdp:p.sent[1].sdp});
+  await settle();
+  p.window.callCamera(true);
+  await settle();
+  assert.deepEqual(p.captures,[[true,false]]);
+  assert.deepEqual(p.published,['audio']);
+  assert.equal(p.sent[2].restart,true);
+  assert.equal(p.slot.direction,'recvonly');
+  assert.equal(p.slot.sender.track,null);
+  assert.deepEqual(p.failures,[]);
+  p.window.callStop();
+});
+
+test('a retry used at setup cannot be spent again after a later interruption',async()=>{
+  const p=routeEndpoint();
+  await p.start(true);
+  p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart:true});
+  await settle();
+  await p.tick(6500);
+  assert.equal(p.sent[1].restart,true);
+  p.window.callReceive({type:'answer',sdp:p.sdp,restart:true});
+  await settle();
+  const peer=p.peers[0];
+  peer.receive(8);
+  await settle();
+  assert.equal(p.statuses.at(-1),'connected');
+  peer.fail();
+  p.listeners.online();
+  assert.deepEqual([...p.timers.values()],[25000]);
+  await p.tick(25000);
+  assert.equal(p.sent.length,2);
+  assert.equal(p.captures.length,1);
+  assert.equal(p.timers.size,0);
+});
+
+test('a healthy recipient acknowledges new media after a restart without a false interruption',async()=>{
+  const p=await establishedRoute(false);
+  p.window.callReceive({type:'offer',sdp:p.sdp,restart:true});
+  await settle();
+  assert.deepEqual(p.statuses,['connecting','connected']);
+  assert.equal(p.sent[2].restart,true);
+  p.peer.packets++;
+  await p.tick(300);
+  assert.deepEqual(p.statuses,['connecting','connected','connected']);
+  assert.equal(p.timers.size,0);
+  p.window.callStop();
+});
+
+test('a failed or delayed audio sample cannot revive a closed call',async()=>{
+  const p=await establishedRoute();
+  p.peer.getStats=async()=>{throw Error('unavailable sample');};
+  p.window.callNetworkChanged();
+  await settle();
+  await p.tick(1500);
+  assert.equal(p.statuses.at(-1),'reconnecting');
+  let pending;
+  p.peer.getStats=()=>new Promise(resolve=>{pending=resolve;});
+  await p.tick(300);
+  p.window.callStop();
+  pending(new Map([['audio',{type:'inbound-rtp',kind:'audio',packetsReceived:99}]]));
+  await settle();
+  assert.deepEqual(p.statuses,['connecting','connected','reconnecting']);
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sent.length,1);
+  assert.deepEqual(p.failures,[]);
 });

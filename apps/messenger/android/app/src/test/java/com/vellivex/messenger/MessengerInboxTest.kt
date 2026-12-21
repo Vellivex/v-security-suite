@@ -9,6 +9,103 @@ class MessengerInboxTest {
     private val c = a.copy(id = "c", title = "Old", archived = true)
     private val d = a.copy(id = "d", title = "Team", peerId = null, isGroup = true)
     private val all = listOf(a,b,c,d)
+    private val ownerId = "@local:example.test"
+    private val invite = a.copy(id = "!invite:example.test", membership = MessengerMembership.Invited,
+        peerId = "@requester:example.test", peerVerified = false)
+    private val inviterId = requireNotNull(invite.peerId)
+    private val inviter = MessengerGroupMember(inviterId, MessengerMembership.Joined, true)
+    private val local = MessengerGroupMember(ownerId, MessengerMembership.Joined, true)
+    private val groupInvite = d.copy(id = "!pending:example.test", membership = MessengerMembership.Invited,
+        peerVerified = false, members = listOf(inviter, local.copy(membership = MessengerMembership.Invited)))
+
+    @Test fun requestsCanBeKeptOutOfAllOtherViewsWithoutLosingSearchOrDecline() {
+        val plain = invite.copy(id = "!plain:example.test", encrypted = false, archived = true)
+        val requests = listOf(invite, groupInvite, plain)
+        val rooms = all + requests
+        val folder = rooms.map { it.id }.toSet()
+        assertEquals(requests, visibleInboxRooms(rooms, InboxView.Requests, folder, ""))
+        assertEquals(requests, visibleInboxRooms(rooms, InboxView.Requests, folder, "@REQUESTER", separateRequests = true))
+        assertTrue(visibleInboxRooms(rooms, InboxView.All, folder, "").contains(invite))
+        assertTrue(visibleInboxRooms(rooms, InboxView.Groups, folder, "").contains(groupInvite))
+        for (filter in InboxView.entries - InboxView.Requests) {
+            assertEquals(visibleInboxRooms(all, filter, folder, ""),
+                visibleInboxRooms(rooms, filter, folder, "", separateRequests = true))
+            assertTrue(visibleInboxRooms(rooms, filter, folder, inviterId, separateRequests = true).isEmpty())
+        }
+        val accepted = invite.copy(membership = MessengerMembership.Joined)
+        assertEquals(listOf(accepted), visibleInboxRooms(listOf(accepted), InboxView.All, folder, "", separateRequests = true))
+        assertTrue(visibleInboxRooms(listOf(accepted), InboxView.Requests, folder, "").isEmpty())
+    }
+
+    @Test fun oldLocalFoldersSurviveTheRequestsSettingAndMalformedPreferencesDoNotDisableIt() {
+        val legacy = PersonalInbox(folders = mapOf("Requests" to setOf("a")), name = "Display name")
+        assertFalse(PersonalInbox.parse(legacy.serialize()).separateRequests)
+        val separate = legacy.copy(separateRequests = true)
+        assertEquals(separate, PersonalInbox.parse(separate.serialize()))
+        val edited = separate.editFolder("Requests", "Requests", setOf("a", "b"))
+        assertEquals(setOf("a", "b"), edited.folders["Requests"])
+        assertTrue(edited.separateRequests)
+        assertTrue(runCatching { PersonalInbox().editFolder(null, "requests", emptySet()) }.isFailure)
+        val invalid = org.json.JSONObject(separate.serialize().decodeToString()).put("separateRequests", "false")
+        assertTrue(runCatching { PersonalInbox.parse(invalid.toString().encodeToByteArray()) }.isFailure)
+    }
+
+    @Test fun aReviewIsBoundToThePendingRoomOwnerInviterEncryptionAndGroupTrust() {
+        val request = requireNotNull(groupInvite.inboxRequest(ownerId))
+        val pending = MessengerState(userId = ownerId, recovery = MessengerRecovery.Ready, rooms = listOf(groupInvite))
+        assertTrue(request.current(pending))
+        assertEquals(inviterId, request.inviter)
+        assertTrue(request.verifiedInviter)
+        assertFalse(request.toString().contains(inviterId))
+        assertFalse(request.current(pending.copy(userId = "@other:example.test")))
+        assertFalse(request.current(pending.copy(recovery = MessengerRecovery.KeyRequired)))
+        assertFalse(request.current(pending.copy(rooms = listOf(groupInvite, groupInvite))))
+        for (changed in listOf(
+            groupInvite.copy(membership = MessengerMembership.Joined), groupInvite.copy(id = "!new:example.test"),
+            groupInvite.copy(encrypted = false), groupInvite.copy(selfNotes = true), groupInvite.copy(peerId = inviterId),
+            groupInvite.copy(members = groupInvite.members + inviter),
+            groupInvite.copy(members = listOf(inviter.copy(verified = false), groupInvite.members.last())),
+            groupInvite.copy(members = listOf(inviter.copy(userId = "@other:example.test"), groupInvite.members.last())),
+            groupInvite.copy(members = listOf(inviter, local)))) {
+            assertFalse(request.current(pending.copy(rooms = listOf(changed))))
+        }
+        for (sender in listOf(ownerId, "@foreign:other.test", "invalid", "@requester:example.test\n")) {
+            assertNull(invite.copy(peerId = sender).inboxRequest(ownerId))
+        }
+        assertNull(a.inboxRequest(ownerId))
+        assertNull(invite.copy(id = "invalid").inboxRequest(ownerId))
+        assertNull(invite.copy(peerId = null).inboxRequest(ownerId))
+        assertFalse(requireNotNull(invite.copy(encrypted = false).inboxRequest(ownerId)).encrypted)
+    }
+
+    @Test fun requestWarningsUseExistingVerifiedChatsAndNoUntrustedOrBlockedGroupNames() {
+        val request = requireNotNull(invite.inboxRequest(ownerId))
+        val shared = d.copy(id = "!common:example.test", canReadHistory = true, members = listOf(inviter, local))
+        val ignored = listOf(
+            shared.copy(encrypted = false), shared.copy(peerVerified = false), shared.copy(canReadHistory = false),
+            shared.copy(membership = MessengerMembership.Invited), shared.copy(members = listOf(inviter, inviter)),
+            shared.copy(members = listOf(inviter.copy(verified = false), local)),
+            shared.copy(members = listOf(inviter.copy(membership = MessengerMembership.Invited), local)),
+            shared.copy(members = listOf(inviter, local.copy(membership = MessengerMembership.Invited))),
+            checkNotNull(MessengerSafetyPolicy(phoneUsers = setOf(inviterId)).visibleRoom(shared))
+        ).mapIndexed { i, room -> room.copy(id = "!ignore$i:example.test") }
+        val state = MessengerState(userId = ownerId, recovery = MessengerRecovery.Ready,
+            rooms = listOf(invite, shared, groupInvite, a) + ignored)
+        assertEquals(listOf(shared), request.sharedGroups(state))
+        assertTrue(request.nameCollision(state))
+        assertFalse(request.nameCollision(state.copy(rooms = listOf(invite, a.copy(peerId = inviterId)))))
+        assertFalse(request.nameCollision(state.copy(rooms = listOf(invite, a.copy(contactKeyChanged = true)))))
+        assertFalse(request.nameCollision(state.copy(rooms = listOf(invite, a.copy(peerVerified = false)))))
+        val contactKey = ContactKeyRevision("fixture")
+        val renamed = a.copy(title = "Another name", contactKeyRevision = contactKey)
+        val names = mapOf(requireNotNull(a.peerId) to PrivateContact(contactKey.localReference(), "KIT", "private"))
+        assertTrue(request.nameCollision(state.copy(rooms = listOf(invite, renamed)), names))
+        assertFalse(request.nameCollision(state.copy(rooms = listOf(invite, renamed.copy(
+            contactKeyRevision = ContactKeyRevision("replacement")))), names))
+        assertFalse(request.nameCollision(state.copy(rooms = listOf(invite.copy(title = "private"), renamed)), names))
+        assertTrue(request.sharedGroups(state.copy(rooms = listOf(shared))).isEmpty())
+        assertTrue(request.sharedGroups(state.copy(userId = inviterId)).isEmpty())
+    }
 
     @Test fun archivesStaySeparateAndUnreadFilteringUsesCurrentSnapshot() {
         fun ids(view: InboxView, search: String = "") = visibleInboxRooms(all, view, setOf("a", "c", "d"), search).map { it.id }

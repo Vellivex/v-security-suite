@@ -38,11 +38,36 @@ internal class MessengerAnswerWindow(
         wallNow < expiresAt && elapsedNow - elapsedStart in 0L until duration
 }
 
+internal const val CALL_RECONNECT_MS = 25_000L
+
+/** Remember only the current Android network handle for the lifetime of the call.
+ * The first callback is a baseline. Android may replace it without delivering onLost.
+ */
+internal class CallNetworkChanges<T : Any> {
+    private var current: T? = null
+    private var lost = false
+
+    fun available(network: T): Boolean {
+        val changed = lost || (current != null && current != network)
+        current = network
+        lost = false
+        return changed
+    }
+
+    fun lost(network: T): Boolean {
+        if (current != network || lost) return false
+        current = null
+        lost = true
+        return true
+    }
+}
+
 /** Elapsed times only. The ringing deadline belongs to the invitation, not to a media interruption. */
 internal class MessengerCallContinuity {
     var established = false
         private set
     private var interruptedAt: Long? = null
+    private var handoffAt: Long? = null
     private var failedReads = 0
 
     fun mediaChanged(connected: Boolean, now: Long) {
@@ -54,28 +79,45 @@ internal class MessengerCallContinuity {
         }
     }
 
+    // A network change can precede WebRTC's first interruption callback. Give
+    // transient reads extra time but never prolong an existing media deadline.
+    fun networkChanged(now: Long) {
+        if (established && handoffAt == null) handoffAt = now
+    }
+
+    fun mediaTimeLeft(now: Long): Long? = interruptedAt?.let {
+        (CALL_RECONNECT_MS - (now - it)).coerceIn(0L, CALL_RECONNECT_MS)
+    }
+
     fun timedOut(started: Long, answered: Boolean, now: Long): Boolean {
         if (!established) return answered && now - started >= CALL_INVITE_LIFETIME + 40_000L
         // Mirror the WebRTC watchdog even if its WebView timer is suspended in the background.
-        return interruptedAt?.let { now - it >= 10_000L } == true
+        return mediaTimeLeft(now) == 0L
     }
 
     // A poll can safely reuse its cursor. Never replay a write, retry a refused credential,
     // or ignore a malformed reply. A successful read replenishes this small retry budget.
-    fun retryPollAfter(error: IOException): Long? {
+    fun retryPollAfter(error: IOException, now: Long? = null): Long? {
         // Setup polls use the same authenticated cursor as an established call.
         // Neither a successful retry nor an ICE state change renews the invitation.
         val gatewayTimeout = error is MessengerCallRelay.RelayError && error.status in setOf(502, 503, 504)
         if (!gatewayTimeout && error !is SocketException && error !is SocketTimeoutException &&
                 error !is UnknownHostException && error !is EOFException) return null
-        return when (failedReads) {
+        val first = listOfNotNull(interruptedAt, handoffAt).minOrNull()
+        val left = if (now != null && first != null) CALL_RECONNECT_MS - (now - first) else null
+        if (left != null && left !in 1..CALL_RECONNECT_MS) return null
+        val pause = when (failedReads) {
             0 -> if (established) 750L else 400L
             1 -> if (established) 1_500L else 1_000L
+            in 2..10 -> if (established && left != null) 2_500L else return null
             else -> return null
-        }.also { failedReads++ }
+        }
+        if (left != null && pause >= left) return null
+        failedReads++
+        return pause
     }
 
-    fun pollSucceeded() { failedReads = 0 }
+    fun pollSucceeded() { failedReads = 0; handoffAt = null }
 }
 
 data class MessengerCallInvite(

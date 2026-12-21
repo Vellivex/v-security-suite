@@ -1,0 +1,3 @@
+-r requirements.txt
+livekit==1.4.0
+numpy==2.5.5

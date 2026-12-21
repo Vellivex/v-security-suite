@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -26,7 +27,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.ByteArrayOutputStream
@@ -55,6 +59,18 @@ internal class InboxController(
 
     suspend fun load() { value = repository.readPersonalInbox(owner) }
     fun choose(next: InboxView, key: String? = null) { selectedFolder = key; view = next }
+    // A successful block removes this row immediately. Finish the repository
+    // operation in the owner's scope, independent of the lifetime of a list row.
+    fun resolveRequest(request: InboxRequest, block: Boolean, done: (Boolean) -> Unit) {
+        launch {
+            val current = repository.state.value
+            val ok = owner == request.account && current.selectedRoomId == null && request.current(current) &&
+                if (block) repository.changeBlock(owner, request.inviter, group = false, block = true)
+                else current.connection == MessengerConnection.Synced &&
+                    repository.declineInvitation(request.room, request)
+            done(ok)
+        }
+    }
     fun save(next: PersonalInbox, done: () -> Unit) {
         if (writing || value == null) return
         writing = true
@@ -83,14 +99,17 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
     var editing by remember { mutableStateOf(false) }
     var original by remember { mutableStateOf<String?>(null) }
     val local = inbox.value
+    val requests = state.rooms.count { it.membership == MessengerMembership.Invited }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
         for (mode in InboxView.entries.filter { it != InboxView.Custom }) {
             FilterChip(selected = mode == inbox.view, onClick = { inbox.choose(mode) },
-                label = { Text(mode.title) })
+                label = { Text(if (mode == InboxView.Requests && requests > 0) "Requests · $requests" else mode.title) })
         }
         local?.folders?.keys?.forEach { name ->
-            FilterChip(selected = inbox.selectedFolder == name, label = { Text(name) },
+            FilterChip(selected = inbox.selectedFolder == name, label = {
+                Text(if (name.equals(InboxView.Requests.title, ignoreCase = true)) "Folder · $name" else name)
+            },
                 onClick = { inbox.choose(InboxView.Custom, name) })
         }
         if (inbox.selectedFolder != null) TextButton(onClick = { original = inbox.selectedFolder; editing = true }) {
@@ -98,7 +117,110 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
         }
         TextButton(enabled = local != null, onClick = { original = null; editing = true }) { Text("New folder") }
     }
+    if (inbox.view == InboxView.Requests) {
+        Row(Modifier.fillMaxWidth().toggleable(
+            value = local?.separateRequests == true,
+            enabled = local != null && !inbox.writing,
+            role = Role.Switch,
+            onValueChange = { separate ->
+                if (local != null && inbox.value === local) inbox.save(local.copy(separateRequests = separate)) {}
+            },
+        ).padding(horizontal = 18.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Keep requests separate", style = MaterialTheme.typography.titleSmall)
+                Text("Show invitations only here on this phone. Your existing chats stay where they are.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (inbox.failure) Text("Could not save this setting.", color = MaterialTheme.colorScheme.error)
+            }
+            Switch(checked = local?.separateRequests == true, onCheckedChange = null,
+                enabled = local != null && !inbox.writing)
+        }
+    }
     if (editing && local != null) FolderEditor(inbox, local, original, state.rooms) { editing = false }
+}
+
+private enum class ReviewStep { Details, Block, Decline }
+
+@Composable
+internal fun InboxRequestReview(room: MessengerRoom, state: MessengerState, inbox: InboxController) {
+    val request = room.inboxRequest(inbox.owner)?.takeIf { it.current(state) } ?: return
+    var step by remember(request) { mutableStateOf<ReviewStep?>(null) }
+    var busy by remember(request) { mutableStateOf(false) }
+    var failed by remember(request) { mutableStateOf(false) }
+    TextButton(onClick = { failed = false; step = ReviewStep.Details },
+        contentPadding = PaddingValues(0.dp)) { Text("Review request") }
+    val action = step ?: return
+    val enabled = !busy && !state.busy
+    val online = state.connection == MessengerConnection.Synced
+    AlertDialog(
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { if (!busy) step = null },
+        title = { Text(when (action) {
+            ReviewStep.Details -> if (request.group) "Group request" else "Message request"
+            ReviewStep.Block -> "Block this person?"
+            ReviewStep.Decline -> "Decline this request?"
+        }) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Inviter’s Vellivex ID", style = MaterialTheme.typography.labelMedium)
+                Text(request.inviter, style = MaterialTheme.typography.bodyLarge)
+                when (action) {
+                    ReviewStep.Details -> {
+                        if (request.nameCollision(state, inbox.value?.privateContacts.orEmpty())) Text(
+                            "A different chat uses this name. Compare the full ID before accepting.",
+                            color = MaterialTheme.colorScheme.error)
+                        when {
+                            !request.encrypted -> Text("Encryption is unconfirmed. Messenger will not accept this request.",
+                                color = MaterialTheme.colorScheme.error)
+                            request.group && !request.verifiedInviter ->
+                                Text("Verify this inviter in a direct chat before joining the group.")
+                            request.group -> Text("You’ve verified the inviter. Check the full membership after joining.")
+                            else -> Text("You have not joined this chat. Check the ID with the sender before accepting.")
+                        }
+                        val shared = remember(state.rooms, request) { request.sharedGroups(state) }
+                        HorizontalDivider()
+                        if (shared.isEmpty()) Text("No shared verified groups found on this phone.")
+                        else {
+                            Text("Verified groups in common · ${shared.size}", style = MaterialTheme.typography.titleSmall)
+                            shared.take(5).forEach { Text(it.title, maxLines = 2) }
+                            if (shared.size > 5) Text("And ${shared.size - 5} more")
+                            Text("Sharing a group does not prove who sent this request.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (request.encrypted) Text("Open the invitation from Messages to accept or report it.")
+                        OutlinedButton(onClick = { step = ReviewStep.Block }, enabled = enabled,
+                            modifier = Modifier.fillMaxWidth()) { Text("Block inviter") }
+                        OutlinedButton(onClick = { step = ReviewStep.Decline }, enabled = enabled && online,
+                            modifier = Modifier.fillMaxWidth()) { Text("Decline request") }
+                        if (!online) Text("Reconnect to decline.")
+                    }
+                    ReviewStep.Block -> Text("Hide this person’s messages, invitations and calls on this phone. Shared groups pause while they are a member. This block ends if you sign out. The invitation stays pending.")
+                    ReviewStep.Decline -> Text("The sender can see that you declined and can invite you again.")
+                }
+                if (failed) Text("This request could not be updated. Check Messages and try again.",
+                    color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            if (action == ReviewStep.Details) TextButton(onClick = { step = null }) { Text("Done") }
+            else Button(enabled = enabled && (action == ReviewStep.Block || online), onClick = {
+                busy = true
+                failed = false
+                inbox.resolveRequest(request, block = action == ReviewStep.Block) { ok ->
+                    busy = false
+                    failed = !ok
+                    if (ok) step = null
+                }
+            }) { Text(if (action == ReviewStep.Block) "Block on this phone" else "Decline") }
+        },
+        dismissButton = {
+            if (action != ReviewStep.Details) TextButton(enabled = !busy, onClick = {
+                failed = false
+                step = ReviewStep.Details
+            }) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable
@@ -140,10 +262,18 @@ private fun FolderEditor(inbox: InboxController, local: PersonalInbox, original:
 @Composable
 internal fun RoomInboxMenu(room: MessengerRoom, inbox: InboxController) {
     var show by remember(room.id) { mutableStateOf(false) }
+    val canEdit = inbox.value != null && room.canUsePrivateContact()
+    var editContact by remember(inbox.owner, room.id, room.peerId, room.contactKeyRevision, canEdit) {
+        mutableStateOf(false)
+    }
     val scope = rememberCoroutineScope()
     Box {
         IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp)) { Text("•••") }
         DropdownMenu(expanded = show, onDismissRequest = { show = false }) {
+            if (canEdit) DropdownMenuItem(text = { Text("Nickname and note") }, enabled = !inbox.writing, onClick = {
+                show = false
+                editContact = true
+            })
             DropdownMenuItem(text = { Text(if (room.archived) "Unarchive" else "Archive") }, onClick = {
                 show = false
                 scope.launch { inbox.repository.changeInboxStatus(room.id, archived = !room.archived) }
@@ -154,6 +284,7 @@ internal fun RoomInboxMenu(room: MessengerRoom, inbox: InboxController) {
             })
         }
     }
+    if (editContact && canEdit) PrivateContactDialog(inbox, room) { editContact = false }
 }
 
 @Composable

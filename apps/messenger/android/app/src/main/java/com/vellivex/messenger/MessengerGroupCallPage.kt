@@ -38,6 +38,8 @@ internal class MessengerGroupCallPage(private val video:Boolean, private val ass
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(context: Context, bridge: MessengerGroupCallWebView.Bridge): WebView = WebView(context).apply {
         view = this
+        // This view is attached only after explicit consent. Locking still closes the session.
+        keepScreenOn = true
         settings.javaScriptEnabled = true
         settings.allowFileAccess = false
         settings.allowContentAccess = false
@@ -107,6 +109,7 @@ internal class MessengerGroupCallPage(private val video:Boolean, private val ass
 
     private fun destroyView(stop: String) {
         view?.apply {
+            keepScreenOn = false
             if (!rendererGone) {
                 removeJavascriptInterface(bridgeName)
                 evaluateJavascript(stop, null)

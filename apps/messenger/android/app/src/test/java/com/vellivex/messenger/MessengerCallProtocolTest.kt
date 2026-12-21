@@ -38,8 +38,94 @@ class MessengerCallProtocolTest {
         assertFalse(call.timedOut(start, true, change + 55_000L))
         call.mediaChanged(false, change + 60_000L)
         call.mediaChanged(false, change + 69_000L)
-        assertFalse(call.timedOut(start, true, change + 69_999L))
-        assertTrue(call.timedOut(start, true, change + 70_000L))
+        assertFalse(call.timedOut(start, true, change + 84_999L))
+        assertEquals(1L, call.mediaTimeLeft(change + 84_999L))
+        assertTrue(call.timedOut(start, true, change + 85_000L))
+        assertEquals(0L, call.mediaTimeLeft(change + 999_999L))
+    }
+
+    @Test fun onlyAnEstablishedRestartOfferCanRearmSetupLocksAndNeverRenewTheDeadline() {
+        val offer = JSONObject().put("type", "offer").put("restart", true)
+        val duringSetup = CallRecoveryLease()
+        assertNull(duringSetup.claim(offer, 1L))
+        duringSetup.status("connected", 10L)
+        assertNull(duringSetup.claim(offer, 11L))
+        val call = CallRecoveryLease()
+        call.status("connected", 100L)
+        call.status("reconnecting", 5_000L)
+        call.status("reconnecting", 8_000L)
+        assertNull(call.claim(JSONObject().put("type", "answer").put("restart", true), 8_100L))
+        assertNull(call.claim(JSONObject().put("type", "offer").put("restart", "true"), 8_200L))
+        assertEquals(21_000L, call.claim(offer, 9_000L))
+        call.status("connected", 10_000L)
+        assertNull(call.claim(offer, 11_000L))
+        val expired = CallRecoveryLease()
+        expired.status("connected", 100L)
+        expired.status("reconnecting", 200L)
+        assertNull(expired.claim(offer, 25_200L))
+        val otherSide = CallRecoveryLease()
+        otherSide.status("connected", 100L)
+        assertEquals(25_000L, otherSide.claim(offer, 45_000L))
+    }
+
+    @Test fun onlyAChangedOrReturnedDefaultNetworkTriggersRecovery() {
+        val networks = CallNetworkChanges<Int>()
+        assertFalse(networks.available(9))
+        assertFalse(networks.available(9))
+        assertFalse(networks.lost(8))
+        assertTrue(networks.available(10))
+        assertFalse(networks.lost(9))
+        assertFalse(networks.available(10))
+        assertTrue(networks.lost(10))
+        assertFalse(networks.lost(10))
+        assertTrue(networks.available(10))
+        assertTrue(networks.lost(10))
+        assertTrue(networks.available(12))
+        assertFalse(networks.available(12))
+    }
+
+    @Test fun briefNetworkLossOnlyExtendsSafeReadsForAnEstablishedCall() {
+        val call = MessengerCallContinuity()
+        call.networkChanged(100L)
+        assertEquals(400L, call.retryPollAfter(SocketException(), 150L))
+        assertEquals(1_000L, call.retryPollAfter(SocketException(), 550L))
+        assertNull(call.retryPollAfter(SocketException(), 1_550L))
+        call.pollSucceeded()
+        call.mediaChanged(true, 2_000L)
+        call.networkChanged(3_000L)
+        assertNull(call.retryPollAfter(SSLHandshakeException("Untrusted issuer"), 3_100L))
+        for (status in listOf(400, 401, 403, 404, 429, 500)) {
+            assertNull(call.retryPollAfter(MessengerCallRelay.RelayError(status), 3_100L))
+        }
+        assertEquals(750L, call.retryPollAfter(UnknownHostException(), 3_100L))
+        assertEquals(1_500L, call.retryPollAfter(SocketTimeoutException(), 3_850L))
+        assertEquals(2_500L, call.retryPollAfter(EOFException(), 5_350L))
+        call.mediaChanged(false, 7_000L)
+        call.networkChanged(13_000L)
+        assertEquals(2_500L, call.retryPollAfter(MessengerCallRelay.RelayError(503), 18_000L))
+        assertNull(call.retryPollAfter(SocketException(), 25_500L))
+        assertNull(call.retryPollAfter(SocketException(), 28_000L))
+        assertEquals(4_000L, call.mediaTimeLeft(28_000L))
+        call.pollSucceeded()
+        assertEquals(4_000L, call.mediaTimeLeft(28_000L))
+        call.mediaChanged(true, 29_000L)
+        assertNull(call.mediaTimeLeft(29_001L))
+        assertEquals(750L, call.retryPollAfter(SocketException(), 31_000L))
+        assertEquals(1_500L, call.retryPollAfter(SocketException(), 31_750L))
+        assertNull(call.retryPollAfter(SocketException(), 33_250L))
+    }
+
+    @Test fun simultaneousMediaAndNetworkChangesHaveOneBoundedReadBudget() {
+        val call = MessengerCallContinuity()
+        call.mediaChanged(true, 1_000L)
+        call.mediaChanged(false, 5_000L)
+        repeat(11) { n ->
+            call.networkChanged(5_000L + n)
+            assertNotNull(call.retryPollAfter(EOFException(), 5_000L + n))
+        }
+        assertNull(call.retryPollAfter(EOFException(), 5_012L))
+        assertTrue(call.timedOut(1_000L, true, 30_000L))
+        assertNull(call.retryPollAfter(EOFException(), 30_000L))
     }
 
     @Test fun unestablishedMediaKeepsItsOriginalSetupLimit() {

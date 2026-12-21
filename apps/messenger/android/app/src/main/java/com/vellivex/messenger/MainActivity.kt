@@ -108,6 +108,7 @@ class MessengerApplication : Application() {
         if (android.os.Build.VERSION.SDK_INT >= 28 && android.os.Process.isIsolated()) return
         scheduleRetiredHardenedCleanup(this)
         clearMessengerVoiceDrafts(this)
+        runCatching { clearInterruptedHistoryChecks(java.io.File(noBackupFilesDir, "messenger/default")) }
         initializeMessengerPlatform(this)
         emergency.resumePending()
     }
@@ -1119,7 +1120,11 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val inboxScope = rememberCoroutineScope()
     val mode = inbox?.view ?: InboxView.All
     val folder = inbox?.value?.folders?.get(inbox.selectedFolder).orEmpty()
-    val rooms = remember(state.rooms, mode, folder, query) { visibleInboxRooms(state.rooms, mode, folder, query) }
+    val separateRequests = inbox != null && inbox.value?.separateRequests != false
+    val contacts = inbox?.value?.privateContacts.orEmpty()
+    val rooms = remember(state.rooms, mode, folder, query, separateRequests, contacts) {
+        visibleInboxRooms(state.rooms, mode, folder, query, separateRequests, contacts)
+    }
     BackHandler(enabled = search != null) { search = null }
     Column(Modifier.fillMaxSize()) {
         if (search != null) {
@@ -1173,7 +1178,11 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             if (room.unread) Text("Unread", color = Accent, style = MaterialTheme.typography.labelSmall)
                             if (room.pinned) Text("Pinned", color = Accent, style = MaterialTheme.typography.labelSmall)
-                            Text(room.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            val alias = room.privateNickname(contacts)
+                            Text(alias ?: room.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            if (alias != null) Text(room.peerId.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall)
+                            if (inbox != null && room.membership == MessengerMembership.Invited) InboxRequestReview(room, state, inbox)
                             Text(when {
                                 room.isGroup && room.membership == MessengerMembership.Invited -> "Group invitation"
                                 room.membership == MessengerMembership.Invited && !room.encrypted -> "Unencrypted invitation"
@@ -1222,6 +1231,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val palette = palettes.getOrElse(inbox?.value?.colours?.get(state.selectedRoomId) ?: 0) { palettes.first() }
     var showContactCode by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
     var coloursOpen by remember(state.selectedRoomId) { mutableStateOf(false) }
+    var privateContact by remember(state.userId, state.selectedRoomId, state.selectedRoom?.contactKeyRevision, state.selectedRoom?.peerVerified) { mutableStateOf(false) }
     var shareProfile by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showPins by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
     var showFormatting by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
@@ -1327,7 +1337,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
         !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
-            !coloursOpen && !shareProfile && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt)
+            !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
     val timeline = rememberChatTimeline(state, activityRepository, unlockedHistory)
@@ -1349,6 +1359,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         }
     }
     if (room != null && inbox?.value != null) {
+        if (privateContact && room.canUsePrivateContact()) PrivateContactDialog(inbox, room) { privateContact = false }
         if (coloursOpen) ChatColours(inbox, room.id) { coloursOpen = false }
         if (shareProfile && room.peerId != null && state.canSend) ShareProfileDialog(inbox, room) { shareProfile = false }
     }
@@ -1363,7 +1374,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to messages") }
             Avatar(room?.title.orEmpty(), small = true)
             Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                Text(room?.title ?: "Conversation", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val alias = room?.privateNickname(inbox?.value?.privateContacts.orEmpty())
+                Text(alias ?: room?.title ?: "Conversation", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
                     room?.contactComparison?.requiresCheck == true -> "Contact code needs checking"
                     activity.typing > 0 -> if (room?.isGroup == true) {
@@ -1372,6 +1384,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     room?.isGroup == true -> if (room.membership == MessengerMembership.Invited) "Group invitation" else groupSummary(room)
                     room?.selfNotes == true -> "Personal encrypted chat"
                     room?.contactKeyChanged == true -> "Contact key changed"
+                    alias != null -> room?.peerId.orEmpty()
                     room?.peerVerified == true -> "Contact verified"
                     else -> "Contact not verified"
                 }, color = Muted, fontSize = 12.sp)
@@ -1392,6 +1405,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         DropdownMenuItem(text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
                             enabled = !state.busy, onClick = { options = false; actions.setPinned(!room.pinned) })
                         DropdownMenuItem(text = { Text("Search conversation") }, onClick = { options = false; searching = true })
+                        if (inbox?.value != null && room.canUsePrivateContact())
+                            DropdownMenuItem(text = { Text("Nickname and note") },
+                                onClick = { options = false; privateContact = true })
                         if (timeline.size > state.messages.size) DropdownMenuItem(text = {
                             Text("First restored message (" + (timeline.size - state.messages.size) + ")")
                         }, onClick = {

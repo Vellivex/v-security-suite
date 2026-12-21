@@ -89,7 +89,8 @@ internal class HistoryWriter(output: OutputStream, private val owner: String, co
     init { stream.writeInt(HISTORY_VERSION) }
 
     fun append(line: HistoryLine, payload: ByteArray?) {
-        check(!ended && messages < HISTORY_ROWS)
+        check(!ended)
+        if (messages >= HISTORY_ROWS) throw HistoryExportStopped(HistoryProblem.Limit)
         line.validate(owner)
         require(payload?.size?.toLong() == line.attachment?.size)
         val before = stream.size()
@@ -110,13 +111,16 @@ internal class HistoryWriter(output: OutputStream, private val owner: String, co
             media++
         }
         textBytes += stream.size() - before
-        check(textBytes <= HISTORY_TEXT_BYTES && stream.size().toLong() + (payload?.size ?: 0) < HISTORY_FILE_BYTES - 100_000)
+        if (textBytes > HISTORY_TEXT_BYTES || stream.size().toLong() + (payload?.size ?: 0) >= HISTORY_FILE_BYTES - 100_000)
+            throw HistoryExportStopped(HistoryProblem.Limit)
         if (payload != null) stream.write(payload)
         messages++
     }
 
     fun finish(unavailable: Int): HistoryCount {
-        check(!ended && messages > 0 && unavailable >= 0)
+        check(!ended && unavailable >= 0)
+        if (messages == 0) throw HistoryExportStopped(
+            if (unavailable == 0) HistoryProblem.Empty else HistoryProblem.OnlyMissingMedia)
         stream.writeByte(HISTORY_END)
         stream.writeInt(messages)
         stream.writeInt(media)

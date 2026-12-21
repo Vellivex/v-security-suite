@@ -73,6 +73,7 @@ data class MessengerRoom(
     val sharedTimerUnavailable: Boolean = false,
     val canSetSharedTimer: Boolean = false,
     val contactComparison: ContactComparison = ContactComparison.None,
+    val automaticContactCheck: Boolean = false,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024

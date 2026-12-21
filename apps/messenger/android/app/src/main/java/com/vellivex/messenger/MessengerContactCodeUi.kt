@@ -157,6 +157,9 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                             Text("Matches the comparison saved on this phone.")
                         else -> Unit
                     }
+                    if (room.automaticContactCheck)
+                        Text("This phone checks the verified keys for changes automatically. Compare the code in person for an additional check.",
+                            style = MaterialTheme.typography.bodySmall)
                     Text(when (status) {
                         ContactCodeResult.Match -> "The displayed codes match. This check uses the keys known to each phone."
                         ContactCodeResult.Own -> "That’s your own code. Scan the other phone."
