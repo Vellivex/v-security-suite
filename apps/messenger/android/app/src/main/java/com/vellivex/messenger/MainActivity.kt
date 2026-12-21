@@ -1182,7 +1182,6 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                             Text(alias ?: room.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                             if (alias != null) Text(room.peerId.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall)
-                            if (inbox != null && room.membership == MessengerMembership.Invited) InboxRequestReview(room, state, inbox)
                             Text(when {
                                 room.isGroup && room.membership == MessengerMembership.Invited -> "Group invitation"
                                 room.membership == MessengerMembership.Invited && !room.encrypted -> "Unencrypted invitation"
@@ -1204,6 +1203,12 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         } else Icon(if (room.encrypted && room.peerVerified) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
                             if (room.isGroup) null else if (room.peerVerified) "Contact verified" else "Contact not verified",
                             tint = Accent, modifier = Modifier.size(19.dp))
+                    }
+                    // The room and its review action need disjoint touch and accessibility targets.
+                    if (inbox != null && room.membership == MessengerMembership.Invited) {
+                        Box(Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp)) {
+                            InboxRequestReview(room, state, inbox)
+                        }
                     }
                 }
             }

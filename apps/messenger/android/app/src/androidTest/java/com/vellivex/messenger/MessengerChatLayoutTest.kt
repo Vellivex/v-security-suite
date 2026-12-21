@@ -148,8 +148,13 @@ class MessengerChatLayoutTest {
                 assertEquals(0, started)
                 assertEquals(null, opened)
             }
-            compose.onNodeWithText("Conversation invitation").performClick()
-            compose.runOnIdle { assertEquals(pending.id, opened) }
+            compose.onNodeWithText("Message request").assertDoesNotExist()
+            compose.onNodeWithText("Conversation invitation").assertIsDisplayed().performClick()
+            compose.runOnIdle {
+                assertEquals(pending.id, opened)
+                assertEquals(0, started)
+            }
+            compose.onNodeWithText("Message request").assertDoesNotExist()
         } finally {
             runBlocking { repository.close() }
         }

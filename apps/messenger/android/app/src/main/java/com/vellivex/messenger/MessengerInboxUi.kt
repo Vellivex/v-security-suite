@@ -188,7 +188,7 @@ internal fun InboxRequestReview(room: MessengerRoom, state: MessengerState, inbo
                             Text("Sharing a group does not prove who sent this request.",
                                 style = MaterialTheme.typography.bodySmall)
                         }
-                        if (request.encrypted) Text("Open the invitation from Messages to accept or report it.")
+                        if (request.encrypted) Text("Tap the invitation above Review request to accept or report it.")
                         OutlinedButton(onClick = { step = ReviewStep.Block }, enabled = enabled,
                             modifier = Modifier.fillMaxWidth()) { Text("Block inviter") }
                         OutlinedButton(onClick = { step = ReviewStep.Decline }, enabled = enabled && online,
