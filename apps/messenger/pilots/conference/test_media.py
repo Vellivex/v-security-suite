@@ -24,6 +24,8 @@ SAMPLES = RATE // 50
 WIDTH, HEIGHT = 160, 96
 MIC, CAMERA = rtc.TrackSource.SOURCE_MICROPHONE, rtc.TrackSource.SOURCE_CAMERA
 SEATS = range(20)
+MEDIA_INTERFACE = "vxrtc0"
+MEDIA_IP = "192.0.2.1"
 
 
 def require(condition):
@@ -31,9 +33,31 @@ def require(condition):
         raise AssertionError("Conference media check failed")
 
 
+def verify_isolation():
+    # Native WebRTC ignores IFF_LOOPBACK adapters. Only an unconnected Linux
+    # dummy is permitted alongside lo, with no uplink, forwarding peer or gateway.
+    def inspect(*args):
+        output = subprocess.check_output(["ip", "-j", *args], stderr=subprocess.DEVNULL, timeout=5)
+        return json.loads(output)
+
+    links = {link["ifname"]: link for link in inspect("-d", "link", "show")}
+    require(set(links) == {"lo", MEDIA_INTERFACE})
+    require("LOOPBACK" in links["lo"]["flags"] and all("UP" in link["flags"] for link in links.values()))
+    require(links[MEDIA_INTERFACE].get("linkinfo", {}).get("info_kind") == "dummy")
+    addresses = inspect("-4", "address", "show", "dev", MEDIA_INTERFACE)
+    require([(addr["local"], addr["prefixlen"]) for link in addresses for addr in link["addr_info"]]
+            == [(MEDIA_IP, 32)])
+    for family in ("-4", "-6"):
+        for route in inspect(family, "route", "show", "table", "all"):
+            if route.get("type") in {"unreachable", "prohibit", "blackhole", "throw"}:
+                continue
+            require(route.get("dev") in links and route.get("dst") not in (None, "default", "0.0.0.0/0", "::/0"))
+            require(not ({"gateway", "via", "nexthops", "nhid"} & route.keys()))
+
+
 def port(kind):
     with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(("127.0.0.1", 0))
+        sock.bind((MEDIA_IP if kind == socket.SOCK_DGRAM else "127.0.0.1", 0))
         return sock.getsockname()[1]
 
 
@@ -180,10 +204,17 @@ async def exercise(media, room):
 
     async with AsyncExitStack() as resources:
         print("Joining 20 synthetic callers", flush=True)
-        async with asyncio.TaskGroup() as joining:
-            for i, client in enumerate(clients):
-                resources.push_async_callback(client.disconnect)
-                joining.create_task(connect(client, media.token(room, ids[i])))
+        try:
+            async with asyncio.TaskGroup() as joining:
+                for i, client in enumerate(clients):
+                    resources.push_async_callback(client.disconnect)
+                    joining.create_task(connect(client, media.token(room, ids[i])))
+        except* rtc.ConnectError as errors:
+            count = sum(client.isconnected() for client in clients)
+            print(f"Initial connection failed: {count}/20 connected, {len(errors.exceptions)} rejected or timed out",
+                  flush=True)
+            raise
+        print("Checking all 20 active media seats", flush=True)
         roster = await wait_roster(media, room, ids[:20])
         print("Publishing 20 encrypted audio and video pairs", flush=True)
         sources = []
@@ -243,6 +274,7 @@ async def run(media, process):
                 await asyncio.sleep(.1)
         else:
             raise RuntimeError("The loopback SFU exited")
+    print("Creating a dedicated 20-seat media room", flush=True)
     room = ROOM_PREFIX + secrets.token_hex(8)
     await asyncio.to_thread(media.request, "create", name=room)
     try:
@@ -285,9 +317,10 @@ def wait_for_stun(process):
 
 
 def main():
-    interfaces = {s.split(":", 1)[0].strip() for s in Path("/proc/net/dev").read_text().splitlines() if ":" in s}
-    if interfaces != {"lo"} or not os.environ.get("LIVEKIT_SERVER"):
-        raise SystemExit("Requires LIVEKIT_SERVER and a Linux network namespace with only loopback.")
+    if not os.environ.get("LIVEKIT_SERVER"):
+        raise SystemExit("Requires LIVEKIT_SERVER")
+    print("Verifying isolated media interface and routes", flush=True)
+    verify_isolation()
     require(PARTICIPANTS == len(SEATS))
     # A failed SDK negotiation can log URLs, credentials and participant identifiers. Only emit fixed stages.
     logging.disable(logging.CRITICAL)
@@ -295,8 +328,16 @@ def main():
         os.dup2(null.fileno(), 2)
     with tempfile.TemporaryDirectory() as scratch:
         config = prepare(Path(scratch) / "sfu", signal_port=port(socket.SOCK_STREAM), udp_port=port(socket.SOCK_DGRAM))
+        # Keep HTTP, WS and STUN on loopback. Only the SFU's ICE media path
+        # needs a non-loopback adapter, confined to the checked local /32.
+        settings_file = config.parent / "livekit.yaml"
+        settings = json.loads(settings_file.read_text())
+        require(settings["bind_addresses"] == ["127.0.0.1"] and not settings["turn"]["enabled"])
+        settings["rtc"].update(node_ip=MEDIA_IP, enable_loopback_candidate=False,
+                               ips={"includes": [MEDIA_IP + "/32"]})
+        settings_file.write_text(json.dumps(settings))
         media = MediaServer(json.loads(config.read_text()))
-        command = [os.environ["LIVEKIT_SERVER"], "--config", str(config.parent / "livekit.yaml")]
+        command = [os.environ["LIVEKIT_SERVER"], "--config", str(settings_file)]
         # -n skips host configuration. Direct all coturn logs to the discarded stdout pipe.
         stun = ["turnserver", "-n", "--stun-only", "--listening-ip=127.0.0.1", "--listening-port=3478",
                 "--relay-ip=127.0.0.1", "--no-cli", "--no-tcp", "--no-tls", "--no-dtls", "--log-file=stdout",

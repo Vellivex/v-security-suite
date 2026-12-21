@@ -18,7 +18,16 @@ This test starts isolated Synapse and LiveKit instances, signs in disposable Mat
 
 ### Exercise 20 encrypted media clients
 
-Prepare Python 3.12 with `apps/messenger/server/requirements.txt` and `apps/messenger/pilots/conference/requirements-media.txt`. Provide the verified LiveKit executable above and coturn’s `turnserver` on PATH. Leave the system coturn service disabled. Inside a fresh Linux network namespace with only the loopback interface enabled, run this command from the repository root.
+Prepare Python 3.12 with `apps/messenger/server/requirements.txt` and `apps/messenger/pilots/conference/requirements-media.txt`. Provide the verified LiveKit executable above and coturn’s `turnserver` on PATH. Leave the system coturn service disabled. The native media client needs an interface it can use for ICE. In a dedicated, fresh Linux network namespace with no external links, enable loopback and an unconnected dummy. The address comes from the IPv4 documentation range. Do not add a default route.
+
+```sh
+ip link set lo up
+ip link add vxrtc0 type dummy
+ip address add 192.0.2.1/32 dev vxrtc0
+ip link set vxrtc0 up
+```
+
+In that namespace, as an unprivileged user, run the following from the repository root.
 
 ```sh
 LIVEKIT_SERVER=/absolute/path/to/livekit-server OPENBLAS_NUM_THREADS=1 \
@@ -26,7 +35,7 @@ LIVEKIT_SERVER=/absolute/path/to/livekit-server OPENBLAS_NUM_THREADS=1 \
   python apps/messenger/pilots/conference/test_media.py
 ```
 
-The check starts a loopback-only STUN responder with TURN disabled, then a disposable SFU using the conference configuration. Twenty synthetic callers publish distinct tones and moving video patterns with per-sender keys. Every caller subscribes to the other 19 microphones and two neighbouring cameras. The test requires GCM on every selected track, verifies 40 moving video paths and checks the expected tone on all 380 audio paths in batches while subscriptions stay active. It also checks that the original 20 connections survive a refused extra join, then retries the same ticket after one caller leaves.
+The check verifies isolation, starts a local STUN responder with TURN disabled and uses a disposable SFU. Signalling and control stay on loopback. The SFU advertises the dummy address for media only. This configuration is exclusive to the isolated media test. Twenty synthetic callers publish distinct tones and moving video patterns with per-sender keys. Every caller subscribes to the other 19 microphones and two neighbouring cameras. The test requires GCM on every selected track, verifies 40 moving video paths and checks the expected tone on all 380 audio paths in batches while subscriptions stay active. It also checks that the original 20 connections survive a refused extra join, then retries the same ticket after one caller leaves.
 
 All test identities, grants and media sources are disposable. This check supplies the synthetic sender keys directly in the client process. Run the separate Matrix admission and Android device checks for authenticated key distribution and handset interoperability. The small video frames and isolated network cannot establish public capacity, data allowances or real-world call quality.
 
