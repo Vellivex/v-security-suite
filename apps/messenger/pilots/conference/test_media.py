@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 
 import aiohttp
@@ -17,9 +18,9 @@ from livekit import rtc
 import numpy as np
 
 from loopback import prepare
-from vellivex_conference import MediaServer, PARTICIPANTS, ROOM_PREFIX, identity_for
 
 
+PARTICIPANTS = 20
 RATE = 48000
 SAMPLES = RATE // 50
 WIDTH, HEIGHT = 160, 96
@@ -182,32 +183,6 @@ async def diagnose_video(tasks, state_counts):
           "encryption status counts:", *[state_counts.get(i, 0) for i in range(7)], flush=True)
 
 
-async def verify_paths(routes, state_counts):
-    # All senders and subscriptions stay live. Bound Python PCM copies to 20 streams at a time.
-    print("Checking 40 moving video paths", flush=True)
-    tasks = []
-    reporter = asyncio.create_task(diagnose_video(tasks, state_counts))
-    try:
-        async with asyncio.TaskGroup() as checks:
-            for i in SEATS:
-                for j in neighbours(i):
-                    pub = routes[i][j, CAMERA]
-                    tasks.append((checks.create_task(check_video(pub.track, j)), pub))
-    finally:
-        reporter.cancel()
-        await asyncio.gather(reporter, return_exceptions=True)
-    print("Checking 380 audio paths", flush=True)
-    for offset in range(1, PARTICIPANTS):
-        async with asyncio.TaskGroup() as checks:
-            for i in SEATS:
-                j = (i + offset) % PARTICIPANTS
-                checks.create_task(check_audio(routes[i][j, MIC].track, j))
-        if offset % 5 == 0 or offset == PARTICIPANTS - 1:
-            print(f"Audio paths verified: {offset * PARTICIPANTS}/380", flush=True)
-    require(all(pub.track is not None and pub.encryption_type == rtc.EncryptionType.GCM
-                for route in routes for pub in route.values()))
-
-
 async def publish(client, audio, video):
     microphone = rtc.LocalAudioTrack.create_audio_track("tone", audio)
     camera = rtc.LocalVideoTrack.create_video_track("pattern", video)
@@ -229,87 +204,175 @@ async def wait_roster(media, room, members):
             await asyncio.sleep(.2)
 
 
-async def exercise(media, room):
-    url = media.url.replace("http://", "ws://")
-    ids = [identity_for(f"@caller{i}:localhost", f"test{i}") for i in range(21)]
-    clients = [rtc.Room() for _ in SEATS]
-    keys = [secrets.token_bytes(32) for _ in SEATS]
+async def connect(client, url, ticket):
+    # Use independent publisher and subscriber transports like the web widget.
+    options = rtc.RoomOptions(auto_subscribe=False, encryption=rtc.E2EEOptions(),
+        single_peer_connection=False, connect_timeout=8,
+        rtc_config=rtc.RtcConfiguration(ice_servers=[rtc.IceServer(urls=["stun:127.0.0.1:3478"])]))
+    await client.connect(url, ticket, options)
+    require(client.e2ee_manager.enabled)
 
-    state_counts = Counter()
+
+async def peer():
+    # Only the parent has access to the API object. No credentials in argv or logs.
+    verify_isolation()
+    print("ready", flush=True)
+    args = json.loads(await asyncio.to_thread(sys.stdin.readline))
+    seat, ids, url = args["seat"], args["ids"], args["url"]
+    require(seat in SEATS and len(ids) == len(SEATS) and len(set(ids)) == len(SEATS))
+    require(url.startswith("ws://127.0.0.1:") and url.removeprefix("ws://127.0.0.1:").isdigit())
+    client = rtc.Room()
+    states = Counter()
 
     def count_state(_participant, state):
-        state_counts[int(state)] += 1
+        states[int(state)] += 1
 
-    async def connect(client, ticket):
-        client.on("e2ee_state_changed", count_state)
-        options = rtc.RoomOptions(auto_subscribe=False, encryption=rtc.E2EEOptions(), connect_timeout=8,
-            rtc_config=rtc.RtcConfiguration(ice_servers=[rtc.IceServer(urls=["stun:127.0.0.1:3478"])]))
-        await client.connect(url, ticket, options)
-        require(client.e2ee_manager.enabled)
+    async def expect(value):
+        require((await asyncio.to_thread(sys.stdin.readline)).strip() == value)
 
-    async with AsyncExitStack() as resources:
-        print("Joining 20 synthetic callers", flush=True)
-        try:
-            async with asyncio.TaskGroup() as joining:
-                for i, client in enumerate(clients):
-                    resources.push_async_callback(client.disconnect)
-                    joining.create_task(connect(client, media.token(room, ids[i])))
-        except* rtc.ConnectError as errors:
-            count = sum(client.isconnected() for client in clients)
-            print(f"Initial connection failed: {count}/20 connected, {len(errors.exceptions)} rejected or timed out",
-                  flush=True)
-            raise
-        print("Checking all 20 active media seats", flush=True)
-        roster = await wait_roster(media, room, ids[:20])
-        print("Publishing 20 encrypted audio and video pairs", flush=True)
-        sources = []
-        for i, client in enumerate(clients):
-            # Synthetic keys stay in this process. Android's authenticated key exchange is tested separately.
-            for j in SEATS:
-                client.e2ee_manager.key_provider.set_key(ids[j], keys[j], 0)
-            sources.append((rtc.AudioSource(RATE, 1, queue_size_ms=200), rtc.VideoSource(WIDTH, HEIGHT)))
-            for source in sources[-1]:
-                resources.push_async_callback(source.aclose)
-        async with asyncio.TaskGroup() as publishing:
-            for i in SEATS:
-                publishing.create_task(publish(clients[i], *sources[i]))
-        print("Subscribing to all other microphones and two cameras per seat", flush=True)
+    client.on("e2ee_state_changed", count_state)
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(client.disconnect)
+        await connect(client, url, args["ticket"])
+        require(client.local_participant.identity == ids[seat])
+        print("joined", flush=True)
+        await expect("publish")
+        # Feed each worker the same disposable key map over private pipes.
+        for j in SEATS:
+            client.e2ee_manager.key_provider.set_key(ids[j], bytes.fromhex(args["keys"][j]), 0)
+        audio = rtc.AudioSource(RATE, 1, queue_size_ms=200)
+        video = rtc.VideoSource(WIDTH, HEIGHT)
+        stack.push_async_callback(audio.aclose)
+        stack.push_async_callback(video.aclose)
+        await publish(client, audio, video)
+        stopped = asyncio.Event()
         async with asyncio.TaskGroup() as sending:
-            stopped = asyncio.Event()
-            for i in SEATS:
-                sending.create_task(capture(i, *sources[i], stopped))
+            writer = sending.create_task(capture(seat, audio, video, stopped))
             try:
-                async with asyncio.timeout(60):
-                    async with asyncio.TaskGroup() as subscribers:
-                        routes = [subscribers.create_task(subscribe(clients[i], ids, i)) for i in SEATS]
-                    await verify_paths([route.result() for route in routes], state_counts)
-                require(await wait_roster(media, room, ids[:20]) == roster)
-                print("Testing the 21st seat at capacity", flush=True)
-                extra = rtc.Room()
-                resources.push_async_callback(extra.disconnect)
-                ticket = media.token(room, ids[20])
+                print("published", flush=True)
+                await expect("subscribe")
+                tracks = await subscribe(client, ids, seat)
+                print("subscribed", flush=True)
+                await expect("measure")
+                tasks = []
+                reporter = asyncio.create_task(diagnose_video(tasks, states))
                 try:
-                    await connect(extra, ticket)
-                except rtc.ConnectError:
-                    pass
-                else:
-                    raise AssertionError("A 21st caller joined a full room")
-                require(await wait_roster(media, room, ids[:20]) == roster)
+                    async with asyncio.TaskGroup() as checks:
+                        for j in neighbours(seat):
+                            pub = tracks[j, CAMERA]
+                            tasks.append((checks.create_task(check_video(pub.track, j)), pub))
+                finally:
+                    reporter.cancel()
+                    await asyncio.gather(reporter, return_exceptions=True)
+                print("video", flush=True)
+                # Keep all 21 tracks subscribed. Decode one PCM stream per seat.
+                for offset in range(1, len(SEATS)):
+                    j = (seat + offset) % len(SEATS)
+                    await check_audio(tracks[j, MIC].track, j)
+                print("audio", flush=True)
+                await expect("confirm")
+                require(not writer.done() and client.isconnected() and client.e2ee_manager.enabled)
+                require(len(tracks) == 21 and all(pub.track is not None and pub.encryption_type == rtc.EncryptionType.GCM
+                                                 for pub in tracks.values()))
+                print("confirmed", flush=True)
+                await expect("leave")
             finally:
                 stopped.set()
+    print("left", flush=True)
 
-        # A connection error alone is insufficient. The very same signed ticket must work once a seat frees.
+
+async def exercise(media, room):
+    from vellivex_conference import identity_for
+    url = media.url.replace("http://", "ws://")
+    ids = [identity_for(f"@caller{i}:localhost", f"test{i}") for i in range(21)]
+    keys = [secrets.token_hex(32) for _ in SEATS]
+    workers = []
+
+    def send(worker, value):
+        worker.stdin.write((value + "\n").encode())
+
+    async def barrier(stage, command=None, group=None, limit=30):
+        group = workers if group is None else group
+        done = set()
+
+        async def check(index, worker):
+            if command:
+                send(worker, command)
+            while True:
+                report = await worker.stdout.readline()
+                if report == (stage + "\n").encode():
+                    done.add(index)
+                    return
+                # Reject unexpected output. Only pass through numeric diagnostics.
+                if not report.startswith(b"Video waiting:"):
+                    raise AssertionError("Worker failed before its next checkpoint")
+                print("Delayed camera counters", [int(x) for x in report.split() if x.isdigit()], flush=True)
+
+        try:
+            async with asyncio.timeout(limit):
+                async with asyncio.TaskGroup() as group_tasks:
+                    for i, proc in enumerate(group):
+                        group_tasks.create_task(check(i, proc))
+        finally:
+            print(f"Media checkpoint {stage}: {len(done)}/{len(group)}", flush=True)
+
+    try:
+        # Separate native WebRTC engines and callback queues, as on separate phones.
+        for _ in SEATS:
+            workers.append(await asyncio.create_subprocess_exec(
+                sys.executable, __file__, "--peer", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, env={**os.environ, "TOKIO_WORKER_THREADS": "2"}))
+        await barrier("ready")
+        for i, worker in enumerate(workers):
+            send(worker, json.dumps(dict(seat=i, url=url, ids=ids[:20], keys=keys, ticket=media.token(room, ids[i]))))
+        await barrier("joined")
+        roster = await wait_roster(media, room, ids[:20])
+        await barrier("published", "publish")
+        # Stagger the negotiation bursts. All 20 publishers remain active.
+        for worker in workers:
+            send(worker, "subscribe")
+            await asyncio.sleep(.2)
+        await barrier("subscribed")
+        print("Checking 40 moving video paths and 380 audio paths", flush=True)
+        await barrier("video", "measure")
+        await barrier("audio")
+        await barrier("confirmed", "confirm")
+        require(await wait_roster(media, room, ids[:20]) == roster)
+        print("Testing the 21st seat at capacity", flush=True)
+        extra = rtc.Room()
+        ticket = media.token(room, ids[20])
+        try:
+            await connect(extra, url, ticket)
+        except rtc.ConnectError:
+            pass
+        else:
+            raise AssertionError("A 21st caller joined a full room")
+        finally:
+            await extra.disconnect()
+        require(await wait_roster(media, room, ids[:20]) == roster)
         print("Reusing the refused ticket after one caller leaves", flush=True)
-        await clients[-1].disconnect()
+        await barrier("left", "leave", workers[-1:], limit=10)
         await wait_roster(media, room, ids[:19])
         replacement = rtc.Room()
-        resources.push_async_callback(replacement.disconnect)
-        await connect(replacement, ticket)
-        current = await wait_roster(media, room, ids[:19] + [ids[20]])
-        require(all(current[user] == roster[user] for user in ids[:19]))
+        try:
+            await connect(replacement, url, ticket)
+            current = await wait_roster(media, room, ids[:19] + [ids[20]])
+            require(all(current[user] == roster[user] for user in ids[:19]))
+        finally:
+            await replacement.disconnect()
+        await barrier("left", "leave", workers[:-1])
+    finally:
+        for worker in workers:
+            if worker.returncode is None:
+                try:
+                    worker.kill()
+                except ProcessLookupError:
+                    pass
+        await asyncio.gather(*(worker.wait() for worker in workers))
 
 
 async def run(media, process):
+    from vellivex_conference import ROOM_PREFIX
     async with asyncio.timeout(10):
         while process.poll() is None:
             try:
@@ -323,7 +386,7 @@ async def run(media, process):
     room = ROOM_PREFIX + secrets.token_hex(8)
     await asyncio.to_thread(media.request, "create", name=room)
     try:
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(145):
             await exercise(media, room)
     finally:
         await asyncio.to_thread(media.request, "close", name=room)
@@ -366,7 +429,8 @@ def main():
         raise SystemExit("Requires LIVEKIT_SERVER")
     print("Verifying isolated media interface and routes", flush=True)
     verify_isolation()
-    require(PARTICIPANTS == len(SEATS))
+    from vellivex_conference import PARTICIPANTS as server_limit, MediaServer
+    require(server_limit == PARTICIPANTS == len(SEATS))
     # A failed SDK negotiation can log URLs, credentials and participant identifiers. Only emit fixed stages.
     logging.disable(logging.CRITICAL)
     with open(os.devnull, "w") as null:
@@ -399,7 +463,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        if sys.argv[1:] == ["--peer"]:
+            logging.disable(logging.CRITICAL)
+            asyncio.run(peer())
+        else:
+            require(len(sys.argv) == 1)
+            main()
     except Exception as error:
         while isinstance(error, BaseExceptionGroup):
             error = error.exceptions[0]

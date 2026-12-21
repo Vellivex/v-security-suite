@@ -37,7 +37,7 @@ LIVEKIT_SERVER=/absolute/path/to/livekit-server OPENBLAS_NUM_THREADS=1 \
 
 The check verifies isolation, starts a local STUN responder with TURN disabled and uses a disposable SFU. Signalling and control stay on loopback. The SFU advertises the dummy address for media only. This configuration is exclusive to the isolated media test. Twenty synthetic callers publish distinct tones and moving video patterns with per-sender keys. Every caller subscribes to the other 19 microphones and two neighbouring cameras. The test requires GCM on every selected track, verifies 40 moving video paths and checks the expected tone on all 380 audio paths in batches while subscriptions stay active. It also checks that the original 20 connections survive a refused extra join, then retries the same ticket after one caller leaves.
 
-All test identities, grants and media sources are disposable. This check supplies the synthetic sender keys directly in the client process. Run the separate Matrix admission and Android device checks for authenticated key distribution and handset interoperability. The small video frames and isolated network cannot establish public capacity, data allowances or real-world call quality.
+All test identities, grants and media sources are disposable. Each participant has an independent native media engine. The test coordinator supplies synthetic sender keys to each process through a private pipe. Run the separate Matrix admission and Android device checks for authenticated key distribution and handset interoperability. The small video frames and isolated network cannot establish public capacity, data allowances or real-world call quality.
 
 ## Volatile conference membership
 
