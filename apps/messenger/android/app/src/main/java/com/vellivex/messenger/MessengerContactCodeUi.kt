@@ -30,6 +30,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
@@ -56,7 +57,15 @@ internal fun readContactQr(bitmap: Bitmap): String? {
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         val luminance = RGBLuminanceSource(w, h, pixels)
         try {
-            QRCodeReader().decode(BinaryBitmap(HybridBinarizer(luminance))).text?.takeIf { it.length <= 128 }
+            val image = BinaryBitmap(HybridBinarizer(luminance))
+            val result = try {
+                QRCodeReader().decode(image)
+            } catch (_: com.google.zxing.ReaderException) {
+                // An already aligned QR can confuse the perspective detector.
+                // Try the module grid directly. Contact validation still runs separately.
+                QRCodeReader().decode(image, mapOf(DecodeHintType.PURE_BARCODE to true))
+            }
+            result.text?.takeIf { it.length <= 128 }
         } finally { luminance.matrix.fill(0) }
     } catch (_: com.google.zxing.ReaderException) {
         null

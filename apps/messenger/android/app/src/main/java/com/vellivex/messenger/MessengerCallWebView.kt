@@ -183,7 +183,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(context: Context): WebView = WebView(context).apply {
         view = this
-        setup = CallSetupResources(context.applicationContext, handler)
+        // The WebView is not attached yet, so its own handler can still be null.
+        // Use the session queue that also owns setup, callbacks and teardown.
+        setup = CallSetupResources(context.applicationContext, this@MessengerCallWebView.handler)
         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         settings.javaScriptEnabled = true
         settings.allowFileAccess = false

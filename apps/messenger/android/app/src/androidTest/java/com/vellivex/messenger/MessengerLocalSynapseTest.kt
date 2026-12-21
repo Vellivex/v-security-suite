@@ -44,6 +44,22 @@ import java.util.UUID
  */
 @RunWith(AndroidJUnit4::class)
 class MessengerLocalSynapseTest {
+    @Test fun generatedContactQrImagesRoundTripWhenDetectorMissesTheGrid() {
+        val random = java.util.Random(30217L)
+        for (index in 0..62) {
+            val value = buildString {
+                append("VELLIVEX:CONTACT:1/").append(index % 2).append('/')
+                repeat(64) { append("0123456789ABCDEF"[random.nextInt(16)]) }
+            }
+            if (index in listOf(0, 28, 30, 62)) {
+                val image = renderContactCode(value)
+                try { assertEquals(value, readContactQr(image)) } finally { image.recycle() }
+            }
+        }
+        val empty = android.graphics.Bitmap.createBitmap(512, 512, android.graphics.Bitmap.Config.ARGB_8888)
+        try { assertNull(readContactQr(empty)) } finally { empty.recycle() }
+    }
+
     @Test
     fun verifiedConversationSurvivesOfflineRestoreAndRejectsPlaintext() = runBlocking {
         val fixture = localFixture()
