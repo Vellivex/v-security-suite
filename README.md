@@ -6,15 +6,17 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 30 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha30/Vellivex-Messenger-0.1.0-alpha30-universal.apk)**
+**[Download Vellivex Messenger Alpha 31 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha31/Vellivex-Messenger-0.1.0-alpha31-universal.apk)**
 
-Alpha 30 retries calls that stall after you answer and improves discovery when both phones use the same Wi-Fi. Under **Calls**, the optional **Help connect across networks** setting lets Cloudflare see your IP address for network discovery. It starts off. Direct calls can reveal your IP address to the other person. Keep **Always relay private calls** on if you need to hide it. This requires a working relay. Live calls support up to three people.
+Alpha 31 is a test release. On a one-to-one call, the caller can retry once during setup or after an interruption. You can answer video calls in Messenger with your camera off and mute from the call notification. You can also review invitations, check up to three backup files together and edit photos before sending.
+
+Under **Calls**, the optional **Help connect across networks** setting lets Cloudflare see your IP address for network discovery. It starts off. Direct calls can reveal your IP address to the other person. Keep **Always relay private calls** on if you need to hide it. This requires a working relay. Live calls support up to three people.
 
 Use a test account on a supported 64-bit device running Android 8 or later. Check your chat backup and keep the recovery key safe. Open the APK and choose **Update** on both phones. Stop if asked to uninstall or clear storage. Calls and updates still need checks on physical phones, including GrapheneOS.
 
-**SHA-256** `5a05e73d2cf4c7a7f02d1a4630085528a1296544bcbfd453dfe74ad066b7adeb`
+**SHA-256** `71eef486de09a7d1913ea62b7c51b7d07b2cc8cd2865af6052368d6917d31ac7`
 
-Previous release · [Download Vellivex Messenger Alpha 29 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha29/Vellivex-Messenger-0.1.0-alpha29-universal.apk) · [Alpha 29 release notes](https://www.vellivex.com/blog/messenger-alpha29-android-download)
+Previous release · [Download Vellivex Messenger Alpha 30 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha30/Vellivex-Messenger-0.1.0-alpha30-universal.apk) · [Alpha 30 release notes](https://www.vellivex.com/blog/messenger-alpha30-android-download)
 
 ## Other tools
 
