@@ -72,6 +72,53 @@ class MessengerTimedMediaTest {
         assertNull(read(document))
     }
 
+    @Test fun newMediaReviewsInheritTheShorterTimerWithoutGuessingMissingSettings() {
+        val room = MessengerRoom("!id:test.invalid", "Chat", "@sender:test.invalid",
+            MessengerMembership.Joined, true, true)
+        val timed = room.copy(sharedTextMillis = ChatExpiry.Day.millis)
+        val off = ChatTimerChoice(null)
+        assertEquals(off, initialMediaTimer(off, room))
+        assertEquals(ChatExpiry.Day, initialMediaTimer(off, timed)?.duration)
+        assertEquals(ChatExpiry.Hour, initialMediaTimer(ChatTimerChoice(ChatExpiry.Hour), timed)?.duration)
+        assertEquals(ChatExpiry.Day, initialMediaTimer(ChatTimerChoice(ChatExpiry.Week), timed)?.duration)
+        assertNull(initialMediaTimer(null, timed))
+        assertNull(initialMediaTimer(off, timed.copy(sharedTextMillis = 8L)))
+        assertNull(initialMediaTimer(off, timed.copy(sharedTimerUnavailable = true)))
+    }
+
+    @Test fun extendedTextTypesUseOnlyStrictInertTextPages() {
+        for (type in listOf("application/json", "application/yaml", "text/calendar", "text/vcard", "text/vtt",
+            "application/x-subrip", "text/x-log")) {
+            val doc = meta(type)
+            assertNotNull(PrivateTextDocument.inspect(doc, contentBytes))
+            assertEquals(doc, requireNotNull(read(outgoing(doc))).media.meta)
+            assertNull(read(outgoing(doc), 31_000L))
+            assertNull(PrivateTextDocument.inspect(doc, contentBytes.copyOf().apply { this[lastIndex] = 0 }))
+        }
+    }
+
+    @Test fun pdfNeedsItsOwnVersionAndThePrivateDocumentLimits() {
+        val doc = meta("application/pdf").copy(size = 4096)
+        assertTrue(doc.supportsMediaTimer())
+        assertFalse(doc.isPrivateTextDocument())
+        assertFalse(contentBytes.hasPdfHeader())
+        assertTrue("%PDF-1.7".encodeToByteArray().hasPdfHeader())
+        assertFalse("%PDF-abc".encodeToByteArray().hasPdfHeader())
+        val event = outgoing(doc)
+        assertEquals(4, event.getJSONObject(EXPIRY_FIELD).getInt("version"))
+        assertEquals(doc, requireNotNull(read(event)).media.meta)
+        assertNull(read(event, 31_000L))
+        event.getJSONObject(EXPIRY_FIELD).put("version", 3)
+        assertNull(read(event))
+        for (bad in listOf(doc.copy(size = 1), doc.copy(size = 4_194_305), doc.copy(durationMillis = 1),
+            doc.copy(viewOnce = true), doc.copy(mimeType = "application/octet-stream")))
+            assertFalse(bad.supportsMediaTimer())
+        val message = MessengerMessage("\$pdf", "@contact:test.invalid", "caption", 1000, false,
+            MessengerDelivery.Received, doc, expiresAt = 31_000L)
+        assertFalse(message.canExportAttachment() || message.canForward() || message.eligibleForHistory())
+        assertFalse(message.liveAttachment(31_000L))
+    }
+
     @Test fun preservingAllTextPagesStillBoundsDisplayAndOmitsFormatControls() {
         val contents = "x".repeat(4095) + "🌍" + "ä".repeat(3000) + "\n" +
             "café,α\r\n".repeat(550) + "A\u2028B\u2029".repeat(512) + "Last\tcolumn"

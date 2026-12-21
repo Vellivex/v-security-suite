@@ -11,6 +11,8 @@ import android.media.RingtoneManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 internal object MessengerCallNotifications {
     const val CHANNEL = "vellivex_incoming_calls"
@@ -27,6 +29,14 @@ internal object MessengerCallNotifications {
         var consumed = false
     }
     private var current: Ticket? = null
+    // Android can keep playing an insistent notification during an unlock
+    // or permission prompt. Signal the service immediately, without exposing
+    // a ticket, caller or call ID to another component or to persistent state.
+    private val actions = MutableStateFlow(0L)
+    val actionRevision = actions.asStateFlow()
+
+    @Synchronized fun handled(invite: MessengerCallInvite): Boolean =
+        current?.let { it.invite == invite && it.consumed } == true
 
     fun channel() = NotificationChannel(CHANNEL, "Incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
         enableVibration(true)
@@ -55,6 +65,7 @@ internal object MessengerCallNotifications {
     @Synchronized private fun consume(intent: Intent, action: String): String? {
         val ticket = find(intent, action) ?: return null
         ticket.consumed = true
+        actions.value++
         return ticket.invite.callId
     }
 

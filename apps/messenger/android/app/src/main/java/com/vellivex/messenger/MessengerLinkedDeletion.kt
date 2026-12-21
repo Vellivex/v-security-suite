@@ -20,6 +20,7 @@ import org.matrix.rustcomponents.sdk.TimelineListener
 import uniffi.matrix_sdk_ui.TimelineReadReceiptTracking
 
 private const val LINKED_HIDE_FIELD = "com.vellivex.hide.v1"
+private const val LINKED_CLEAR_FIELD = "com.vellivex.clear.v1"
 private const val LINKED_HIDE_BODY = "Private settings updated"
 
 internal fun MessengerRoom.privateNotesForDeletion() = selfNotes && !isGroup && peerId == null &&
@@ -31,13 +32,27 @@ internal fun MessengerMessage.mayHideOnLinkedDevices() =
         delivery == (if (own) MessengerDelivery.Sent else MessengerDelivery.Received) &&
         !callRecord && callInvite == null && groupCallEvent == null
 
+internal sealed interface LinkedChange {
+    val room: String
+    fun notice(owner: String, notes: MessengerRoom): JSONObject
+}
+
+private fun linkedPayload(content: JSONObject, field: String, owner: String, sender: String,
+    notes: MessengerRoom): JSONObject? {
+    if (!notes.privateNotesForDeletion() || sender != owner || matrixUserId(owner) != owner ||
+        content.opt("msgtype") != "m.notice" || content.opt("body") != LINKED_HIDE_BODY ||
+        content.keys().asSequence().any { it !in setOf("body", "msgtype", field, "m.mentions") } ||
+        (content.has("m.mentions") && content.optJSONObject("m.mentions")?.length() != 0)) return null
+    return content.optJSONObject(field)?.takeIf { it.opt("owner") == owner && it.opt("notes") == notes.id }
+}
+
 // A single monotonic marker, never a range, remote redaction, message body or attachment key.
 // The owner and personal room bindings are part of the encrypted message, not room state.
-internal data class LinkedDeletion(val room: String, val event: String) {
+internal data class LinkedDeletion(override val room: String, val event: String) : LinkedChange {
     private fun valid() = BlockList.Groups.valid(room) && validPollEventId(event) && event.all { it.code in 33..126 }
     override fun toString() = "LinkedDeletion(redacted)"
 
-    fun notice(owner: String, notes: MessengerRoom): JSONObject {
+    override fun notice(owner: String, notes: MessengerRoom): JSONObject {
         require(valid() && matrixUserId(owner) == owner && notes.privateNotesForDeletion())
         return JSONObject().put("msgtype", "m.notice").put("body", LINKED_HIDE_BODY)
             .put(LINKED_HIDE_FIELD, JSONObject().put("owner", owner).put("notes", notes.id)
@@ -46,12 +61,8 @@ internal data class LinkedDeletion(val room: String, val event: String) {
 
     companion object {
         fun read(content: JSONObject, owner: String, sender: String, notes: MessengerRoom): LinkedDeletion? {
-            if (!notes.privateNotesForDeletion() || sender != owner || matrixUserId(owner) != owner ||
-                content.opt("msgtype") != "m.notice" || content.opt("body") != LINKED_HIDE_BODY ||
-                content.keys().asSequence().any { it !in setOf("body", "msgtype", LINKED_HIDE_FIELD, "m.mentions") } ||
-                (content.has("m.mentions") && content.optJSONObject("m.mentions")?.length() != 0)) return null
-            val data = content.optJSONObject(LINKED_HIDE_FIELD) ?: return null
-            if (data.length() != 4 || data.opt("owner") != owner || data.opt("notes") != notes.id) return null
+            val data = linkedPayload(content, LINKED_HIDE_FIELD, owner, sender, notes) ?: return null
+            if (data.length() != 4) return null
             val room = data.opt("room") as? String ?: return null
             val event = data.opt("event") as? String ?: return null
             return LinkedDeletion(room, event).takeIf { it.valid() }
@@ -59,11 +70,53 @@ internal data class LinkedDeletion(val room: String, val event: String) {
     }
 }
 
+// A clear is a different command. Never infer it from a missing message ID,
+// a local clock, the time a phone comes online, or a single-message request.
+internal data class LinkedClear(override val room: String, val event: String, val through: Long) : LinkedChange {
+    private fun valid() = BlockList.Groups.valid(room) && validPollEventId(event) &&
+        event.all { it.code in 33..126 } && through > 0
+    override fun toString() = "LinkedClear(redacted)"
+
+    override fun notice(owner: String, notes: MessengerRoom): JSONObject {
+        require(valid() && matrixUserId(owner) == owner && notes.privateNotesForDeletion())
+        return JSONObject().put("msgtype", "m.notice").put("body", LINKED_HIDE_BODY)
+            .put(LINKED_CLEAR_FIELD, JSONObject().put("owner", owner).put("notes", notes.id)
+                .put("room", room).put("event", event).put("through", through))
+    }
+
+    companion object {
+        fun selected(room: String, messages: List<MessengerMessage>): LinkedClear? {
+            if (messages.any { it.delivery == MessengerDelivery.Queued || it.delivery == MessengerDelivery.Failed }) return null
+            val last = messages.maxByOrNull { it.timestampMillis } ?: return null
+            if (!last.mayHideOnLinkedDevices()) return null
+            return LinkedClear(room, last.id, last.timestampMillis).takeIf { it.valid() }
+        }
+
+        fun read(content: JSONObject, owner: String, sender: String, notes: MessengerRoom,
+            serverTime: Long, now: Long = System.currentTimeMillis()): LinkedClear? {
+            val data = linkedPayload(content, LINKED_CLEAR_FIELD, owner, sender, notes) ?: return null
+            if (data.length() != 5 || serverTime <= 0 || serverTime > now + 30_000L) return null
+            val room = data.opt("room") as? String ?: return null
+            val event = data.opt("event") as? String ?: return null
+            val through = when (val value = data.opt("through")) {
+                is Long -> value
+                is Int -> value.toLong()
+                else -> return null
+            }
+            return LinkedClear(room, event, through).takeIf { it.valid() && through <= serverTime }
+        }
+    }
+}
+
 // Replayed requests must not cause another disk write or disturb existing local settings.
-internal fun MessengerSafetyPolicy.withLinkedDeletions(batch: Set<LinkedDeletion>): MessengerSafetyPolicy {
-    val additions = batch.filterNot { it.event in hidden[it.room].orEmpty() }.groupBy({ it.room }, { it.event })
-    if (additions.isEmpty()) return this
-    return copy(hidden = hidden + additions.mapValues { (room, events) -> hidden[room].orEmpty() + events })
+internal fun MessengerSafetyPolicy.withLinkedDeletions(batch: Set<LinkedChange>): MessengerSafetyPolicy {
+    val additions = batch.filterIsInstance<LinkedDeletion>().filterNot { it.event in hidden[it.room].orEmpty() }
+        .groupBy({ it.room }, { it.event })
+    val clears = batch.filterIsInstance<LinkedClear>().filter { it.through > (clearedThrough[it.room] ?: 0L) }
+        .groupBy { it.room }.mapValues { (_, requests) -> requests.maxOf { it.through } }
+    if (additions.isEmpty() && clears.isEmpty()) return this
+    return copy(hidden = hidden + additions.mapValues { (room, events) -> hidden[room].orEmpty() + events },
+        clearedThrough = clearedThrough + clears)
 }
 
 // Listen to the recent Note to Self window and subsequent decrypted updates. There is no
@@ -82,7 +135,7 @@ internal class LinkedDeletionWatch private constructor(
         private const val WINDOW = 128
 
         suspend fun start(room: Room, notes: MessengerRoom, owner: String,
-            apply: (Set<LinkedDeletion>) -> Unit): LinkedDeletionWatch {
+            apply: (Set<LinkedChange>) -> Unit): LinkedDeletionWatch {
             require(notes.privateNotesForDeletion() && notes.id == room.id())
             val configuration = TimelineConfiguration(TimelineFocus.Live(false), TimelineFilter.All,
                 "private-settings", DateDividerMode.DAILY, TimelineReadReceiptTracking.DISABLED, false)
@@ -91,7 +144,7 @@ internal class LinkedDeletionWatch private constructor(
                 val listener = timeline.addListener(object : TimelineListener {
                     override fun onUpdate(diff: List<TimelineDiff>) {
                         try {
-                            val pending = linkedSetOf<LinkedDeletion>()
+                            val pending = linkedSetOf<LinkedChange>()
                             var inspected = 0
                             for (change in diff.asReversed()) {
                                 val items = when (change) {
@@ -120,7 +173,7 @@ internal class LinkedDeletionWatch private constructor(
             }
         }
 
-        private fun readItem(item: TimelineItem, notes: MessengerRoom, owner: String): LinkedDeletion? {
+        private fun readItem(item: TimelineItem, notes: MessengerRoom, owner: String): LinkedChange? {
             try {
                 val event = item.asEvent() ?: return null
                 try {
@@ -133,7 +186,9 @@ internal class LinkedDeletionWatch private constructor(
                     val debug = event.lazyProvider.debugInfo()
                     if (debug.latestEditJson != null) return null
                     val content = JSONObject(debug.originalJson ?: return null).optJSONObject("content") ?: return null
-                    return LinkedDeletion.read(content, owner, event.sender, notes)
+                    return if (content.has(LINKED_CLEAR_FIELD))
+                        LinkedClear.read(content, owner, event.sender, notes, event.timestamp.toLong())
+                    else LinkedDeletion.read(content, owner, event.sender, notes)
                 } finally { event.destroy() }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { return null }

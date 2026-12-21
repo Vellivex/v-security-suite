@@ -44,6 +44,9 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -174,6 +177,7 @@ class MessengerIncomingCallTest {
                         var last = 0
                         var accepted = false
                         var sentOffer = false
+                        var sentOfferCount = 0
                         var receivedAnswer = false
                         try {
                             withTimeout(85_000) {
@@ -200,6 +204,11 @@ class MessengerIncomingCallTest {
                                     val type = JSONObject(message).getString("type")
                                     check(accepted && type == "offer")
                                     sentOffer = true
+                                    // A single caller-led restart requires its own authenticated answer.
+                                    assertEquals(sentOfferCount > 0, JSONObject(message).optBoolean("restart"))
+                                    sentOfferCount += 1
+                                    assertTrue(sentOfferCount <= 2)
+                                    receivedAnswer = false
                                     withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(message)) }
                                 }
                                 if (receivedAnswer) {
@@ -397,7 +406,34 @@ class MessengerIncomingCallTest {
                     assertEquals("answer", JSONObject(answer).getString("type"))
                     withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(answer)) }
                 }
-                proveSleepingAudio(call, appWeb, peerWeb, fault)
+                // Keep the second endpoint alive during setup. It may exchange one
+                // more authenticated offer and answer before any media is flowing.
+                coroutineScope {
+                    val restart = launch {
+                        if (outgoing) {
+                            // The app placed the call. The app sent one offer so far.
+                            delay(6_000)
+                            val next = awaitPeerSignal(pair, invite, cipher, 1, "offer")
+                            assertTrue(JSONObject(next).getBoolean("restart"))
+                            withContext(Dispatchers.Main) { peer.receive(next) }
+                            val reply = peer.outgoing.receive()
+                            assertEquals("answer", JSONObject(reply).getString("type"))
+                            assertTrue(JSONObject(reply).getBoolean("restart"))
+                            withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(reply)) }
+                        } else {
+                            val next = peer.outgoing.receive()
+                            assertEquals("offer", JSONObject(next).getString("type"))
+                            assertTrue(JSONObject(next).getBoolean("restart"))
+                            withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(next)) }
+                            // The app answered. Its first two signals were accept and answer.
+                            val reply = awaitPeerSignal(pair, invite, cipher, 2, "answer")
+                            assertTrue(JSONObject(reply).getBoolean("restart"))
+                            withContext(Dispatchers.Main) { peer.receive(reply) }
+                        }
+                    }
+                    try { proveSleepingAudio(call, appWeb, peerWeb, fault) }
+                    finally { restart.cancelAndJoin() }
+                }
                 mark("$role exchanged two-way audio before wake with no camera request")
                 wakeDisplay()
                 awaitText("Connected")
@@ -556,6 +592,16 @@ class MessengerIncomingCallTest {
                 assertFalse(lock.allowCallAnswer)
                 assertTrue(lock.setAllowCallAnswer(pin, true))
                 assertTrue(lock.allowCallAnswer)
+                val preferences = app.alertPreferences
+                assertFalse(preferences.discoverNetworks)
+                assertTrue(preferences.setDiscoverNetworks(true))
+                assertTrue(MessengerAlertPreferences(context).discoverNetworks)
+                assertTrue(preferences.setRelayOnly(true))
+                assertFalse(preferences.discoverNetworks)
+                assertFalse(preferences.setDiscoverNetworks(true))
+                assertTrue(preferences.setRelayOnly(false))
+                assertFalse(preferences.discoverNetworks)
+                assertTrue(preferences.setDiscoverNetworks(true))
                 ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                     // No Messenger unlock anywhere in this scenario. Only Android is unlocked.
                     awaitPinWindow()
@@ -576,6 +622,7 @@ class MessengerIncomingCallTest {
                         awaitText("End call")
                         compose.onNodeWithText("Chats stay locked").assertIsDisplayed()
                         assertTrue(invite.callId == app.calls.current?.invite?.callId)
+                        assertTrue("Notification answer honours the saved network choice", app.calls.current?.allowStun == true)
                         assertNoChatDetails(pair, invite)
                         awaitPeerSignal(pair, invite, cipher, 0, "accept")
                         assertTrue(lock.enabled)
@@ -602,6 +649,7 @@ class MessengerIncomingCallTest {
                     }
                 }
             } finally {
+                app.alertPreferences.setDiscoverNetworks(false)
                 wakeDisplay()
                 MessengerBackgroundSyncService.stop(context)
                 assertTrue(lock.disable(pin))

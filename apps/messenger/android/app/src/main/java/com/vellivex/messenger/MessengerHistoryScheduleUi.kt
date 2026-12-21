@@ -2,13 +2,17 @@ package com.vellivex.messenger
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -34,7 +38,9 @@ internal fun HistoryScheduleSettings(repository: MatrixRepository, owner: String
         catch (_: Exception) { problem = true }
     }
     Text("Daily encrypted backups", style = MaterialTheme.typography.titleMedium)
-    Text("Daily copies contain live chats only. Use a manual backup to include restored history.")
+    Text(if (setting?.includesArchive == true) "Includes eligible live chats and the restored archive you chose. If the archive changes, set up the schedule again."
+        else if (setting?.enabled == true) "Live chats only. Set up a new schedule to include a restored archive."
+        else "You can include a restored archive when setting up daily copies.")
     val status = setting
     if (problem) Text("Unable to check this phone’s schedule. Stop it before setting up a new folder.",
         color = MaterialTheme.colorScheme.error)
@@ -70,9 +76,14 @@ internal fun HistoryScheduleSettings(repository: MatrixRepository, owner: String
 }
 
 @Composable
-internal fun HistoryScheduleSetup(repository: MatrixRepository, request: HistorySelection, close: () -> Unit) {
+internal fun HistoryScheduleSetup(repository: MatrixRepository, request: HistorySelection, hasArchive: Boolean, close: () -> Unit) {
     val code = remember(request) { newHistoryCode() }
     var saved by remember { mutableStateOf(false) }
+    var includeArchive by remember(request, hasArchive) { mutableStateOf(false) }
+    var archiveCode by remember(request, hasArchive) { mutableStateOf("") }
+    val source = normalizeHistoryCode(archiveCode)
+    val sourceValid = source.length == 64 && source.all { it in '0'..'9' || it in 'a'..'f' } &&
+        !confirmedHistoryCode(code, source)
     var completed by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
@@ -90,7 +101,26 @@ internal fun HistoryScheduleSetup(repository: MatrixRepository, request: History
         Text("Provider · " + request.uri?.authority.orEmpty())
         Text("Messenger will keep read and write access to the selected folder and work in the background, including while App Lock is on.")
         Text("The three newest verified copies from this schedule are kept. Messenger removes only older matching copies it created after it has verified a new file.")
-        Text("Daily copies include eligible live chats and media. Restored copies stay on this phone. Signing out or deleting the account stops future backups. Copies outside Messenger remain.")
+        Text("Daily copies include eligible live chats and media. Signing out or deleting the account stops future backups. Copies outside Messenger remain.")
+        if (hasArchive) {
+            Row(Modifier.fillMaxWidth().toggleable(includeArchive, enabled = !busy, role = Role.Switch,
+                onValueChange = { includeArchive = it; archiveCode = ""; failed = false }),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Include this phone’s restored archive", Modifier.weight(1f))
+                Switch(checked = includeArchive, enabled = !busy, onCheckedChange = null)
+            }
+            if (includeArchive) {
+                Text("Messenger will protect the existing archive code with Android Keystore and use it in the background. Only eligible chats are included. Replacing or removing the archive stops new copies until you set up a new schedule.")
+                OutlinedTextField(archiveCode, { if (it.length <= 96) archiveCode = it },
+                    label = { Text("Existing archive code") }, enabled = !busy,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    modifier = Modifier.fillMaxWidth())
+                if (source.length >= 64 && !sourceValid)
+                    Text("Use the 64-character code from the existing archive. The new backup code must be different.",
+                        color = MaterialTheme.colorScheme.error)
+            }
+        }
         if (!saved) {
             Text("Save the entire code separately", style = MaterialTheme.typography.titleMedium)
             Text("This phone protects the code using Android Keystore. Each backup in this schedule uses it. Anyone with a file and this code may read it.")
@@ -104,10 +134,10 @@ internal fun HistoryScheduleSetup(repository: MatrixRepository, request: History
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                 modifier = Modifier.fillMaxWidth(), enabled = !busy)
             TextButton(enabled = !busy, onClick = { visible = !visible }) { Text(if (visible) "Hide entry" else "Show entry") }
-            val matches = confirmedHistoryCode(code, input)
-            if (normalizeHistoryCode(input).length >= 64 && !matches)
+            val matches = confirmedHistoryCode(code, input) && (!includeArchive || sourceValid)
+            if (normalizeHistoryCode(input).length >= 64 && !confirmedHistoryCode(code, input))
                 Text("The code does not match.", color = MaterialTheme.colorScheme.error)
-            if (failed) Text("Setup failed. Choose a writable folder separate from attachment folders, and try again.",
+            if (failed) Text("Setup failed. Check the existing archive code if included and choose a writable folder separate from attachment folders.",
                 color = MaterialTheme.colorScheme.error)
             Button(enabled = !busy && matches, onClick = {
                 busy = true
@@ -115,7 +145,9 @@ internal fun HistoryScheduleSetup(repository: MatrixRepository, request: History
                 scope.launch {
                     try {
                         check(request.valid() && request.action == HistoryAction.Schedule)
-                        repository.setHistorySchedule(request.owner, checkNotNull(request.uri), code, input)
+                        repository.setHistorySchedule(request.owner, checkNotNull(request.uri), code, input,
+                            archiveCode.takeIf { includeArchive }, request.store)
+                        archiveCode = ""
                         input = ""
                         completed = true
                     } catch (cancelled: CancellationException) { throw cancelled }

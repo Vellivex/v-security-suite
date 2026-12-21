@@ -203,7 +203,7 @@ private fun EncryptedHistoryPanel(
                             }
                         }
                     }
-                    selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, close)
+                    selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, local, close)
                     history != null -> {
                         if (combining) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
                         if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {

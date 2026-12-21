@@ -195,11 +195,73 @@ class MessengerHistoryIntegrationTest {
                 assertTrue(live.rows.any { it.id == current.id })
                 assertTrue(live.rows.none { it.id == "\$archive-file" || it.id == timedFile.id || it.id == timed.id })
             } finally { ordinary.delete() }
+            verifyScheduledArchive(source, request, local, restoreCode, current, timed, timedFile, oldFile)
             assertArrayEquals(sourceBytes, local.readBytes())
             assertNull(source.state.value.selectedRoomId)
         } finally {
             out.delete()
             local.delete()
+        }
+    }
+
+    /** Exercise the worker's transfer path using a private temporary file in place of a tree grant. */
+    private suspend fun verifyScheduledArchive(
+        source: MatrixRepository, request: HistorySelection, local: File, restoreCode: String,
+        current: MessengerMessage, timed: MessengerMessage, timedFile: MessengerMessage, oldFile: ByteArray,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val resolver = context.contentResolver
+        val original = local.readBytes()
+        val archive = ScheduledArchive(restoreCode, original.inputStream().use { copyHistory(it, null) {} })
+        val plan = HistoryPlan.decode(HistoryPlan(UUID.randomUUID(), request.owner,
+            "content://documents.test/tree/schedule", newHistoryCode(), archive = archive).encode())
+        val scheduled = HistorySelection(plan.owner, HistoryAction.ExportWithRestored, store = request.store)
+        val destination = File.createTempFile("automatic-", ".vxh", context.cacheDir)
+        var created = 0
+        val output = HistoryOutput({}, { created++; Uri.fromFile(destination) }, plan.archive)
+        try {
+            val wrongSignIn = HistorySelection(plan.owner, HistoryAction.ExportWithRestored,
+                store = UUID.randomUUID().toString())
+            assertTrue(runCatching {
+                source.transferHistory(resolver, wrongSignIn, plan.code, output, restoreCode) {}
+            }.isFailure)
+            assertTrue(runCatching {
+                source.transferHistory(resolver, scheduled, plan.code, output, newHistoryCode()) {}
+            }.isFailure)
+            assertTrue(runCatching {
+                source.transferHistory(resolver, scheduled, plan.code, HistoryOutput({}, output.create), restoreCode) {}
+            }.isFailure)
+            assertEquals(0, created)
+            val result = source.transferHistory(resolver, scheduled, plan.code, output, plan.archive?.code) {}
+            assertEquals(1, created)
+            assertEquals(1, result.restoredAdded)
+            assertEquals(0, result.summary.unavailable)
+            assertArrayEquals(checkNotNull(result.written), checkNotNull(result.readBack))
+            val index = readHistoryIndex(destination, plan.owner, plan.code)
+            assertEquals(current.text, index.rows.single { it.id == current.id }.body)
+            assertTrue(index.rows.none { it.id == timed.id || it.id == timedFile.id })
+            assertArrayEquals(oldFile, readHistoryAttachment(destination, plan.owner, plan.code,
+                index.rows.single { it.id == "\$archive-file" }))
+            assertTrue(runCatching { readHistoryIndex(destination, plan.owner, restoreCode) }.isFailure)
+            assertArrayEquals(original, local.readBytes())
+            val verified = destination.readBytes()
+            // A replacement is a valid archive from the same account with the same code.
+            // Stale consent must fail before asking the provider for a new destination.
+            HistoryWriter(local.outputStream(), plan.owner, restoreCode).use { writer ->
+                writer.append(HistoryLine(index.rows.single { it.id == current.id }.room, "Replacement", "\$replacement",
+                    plan.owner, 300, "Changed archive"), null)
+                writer.finish(0)
+            }
+            assertEquals(1, readHistoryIndex(local, plan.owner, restoreCode).counts.messages)
+            assertTrue(runCatching {
+                source.transferHistory(resolver, scheduled, plan.code, output, restoreCode) {}
+            }.isFailure)
+            assertEquals(1, created)
+            assertArrayEquals(verified, destination.readBytes())
+            assertNull(source.state.value.selectedRoomId)
+        } finally {
+            local.writeBytes(original)
+            destination.delete()
         }
     }
 }

@@ -63,11 +63,14 @@ internal class MessengerCallContinuity {
     // A poll can safely reuse its cursor. Never replay a write, retry a refused credential,
     // or ignore a malformed reply. A successful read replenishes this small retry budget.
     fun retryPollAfter(error: IOException): Long? {
-        if (!established || (error !is SocketException && error !is SocketTimeoutException &&
-                error !is UnknownHostException && error !is EOFException)) return null
+        // Setup polls use the same authenticated cursor as an established call.
+        // Neither a successful retry nor an ICE state change renews the invitation.
+        val gatewayTimeout = error is MessengerCallRelay.RelayError && error.status in setOf(502, 503, 504)
+        if (!gatewayTimeout && error !is SocketException && error !is SocketTimeoutException &&
+                error !is UnknownHostException && error !is EOFException) return null
         return when (failedReads) {
-            0 -> 750L
-            1 -> 1_500L
+            0 -> if (established) 750L else 400L
+            1 -> if (established) 1_500L else 1_000L
             else -> return null
         }.also { failedReads++ }
     }

@@ -167,14 +167,14 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
             if (shared) {
                 sharedStatus?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                Text("The conversation creator sets a limit for new texts and replies on updated phones. A shorter personal timer still applies. Existing messages, attachments and V Cipher packages stay unchanged.")
+                Text("The conversation creator sets a limit for new texts and replies on updated phones. The shorter personal or shared timer also preselects a timer for new attachments during review. Senders can change it. Existing messages and V Cipher packages stay unchanged.")
                 Text("The timer starts when the server receives a text. Each updated phone hides it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incoming) {
                 Text("Hide new texts and replies from this contact on this phone. Time starts when the server receives a text. The earlier timer wins. Changing this setting keeps previous deadlines.")
                 Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
             } else {
-                if (forConversation) Text("Applies to new texts and replies you write in this conversation on this device. Timed texts need a connection to send.")
+                if (forConversation) Text("Applies to new texts and replies you write in this conversation on this device. New attachments start with the shorter personal or shared timer and can be adjusted during review.")
                 Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
             }
             if (selected != null && selected !in ChatExpiry.entries) Text("Current timer · ${selected.label}")

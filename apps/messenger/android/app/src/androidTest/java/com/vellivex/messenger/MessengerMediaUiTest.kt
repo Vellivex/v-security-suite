@@ -86,6 +86,52 @@ class MessengerMediaUiTest {
         compose.onNodeWithText("Page 1 of 2").assertIsDisplayed()
     }
 
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 30)
+    @Test fun isolatedPdfPreviewHasTwoRasterPagesAndRejectsInvalidInput() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val output = java.io.ByteArrayOutputStream()
+        val pdf = android.graphics.pdf.PdfDocument()
+        try {
+            for (number in 1..2) {
+                val page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(140, 180, number).create())
+                page.canvas.drawColor(if (number == 1) android.graphics.Color.RED else android.graphics.Color.BLUE)
+                pdf.finishPage(page)
+            }
+            pdf.writeTo(output)
+        } finally {
+            pdf.close()
+        }
+        val bytes = output.toByteArray()
+        val meta = MessengerAttachment(MessengerAttachmentKind.File, "two.pdf", "application/pdf", bytes.size.toLong())
+        kotlinx.coroutines.runBlocking {
+            val page = checkNotNull(privatePdfPage(context, meta, bytes, 0))
+            assertEquals(2, page.count)
+            assertEquals(android.graphics.Color.RED, page.bitmap.getPixel(40, 40))
+            page.bitmap.recycle()
+            assertNull(privatePdfPage(context, meta, bytes, 2))
+            val invalid = ByteArray(bytes.size)
+            "%PDF-1.5".encodeToByteArray().copyInto(invalid)
+            assertNull(privatePdfPage(context, meta, invalid, 0))
+            assertNull(privatePdfPage(context, meta.copy(size = meta.size + 1), bytes, 0))
+        }
+        compose.setContent { MaterialTheme {
+            androidx.compose.foundation.layout.Column {
+                MessengerMediaPreview(meta, bytes) {
+                    MediaTimerPicker(null, true, {}, document = true, newDocument = true)
+                }
+            }
+        } }
+        fun waitForPage(number: Int) {
+            compose.waitUntil(12_000) {
+                runCatching { compose.onNodeWithContentDescription("PDF page $number").assertIsDisplayed() }.isSuccess
+            }
+        }
+        waitForPage(1)
+        compose.onNodeWithText("Next").performClick()
+        waitForPage(2)
+        compose.onNodeWithText("Media timer · Off").assertExists()
+    }
+
     @Test fun invalidTextTailCannotOfferADisappearingDocument() {
         val bytes = ("a".repeat(8193) + "\u0000").encodeToByteArray()
         val attachment = MessengerAttachment(MessengerAttachmentKind.File, "notes.txt", "text/plain", bytes.size.toLong())

@@ -89,6 +89,7 @@ internal class HistoryPlanStore(context: Context, val storeId: String, private v
 internal class HistoryScheduleStatus(
     val enabled: Boolean = false, val verifiedAt: Long = 0L, val failed: Boolean = false,
     val needsCleanup: Boolean = false, val provider: String = "", val latestName: String? = null,
+    val includesArchive: Boolean = false,
 )
 
 internal class HistoryRun(val storage: HistoryPlanStore, val plan: HistoryPlan, val generation: Long)
@@ -122,7 +123,7 @@ internal object AutomaticHistory {
             .get(5, TimeUnit.SECONDS)?.state?.isFinished == false
         return HistoryScheduleStatus(true, saved.verifiedAt,
             saved.failed || !scheduled || !context.contentResolver.hasHistoryGrant(tree),
-            saved.needsCleanup, tree.authority.orEmpty(), saved.receipts.firstOrNull()?.name)
+            saved.needsCleanup, tree.authority.orEmpty(), saved.receipts.firstOrNull()?.name, saved.archive != null)
     }
 
     fun requireWritable(context: Context, tree: Uri) {
@@ -134,7 +135,8 @@ internal object AutomaticHistory {
         check(flags and DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE != 0)
     }
 
-    fun enable(context: Context, store: HistoryPlanStore, owner: String, tree: Uri, key: String, confirmation: String) {
+    fun enable(context: Context, store: HistoryPlanStore, owner: String, tree: Uri, key: String, confirmation: String,
+        archive: ScheduledArchive? = null) {
         require(confirmedHistoryCode(key, confirmation))
         val resolver = context.contentResolver
         val request = PeriodicWorkRequestBuilder<MessengerHistoryWorker>(24, TimeUnit.HOURS)
@@ -142,7 +144,7 @@ internal object AutomaticHistory {
                 .setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
             .build()
-        val plan = HistoryPlan(request.id, owner, tree.toString(), key)
+        val plan = HistoryPlan(request.id, owner, tree.toString(), key, archive = archive)
         synchronized(writes) {
             check(store.load() == null)
             // Never adopt or revoke a grant that an attachment picker already owns.
@@ -235,7 +237,7 @@ internal object AutomaticHistory {
             })
             val filename = "Vellivex-auto-" + System.currentTimeMillis() + "-" + UUID.randomUUID() + ".vxh"
             var created: Uri? = null
-            val destination = HistoryOutput(checkActive = ::active, create = {
+            val destination = HistoryOutput(checkActive = ::active, archive = plan.archive, create = {
                 permitted()
                 val root = historyFolder(tree)
                 val uri = checkNotNull(DocumentsContract.createDocument(resolver, root, "application/octet-stream", filename))
@@ -246,8 +248,9 @@ internal object AutomaticHistory {
                 created = uri
                 uri
             })
-            val outcome = repo.transferHistory(resolver, HistorySelection(plan.owner, HistoryAction.Export),
-                plan.code, destination) { }
+            val action = if (plan.archive == null) HistoryAction.Export else HistoryAction.ExportWithRestored
+            val outcome = repo.transferHistory(resolver, HistorySelection(plan.owner, action, store = run.storage.storeId),
+                plan.code, destination, localCode = plan.archive?.code) { }
             permitted()
             val uri = checkNotNull(created)
             val receipt = HistoryReceipt(uri.toString(), filename, checkNotNull(outcome.readBack))

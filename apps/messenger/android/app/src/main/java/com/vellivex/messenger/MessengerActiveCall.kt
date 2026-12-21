@@ -15,6 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
@@ -24,6 +27,15 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
+
+// Never cancel a receive at the deadline. A late reply must remain queued for
+// the next loop, even if it arrives at the same time as the timeout.
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal suspend fun awaitCallDescription(outgoing: ReceiveChannel<String>, timeoutMs: Long = 1_200L): String? =
+    select {
+        outgoing.onReceiveCatching { it.getOrNull() }
+        onTimeout(timeoutMs) { null }
+    }
 
 // Only the user gesture, microphone permission and verified conversation can create a session.
 // The service holds the foreground grant, while this application-scoped owner keeps the same
@@ -50,7 +62,7 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
             !invite.isCurrent(invite.roomId, invite.caller, invite.callee) || !callScreenUnlocked(app) ||
             ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
             (invite.video && ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)) return
-        val call = MessengerActiveCall(app, invite, self, allowStun, ::finished)
+        val call = MessengerActiveCall(app, invite, self, allowStun && !app.alertPreferences.relayOnly, ::finished)
         result = null
         current = call
         try {
@@ -72,7 +84,7 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
 }
 
 internal class MessengerActiveCall(private val app: MessengerApplication, val invite: MessengerCallInvite,
-    val self: String, private val allowStun: Boolean, private val finished: (MessengerActiveCall, String) -> Unit) {
+    val self: String, internal val allowStun: Boolean, private val finished: (MessengerActiveCall, String) -> Unit) {
     val ticket = UUID.randomUUID().toString()
     val relayOnly = app.alertPreferences.relayOnly
     private val caller = invite.caller == self
@@ -111,13 +123,22 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             else -> "Connecting…"
         }
     }, { reason ->
-        finish(if (reason == "route" && relayOnly) "Couldn’t connect through the relay. Direct calling stayed disabled."
-            else if (reason == "route") "Couldn’t connect this call. Try putting both phones on the same Wi-Fi."
-            else "Couldn’t start the call. Check microphone, camera and Android System WebView access.")
+        finish(when {
+            (reason == "route" || reason == "network") && relayOnly ->
+                "Couldn’t connect through the relay. Direct calling stayed disabled."
+            reason == "network" -> "No usable media address. Check network access for Messenger and try again."
+            reason == "negotiation" -> "The phones couldn’t agree on a call connection. Check both have the latest update."
+            reason == "route" -> routeFailure()
+            else -> "Couldn’t start the call. Check microphone, camera and Android System WebView access."
+        })
     }, onCameraUnavailable = {
         camera = false
         cameraMessage = "Camera unavailable. Tap Camera on to try again."
     })
+
+    private fun routeFailure(): String = if (allowStun)
+        "No media connection. Check network help on both phones. Some Wi-Fi networks isolate devices and need a working relay."
+    else "No direct connection. Check for guest Wi-Fi or try Help connect across networks in Calls on both phones."
 
     @MainThread fun serviceStarted() {
         if (completed || begun) return
@@ -239,6 +260,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             val started = SystemClock.elapsedRealtime()
             var nextTrustCheck = started + 12_000
             var answered = !caller
+            var waitingForDescription = false
             while (!completed) {
                 val now = SystemClock.elapsedRealtime()
                 if (now - started > 3_600_000L || (!answered && !canAnswer())) {
@@ -249,7 +271,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     finish(when {
                         continuity.established -> "Call disconnected. Check your connection and try again."
                         relayOnly -> "Couldn’t connect through the relay. Direct calling stayed disabled."
-                        else -> "Couldn’t connect this call. Try putting both phones on the same Wi-Fi."
+                        else -> routeFailure()
                     })
                     break
                 }
@@ -259,7 +281,14 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     nextTrustCheck = now + 12_000
                 }
                 while (true) {
-                    val outgoing = browser.outgoing.tryReceive().getOrNull() ?: break
+                    // An accept or offer needs a local SDP reply before the other
+                    // phone can advance. Give it a short head start instead of
+                    // blocking the ready reply behind a second long poll.
+                    val outgoing = if (waitingForDescription) {
+                        waitingForDescription = false
+                        awaitCallDescription(browser.outgoing)
+                    } else browser.outgoing.tryReceive().getOrNull()
+                    if (outgoing == null || completed) break
                     step = CallStep.SealSignal
                     val sealed = cipher.seal(outgoing)
                     step = CallStep.SendSignal
@@ -270,7 +299,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
                 } catch (error: IOException) {
                     val pause = continuity.retryPollAfter(error) ?: throw error
-                    if (connected) stage = "Reconnecting to call service…"
+                    stage = if (connected) "Reconnecting to call service…" else "Retrying call setup…"
                     // Return via the normal session and peer checks. Keep the cursor, keys,
                     // relay policy and media state unchanged while the network settles.
                     delay(pause)
@@ -278,6 +307,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 }
                 continuity.pollSucceeded()
                 if (connected) stage = "Connected"
+                else if (stage == "Retrying call setup…") stage = if (answered) "Connecting…" else "Waiting for $peer to answer…"
                 step = CallStep.OpenSignal
                 if (response.getBoolean("ended")) { finish("Call ended."); break }
                 val events = response.getJSONArray("events")
@@ -297,9 +327,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                         expiry.cancel()
                     }
                     browser.receive(plain)
+                    waitingForDescription = type == "accept" || type == "offer"
                     after = seq
                 }
-                delay(if (connected) 3000 else 700)
+                if (!waitingForDescription) delay(if (connected) 3000 else 700)
             }
         } catch (error: CancellationException) {
             if (error !is kotlinx.coroutines.TimeoutCancellationException) throw error

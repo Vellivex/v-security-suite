@@ -28,6 +28,25 @@ class MessengerHistoryPolicyTest {
         assertFalse(confirmedHistoryCode("g".repeat(64), "g".repeat(64)))
     }
 
+    @Test fun restoredArchiveRequiresSeparateConsentAndSurvivesOnlyWithinItsOwnSchedule() {
+        assertNull(HistoryPlan.decode(plan.encode()).archive)
+        val old = newHistoryCode()
+        val source = ScheduledArchive(old, digest("original archive"))
+        val optedIn = HistoryPlan(id, owner, tree, code, archive = source)
+        val receipt = receipt(2)
+        val verified = optedIn.verified(receipt, receipt.digest, 200L).first.markCleanup().markFailed()
+        val encoded = verified.encode()
+        val decoded = requireNotNull(HistoryPlan.decode(encoded).archive)
+        assertTrue(decoded.matches(digest("original archive")))
+        assertFalse(decoded.matches(digest("replacement archive")))
+        assertEquals(old, decoded.code)
+        assertFalse(decoded.toString().contains(old))
+        assertThrows(Exception::class.java) { HistoryPlan.decode(encoded.copyOf(encoded.size - 1)) }
+        assertThrows(Exception::class.java) { HistoryPlan(id, owner, tree, old, archive = source) }
+        assertThrows(Exception::class.java) { ScheduledArchive("invalid", digest("original archive")) }
+        assertThrows(Exception::class.java) { ScheduledArchive(old, ByteArray(31)) }
+    }
+
     @Test fun savedScheduleBindsJobAndAccountAndRejectsMalformedData() {
         val file = receipt(1)
         val encoded = plan.verified(file, file.digest, 111L).first.markCleanup().markFailed().encode()

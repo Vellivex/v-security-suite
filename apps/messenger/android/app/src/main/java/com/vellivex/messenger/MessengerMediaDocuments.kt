@@ -5,7 +5,20 @@ import java.nio.CharBuffer
 
 // Only files we can display completely inside the locked application can disappear.
 // In particular, do not trust an extension or hand the plaintext to another app.
-private val PRIVATE_TEXT_TYPES = setOf("text/plain", "text/markdown", "text/x-markdown", "text/csv", "text/tab-separated-values")
+private val PRIVATE_TEXT_TYPES = setOf("text/plain", "text/markdown", "text/x-markdown", "text/csv", "text/tab-separated-values",
+    "application/json", "text/json", "application/yaml", "application/x-yaml", "text/yaml", "text/x-yaml",
+    "text/calendar", "text/vcard", "text/x-vcard", "text/vtt", "application/x-subrip", "text/x-log")
+
+// PDFs can only be viewed in a short-lived, isolated rasteriser on Android 11+.
+// Never infer this privilege from a filename or accept a document as executable content.
+internal fun MessengerAttachment.isPrivatePdf() =
+    kind == MessengerAttachmentKind.File && !viewOnce && durationMillis == null &&
+        mimeType == "application/pdf" && size in 64L..4_194_304L
+
+internal fun ByteArray.hasPdfHeader(): Boolean = size >= 8 &&
+    this[0] == 37.toByte() && this[1] == 80.toByte() && this[2] == 68.toByte() &&
+    this[3] == 70.toByte() && this[4] == 45.toByte() && this[5].toInt() in 49..50 &&
+    this[6] == 46.toByte() && this[7].toInt() in 48..57
 private const val PAGE_BYTES = 4096
 private const val PAGE_LINES = 256
 private const val MAX_PAGES = 4096

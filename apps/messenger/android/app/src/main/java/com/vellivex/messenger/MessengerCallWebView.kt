@@ -5,7 +5,10 @@ import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -30,6 +33,71 @@ import java.io.ByteArrayInputStream
 
 private const val CALL_ORIGIN = "https://appassets.androidplatform.net"
 private const val CALL_DOCUMENT = "$CALL_ORIGIN/call.html"
+private const val SETUP_LIMIT_MS = 40_000L
+
+// Only a .local UDP host candidate needs multicast DNS. Do not resolve or
+// retain names, IP addresses or candidate lists outside WebRTC.
+internal fun needsCallMulticast(sdp: String, relayOnly: Boolean): Boolean {
+    if (relayOnly || sdp.length !in 1..65_000) return false
+    return sdp.lineSequence().any { line ->
+        if (!line.startsWith("a=candidate:") || line.length > 2048) return@any false
+        val parts = line.split(' ', limit = 9)
+        parts.size >= 8 && parts[2].equals("udp", ignoreCase = true) &&
+            parts[4].length in 7..69 && parts[4].endsWith(".local", ignoreCase = true) &&
+            parts[4].dropLast(6).all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' } &&
+            (parts[5].toIntOrNull() ?: 0) in 1..65535 && parts[6] == "typ" && parts[7] == "host"
+    }
+}
+
+/** Main-thread only. Both limits start at acceptance, never while a phone is ringing. */
+private class CallSetupResources(private val context: Context, private val handler: Handler) {
+    private var cpu: PowerManager.WakeLock? = null
+    private var multicast: WifiManager.MulticastLock? = null
+    private val timeout = Runnable { release() }
+    private var accepted = false
+    private var finished = false
+
+    fun signal(data: String, relayOnly: Boolean) {
+        if (finished || data.length !in 1..68_000) return
+        val signal = runCatching { JSONObject(data) }.getOrNull() ?: return
+        when (signal.optString("type")) {
+            "accept" -> {
+                if (accepted) return
+                accepted = true
+                if (!handler.postDelayed(timeout, SETUP_LIMIT_MS)) return release()
+                // Keep setup going through sleep, without lighting the screen,
+                // resuming a camera, or changing any call expiry deadline.
+                cpu = runCatching {
+                    context.getSystemService(PowerManager::class.java)
+                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vellivex:CallSetup")
+                        ?.apply { setReferenceCounted(false); acquire(SETUP_LIMIT_MS) }
+                }.getOrNull()
+            }
+            "offer", "answer" -> {
+                if (!accepted || multicast != null || !needsCallMulticast(signal.optString("sdp"), relayOnly)) return
+                multicast = runCatching {
+                    val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+                    val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
+                    context.applicationContext.getSystemService(WifiManager::class.java)
+                        ?.createMulticastLock("Vellivex:CallSetup")
+                        ?.apply { setReferenceCounted(false); acquire() }
+                }.getOrNull()
+            }
+        }
+    }
+
+    fun release() {
+        if (finished) return
+        finished = true
+        handler.removeCallbacks(timeout)
+        runCatching { multicast?.let { if (it.isHeld) it.release() } }
+        runCatching { cpu?.let { if (it.isHeld) it.release() } }
+        multicast = null
+        cpu = null
+    }
+}
 
 internal fun callScreenUnlocked(context: Context): Boolean =
     context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
@@ -43,6 +111,8 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     val outgoing = Channel<String>(4)
     private val handler = Handler(Looper.getMainLooper())
     private var view: WebView? = null
+    private var setup: CallSetupResources? = null
+    private var onlyRelay = true
     @Volatile private var started = false
     @Volatile private var cameraAllowed = video
     private var rendererGone = false
@@ -60,10 +130,14 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         @JavascriptInterface fun ready() { handler.post { if (!closed) ready.complete(Unit) } }
         @JavascriptInterface fun send(data: String) {
             if (data.length in 1..68_000) handler.post {
-                if (!closed && started && !outgoing.trySend(data).isSuccess) onFailure("media")
+                if (!closed && started) {
+                    setup?.signal(data, onlyRelay)
+                    if (!outgoing.trySend(data).isSuccess) fail("media")
+                }
             }
         }
         @JavascriptInterface fun status(value: String) { handler.post {
+            if (value == "connected") setup?.release()
             if (!closed && value in setOf("connected", "connecting", "reconnecting")) onStatus(value)
         } }
         @JavascriptInterface fun cameraUnavailable() { handler.post {
@@ -73,8 +147,16 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
             }
         } }
         @JavascriptInterface fun failure(reason: String) { handler.post {
-            if (!closed) onFailure(if (reason == "route") "route" else "media")
+            if (!closed) fail(when (reason) {
+                "network", "negotiation", "route" -> reason
+                else -> "media"
+            })
         } }
+    }
+
+    @MainThread private fun fail(reason: String) {
+        setup?.release()
+        onFailure(reason)
     }
 
     @MainThread
@@ -94,13 +176,14 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 val web = view ?: createWebView(context.applicationContext)
                 (web.parent as? ViewGroup)?.removeView(web)
                 frame.addView(web)
-            } catch (_: RuntimeException) { handler.post { if (!closed) onFailure("media") } }
+            } catch (_: RuntimeException) { handler.post { if (!closed) fail("media") } }
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(context: Context): WebView = WebView(context).apply {
         view = this
+        setup = CallSetupResources(context.applicationContext, handler)
         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         settings.javaScriptEnabled = true
         settings.allowFileAccess = false
@@ -130,7 +213,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 rendererGone = true
-                if (!closed) onFailure("media")
+                if (!closed) fail("media")
                 return true
             }
         }
@@ -158,11 +241,12 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null, relayOnly: Boolean = false) {
         check(!closed && !started)
         require(!relayOnly || mediaRelay != null)
+        onlyRelay = relayOnly
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
         run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed)")
     }
-    fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))")
+    fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
     fun mute(value: Boolean) = run("window.callMute($value)")
     fun switchCamera() {
         if (cameraAllowed && video) run("window.callSwitchCamera()")
@@ -172,13 +256,14 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         cameraAllowed = video && value
         if (started) run("window.callCamera($cameraAllowed)")
     }
-    private fun run(js: String) {
+    private fun run(js: String, signal: String? = null) {
         // Network and permission continuations can resume off the View thread. Post every
         // command to the same queue to preserve start/offer/answer order across callers.
         handler.post {
             if (!closed) {
+                if (started && signal != null) setup?.signal(signal, onlyRelay)
                 try { view?.evaluateJavascript(js, null) }
-                catch (_: RuntimeException) { onFailure("media") }
+                catch (_: RuntimeException) { fail("media") }
             }
         }
     }
@@ -193,6 +278,8 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     }
 
     @MainThread private fun destroyView() {
+        setup?.release()
+        setup = null
         view?.apply {
             if (!rendererGone) {
                 removeJavascriptInterface("MessengerCall")

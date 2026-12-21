@@ -105,6 +105,7 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
     val settings = app.alertPreferences
     val recents = app.calls.recents
     var relayOnly by remember { mutableStateOf(settings.relayOnly) }
+    var discover by remember { mutableStateOf(settings.discoverNetworks) }
     var warning by remember { mutableStateOf<String?>(null) }
     var pasting by remember { mutableStateOf(false) }
     var paste by remember { mutableStateOf("") }
@@ -139,11 +140,24 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                             Switch(checked = relayOnly, onCheckedChange = { next ->
                                 val saved = settings.setRelayOnly(next)
                                 relayOnly = settings.relayOnly
+                                discover = settings.discoverNetworks
                                 warning = if (saved) null else "Could not save this preference. Relay only is active for this session. Check it again after restarting."
                             }, modifier = Modifier.semantics { contentDescription = "Always relay private calls" })
                         }
                         Text("Hide your IP address from the other phones on future direct and three-person calls. The relay sees it. Calls stop if the relay is unavailable. Larger conferences already use a conference server.",
                             style = MaterialTheme.typography.bodySmall)
+                        if (!relayOnly) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Help connect across networks", Modifier.weight(1f))
+                                Switch(checked = discover, onCheckedChange = { next ->
+                                    val saved = settings.setDiscoverNetworks(next)
+                                    discover = settings.discoverNetworks
+                                    warning = if (saved) null else "Could not save network help. Check this setting again after restarting."
+                                }, modifier = Modifier.semantics { contentDescription = "Help connect across networks" })
+                            }
+                            Text("Use on Wi-Fi or mobile data, including when answering from notifications. Cloudflare sees your IP address for discovery. The other phones and any available relay can see it too. Turning on Always relay clears this choice.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(when {
                                 !online -> "Offline"

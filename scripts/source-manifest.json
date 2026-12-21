@@ -224,6 +224,7 @@
   "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerNearbyScreen.kt",
   "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerNearbyTls.kt",
   "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerNotificationSettings.kt",
+  "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerPdfService.kt",
   "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerPhotoBatch.kt",
   "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerPhotoBatchUi.kt",
   "apps/messenger/android/app/src/main/java/com/vellivex/messenger/MessengerPhotoEditor.kt",

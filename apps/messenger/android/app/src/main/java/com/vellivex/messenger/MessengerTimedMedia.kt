@@ -6,9 +6,24 @@ import org.json.JSONObject
 // generic text fallback, never an ordinary Matrix attachment at the top level.
 private const val TIMED_MEDIA_VERSION = 2
 private const val TIMED_DOCUMENT_VERSION = 3
+private const val TIMED_PDF_VERSION = 4
+
+private fun MessengerAttachment.timerVersion() = when {
+    isPrivatePdf() -> TIMED_PDF_VERSION
+    kind == MessengerAttachmentKind.File -> TIMED_DOCUMENT_VERSION
+    else -> TIMED_MEDIA_VERSION
+}
+
+// Copy the shorter conversation default once. Edits, retries and separate
+// encrypted copies keep exactly the duration the sender reviewed.
+internal fun initialMediaTimer(personal: ChatTimerChoice?, room: MessengerRoom?): ChatTimerChoice? {
+    if (room == null || personal == null || room.sharedTimerUnavailable) return null
+    val shared = if (room.sharedTextMillis == 0L) null else ChatExpiry.fromMillis(room.sharedTextMillis) ?: return null
+    return ChatTimerChoice(earlierTextTimer(personal.duration, shared))
+}
 
 internal fun MessengerAttachment.supportsMediaTimer(): Boolean =
-    !viewOnce && (kind != MessengerAttachmentKind.File || isPrivateTextDocument())
+    !viewOnce && (kind != MessengerAttachmentKind.File || isPrivateTextDocument() || isPrivatePdf())
 
 internal fun MessengerMessage.canExportAttachment(): Boolean =
     attachment?.viewOnce == false && expiresAt == null
@@ -22,7 +37,7 @@ internal fun timedMediaContent(meta: MessengerAttachment, caption: String, file:
     require(meta.supportsMediaTimer())
     val nested = mediaContent(meta, caption, file)
     require(parseOrdinaryMedia(nested, server)?.meta == meta)
-    val version = if (meta.kind == MessengerAttachmentKind.File) TIMED_DOCUMENT_VERSION else TIMED_MEDIA_VERSION
+    val version = meta.timerVersion()
     val timed = JSONObject().put("version", version)
         .put("duration_ms", expiry.millis).put("media", nested)
     return JSONObject().put("msgtype", "m.text").put("body", TIMED_FALLBACK).put(EXPIRY_FIELD, timed)
@@ -44,7 +59,7 @@ internal fun parseTimedMedia(content: JSONObject, sentAt: Long, server: String, 
     val nested = timed.optJSONObject("media") ?: return null
     val media = parseOrdinaryMedia(nested, server) ?: return null
     if (!media.meta.supportsMediaTimer()) return null
-    val version = if (media.meta.kind == MessengerAttachmentKind.File) TIMED_DOCUMENT_VERSION else TIMED_MEDIA_VERSION
+    val version = media.meta.timerVersion()
     if (timed.opt("version") != version) return null
     return TimedMedia(media, deadline)
 }

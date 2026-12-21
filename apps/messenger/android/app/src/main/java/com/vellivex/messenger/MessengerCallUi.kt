@@ -149,7 +149,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         if (!foreground || !deviceUnlocked()) return@LaunchedEffect
         clearAnswer()
         val invite = repository.incomingCall.value
-        if (invite?.callId == id && invite.callee == self) begin(invite, false)
+        if (invite?.callId == id && invite.callee == self) begin(invite, settings.discoverNetworks)
     }
     LaunchedEffect(calls.groupCallActive, incoming?.callId) {
         val other = incoming ?: return@LaunchedEffect
@@ -162,14 +162,14 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     val muted = remember(ring?.roomId, preferencesRevision) { ring?.let { settings.isMuted(self, it.roomId) } ?: true }
     MessengerIncomingRingtone(ring?.callId?.takeIf { foreground && !muted && !restricted })
     if (ring != null && foreground) {
-        var discover by remember(ring.callId) { mutableStateOf(false) }
+        var discover by remember(ring.callId, relayOnly) { mutableStateOf(settings.discoverNetworks) }
         val callerName = rooms.firstOrNull { it.id == ring.roomId && it.peerId == ring.caller }?.title
         MessengerIncomingCallDialog(ring, callerName, discover, relayOnly, restricted, onDiscovery = { discover = it }, message = permissionMessage,
             answer = { begin(ring, discover) }, decline = {
                 scope.launch { repository.declineIncomingCall(ring.callId) }
             })
     } else if (!restricted && outgoing != null && foreground && !calls.groupCallActive && active == null && accepted == null && waitingPermission == null) {
-        var discover by remember(outgoing.callId) { mutableStateOf(false) }
+        var discover by remember(outgoing.callId, relayOnly) { mutableStateOf(settings.discoverNetworks) }
         var retry by remember(outgoing.callId) { mutableStateOf(0) }
         val relay = checkCallRelay(self, relayOnly, retry)
         AlertDialog(onDismissRequest = clearOutgoing,
@@ -245,6 +245,8 @@ private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) 
         Checkbox(checked = enabled, onCheckedChange = null)
         Text("Help connect across networks")
     }
+    if (!enabled) Text("On different networks? Select this on both phones for this call. To include notification answers, turn it on in Calls.",
+        style = MaterialTheme.typography.bodySmall)
     if (enabled) Text("Cloudflare sees your IP address for connection discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.",
         style = MaterialTheme.typography.bodySmall)
 }

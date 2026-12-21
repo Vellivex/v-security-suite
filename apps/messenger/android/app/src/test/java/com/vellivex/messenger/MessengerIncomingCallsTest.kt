@@ -14,6 +14,34 @@ import org.junit.Test
 class MessengerIncomingCallsTest {
     private fun invite() = newMessengerCallInvite("!chat:example.org", "@a:example.org", "@b:example.org", true)
 
+    @Test fun callDescriptionSurvivesAnExpiredReplyWaitAndIsConsumedOnce() = runBlocking {
+        val signals = kotlinx.coroutines.channels.Channel<String>(4)
+        assertNull(awaitCallDescription(signals, 1L))
+        signals.send("offer")
+        assertEquals("offer", awaitCallDescription(signals, 0L))
+        assertTrue(signals.tryReceive().isFailure)
+        signals.send("answer")
+        assertEquals("answer", awaitCallDescription(signals))
+        signals.close()
+        assertNull(awaitCallDescription(signals))
+    }
+
+    @Test fun multicastRequiresAnActualDirectUdpMdnsHostCandidate() {
+        val candidate = "a=candidate:256 1 udp 2122260223 c94c02df-f498.local 60941 typ host generation 0"
+        assertTrue(needsCallMulticast("v=0\r\n${candidate}\r\n", false))
+        assertTrue(needsCallMulticast(candidate.replace("udp", "UDP"), false))
+        assertFalse(needsCallMulticast(candidate, true))
+        for (invalid in listOf(
+            candidate.replace("typ host", "typ relay"), candidate.replace("typ host", "typ srflx"),
+            candidate.replace("udp", "tcp"), candidate.replace(".local", ".local.example"),
+            candidate.replace("c94c02df-f498.local", "192.0.2.1"),
+            candidate.replace("c94c02df-f498.local", "2001:db8::1"),
+            candidate.replace("60941", "0"), candidate.replace("60941", "65536"),
+            candidate.replace("a=candidate:", "a=other:"), "s=secret.local",
+            "v=0\r\n" + "x".repeat(65_000) + "\r\n" + candidate,
+        )) assertFalse(needsCallMulticast(invalid, false))
+    }
+
     @Test fun relayMustConfirmCallAndAnswerCanOnlyConsumeItOnce() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
@@ -61,6 +89,110 @@ class MessengerIncomingCallsTest {
             assertEquals(expiring, calls.incoming.value)
             withTimeout(2000) { calls.incoming.first { it == null } }
             assertNull(calls.take(expiring.callId))
+        } finally { scope.cancel() }
+    }
+
+    @Test fun redialCanArriveBeforeHangupButNeedsFreshRelayConfirmationAndANewAnswer() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val old = invite()
+            val skipped = invite().copy(expiresAt = old.expiresAt + 1)
+            val latest = invite().copy(expiresAt = old.expiresAt + 2)
+            val pending = CompletableDeferred<Boolean>()
+            val redial = CompletableDeferred<Boolean>()
+            val checked = mutableListOf<String>()
+            val calls = MessengerIncomingCalls(scope, { call ->
+                checked += call.callId
+                if (call == old) pending.await() else redial.await()
+            })
+            calls.offer(old)
+            calls.offer(skipped)
+            calls.offer(latest)
+            calls.offer(skipped)
+            calls.offer(invite().copy(roomId = "!other:example.org", expiresAt = old.expiresAt + 3))
+            assertEquals(listOf(old.callId), checked)
+            pending.complete(false)
+            assertNull(calls.incoming.value)
+            assertNull(calls.take(latest.callId))
+            redial.complete(true)
+            withTimeout(1000) { calls.incoming.first { it == latest } }
+            assertEquals(listOf(old.callId, latest.callId), checked)
+            assertNull(calls.take(old.callId))
+            assertNull(calls.take(skipped.callId))
+            assertEquals(latest, calls.take(latest.callId))
+            assertNull(calls.take(latest.callId))
+            calls.offer(old)
+            calls.offer(skipped)
+            calls.offer(latest)
+            assertNull(calls.incoming.value)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun expiredOrRevokedRedialsCannotSurviveAStalledRelayOrBackwardsClockChange() = runBlocking {
+        for (mode in listOf("expiry", "reset", "revoked")) {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val old = invite()
+                val fresh = invite().copy(expiresAt = old.expiresAt + 1)
+                var wall = old.expiresAt - 15_000L
+                var elapsed = 5_000L
+                val relay = CompletableDeferred<Boolean>()
+                val checked = mutableListOf<String>()
+                val calls = MessengerIncomingCalls(scope, { call ->
+                    checked += call.callId
+                    if (call == old) relay.await() else true
+                }, now = { wall }, elapsed = { elapsed })
+                calls.offer(old)
+                calls.offer(fresh)
+                when (mode) {
+                    "expiry" -> { elapsed += 15_001L; wall -= 2_000L }
+                    "reset" -> calls.reset()
+                    "revoked" -> calls.retainOnly(emptyList())
+                }
+                relay.complete(false)
+                assertEquals(listOf(old.callId), checked)
+                assertNull(calls.incoming.value)
+                assertNull(calls.take(fresh.callId))
+            } finally { scope.cancel() }
+        }
+    }
+
+    @Test fun acceptingOneCallDropsItsPendingRedialAndTrustLossWithdrawsTheCard() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val first = invite()
+            val next = invite().copy(expiresAt = first.expiresAt + 100L)
+            val peer = MessengerRoom(first.roomId, "Peer", first.caller, MessengerMembership.Joined, true, true)
+            val checked = mutableListOf<String>()
+            val calls = MessengerIncomingCalls(scope, { checked += it.callId; true })
+            calls.offer(first)
+            calls.offer(next)
+            calls.retainOnly(listOf(peer))
+            assertEquals(first, calls.take(first.callId))
+            assertNull(calls.incoming.value)
+            assertEquals(listOf(first.callId), checked)
+            val revoked = invite()
+            calls.offer(revoked)
+            assertEquals(revoked, calls.incoming.value)
+            calls.retainOnly(listOf(peer.copy(contactComparison = ContactComparison.Changed)))
+            assertNull(calls.incoming.value)
+            assertNull(calls.take(revoked.callId))
+        } finally { scope.cancel() }
+    }
+
+    @Test fun aBackwardsWallClockCannotExtendAnAlreadyRingingInvitation() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val first = invite()
+            var wall = first.expiresAt - 30_000L
+            var elapsed = 100L
+            val calls = MessengerIncomingCalls(scope, { true }, { wall }, { elapsed })
+            calls.offer(first)
+            assertEquals(first, calls.incoming.value)
+            wall -= 5_000L
+            elapsed += 30_000L
+            assertNull(calls.take(first.callId))
+            assertNull(calls.incoming.value)
         } finally { scope.cancel() }
     }
 }

@@ -53,13 +53,17 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
     var reason by remember { mutableStateOf<SafetyReport?>(null) }
     var accountWide by remember(account, room.id, person) { mutableStateOf(false) }
     var linked by remember(account, room.id, target.eventId) { mutableStateOf(false) }
+    var clearThrough by remember(account, room.id, target.eventId) { mutableStateOf<LinkedClear?>(null) }
     var pending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     val expired = target.eventId != null && message == null
     val action = choice
     val enabled = !state.busy && !pending
+    val changed = linked && action == SafetyChoice.Clear &&
+        (clearThrough == null || clearThrough != LinkedClear.selected(room.id, state.messages))
     fun perform() {
-        if (!enabled || expired || action == null) return
+        if (!enabled || expired || changed || action == null) return
+        val clear = clearThrough.takeIf { action == SafetyChoice.Clear && linked }
         pending = true
         scope.launch {
             val success = when (action) {
@@ -67,7 +71,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                 SafetyChoice.Group -> repo.changeBlock(account, room.id, group = true, block = true, accountWide = accountWide)
                 SafetyChoice.Hide, SafetyChoice.Clear, SafetyChoice.Retract ->
                     repo.removeMessage(account, room.id, target.eventId, action == SafetyChoice.Retract,
-                        linked = action == SafetyChoice.Hide && linked)
+                        linked = (action == SafetyChoice.Hide || action == SafetyChoice.Clear) && linked, clear = clear)
                 SafetyChoice.Report -> reason?.let { repo.reportSafety(account, room.id, target.eventId, it) } == true
                 SafetyChoice.Sent -> true
             }
@@ -91,7 +95,10 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                             TextButton(onClick = { choice = SafetyChoice.Retract }) { Text("Delete for everyone") }
                         }
                     } else {
-                        if (state.messages.isNotEmpty()) TextButton(onClick = { choice = SafetyChoice.Clear }) { Text("Clear chat") }
+                        if (state.messages.isNotEmpty()) TextButton(onClick = {
+                            clearThrough = LinkedClear.selected(room.id, state.messages)
+                            choice = SafetyChoice.Clear
+                        }) { Text("Clear chat") }
                         if (room.isGroup) TextButton(onClick = { choice = SafetyChoice.Group }) { Text("Block group") }
                     }
                     if (person != null && message?.own != true) {
@@ -112,13 +119,21 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
                         else "This phone only. The block ends when you unblock or sign out.")
                 }
                 SafetyChoice.Hide, SafetyChoice.Clear -> {
-                    if (action == SafetyChoice.Hide && message?.mayHideOnLinkedDevices() == true) {
+                    if ((action == SafetyChoice.Hide && message?.mayHideOnLinkedDevices() == true) ||
+                        (action == SafetyChoice.Clear && clearThrough != null)) {
                         androidx.compose.foundation.layout.Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                             Checkbox(checked = linked, onCheckedChange = { linked = it }, enabled = enabled)
-                            Text("Also hide on my linked devices")
+                            Text(if (action == SafetyChoice.Clear) "Also clear on my linked devices" else "Also hide on my linked devices")
                         }
                     }
                     when {
+                        changed -> Text("The chat changed. Cancel and reopen Clear chat to check the latest message.",
+                            color = MaterialTheme.colorScheme.error)
+                        action == SafetyChoice.Clear && linked -> {
+                            val date = DateFormat.getDateTimeInstance().format(Date(checkNotNull(clearThrough).through))
+                            Text("Hide this chat’s history through $date on this phone and request the same on your linked devices? Later messages stay visible. Other participants keep their copies.")
+                            Text("Messenger sends the chat ID, last message ID and cutoff time through encrypted Note to Self, setting it up if needed. Older devices and devices offline for a long time can miss the request.")
+                        }
                         action == SafetyChoice.Clear -> Text("Hide this chat’s history through the latest visible message on this phone?")
                         linked -> Text("Hide this message here and send its chat and message IDs through encrypted Note to Self? " +
                             "This sets up private notes if needed. Other participants keep their copy. " +
@@ -141,7 +156,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
         } },
         confirmButton = {
             if (action != null && action != SafetyChoice.Sent && !expired) {
-                Button(enabled = enabled && (action != SafetyChoice.Report || reason != null), onClick = { perform() }) {
+                Button(enabled = enabled && !changed && (action != SafetyChoice.Report || reason != null), onClick = { perform() }) {
                     Text(if (pending) "Working…" else if (action == SafetyChoice.Report) "Send report" else action.label)
                 }
             }

@@ -1350,7 +1350,11 @@ class MatrixRepository internal constructor(
         require(!viewOnce || (meta.allowsViewOnce() && caption.isEmpty()))
         require(mediaExpiry == null || (!viewOnce && meta.supportsMediaTimer()))
         if (mediaExpiry != null && meta.kind == MessengerAttachmentKind.File) {
-            require(PrivateTextDocument.inspect(meta, bytes) != null)
+            if (meta.isPrivatePdf()) {
+                // Recheck the actual send buffer, even if the review already showed a page.
+                val page = checkNotNull(privatePdfPage(appContext, meta, bytes, 0))
+                page.bitmap.recycle()
+            } else require(PrivateTextDocument.inspect(meta, bytes) != null)
         }
         val target = operation<Pair<Connection, OpenTimeline>?>(null, "Verify the conversation before attaching a file.") {
             val c = requireConnection()
@@ -2369,7 +2373,7 @@ class MatrixRepository internal constructor(
             !queue.offer(item)) return
         scope.launch {
             while (isActive) {
-                delay(if (item.group == null) 650L else GROUP_DELIVERY_BATCH_MS)
+                delay(item.group?.batchDelay(self) ?: 650L)
                 gate.withLock {
                     if (closed || connection !== c) return@launch
                     val batch = queue.next()
@@ -2898,15 +2902,32 @@ class MatrixRepository internal constructor(
         AutomaticHistory.status(appContext, store, owner)
     }
 
-    internal suspend fun setHistorySchedule(owner: String, tree: android.net.Uri, key: String, confirmation: String) =
+    internal suspend fun setHistorySchedule(owner: String, tree: android.net.Uri, key: String, confirmation: String,
+        archiveCode: String? = null, selectedStore: String? = null) =
         withContext(Dispatchers.IO) {
             val store = gate.withLock { historyPlanStore(owner) }
+            if (selectedStore != null) check(selectedStore == store.storeId)
+            val archive = archiveCode?.let { input ->
+                check(selectedStore == store.storeId)
+                val sourceCode = normalizeHistoryCode(input)
+                val operation = kotlinx.coroutines.currentCoroutineContext()
+                fun active() {
+                    operation.ensureActive()
+                    check(historyStoreId(owner) == store.storeId && erasure.permitsSessionAccess())
+                }
+                historyArchiveChanges.withLock {
+                    val source = historyFile(owner)
+                    active()
+                    readHistoryIndex(source, owner, sourceCode, ::active)
+                    ScheduledArchive(sourceCode, source.inputStream().use { copyHistory(it, null, ::active) })
+                }
+            }
             // A slow documents provider must never hold the session lock or block sign-out.
             AutomaticHistory.requireWritable(appContext, tree)
             gate.withLock {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 check(historyPlanStore(owner).storeId == store.storeId)
-                AutomaticHistory.enable(appContext, store, owner, tree, key, confirmation)
+                AutomaticHistory.enable(appContext, store, owner, tree, key, confirmation, archive)
             }
         }
 
@@ -2974,7 +2995,6 @@ class MatrixRepository internal constructor(
     internal suspend fun writeHistory(owner: String, writer: HistoryWriter, automatic: Boolean = false,
         restored: RestoredHistoryExport? = null, progress: (String) -> Unit): HistoryCount =
         withContext(Dispatchers.IO) {
-            check(!automatic || restored == null)
             val requireRoster = automatic || restored != null
             val session = gate.withLock { safetySession(owner) }
             if (requireRoster) checkNotNull(withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } })
@@ -3854,23 +3874,41 @@ class MatrixRepository internal constructor(
         }
     }
 
-    private suspend fun applyLinkedDeletions(c: Connection, id: String, account: String, batch: Set<LinkedDeletion>) =
+    private suspend fun applyLinkedDeletions(c: Connection, id: String, account: String, batch: Set<LinkedChange>) =
         gate.withLock {
             if (closed || connection !== c || !c.recoveryConfirmed || !erasure.permitsSessionAccess() ||
                 state.value.recovery != MessengerRecovery.Ready || state.value.userId != account ||
                 id !in c.deletionWatches) return@withLock
             try {
                 val old = c.safety.policy
-                val next = old.withLinkedDeletions(batch)
+                val accepted = batch.filterTo(linkedSetOf()) { change ->
+                    change !is LinkedClear || acceptsLinkedClear(change)
+                }
+                val next = old.withLinkedDeletions(accepted)
                 if (next === old) return@withLock
                 val source = c.client.getRoom(id)?.use { roomSnapshot(c, it) }
                 if (source?.privateNotesForDeletion() != true || !erasure.permitsSessionAccess()) return@withLock
-                saveDeletion(c, next, opened?.takeIf { old.hidden[it.room.id] != next.hidden[it.room.id] })
+                saveDeletion(c, next, opened?.takeIf {
+                    old.hidden[it.room.id] != next.hidden[it.room.id] ||
+                        old.clearedThrough[it.room.id] != next.clearedThrough[it.room.id]
+                })
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 mutableState.update { it.copy(error = "Could not apply a linked deletion. Check this phone’s storage and reopen Messenger.") }
             }
         }
+
+    private fun acceptsLinkedClear(clear: LinkedClear): Boolean {
+        if (state.value.rooms.none { it.id == clear.room && it.encrypted && it.membership == MessengerMembership.Joined })
+            return false
+        // A newly linked device may have no keys for the older part of a chat.
+        // Check any locally available server row without fetching hidden history.
+        val slot = opened?.takeIf { it.room.id == clear.room } ?: return true
+        return synchronized(slot) {
+            slot.items.none { it != null && it.fromServer && it.message.id == clear.event &&
+                (!it.visible || it.message.timestampMillis != clear.through || !it.message.mayHideOnLinkedDevices()) }
+        }
+    }
 
     private fun saveDeletion(c: Connection, next: MessengerSafetyPolicy, slot: OpenTimeline?) {
         c.safety.save(next)
@@ -3885,9 +3923,27 @@ class MatrixRepository internal constructor(
         cancelSafetyPreview()
     }
 
-    private suspend fun requestLinkedDeletion(c: Connection, slot: OpenTimeline, target: MessengerMessage) {
-        if (!target.mayHideOnLinkedDevices() || !c.recoveryConfirmed ||
+    private fun currentLinkedClear(slot: OpenTimeline, clear: LinkedClear): Boolean = synchronized(slot) {
+        val current = state.value
+        !slot.closed && current.selectedRoomId == slot.room.id && clear.room == slot.room.id &&
+            clear.through <= System.currentTimeMillis() + 30_000L &&
+            LinkedClear.selected(slot.room.id, current.messages) == clear && slot.items.any {
+                it != null && it.visible && it.fromServer && it.message.id == clear.event &&
+                    it.message.timestampMillis == clear.through && it.message.mayHideOnLinkedDevices()
+            }
+    }
+
+    private suspend fun requestLinkedDeletion(c: Connection, slot: OpenTimeline, target: MessengerMessage?, clear: LinkedClear?) {
+        if (!c.recoveryConfirmed ||
             state.value.connection != MessengerConnection.Synced) fail("Reconnect before requesting a linked deletion.")
+        val change = if (target != null) {
+            if (clear != null || !target.mayHideOnLinkedDevices()) fail("Choose a delivered message.")
+            LinkedDeletion(slot.room.id, target.id)
+        } else {
+            if (clear == null || !currentLinkedClear(slot, clear))
+                fail("The chat changed or is still syncing. Reopen Clear chat and check the latest message.")
+            clear
+        }
         val notesId = ensurePersonalNotes(c)
         val account = c.client.userId()
         requireRoom(c, notesId).use { room ->
@@ -3897,17 +3953,20 @@ class MatrixRepository internal constructor(
             val current = state.value
             if (opened !== slot || current.selectedRoomId != slot.room.id || current.userId != account ||
                 current.connection != MessengerConnection.Synced || current.recovery != MessengerRecovery.Ready ||
-                !erasure.permitsSessionAccess() || current.messages.none {
+                !erasure.permitsSessionAccess() || (target != null && current.messages.none {
                     it.id == target.id && it.sender == target.sender && it.mayHideOnLinkedDevices()
-                }) fail("The chat changed. Check the message before trying again.")
-            val notice = LinkedDeletion(slot.room.id, target.id).notice(account, notes)
+                }) || (clear != null && !currentLinkedClear(slot, clear)))
+                fail("The chat changed. Check the latest message before trying again.")
+            val notice = change.notice(account, notes)
             room.sendRaw("m.room.message", notice.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
         }
     }
 
     internal suspend fun removeMessage(account: String, roomId: String, eventId: String?, everyone: Boolean,
-        linked: Boolean = false): Boolean {
-        if (linked && (everyone || eventId == null)) return false
+        linked: Boolean = false, clear: LinkedClear? = null): Boolean {
+        // Passing a missing message ID cannot turn a single-message request into a range.
+        if (clear != null && (!linked || eventId != null || clear.room != roomId)) return false
+        if (linked && (everyone || (eventId == null && clear == null))) return false
         val request = if (everyone) {
             val id = eventId ?: return false
             gate.withLock {
@@ -3947,13 +4006,13 @@ class MatrixRepository internal constructor(
                         room.redact(target.id, null)
                     }
                 }
-                if (linked) requestLinkedDeletion(c, slot, checkNotNull(target))
+                if (linked) requestLinkedDeletion(c, slot, target, clear)
                 val policy = c.safety.policy
                 val next = if (target == null) {
                     if (visible.any { it.delivery == MessengerDelivery.Queued || it.delivery == MessengerDelivery.Failed }) {
                         fail("Resolve unsent messages before clearing this conversation.")
                     }
-                    val through = visible.maxOfOrNull { it.timestampMillis } ?: return@operation false
+                    val through = clear?.through ?: visible.maxOfOrNull { it.timestampMillis } ?: return@operation false
                     policy.clear(roomId, through)
                 } else {
                     if (target.delivery !in setOf(MessengerDelivery.Sent, MessengerDelivery.Received)) return@operation false
@@ -4036,7 +4095,7 @@ class MatrixRepository internal constructor(
         val deletionWatches = mutableMapOf<String, LinkedDeletionWatch>()
         var retryDeletionsAt = 0L
         val deliveries = DeviceDeliveryQueue()
-        val groupDeliveries = DeviceDeliveryQueue()
+        val groupDeliveries = DeviceDeliveryQueue(groupQueue = true)
         val profiles = GroupProfileSync()
         val labels = GroupLabelCache()
         val checkedTimers = mutableSetOf<String>()

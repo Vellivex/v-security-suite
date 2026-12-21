@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.verticalScroll
@@ -159,6 +161,16 @@ private sealed interface PreviewContent {
 @Composable
 internal fun MessengerMediaPreview(attachment: MessengerAttachment, bytes: ByteArray, revealInChat: Boolean = false,
     documentControls: (@Composable () -> Unit)? = null): Unit = key(attachment, bytes) {
+    if (attachment.isPrivatePdf()) {
+        PrivatePdfPreview(attachment, bytes, if (revealInChat) null else documentControls)
+    } else {
+        OrdinaryMediaPreview(attachment, bytes, revealInChat, documentControls)
+    }
+}
+
+@Composable
+private fun OrdinaryMediaPreview(attachment: MessengerAttachment, bytes: ByteArray, revealInChat: Boolean,
+    documentControls: (@Composable () -> Unit)?) {
     val resources = LocalContext.current.resources
     val preview by produceState<PreviewContent>(PreviewContent.Loading, attachment, bytes) {
         value = withContext(Dispatchers.IO) {
@@ -217,6 +229,46 @@ private fun MediaPreviewContent(p: PreviewContent, name: String, bytes: ByteArra
         }
         is PreviewContent.PlainText -> DocumentPages(p.document, bytes)
         is PreviewContent.Playback -> key(bytes) { AttachmentPlayback(bytes, p.tracks) }
+    }
+}
+
+@Composable
+private fun PrivatePdfPreview(attachment: MessengerAttachment, bytes: ByteArray, controls: (@Composable () -> Unit)?) {
+    val app = LocalContext.current.applicationContext
+    var page by remember { mutableStateOf(0) }
+    var zoom by remember { mutableStateOf(false) }
+    key(page) {
+        var result by remember { mutableStateOf<PrivatePdfPage?>(null) }
+        var done by remember { mutableStateOf(false) }
+        LaunchedEffect(bytes, page) {
+            result = privatePdfPage(app, attachment, bytes, page)
+            done = true
+        }
+        val shown = result
+        Column(Modifier.fillMaxWidth()) {
+            if (!done) CircularProgressIndicator()
+            else if (shown == null) {
+                Text("This PDF page cannot be opened privately. Use Android 11 or later and an unprotected PDF of up to 64 pages and 4 MiB.")
+                if (page > 0) TextButton(onClick = { page-- }) { Text("Previous") }
+            } else {
+                val bitmap = shown.bitmap
+                val width = if (zoom) bitmap.width.dp else 0.dp
+                val aspect = bitmap.width.toFloat() / bitmap.height
+                val area = if (zoom) Modifier.horizontalScroll(rememberScrollState()) else Modifier
+                Box(Modifier.fillMaxWidth().heightIn(max = 430.dp).verticalScroll(rememberScrollState()).then(area)) {
+                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = "PDF page " + (page + 1),
+                        modifier = (if (zoom) Modifier.width(width) else Modifier.fillMaxWidth()).aspectRatio(aspect))
+                }
+                Text("Page " + (page + 1) + " of " + shown.count)
+                Row {
+                    TextButton(onClick = { if (page > 0) page-- }, enabled = page > 0) { Text("Previous") }
+                    TextButton(onClick = { if (page + 1 < shown.count) page++ },
+                        enabled = page + 1 < shown.count) { Text("Next") }
+                    TextButton(onClick = { zoom = !zoom }) { Text(if (zoom) "Fit" else "Zoom") }
+                }
+                controls?.invoke()
+            }
+        }
     }
 }
 

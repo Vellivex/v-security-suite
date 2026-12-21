@@ -47,19 +47,29 @@ try {
     [true,[false,false],[null,'awaitOffer']],
     [true,[false,false],['prestart','prestart']],
     [true,[false,false],['racing','denied']],
+    [false,[false,false],[null,null],true],
+    [false,[false,false],[null,null],false,0],
+    [true,[false,false],[null,null],false,1],
   );
-  for (const [video, consent, pauses = [null,null]] of cases) {
+  for (const [video, consent, pauses = [null,null], loseRoutes = false, hideCandidates = -1] of cases) {
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
     try {
       const pages = await Promise.all(contexts.map(context => context.newPage()));
-      const failures = [];
+      const failures = [], signals = [[],[]];
       for (const [i,page] of pages.entries()) {
         await page.exposeFunction('testSend', async message => {
-          await pages[1-i].evaluate(data => window.callReceive(JSON.parse(data)),message);
+          const event = JSON.parse(message);
+          signals[i].push(event.type + (event.restart ? '-restart' : ''));
+          if (loseRoutes && event.sdp && !event.restart) {
+            // Simulate a Wi-Fi path that vanishes after answer. The original
+            // descriptions have no usable path. The retry uses real host ICE.
+            event.sdp = event.sdp.replace(/^a=candidate:.*\r?\n/gm,'');
+          }
+          await pages[1-i].evaluate(data => window.callReceive(data),event);
         });
         await page.exposeFunction('testFailure', reason => failures.push(reason));
-        await page.addInitScript(({stunPort,turn,pause}) => {
+        await page.addInitScript(({stunPort,turn,pause,hide}) => {
           window.testTracks = [];
           window.testForeground = pause !== 'prestart';
           window.testCaptures = [];
@@ -80,6 +90,19 @@ try {
           };
           const Peer = window.RTCPeerConnection;
           window.RTCPeerConnection = class extends Peer {
+            // Mask only the first local candidate list on one endpoint.
+            // The other endpoint may already have a peer-reflexive route.
+            async setLocalDescription(description) {
+              this.hide = hide;
+              hide = false;
+              return super.setLocalDescription(description);
+            }
+            get localDescription() {
+              const value = super.localDescription;
+              if (!value || !this.hide) return value;
+              window.maskedRoute = true;
+              return {type:value.type,sdp:value.sdp.replace(/^a=candidate:.*\r?\n/gm,'')};
+            }
             constructor(config) {
               window.requestedIceServers = config.iceServers;
               if (config.iceServers.length) {
@@ -98,7 +121,7 @@ try {
           window.MessengerCall = {ready:()=>{},callActivity:(seat,token)=>window.receivedGestures.push([seat,token]),
             canCaptureCamera:()=>window.testForeground, cameraUnavailable:()=>{},
             send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;}};
-        }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i]});
+        }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i],hide:hideCandidates===i});
         await page.goto(origin);
       }
       const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause]) => {
@@ -119,12 +142,23 @@ try {
             .map(report => report.kind) : [];
           return {status:window.testStatus ?? 'waiting', inbound};
         })));
-        if (endpoints.every((endpoint,i) => endpoint.status === 'connected' && endpoint.inbound.includes('audio') &&
+        // WebRTC can recover audio before the async bridge callback for
+        // the second SDP arrives. Require both signals and live media.
+        const replied = !loseRoutes || (signals[0].includes('offer-restart') && signals[1].includes('answer-restart'));
+        if (replied && endpoints.every((endpoint,i) => endpoint.status === 'connected' && endpoint.inbound.includes('audio') &&
             (!video || pauses[1-i] || endpoint.inbound.includes('video')))) break;
         if (Date.now() >= deadline) assert.fail('No bidirectional media before timeout: '+JSON.stringify(endpoints));
         await new Promise(resolve => setTimeout(resolve,100));
       } while (true);
       assert.deepEqual(failures,[]);
+      if (hideCandidates >= 0) {
+        assert.equal(await pages[hideCandidates].evaluate(()=>window.maskedRoute),true);
+        for (const page of pages) assert.deepEqual(await page.evaluate(()=>window.testCaptures),[video]);
+      }
+      if (loseRoutes) {
+        assert.deepEqual(signals,[['offer','offer-restart'],['accept','answer','answer-restart']]);
+        for (const page of pages) assert.deepEqual(await page.evaluate(()=>window.testCaptures),[false]);
+      }
       for (const [i,pause] of pauses.entries()) if (pause) {
         const page = pages[i];
         assert(!endpoints[1-i].inbound.includes('video'),'Video leaked during audio negotiation');
@@ -182,6 +216,8 @@ try {
       }
       console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.'+
         (pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
+        (hideCandidates>=0?' Recovered after temporarily hiding local candidates on endpoint '+hideCandidates+'.':'')+
+        (loseRoutes?' Recovered from initial route loss with one ICE restart and no new capture.':'')+
         (turnFixture?' Both selected ICE candidates were authenticated TURN allocations.':''));
     } finally { await Promise.all(contexts.map(context=>context.close())); }
   }

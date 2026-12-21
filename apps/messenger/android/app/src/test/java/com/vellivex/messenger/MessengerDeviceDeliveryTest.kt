@@ -39,7 +39,7 @@ class MessengerDeviceDeliveryTest {
         val last = original.members.last()
         fun changed(member: MessengerGroupMember) = original.copy(members = original.members.dropLast(1) + member)
         assertFalse(candidate.eligible(changed(last.copy(membershipEvent = "\$rejoined")), own))
-        for (invalid in listOf(room, group(1), group(GROUP_DELIVERY_LIMIT + 1), group(GROUP_MAX_MEMBERS),
+        for (invalid in listOf(room, group(1), group(GROUP_DELIVERY_LIMIT + 1),
             original.copy(encrypted = false), original.copy(membership = MessengerMembership.Invited),
             original.copy(peerVerified = false), original.copy(canReadHistory = false),
             original.copy(selfNotes = true), original.copy(contactKeyChanged = true),
@@ -51,6 +51,35 @@ class MessengerDeviceDeliveryTest {
             assertFalse(candidate.eligible(invalid, own))
         }
         assertNull(original.groupDeliveryAudience("@other:example.test"))
+    }
+
+    @Test fun hundredMemberDeliveryIsCompactBoundedAndScopedToTheExactRoster() {
+        val full = group(100)
+        val audience = requireNotNull(full.groupDeliveryAudience(own))
+        val queue = DeviceDeliveryQueue(groupQueue = true)
+        val delays = mutableSetOf<Long>()
+        full.members.forEachIndexed { index, member ->
+            delays.add(audience.batchDelay(member.userId))
+            if (member.userId != own) queue.offer(DeliveryCandidate(full.id, member.userId,
+                "\$event$index", 2_000L, group = audience))
+        }
+        assertEquals(100, delays.size)
+        assertTrue(delays.all { it in 5_000L..17_000L })
+        val batches = generateSequence { queue.next().ifEmpty { null } }.toList()
+        assertEquals(7, batches.size)
+        assertEquals(99, batches.flatten().map { it.event }.toSet().size)
+        val reversed = full.copy(members = full.members.reversed()).groupDeliveryAudience(peer)
+        val other = full.copy(members = full.members.dropLast(1) + full.members.last().copy(membershipEvent = "\$new"))
+        for (batch in batches) {
+            val ids = batch.map { it.event }
+            val notice = encryptedDeliveryContent(ids, audience)
+            assertTrue(notice.toString().length < 600)
+            assertFalse(notice.toString().contains(peer))
+            assertEquals(ids.toSet(), deliveryTargets(notice, reversed))
+            assertNull(deliveryTargets(notice, other.groupDeliveryAudience(own)))
+            assertNull(deliveryTargets(notice, group(10).groupDeliveryAudience(own)))
+        }
+        assertNull(group(101).groupDeliveryAudience(own))
     }
 
     @Test fun groupNoticesAreHiddenControlsBoundToTheSameRosterWithoutNamesOrReadMarkers() {

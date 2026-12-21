@@ -233,3 +233,164 @@ for(const transition of ['native grant lost','pause delivered','combined permiss
     } finally {p.window.callStop();}
   });
 }
+
+// A deterministic clock simulates unavailable and late Wi-Fi routes without
+// contacting a resolver, a discovery provider or the authenticated service.
+function routeEndpoint({empty=0, relay=false}={}) {
+  const peers=[], sent=[], failures=[], captures=[], statuses=[];
+  const timers=new Map();
+  const sdp='a=fingerprint:sha-256 synthetic\r\n';
+  const host='a=candidate:1 1 udp 1 local-test.local 42000 typ host\r\n';
+  const audio={kind:'audio',enabled:true,stop(){this.enabled=false;}};
+  const stream={getTracks:()=>[audio], getAudioTracks:()=>[audio], getVideoTracks:()=>[]};
+  class Peer {
+    constructor(config){this.config=config;this.events=new Map();this.offers=[];peers.push(this);}
+    addEventListener(name,fn){this.events.set(name,fn);}
+    removeEventListener(name){this.events.delete(name);}
+    getConfiguration(){return this.config;}
+    async setRemoteDescription(d){this.remoteDescription=d;}
+    async createOffer(options){this.offers.push(options);return {type:'offer',sdp};}
+    async createAnswer(){return {type:'answer',sdp};}
+    async setLocalDescription(d){
+      this.iceGatheringState='complete';
+      this.localDescription={type:d.type,sdp:sdp+(empty-->0?'':host)};
+    }
+    addTrack(){}
+    close(){this.closed=true;}
+    lateCandidate(){this.localDescription.sdp+=host;this.events.get('icecandidate')?.();}
+    fail(){this.iceConnectionState='failed';this.oniceconnectionstatechange();}
+  }
+  const window={RTCPeerConnection:Peer,addEventListener(){},MessengerCall:{
+    ready(){},status:v=>statuses.push(v),failure:r=>failures.push(r),send:s=>sent.push(JSON.parse(s)),
+  }};
+  const navigator={mediaDevices:{async getUserMedia(options){captures.push(options);return stream;}}};
+  const setTimer=(fn,ms)=>{timers.set(fn,ms);return fn;};
+  vm.runInNewContext(script,{window,navigator,document:{getElementById:()=>({})},
+    RTCPeerConnection:Peer,setTimeout:setTimer,clearTimeout:id=>timers.delete(id)});
+  async function start(caller){
+    window.callStart(caller,false,false,relay?{urls:'turn:example.test'}:null,relay);
+    window.callReceive(caller?{type:'accept'}:{type:'offer',sdp:sdp+host});
+    await settle();
+  }
+  async function tick(ms){
+    const callback=[...timers.keys()].find(fn=>timers.get(fn)===ms);
+    assert.ok(callback,'expected active timer for '+ms+' ms');
+    timers.delete(callback);callback();await settle();
+  }
+  return {window,start,tick,sent,captures,peers,failures,statuses,timers,audio,sdp:sdp+host};
+}
+
+test('a late Wi-Fi candidate survives an early gathering-complete event and stop cancels gathering',async()=>{
+  const p=routeEndpoint({empty:1});
+  await p.start(true);
+  assert.deepEqual(p.sent,[]);
+  p.peers[0].lateCandidate();await settle();
+  assert.equal(p.sent.length,1);
+  assert.equal(p.sent[0].sdp,p.sdp);
+  assert.equal(p.peers[0].events.size,0);
+  p.window.callStop();
+  assert.equal(p.timers.size,0);
+  const cancelled=routeEndpoint({empty:1});
+  await cancelled.start(true);
+  cancelled.window.callStop();await settle();
+  assert.equal(cancelled.peers[0].events.size,0);
+  assert.equal(cancelled.timers.size,0);
+  assert.equal(cancelled.sent.length,0);
+  assert.equal(cancelled.captures.length,1);
+});
+
+for(const caller of [true,false]) test((caller?'caller':'recipient')+' regathers an empty LAN route without new consent or capture',async()=>{
+  const p=routeEndpoint({empty:1});
+  await p.start(caller);
+  p.window.callMute(true);
+  await p.tick(5000);
+  assert.equal(p.captures.length,1);
+  assert.equal(p.audio.enabled,false);
+  assert.equal(p.peers.length,caller?1:2);
+  assert.equal(p.peers.every(peer=>peer.config.iceServers.length===0),true);
+  if (caller) assert.equal(p.peers[0].offers[1].iceRestart,true);
+  else assert.equal(p.peers[0].closed,true);
+  assert.deepEqual(p.sent.map(event=>event.type),caller?['offer']:['accept','answer']);
+  assert.equal(p.sent.at(-1).sdp,p.sdp);
+  assert.deepEqual(p.failures,[]);
+  p.window.callStop();
+});
+
+test('a failed second route stays within the authenticated budget, never reenables the microphone',async()=>{
+  const p=routeEndpoint();
+  await p.start(true);
+  p.window.callMute(true);
+  p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart:true});
+  await settle();
+  p.peers[0].fail();p.peers[0].fail();await settle();
+  assert.equal(p.sent.length,2);
+  assert.equal(p.sent[1].restart,true);
+  assert.equal(p.peers[0].offers[1].iceRestart,true);
+  assert.equal(p.audio.enabled,false);
+  assert.equal(p.captures.length,1);
+  p.window.callReceive({type:'answer',sdp:p.sdp,restart:true});
+  await settle();
+  p.peers[0].fail();await settle();
+  assert.deepEqual(p.failures,['network']);
+  assert.equal(p.sent.length,2);
+  assert.equal(p.timers.size,0);
+});
+
+test('a silent older peer and a replayed restart never renegotiate a second time',async()=>{
+  const old=routeEndpoint();
+  await old.start(true);
+  old.window.callReceive({type:'answer',sdp:old.sdp});
+  await settle();old.peers[0].fail();await settle();
+  assert.deepEqual(old.failures,['network']);
+  assert.equal(old.sent.length,1);
+  const p=routeEndpoint();
+  await p.start(false);
+  assert.equal(p.sent[1].allowRestart,true);
+  const event={type:'offer',sdp:p.sdp,restart:true};
+  p.window.callReceive(event);await settle();
+  assert.equal(p.sent[2].restart,true);
+  p.window.callReceive(event);await settle();
+  assert.equal(p.sent.length,3);
+  assert.deepEqual(p.failures,['negotiation']);
+  assert.equal(p.captures.length,1);
+});
+
+test('missing routes have a bounded failure and relay-only never sends a direct candidate on retry',async()=>{
+  for (const relay of [true,false]) {
+    const p=routeEndpoint({empty:2,relay});
+    await p.start(true);await p.tick(5000);await p.tick(5000);
+    assert.deepEqual(p.sent,[]);
+    assert.deepEqual(p.failures,[relay?'route':'network']);
+    assert.equal(p.timers.size,0);
+    assert.equal(p.captures.length,1);
+  }
+  const p=routeEndpoint({empty:1,relay:true});
+  await p.start(false);
+  await p.tick(5000);
+  assert.deepEqual(p.sent,[{type:'accept'}]);
+  assert.ok(p.peers.every(peer=>peer.config.iceTransportPolicy==='relay'));
+  assert.deepEqual(p.failures,['route']);
+});
+
+test('a proven direct ICE pair survives a late WebView address list, while a relay still needs validated candidates',async()=>{
+  for(const relay of [false,true]) {
+    const p=routeEndpoint({empty:2,relay});
+    await p.start(false);
+    p.peers[0].iceConnectionState='connected';
+    p.peers[0].oniceconnectionstatechange();
+    assert.ok(!p.statuses.includes('connected'),'ICE alone is not two-way media');
+    await p.tick(5000);
+    if (relay) {
+      await p.tick(5000);
+      assert.deepEqual(p.failures,['route']);
+      assert.deepEqual(p.sent,[{type:'accept'}]);
+    } else {
+      assert.equal(p.peers.length,1);
+      assert.equal(p.sent[1].type,'answer');
+      assert.equal(p.sent[1].allowRestart,true);
+      assert.deepEqual(p.failures,[]);
+    }
+    p.window.callStop();
+    assert.equal(p.timers.size,0);
+  }
+});

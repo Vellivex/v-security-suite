@@ -145,6 +145,69 @@ class MessengerSafetyPolicyTest {
         }
     }
 
+    @Test fun linkedClearBindsTheLastDeliveredRowAndLeavesAllNewerMessagesAndRulesAlone() {
+        val notes = dm.copy(id = "!personal:example.test", peerId = null, selfNotes = true, canReadHistory = true)
+        val visible = MessengerMessage("\$anchor", peer, "Confidential", 201L, false, MessengerDelivery.Received)
+        val older = visible.copy(id = "\$older", timestampMillis = 91L)
+        val clear = checkNotNull(LinkedClear.selected(dm.id, listOf(visible, older)))
+        assertEquals(LinkedClear(dm.id, visible.id, 201L), clear)
+        assertNull(LinkedClear.selected(dm.id, emptyList()))
+        assertNull(LinkedClear.selected(dm.id, listOf(visible, older.copy(delivery = MessengerDelivery.Failed))))
+        assertNull(LinkedClear.selected(dm.id, listOf(visible.copy(delivery = MessengerDelivery.Queued))))
+        assertNull(LinkedClear.selected(dm.id, listOf(visible.copy(callRecord = true))))
+        assertNull(LinkedClear.selected(dm.id, listOf(visible.copy(id = "local"))))
+        assertNull(LinkedClear.selected(dm.id, listOf(visible.copy(timestampMillis = 0L))))
+        val notice = clear.notice(owner, notes)
+        assertEquals(clear, LinkedClear.read(notice, owner, owner, notes, 220L, 500L))
+        assertNull(LinkedDeletion.read(notice, owner, owner, notes))
+        assertFalse(notice.toString().contains(visible.text))
+        assertFalse(notice.toString().contains(peer))
+        assertFalse(clear.toString().contains(visible.id))
+        val local = MessengerSafetyPolicy(phoneUsers = setOf("@other:example.test"),
+            accountBlocks = AccountBlocks(emptySet(), setOf("!blocked:example.test")),
+            incomingTimers = IncomingTimers().change(dm.id, ChatExpiry.Hour, 50L),
+            sharedTimers = mapOf(group.id to SharedTextTimer("\$timer", 1L, ChatExpiry.Day)))
+            .clear(group.id, 90L).hide(dm.id, "\$local")
+        val batch = setOf(clear, LinkedClear(dm.id, older.id, older.timestampMillis), LinkedDeletion(group.id, "\$single"))
+        val result = local.withLinkedDeletions(batch)
+        assertEquals(local.clear(dm.id, 201L).hide(group.id, "\$single"), result)
+        assertFalse(result.allows(dm.id, owner, "\$old", 200L))
+        assertFalse(result.allows(dm.id, peer, visible.id, 201L))
+        assertTrue(result.allows(dm.id, peer, "\$later", 202L))
+        assertTrue(result.allows(group.id, peer, visible.id, 201L))
+        assertTrue(result.deleted(dm.id, "\$local", 300L))
+        val restored = MessengerSafetyPolicy.decode(result.encode())
+        assertEquals(result, restored)
+        assertSame(restored, restored.withLinkedDeletions(batch))
+        assertSame(restored, restored.withLinkedDeletions(setOf(LinkedClear(dm.id, older.id, 91L))))
+    }
+
+    @Test fun linkedClearRejectsMixedUnauthorisedOrFutureCutoffs() {
+        val notes = dm.copy(id = "!personal:example.test", peerId = null, selfNotes = true, canReadHistory = true)
+        val clear = LinkedClear(dm.id, "\$anchor", 100L)
+        val notice = clear.notice(owner, notes)
+        assertNull(LinkedClear.read(notice, owner, peer, notes, 100L))
+        assertNull(LinkedClear.read(notice, peer, peer, notes, 100L))
+        assertNull(LinkedClear.read(notice, owner, owner, notes, 99L))
+        assertNull(LinkedClear.read(notice, owner, owner, notes, 31_001L, 1_000L))
+        assertNull(LinkedClear.read(LinkedDeletion(dm.id, "\$one").notice(owner, notes), owner, owner, notes, 100L))
+        for (other in listOf(dm, group, notes.copy(id = "!other:example.test"), notes.copy(members = group.members),
+            notes.copy(peerVerified = false), notes.copy(encrypted = false), notes.copy(selfNotes = false),
+            notes.copy(membership = MessengerMembership.Invited))) {
+            assertNull(LinkedClear.read(notice, owner, owner, other, 100L))
+        }
+        for (entry in listOf("through" to -1, "through" to 0, "through" to 101, "through" to 2.5,
+            "through" to "99", "through" to true, "through" to Long.MAX_VALUE, "event" to "\$id\n",
+            "event" to "local", "room" to "other", "owner" to peer, "notes" to dm.id, "extra" to 5)) {
+            val changed = clear.notice(owner, notes)
+            changed.getJSONObject("com.vellivex.clear.v1").put(entry.first, entry.second)
+            assertNull(LinkedClear.read(changed, owner, owner, notes, 100L))
+        }
+        for (field in listOf("com.vellivex.hide.v1", "m.mentions", "m.relates_to", "body", "msgtype")) {
+            assertNull(LinkedClear.read(clear.notice(owner, notes).put(field, true), owner, owner, notes, 100L))
+        }
+    }
+
     @Test fun pendingMessagesAndCallControlsCannotRequestLinkedDeletion() {
         val delivered = MessengerMessage("\$event", peer, "Private", 100L, false, MessengerDelivery.Received)
         val own = delivered.copy(sender = owner, own = true, delivery = MessengerDelivery.Sent)

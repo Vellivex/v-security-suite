@@ -8,9 +8,9 @@ private const val DEVICE_DELIVERY_BODY = "Device delivery confirmation"
 private const val DELIVERY_BATCH = 16
 private const val DELIVERY_QUEUE = 64
 private const val DELIVERY_AGE = 10L * 60 * 1000
-// A group confirmation is broadcast to the whole room. Keep this optional traffic
-// to small groups, independently of the 100-member text and read indicator limit.
-internal const val GROUP_DELIVERY_LIMIT = 10
+// Large rooms stagger their encrypted confirmations and batch multiple senders
+// only when the complete, individually approved membership is identical.
+internal const val GROUP_DELIVERY_LIMIT = GROUP_MAX_MEMBERS
 internal const val GROUP_DELIVERY_BATCH_MS = 5_200L
 private const val DELIVERY_ROSTER = "com.vellivex.delivery.roster.v1"
 
@@ -80,9 +80,25 @@ internal data class GroupDeliveryAudience(val room: String, private val joins: L
     fun preferenceScope(): String = JSONArray().put(DELIVERY_ROSTER).put(room).apply {
         joins.forEach { put(JSONArray().put(it.first).put(it.second)) }
     }.toString()
-    fun revisions() = JSONArray(joins.map { it.second })
-    fun matches(values: JSONArray?): Boolean = values != null && values.length() == joins.size &&
-        joins.indices.all { values.opt(it) == joins[it].second }
+    fun batchDelay(own: String): Long {
+        if (joins.size <= 10) return GROUP_DELIVERY_BATCH_MS
+        val position = joins.indexOfFirst { it.first == own }
+        require(position >= 0)
+        return GROUP_DELIVERY_BATCH_MS + position * 110L
+    }
+    // Preserve the original format for older clients. Larger rooms use a
+    // compact roster fingerprint inside the encrypted notice, independent of
+    // event ID lengths. Include every account and its exact join revision.
+    fun revisions(): JSONArray {
+        if (joins.size <= 10) return JSONArray(joins.map { it.second })
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(preferenceScope().encodeToByteArray())
+        return JSONArray().put("roster-sha256-v1").put(java.util.Base64.getEncoder().encodeToString(hash))
+    }
+    fun matches(values: JSONArray?): Boolean {
+        val expected = revisions()
+        return values != null && values.length() == expected.length() &&
+            (0 until expected.length()).all { values.opt(it) == expected.opt(it) }
+    }
     override fun toString() = "GroupDeliveryAudience(private)"
 }
 
@@ -113,13 +129,14 @@ internal data class DeliveryCandidate(val room: String, val peer: String, val ev
 }
 
 // Only accessed under the repository's session mutex. Never persisted, never retried after account changes.
-internal class DeviceDeliveryQueue {
+internal class DeviceDeliveryQueue(private val groupQueue: Boolean = false) {
     private val waiting = linkedMapOf<String, DeliveryCandidate>()
     private var active = false
 
     /** Returns true only when a new drain task must be started. */
     fun offer(candidate: DeliveryCandidate): Boolean {
-        if (waiting.size >= DELIVERY_QUEUE || candidate.event in waiting) return false
+        val capacity = if (groupQueue) GROUP_MAX_MEMBERS + DELIVERY_BATCH else DELIVERY_QUEUE
+        if (waiting.size >= capacity || candidate.event in waiting) return false
         waiting[candidate.event] = candidate
         if (active) return false
         active = true
@@ -129,7 +146,8 @@ internal class DeviceDeliveryQueue {
     fun next(): List<DeliveryCandidate> {
         val first = waiting.values.firstOrNull() ?: run { active = false; return emptyList() }
         val batch = waiting.values.asSequence().filter {
-            it.room == first.room && it.peer == first.peer && it.group == first.group
+            it.room == first.room && it.group == first.group &&
+                (it.peer == first.peer || (groupQueue && first.group != null && first.group.contains(it.peer)))
         }.take(DELIVERY_BATCH).toList()
         batch.forEach { waiting.remove(it.event) }
         return batch

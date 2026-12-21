@@ -4,7 +4,8 @@
   const local = document.getElementById('local');
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
-  let watchdog, deadline, videoSender, mediaRelay;
+  let watchdog, deadline, videoSender, mediaRelay, retryTimer, stopGathering;
+  let restartAllowed = false, restarted = false, connected = false, localNamesOnly = false;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
@@ -16,6 +17,8 @@
     cameraChange++;
     clearTimeout(watchdog);
     clearTimeout(deadline);
+    clearTimeout(retryTimer);
+    stopGathering?.();
     if (stream) stream.getTracks().forEach(track => track.stop());
     if (pc) pc.close();
     mediaRelay = undefined;
@@ -27,7 +30,7 @@
     bridge.failure(reason);
   }
   function queue(fn) {
-    chain = chain.then(async () => { if (!closed) await fn(); }).catch(() => fail('media'));
+    chain = chain.then(async () => { if (!closed) await fn(); }).catch(() => fail(pc ? 'negotiation' : 'media'));
   }
   function watchCamera(track) {
     track.onended = () => {
@@ -82,35 +85,56 @@
       if (cameraWanted) pauseVideo();
     }
     local.srcObject = acquired;
+    deadline = setTimeout(() => fail(stage !== 'negotiated' ? 'negotiation' : routeFailure()), 35000);
+    buildTransport();
+  }
+  function buildTransport() {
     const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
     if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
     pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
     window.VellivexCallControls?.attach(pc,caller,0,(seat,token)=>bridge.callActivity(seat,token));
+    const transport = pc;
     pc.ontrack = event => {
-      if (closed || (event.track.kind === 'video' && !video)) return;
+      if (closed || transport !== pc || (event.track.kind === 'video' && !video)) return;
       // A camera negotiated without a live track may arrive without a stream
       // association. Never replace the microphone's player when video resumes.
       if (!remote.srcObject) {
         remote.srcObject = new MediaStream([event.track]);
-        remote.play().catch(() => fail('media'));
+        remote.play().catch(() => { if (transport === pc) fail('media'); });
       } else remote.srcObject.addTrack(event.track);
+      if (event.track.kind === 'audio') {
+        event.track.onunmute = checkConnection;
+        checkConnection();
+      }
     };
-    pc.oniceconnectionstatechange = () => {
-      if (closed) return;
+    function checkConnection() {
+      if (closed || transport !== pc) return;
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
+        // A working ICE pair alone is insufficient. Wait for the secure
+        // transport and an incoming microphone track before showing Connected.
+        if ((pc.connectionState && pc.connectionState !== 'connected') ||
+            !remote.srcObject?.getAudioTracks().some(t => !t.muted && t.readyState === 'live')) return;
+        connected = true;
         clearTimeout(watchdog);
         clearTimeout(deadline);
+        clearTimeout(retryTimer);
         bridge.status('connected');
       } else if (state === 'failed') {
-        fail('route');
-      } else if (state === 'disconnected') {
+        if (connected || (restarted && stage === 'negotiated')) return fail(routeFailure());
+        if (caller && stage === 'negotiated') {
+          if (!restartAllowed) return fail(routeFailure());
+          restart();
+        } else bridge.status('reconnecting');
+      } else if (connected && state === 'disconnected') {
         clearTimeout(watchdog);
         watchdog = setTimeout(() => fail('route'), 10000);
         bridge.status('reconnecting');
       }
-    };
+    }
+    pc.oniceconnectionstatechange = checkConnection;
+    pc.onconnectionstatechange = checkConnection;
     for (const track of stream.getTracks()) {
       if (track.kind === 'video') watchCamera(track);
       else track.onended = () => fail('media');
@@ -123,31 +147,105 @@
       videoSender = pc.addTransceiver('video', {direction:'sendrecv', streams:[stream]}).sender;
     }
     bridge.status('connecting');
-    deadline = setTimeout(() => fail('route'), 35000);
   }
-  async function sendDescription(description) {
+  function onlyLocalNames(sdp) {
+    const candidates = sdp.split(/\r?\n/).filter(line => line.startsWith('a=candidate:'));
+    return candidates.length > 0 && candidates.every(line => /\.local\.?\s/i.test(line));
+  }
+  function routeFailure() {
+    return !relayOnly && localNamesOnly ? 'network' : 'route';
+  }
+  function restart() {
+    queue(async () => {
+      // Only the caller can restart. One attempt fits the encrypted service's
+      // two offers and three replies (including accept). Older peers never opt in.
+      if (connected || restarted || !caller || !restartAllowed || stage !== 'negotiated') return;
+      restarted = true;
+      stage = 'awaitAnswer';
+      bridge.status('reconnecting');
+      await sendDescription(await pc.createOffer({iceRestart:true}));
+    });
+  }
+  async function gather(description) {
     await pc.setLocalDescription(description);
     if (closed) return;
-    // Send one authenticated SDP with gathered candidates. The relay never sees candidate addresses.
-    if (pc.iceGatheringState !== 'complete') {
+    // Some WebViews publish "complete" before localDescription contains
+    // candidates, particularly during an ICE restart. Watch both events and
+    // read back the browser's SDP, never manufacture or de-obfuscate routes.
+    if (pc.iceGatheringState !== 'complete' || !pc.localDescription?.sdp.includes('a=candidate:')) {
       await new Promise(resolve => {
         const timer = setTimeout(done, 5000);
         function done() {
           clearTimeout(timer);
-          pc.removeEventListener('icegatheringstatechange', changed);
+          pc.removeEventListener?.('icegatheringstatechange', changed);
+          pc.removeEventListener?.('icecandidate', changed);
+          stopGathering = undefined;
           resolve();
         }
-        function changed() { if (pc.iceGatheringState === 'complete') done(); }
-        pc.addEventListener('icegatheringstatechange', changed);
+        function changed() {
+          if (pc.iceGatheringState === 'complete' && pc.localDescription?.sdp.includes('a=candidate:')) done();
+        }
+        stopGathering = done;
+        pc.addEventListener?.('icegatheringstatechange', changed);
+        pc.addEventListener?.('icecandidate', changed);
         changed();
       });
     }
+  }
+  async function sendDescription(description, remoteOffer) {
+    await gather(description);
+    if (closed) return;
+    // A direct answerer can already have a peer-reflexive path before
+    // WebView lists local candidates. Keep that proven ICE transport and its
+    // certificate. A relay-only call always needs validated relay candidates.
+    const pairedAnswer = !caller && !relayOnly &&
+      (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
+    if (!pairedAnswer && !restarted && !pc.localDescription?.sdp.includes('a=candidate:')) {
+      // No address was published. Regather once on the same local capture,
+      // preserving the user's original relay policy, mute and camera choices.
+      bridge.status('reconnecting');
+      if (caller) {
+        await gather(await pc.createOffer({iceRestart:true}));
+      } else {
+        // An answerer cannot initiate an ICE restart. Replace only its
+        // unannounced transport and apply the same authenticated offer.
+        const previous = pc;
+        pc = null;
+        previous.close();
+        remote.srcObject = null;
+        videoSender = null;
+        buildTransport();
+        if (closed) return;
+        await applyRemote(remoteOffer);
+        if (closed) return;
+        await gather(await pc.createAnswer());
+      }
+    }
     if (closed) return;
     const desc = pc.localDescription;
-    if (!desc.sdp || desc.sdp.length > 65000 || !desc.sdp.includes('a=fingerprint:sha-256 ') ||
-        !desc.sdp.includes('a=candidate:')) return fail('route');
-    if (relayOnly && !window.VellivexCallControls?.relayDescription(desc.sdp)) return fail('route');
-    bridge.send(JSON.stringify({type:desc.type,sdp:desc.sdp}));
+    if (!desc?.sdp || desc.sdp.length > 65000 || !desc.sdp.includes('a=fingerprint:sha-256 '))
+      return fail('negotiation');
+    if (!pairedAnswer && !desc.sdp.includes('a=candidate:')) return fail(relayOnly ? 'route' : 'network');
+    if (relayOnly && (pc.getConfiguration?.().iceTransportPolicy !== 'relay' ||
+        !window.VellivexCallControls?.relayDescription(desc.sdp))) return fail('route');
+    localNamesOnly ||= onlyLocalNames(desc.sdp);
+    const message = {type:desc.type,sdp:desc.sdp};
+    if (restarted) message.restart = true;
+    else if (!caller) message.allowRestart = true;
+    bridge.send(JSON.stringify(message));
+  }
+  async function applyRemote(event) {
+    await pc.setRemoteDescription({type:event.type,sdp:event.sdp});
+    if (closed) return;
+    localNamesOnly ||= onlyLocalNames(event.sdp);
+    if (event.type === 'offer' && video && !videoSender) {
+      // Use the caller's video section, not a second unmatched transceiver.
+      const slot = pc.getTransceivers().find(t => t.receiver.track.kind === 'video' && t.mid !== null);
+      if (!slot) throw Error();
+      slot.direction = 'sendrecv';
+      videoSender = slot.sender;
+      videoSender.setStreams?.(stream);
+    }
   }
   window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true) => {
     if (closed || ready) return;
@@ -170,24 +268,25 @@
       await sendDescription(await pc.createOffer());
       return;
     }
-    const offer = stage === 'awaitOffer' && event.type === 'offer';
-    const answer = stage === 'awaitAnswer' && event.type === 'answer';
+    const retry = event.restart === true;
+    const offer = !caller && event.type === 'offer' &&
+      ((!retry && stage === 'awaitOffer') || (retry && !restarted && stage === 'negotiated'));
+    const answer = caller && stage === 'awaitAnswer' && event.type === 'answer' && retry === restarted;
     if ((!offer && !answer) || typeof event.sdp !== 'string' || event.sdp.length > 65000 ||
-        !event.sdp.includes('a=fingerprint:sha-256 ')) throw Error();
+        !event.sdp.includes('a=fingerprint:sha-256 ')) return fail('negotiation');
+    stage = 'negotiating';
+    if (offer && !retry) await makePeer();
+    if (closed) return;
+    if (retry) restarted = true;
+    await applyRemote(event);
+    if (closed) return;
+    if (offer) await sendDescription(await pc.createAnswer(), event);
+    if (closed) return;
     stage = 'negotiated';
-    if (offer) await makePeer();
-    if (closed) return;
-    await pc.setRemoteDescription({type:event.type,sdp:event.sdp});
-    if (closed) return;
-    if (offer && video && !videoSender) {
-      // Use the caller's video section, not a second unmatched transceiver.
-      const slot = pc.getTransceivers().find(t => t.receiver.track.kind === 'video' && t.mid !== null);
-      if (!slot) throw Error();
-      slot.direction = 'sendrecv';
-      videoSender = slot.sender;
-      videoSender.setStreams?.(stream);
+    if (answer && !retry && event.allowRestart === true && !connected) {
+      restartAllowed = true;
+      retryTimer = setTimeout(restart, 6500);
     }
-    if (offer) await sendDescription(await pc.createAnswer());
   });
   window.callMute = value => {
     if (stream) stream.getAudioTracks().forEach(track => { track.enabled = !value; });

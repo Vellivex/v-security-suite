@@ -109,6 +109,43 @@ class MessengerLinkedDevicesTest {
                 it.messages.any { m -> m.id == localOnly.id }
             }
             assertFalse(linked.state.value.messages.any { it.id == received.id })
+            // A clear needs a separate explicit choice. A message received while
+            // the confirmation is open must never silently expand its range.
+            val previous = checkNotNull(LinkedClear.selected(room, original.state.value.messages))
+            val latest = "Through this message $id"
+            assertTrue(peer.sendMessage(latest))
+            for (receiver in listOf(original, linked)) {
+                receiver.await("the message at the clear boundary") {
+                    it.messages.any { m -> m.text == latest && m.delivery == MessengerDelivery.Received }
+                }
+            }
+            val clear = checkNotNull(LinkedClear.selected(room, original.state.value.messages))
+            assertNotEquals(previous, clear)
+            assertFalse(original.removeMessage(oldSession.userId, room, null, everyone = false, linked = true, clear = previous))
+            assertFalse(original.removeMessage(oldSession.userId, room, null, everyone = false, clear = clear))
+            assertFalse(original.removeMessage(oldSession.userId, room, null, everyone = true, linked = true, clear = clear))
+            assertFalse(original.removeMessage(oldSession.userId, room, clear.event, everyone = false, linked = true, clear = clear))
+            assertFalse(original.removeMessage(oldSession.userId, room, null, everyone = false, linked = true, clear = clear.copy(room = notes)))
+            assertTrue(original.state.value.messages.any { it.text == latest })
+            val cleared = original.removeMessage(oldSession.userId, room, null, everyone = false, linked = true, clear = clear)
+            assertTrue("Linked chat clear failed. " + original.state.value.error.orEmpty(), cleared)
+            linked.await("the linked phone to hide the same chat history without opening Notes") {
+                it.selectedRoomId == room && it.messages.isEmpty() &&
+                    linked.safetyPolicy(newSession.userId)?.clearedThrough?.get(room) == clear.through
+            }
+            assertTrue(original.state.value.messages.isEmpty())
+            assertTrue(peer.state.value.messages.any { it.id == received.id })
+            assertTrue(peer.state.value.messages.any { it.text == latest })
+            val later = "After clearing $id"
+            assertTrue(peer.sendMessage(later))
+            for (receiver in listOf(original, linked)) {
+                receiver.await("new messages after a linked clear") { it.messages.singleOrNull()?.text == later }
+            }
+            assertTrue(linked.openRoom(notes))
+            assertTrue(linked.openRoom(room))
+            linked.await("replaying Notes to preserve later messages") { it.messages.singleOrNull()?.text == later }
+            assertTrue(peer.state.value.messages.any { it.text == latest })
+            assertTrue(peer.state.value.rooms.none { it.id == notes })
             assertTrue(original.changeBlock(oldSession.userId, contact, group = false, block = true))
             assertTrue(linked.refreshBlocks(newSession.userId))
             assertTrue("Local-only rules must never be uploaded", linked.state.value.rooms.any { it.id == room })

@@ -32,6 +32,14 @@ internal class HistoryReceipt(val document: String, val name: String, val digest
         actualName == name && MessageDigest.isEqual(digest, actualDigest)
 }
 
+// Stored only inside the Android Keystore-protected plan. A new import,
+// even with the same code, requires a new explicit choice.
+internal class ScheduledArchive(val code: String, val digest: ByteArray) {
+    init { require(historyHex.matches(code) && digest.size == 32) }
+    fun matches(actual: ByteArray) = MessageDigest.isEqual(digest, actual)
+    override fun toString() = "ScheduledArchive(redacted)"
+}
+
 internal class HistoryPlan(
     val job: UUID,
     val owner: String,
@@ -41,16 +49,18 @@ internal class HistoryPlan(
     val verifiedAt: Long = 0L,
     val failed: Boolean = false,
     val needsCleanup: Boolean = false,
+    val archive: ScheduledArchive? = null,
 ) {
     init {
+        require(archive == null || !confirmedHistoryCode(code, archive.code))
         require(matrixUserId(owner) == owner && historyHex.matches(code))
         require(folder.startsWith("content://") && folder.length <= 4096 && folder.none { it.isISOControl() })
         require(receipts.size <= HISTORY_KEEP && receipts.distinctBy { it.document }.size == receipts.size)
         require(receipts.distinctBy { it.name }.size == receipts.size && verifiedAt >= 0L)
     }
 
-    fun markFailed() = HistoryPlan(job, owner, folder, code, receipts, verifiedAt, true, needsCleanup)
-    fun markCleanup() = HistoryPlan(job, owner, folder, code, receipts, verifiedAt, failed, true)
+    fun markFailed() = HistoryPlan(job, owner, folder, code, receipts, verifiedAt, true, needsCleanup, archive)
+    fun markCleanup() = HistoryPlan(job, owner, folder, code, receipts, verifiedAt, failed, true, archive)
     fun matches(worker: UUID, user: String) = worker == job && user == owner
 
     /** Only rotate after readback, before pruning an older copy. Never overwrite or prune a reused ID. */
@@ -58,14 +68,14 @@ internal class HistoryPlan(
         require(MessageDigest.isEqual(file.digest, expected))
         require(now > 0 && receipts.none { it.document == file.document || it.name == file.name })
         val next = listOf(file) + receipts
-        return HistoryPlan(job, owner, folder, code, next.take(HISTORY_KEEP), now, needsCleanup = needsCleanup) to
+        return HistoryPlan(job, owner, folder, code, next.take(HISTORY_KEEP), now, needsCleanup = needsCleanup, archive = archive) to
             next.getOrNull(HISTORY_KEEP)
     }
 
     fun encode(): ByteArray {
         val buffer = ByteArrayOutputStream()
         DataOutputStream(buffer).use { data ->
-            data.writeInt(1)
+            data.writeInt(if (archive == null) 1 else 2)
             data.writeLong(job.mostSignificantBits)
             data.writeLong(job.leastSignificantBits)
             data.writeUTF(owner)
@@ -80,6 +90,7 @@ internal class HistoryPlan(
                 data.writeUTF(item.name)
                 data.write(item.digest)
             }
+            archive?.let { data.writeUTF(it.code); data.write(it.digest) }
         }
         return buffer.toByteArray().also { check(it.size <= HISTORY_PLAN_BYTES) }
     }
@@ -88,7 +99,7 @@ internal class HistoryPlan(
         fun decode(bytes: ByteArray): HistoryPlan {
             require(bytes.size in 1..HISTORY_PLAN_BYTES)
             return DataInputStream(ByteArrayInputStream(bytes)).use { data ->
-                require(data.readInt() == 1)
+                val version = data.readInt().also { require(it == 1 || it == 2) }
                 val job = UUID(data.readLong(), data.readLong())
                 val owner = data.readUTF()
                 val root = data.readUTF()
@@ -101,8 +112,10 @@ internal class HistoryPlan(
                 val receipts = List(count) {
                     HistoryReceipt(data.readUTF(), data.readUTF(), ByteArray(32).also { data.readFully(it) })
                 }
+                val archive = if (version == 2) ScheduledArchive(data.readUTF(),
+                    ByteArray(32).also { data.readFully(it) }) else null
                 require(data.read() == -1)
-                HistoryPlan(job, owner, root, code, receipts, time, failed, cleanup)
+                HistoryPlan(job, owner, root, code, receipts, time, failed, cleanup, archive)
             }
         }
     }

@@ -104,6 +104,8 @@ class MessengerApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // The isolated PDF renderer must not initialise account, call or erasure services.
+        if (android.os.Build.VERSION.SDK_INT >= 28 && android.os.Process.isIsolated()) return
         scheduleRetiredHardenedCleanup(this)
         clearMessengerVoiceDrafts(this)
         initializeMessengerPlatform(this)

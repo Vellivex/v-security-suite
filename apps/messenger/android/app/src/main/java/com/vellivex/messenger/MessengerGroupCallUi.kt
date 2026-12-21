@@ -162,7 +162,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
     if (request != null && foreground && active == null && confirmed == null && pending == null && !calls.groupCallActive && calls.current == null) {
         val invite = request.invitation
         val mode = if (request.video) "video" else "voice"
-        var discover by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
+        var discover by remember(invite?.call?.id, request.room.id, request.video, relayOnly) { mutableStateOf(app.alertPreferences.discoverNetworks) }
         var startMuted by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
         var withoutCamera by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
         var retry by remember(invite?.call?.id, request.room.id) { mutableStateOf(0) }

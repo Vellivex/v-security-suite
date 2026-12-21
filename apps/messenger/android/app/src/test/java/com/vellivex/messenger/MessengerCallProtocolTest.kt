@@ -52,9 +52,26 @@ class MessengerCallProtocolTest {
         assertFalse(call.established)
     }
 
-    @Test fun onlyEstablishedCallsRetryTransientReadsAndTheBudgetIsBounded() {
+    @Test fun aTransientSetupReadCanRecoverWithoutExtendingTheInvitation() {
         val call = MessengerCallContinuity()
+        val window = MessengerAnswerWindow(1_400L, 100L, 0L)
+        assertNull(call.retryPollAfter(MessengerCallRelay.RelayError(401)))
+        assertNull(call.retryPollAfter(MessengerCallRelay.RelayError(403)))
+        assertNull(call.retryPollAfter(SSLHandshakeException("Untrusted issuer")))
+        assertNull(call.retryPollAfter(IOException("Invalid call response.")))
+        assertEquals(400L, call.retryPollAfter(SocketException()))
+        assertEquals(1_000L, call.retryPollAfter(MessengerCallRelay.RelayError(504)))
+        assertNull(call.retryPollAfter(SocketTimeoutException()))
+        assertFalse(window.isOpen(1_200L, 1_400L))
+        assertFalse(call.established)
+        call.pollSucceeded()
+        assertEquals(400L, call.retryPollAfter(UnknownHostException()))
+        assertEquals(1_000L, call.retryPollAfter(EOFException()))
         assertNull(call.retryPollAfter(SocketException()))
+    }
+
+    @Test fun establishedCallNetworkRetriesRemainBounded() {
+        val call = MessengerCallContinuity()
         call.mediaChanged(true, 2_000L)
         assertEquals(750L, call.retryPollAfter(SocketTimeoutException()))
         call.mediaChanged(false, 3_000L)

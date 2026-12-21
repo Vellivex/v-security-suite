@@ -92,7 +92,8 @@ class MessengerRingingActivity : ComponentActivity() {
         val direct = app.repository.incomingCall.value
         val id = MessengerCallNotifications.ringingCallId(intent)
         if (id != null) return direct?.takeIf {
-            it.callId == id && it.callee == self && it.expiresAt > System.currentTimeMillis() &&
+            it.callId == id && app.calls.current == null && !app.calls.groupCallActive &&
+                state.allowsRinging(it, System.currentTimeMillis()) && state.permitsIncomingAnswer(it) &&
                 !app.alertPreferences.isMuted(self, it.roomId)
         }?.let { Ring(it.video, it.expiresAt, false) }
 
@@ -132,6 +133,7 @@ class MessengerRingingActivity : ComponentActivity() {
     }
 
     private fun answer() {
+        if (answering || isFinishing || isDestroyed) return
         val request = intent
         if (liveCall(request) == null) { finish(); return }
         answering = true
@@ -149,13 +151,14 @@ class MessengerRingingActivity : ComponentActivity() {
         if (keyguard?.isKeyguardLocked == true) {
             keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
                 override fun onDismissSucceeded() = openMessenger()
-                override fun onDismissCancelled() { answering = false }
-                override fun onDismissError() { answering = false }
+                override fun onDismissCancelled() { if (intent === request) answering = false }
+                override fun onDismissError() { if (intent === request) answering = false }
             })
         } else openMessenger()
     }
 
     private fun decline() {
+        if (answering || isFinishing || isDestroyed) return
         val alert = liveCall(intent)
         if (alert != null) {
             val next = if (alert.group) MessengerGroupCallNotifications.declineFromRinging(this, intent)

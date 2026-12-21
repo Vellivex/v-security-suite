@@ -144,9 +144,10 @@ class MessengerBackgroundSyncService : Service() {
         }
         scope.launch {
             combine(repository.incomingCall, appVisible, messenger.alertPreferences.revision,
-                repository.state) { call, visible, _, current ->
+                repository.state, MessengerCallNotifications.actionRevision) { call, visible, _, current, _ ->
                 if (call != null && current.allowsRinging(call, System.currentTimeMillis()) &&
-                    canRing(call.callee, call.roomId)) call to visible else null
+                    current.permitsIncomingAnswer(call) && canRing(call.callee, call.roomId))
+                    call to (visible || MessengerCallNotifications.handled(call)) else null
             }.distinctUntilChanged().collect { pending ->
                 if (pending == null || pending.second) {
                     if (postedCall != null) notifications.cancel(MessengerCallNotifications.ID)
@@ -156,6 +157,9 @@ class MessengerBackgroundSyncService : Service() {
                     else MessengerCallNotifications.retainOnly(pending.first)
                 } else {
                     val call = pending.first
+                    // The flow can conflate a hang-up followed immediately by
+                    // a verified redial. Reset only the old card's alert state.
+                    if (postedCall != null && postedCall != call.callId) notifications.cancel(MessengerCallNotifications.ID)
                     postNotification(MessengerCallNotifications.ID, MessengerCallNotifications.notification(this@MessengerBackgroundSyncService, call))
                     postedCall = call.callId
                 }

@@ -98,17 +98,20 @@ internal class HistoryOutcome(
     val restoredAdded: Int = 0, val restoredExcluded: Int = 0,
 )
 
-internal class HistoryOutput(val checkActive: () -> Unit, val create: () -> Uri)
+internal class HistoryOutput(val checkActive: () -> Unit, val create: () -> Uri,
+    val archive: ScheduledArchive? = null)
 
 internal suspend fun MatrixRepository.transferHistory(
     resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput? = null,
     localCode: String? = null, progress: (String) -> Unit,
 ): HistoryOutcome {
     if (request.action == HistoryAction.ExportWithRestored) {
-        // A picker result is bound to this sign-in. A schedule never inherits this consent or source key.
-        require(request.store != null && background == null && localCode != null)
+        // A manual export cannot grant a future worker access. Only an explicitly
+        // bound schedule may include the same, unchanged archive on this account.
+        require(request.store != null && localCode != null)
+        if (background != null) require(background.archive?.code == localCode)
         return historyArchiveChanges.withLock {
-            transferCheckedHistory(resolver, request, code, null, localCode, progress)
+            transferCheckedHistory(resolver, request, code, background, localCode, progress)
         }
     }
     return transferCheckedHistory(resolver, request, code, background, localCode, progress)
@@ -144,7 +147,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
         active()
     }
     check(request.valid() && request.action != HistoryAction.Schedule)
-    check(background == null || request.action == HistoryAction.Export)
+    check(background == null || (exporting && (background.archive != null) == includeRestored))
     active()
     if (request.action == HistoryAction.Reopen || request.action == HistoryAction.SaveAttachment) {
         val index = readHistoryIndex(saved, owner, code, ::active)
@@ -172,6 +175,9 @@ private suspend fun MatrixRepository.transferCheckedHistory(
         if (exporting) {
             val restored = if (includeRestored) {
                 progress("Verifying the archive on this phone…")
+                background?.archive?.let { source ->
+                    check(saved.inputStream().use { source.matches(copyHistory(it, null, ::active)) })
+                }
                 RestoredHistoryExport(saved, owner, checkNotNull(localCode), code, ::active)
             } else null
             stage.outputStream().use { output ->

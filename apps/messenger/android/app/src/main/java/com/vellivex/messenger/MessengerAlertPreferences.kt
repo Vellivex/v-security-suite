@@ -30,9 +30,27 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     } catch (_: Exception) { true }
 
     @Synchronized fun setRelayOnly(value: Boolean): Boolean {
-        relaySaveFailed = try { !store.edit().putBoolean("calls_relay_only", value).commit() } catch (_: Exception) { true }
+        relaySaveFailed = try { !store.edit().putBoolean("calls_relay_only", value).apply {
+            if (value) remove("calls_network_help")
+        }.commit() } catch (_: Exception) { true }
         changes.value++
         return !relaySaveFailed
+    }
+
+    // This is separate from a one-call choice. Notification answers have no
+    // checkbox, so only an explicit, saved opt-in may enable discovery there.
+    @Volatile private var discoverySaveFailed = false
+    val discoverNetworks: Boolean get() = !relayOnly && !discoverySaveFailed && try {
+        store.getBoolean("calls_network_help", false)
+    } catch (_: Exception) { false }
+
+    @Synchronized fun setDiscoverNetworks(value: Boolean): Boolean {
+        if (value && relayOnly) return false
+        discoverySaveFailed = try {
+            !store.edit().putBoolean("calls_network_help", value).commit()
+        } catch (_: Exception) { true }
+        changes.value++
+        return !discoverySaveFailed
     }
 
     val previews: Boolean get() = store.getBoolean("preview_unlocked", false)
