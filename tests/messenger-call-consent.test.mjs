@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 
 const script = await readFile(new URL('../apps/messenger/android/app/src/main/assets/messenger-call/client.js',import.meta.url),'utf8');
+const controls = await readFile(new URL('../apps/messenger/android/app/src/main/assets/messenger-call/controls.js',import.meta.url),'utf8');
 
 function endpoint() {
   const captures = [], networks = [], sent = [];
@@ -236,8 +237,10 @@ for(const transition of ['native grant lost','pause delivered','combined permiss
 
 // A deterministic clock simulates unavailable and late Wi-Fi routes without
 // contacting a resolver, a discovery provider or the authenticated service.
-function routeEndpoint({empty=0, relay=false}={}) {
+function routeEndpoint({empty=0, relay=false, channel}={}) {
   const peers=[], sent=[], failures=[], captures=[], statuses=[], listeners={};
+  const activities=[];
+  let now=0;
   const timers=new Map();
   const incoming={kind:'audio',readyState:'live',muted:false};
   class MediaStream {
@@ -250,6 +253,7 @@ function routeEndpoint({empty=0, relay=false}={}) {
   const stream={getTracks:()=>[audio], getAudioTracks:()=>[audio], getVideoTracks:()=>[]};
   class Peer {
     constructor(config){this.config=config;this.events=new Map();this.offers=[];peers.push(this);}
+    createDataChannel(label){assert.equal(label,channel.label);return channel;}
     addEventListener(name,fn){this.events.set(name,fn);}
     removeEventListener(name){this.events.delete(name);}
     getConfiguration(){return this.config;}
@@ -276,11 +280,14 @@ function routeEndpoint({empty=0, relay=false}={}) {
   }
   const window={RTCPeerConnection:Peer,addEventListener(key,fn){listeners[key]=fn;},MessengerCall:{
     ready(){},status:v=>statuses.push(v),failure:r=>failures.push(r),send:s=>sent.push(JSON.parse(s)),
+    callActivity:(seat,value)=>activities.push([seat,value]),
   }};
   const navigator={mediaDevices:{async getUserMedia(options){captures.push(options);return stream;}}};
   const setTimer=(fn,ms)=>{timers.set(fn,ms);return fn;};
-  vm.runInNewContext(script,{window,navigator,MediaStream,document:{getElementById:()=>({play:async()=>{}})},
-    RTCPeerConnection:Peer,setTimeout:setTimer,clearTimeout:id=>timers.delete(id)});
+  const context=vm.createContext({window,navigator,MediaStream,document:{getElementById:()=>({play:async()=>{}})},
+    RTCPeerConnection:Peer,setTimeout:setTimer,clearTimeout:id=>timers.delete(id),performance:{now:()=>now}});
+  if(channel) vm.runInContext(controls,context);
+  vm.runInContext(script,context);
   async function start(caller){
     window.callStart(caller,false,false,relay?{urls:'turn:example.test'}:null,relay);
     window.callReceive(caller?{type:'accept'}:{type:'offer',sdp:sdp+host});
@@ -292,7 +299,7 @@ function routeEndpoint({empty=0, relay=false}={}) {
     timers.delete(callback);callback();await settle();
   }
   return {window,start,tick,sent,captures,peers,failures,statuses,timers,audio,sdp:sdp+host,
-    incoming,navigator,listeners};
+    incoming,navigator,listeners,activities,elapse:ms=>{now+=ms;}};
 }
 
 test('a late Wi-Fi candidate survives an early gathering-complete event and stop cancels gathering',async()=>{
@@ -410,8 +417,8 @@ test('a proven direct ICE pair survives a late WebView address list, while a rel
   }
 });
 
-async function establishedRoute(caller=true, allowRestart=true) {
-  const p=routeEndpoint();
+async function establishedRoute(caller=true, allowRestart=true, channel) {
+  const p=routeEndpoint({channel});
   await p.start(caller);
   if(caller) p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart});
   await settle();
@@ -596,4 +603,142 @@ test('a failed or delayed audio sample cannot revive a closed call',async()=>{
   assert.equal(p.timers.size,0);
   assert.equal(p.sent.length,1);
   assert.deepEqual(p.failures,[]);
+});
+
+// Two direct endpoints, with the actual v1 control protocol and a manually
+// delivered wire so that we can inject delays, old messages and concurrency.
+async function linkedRoute(caller, {ready=true,allowRestart=true}={}) {
+  const wire=[];
+  const channel={label:'vellivex-call-events-v1',readyState:'connecting',bufferedAmount:0,
+    send:value=>wire.push(value),close(){this.readyState='closed';this.onclose();}};
+  const p=await establishedRoute(caller,allowRestart,channel);
+  if(!caller) p.peer.ondatachannel({channel});
+  const receive=data=>channel.onmessage({data});
+  if(ready){
+    channel.readyState='open';
+    receive('hello');
+    assert.deepEqual(wire.splice(0),['hello']);
+    assert.deepEqual(p.activities,[[0,'ready']]);
+    assert.equal(p.timers.size,0);
+  }
+  return {...p,wire,channel,receive};
+}
+async function recipientStalls(p){
+  p.window.callNetworkChanged();
+  await settle();
+  await p.tick(1500);
+  assert.equal(p.statuses.at(-1),'reconnecting');
+  assert.deepEqual(p.wire,[]);
+  await p.tick(1800);
+}
+
+test('only the recipient sees one-way loss, confirms it and the caller uses the shared restart once',async()=>{
+  const a=await linkedRoute(true),b=await linkedRoute(false);
+  a.window.callMute(true);
+  await recipientStalls(b);
+  assert.deepEqual(b.wire,['stall']);
+  a.receive(b.wire[0]);a.receive('stall');
+  assert.deepEqual(a.wire,['check']);
+  assert.equal(a.sent.length,1);
+  b.receive(a.wire[0]);b.receive('check');await settle();
+  assert.deepEqual(b.wire,['stall','still']);
+  a.receive(b.wire[1]);a.receive('still');
+  a.window.callNetworkChanged();a.listeners.online();await settle();
+  assert.equal(a.statuses.at(-1),'reconnecting');
+  assert.equal(a.sent[1].restart,true);
+  assert.equal(a.peer.offers[1].iceRestart,true);
+  b.window.callReceive(a.sent[1]);await settle();
+  a.window.callReceive(b.sent[2]);await settle();
+  for(const p of [a,b]){
+    p.peer.packets++;await p.tick(300);
+    assert.equal(p.statuses.at(-1),'connected');
+    assert.equal(p.audio.enabled,p===b);
+    assert.equal(p.captures.length,1);
+    assert.deepEqual(p.activities,[[0,'ready']]);
+    p.receive('stall');p.receive('check');p.receive('still');
+    p.peer.fail();await settle();
+    assert.deepEqual([...p.timers.values()],[25000]);
+    p.window.callStop();
+    assert.equal(p.timers.size,0);
+  }
+  assert.deepEqual(a.wire,['check']);
+  assert.deepEqual(b.wire,['stall','still']);
+  assert.deepEqual(a.sent.map(x=>x.type),['offer','offer']);
+  assert.deepEqual(b.sent.map(x=>x.type),['accept','answer','answer']);
+});
+
+test('late or misleading reports, unconfirmed requests and control messages sent as gestures do not restart',async()=>{
+  const a=await linkedRoute(true),b=await linkedRoute(false);
+  for(const value of ['still','check','stall!','stalled',{},new Uint8Array(4)]) a.receive(value);
+  for(const value of ['stall','check','still']){
+    b.receive(value);
+    a.window.VellivexCallControls.share(value);
+    b.window.VellivexCallControls.share(value);
+  }
+  assert.deepEqual(a.wire,[]);assert.deepEqual(b.wire,[]);
+  await recipientStalls(b);
+  a.receive(b.wire[0]);
+  b.peer.packets++; // Resumed before the caller checked, but before next local poll.
+  b.receive(a.wire[0]);await settle();
+  assert.deepEqual(b.wire,['stall']);
+  await b.tick(300);assert.equal(b.statuses.at(-1),'connected');
+  a.elapse(3001);
+  for(let i=0;i<8;i++){a.receive('still');a.receive('stall');}
+  await settle();
+  assert.deepEqual(a.wire,['check']);
+  assert.deepEqual(a.statuses,['connecting','connected']);
+  assert.equal(a.sent.length,1);
+  assert.equal(a.timers.size,0);
+  a.window.callStop();b.window.callStop();
+});
+
+test('missing, congested and closed control channels leave the recipient timeout and signal budget intact',async()=>{
+  for(const state of ['missing','busy','closed','failed']){
+    const b=await linkedRoute(false,{ready:state!=='missing'});
+    if(state==='busy')b.channel.bufferedAmount=513;
+    if(state==='closed')b.channel.close();
+    if(state==='failed')b.channel.send=()=>{throw Error('unavailable');};
+    await recipientStalls(b);
+    b.receive('check');await settle();
+    assert.deepEqual(b.wire,[]);
+    await b.tick(25000);
+    assert.deepEqual(b.failures,['route']);
+    assert.equal(b.sent.length,2);
+    assert.equal(b.timers.size,0);
+  }
+});
+
+test('a live packet, an unavailable counter or a closed WebView cannot confirm a one-way stall',async()=>{
+  for(const state of ['flowing','missing','closed']){
+    const b=await linkedRoute(false);
+    b.incoming.muted=true;
+    b.incoming.onmute();await settle();
+    if(state==='flowing')b.peer.packets++;
+    if(state==='missing')b.peer.getStats=async()=>{throw Error('lost');};
+    if(state==='closed')b.window.callStop();else await b.tick(1800);
+    assert.deepEqual(b.wire,[]);
+    b.window.callStop();
+    assert.equal(b.timers.size,0);
+  }
+});
+
+test('concurrent local failure, old peer or closure cannot spend a second or unsupported restart',async()=>{
+  for(const state of ['concurrent','old','closed','offline']){
+    const a=await linkedRoute(true,{allowRestart:state!=='old'});
+    a.receive('stall');
+    if(state==='concurrent')a.peer.fail();
+    if(state==='closed')a.channel.close();
+    if(state==='offline')a.navigator.onLine=false;
+    a.receive('still');await settle();
+    assert.equal(a.sent.length,1);
+    if(state==='concurrent'){
+      await a.tick(1800);
+      a.receive('stall');a.receive('still');a.peer.fail();await settle();
+      assert.equal(a.sent.length,2);
+      assert.equal(a.sent[1].restart,true);
+    }
+    assert.deepEqual(a.wire,state==='old'?[]:['check']);
+    a.window.callStop();
+    assert.equal(a.timers.size,0);
+  }
 });

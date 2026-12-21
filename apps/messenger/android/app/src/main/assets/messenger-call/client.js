@@ -7,6 +7,7 @@
   let watchdog, deadline, videoSender, mediaRelay, retryTimer, stopGathering;
   let restartAllowed = false, restarted = false, established = false, localNamesOnly = false;
   let interrupted = false, audioOnly = false, handoffTimer, probe;
+  let requestRecovery, stall;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
@@ -95,8 +96,18 @@
     if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
     pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
-    window.VellivexCallControls?.attach(pc,caller,0,(seat,token)=>bridge.callActivity(seat,token));
     const transport = pc;
+    requestRecovery = window.VellivexCallControls?.attach(pc, caller, 0,
+      (seat,token) => bridge.callActivity(seat,token), {
+        canRetry: () => !closed && transport === pc && caller && established && !interrupted &&
+          restartAllowed && !restarted && stage === 'negotiated' && navigator.onLine !== false && playable(),
+        retry() {
+          // A working return path can mask loss in the other direction.
+          // Use the same recovery deadline, consent and sole caller-led restart.
+          interrupt();
+          restart();
+        }
+      });
     pc.ontrack = event => {
       if (closed || transport !== pc || (event.track.kind === 'video' && !video)) return;
       // A camera negotiated without a live track may arrive without a stream
@@ -153,7 +164,38 @@
   function cancelProbe() {
     clearTimeout(handoffTimer);
     clearTimeout(probe?.timer);
+    clearTimeout(stall?.timer);
     probe = null;
+    stall = null;
+  }
+  async function inboundAudio(transport) {
+    try {
+      const stats = await transport.getStats();
+      let packets = 0;
+      stats.forEach(row => {
+        if (row.type === 'inbound-rtp' && (row.kind || row.mediaType) === 'audio' &&
+            Number.isFinite(row.packetsReceived)) packets += row.packetsReceived;
+      });
+      return packets;
+    } catch { return null; }
+  }
+  async function reportStall() {
+    if (caller || !requestRecovery || restarted || stage !== 'negotiated') return;
+    const transport = pc, check = {};
+    stall = check;
+    const current = () => !closed && stall === check && pc === transport && interrupted &&
+      !restarted && stage === 'negotiated' && navigator.onLine !== false;
+    const initial = await inboundAudio(transport);
+    if (!current() || !(initial > 0)) return;
+    // Recheck even if the track is now muted. Only the other endpoint may
+    // restart ICE. No packet counts or network details leave this renderer.
+    const stillStalled = async () => {
+      const packets = await inboundAudio(transport);
+      return current() && packets === initial;
+    };
+    check.timer = setTimeout(async () => {
+      if (await stillStalled()) requestRecovery(stillStalled);
+    }, 1800);
   }
   function verifyAudio(confirmRestart = false) {
     if (closed || probe || stage !== 'negotiated' || !playable()) return;
@@ -166,21 +208,7 @@
     async function sample() {
       if (closed || probe !== check || transport !== pc) return;
       const canRead = typeof transport.getStats === 'function';
-      let packets = null;
-      if (canRead) {
-        try {
-          const stats = await transport.getStats();
-          packets = 0;
-          stats.forEach(row => {
-            if (row.type === 'inbound-rtp' && (row.kind || row.mediaType) === 'audio' &&
-                Number.isFinite(row.packetsReceived)) packets += row.packetsReceived;
-          });
-        } catch {
-          // A failed sample cannot prove recovery. Recheck under the
-          // original setup or interruption deadline.
-          packets = null;
-        }
-      }
+      const packets = canRead ? await inboundAudio(transport) : null;
       if (closed || probe !== check || transport !== pc) return;
       if (stage !== 'negotiated' || !playable()) {
         probe = null;
@@ -225,6 +253,7 @@
       // Keep in step with MessengerCallContinuity even if a WebView sleeps.
       // Duplicate network and ICE notifications cannot move this deadline.
       watchdog = setTimeout(() => fail('route'), 25000);
+      reportStall();
     }
     scheduleRecovery();
     verifyAudio();

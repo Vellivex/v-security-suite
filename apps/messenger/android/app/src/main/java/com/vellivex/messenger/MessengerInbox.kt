@@ -16,6 +16,31 @@ internal enum class InboxView(val title: String) {
     All("All"), Requests("Requests"), Unread("Unread"), Groups("Groups"), Archive("Archived"), Custom("Folder")
 }
 
+// Evaluate the existing local snapshot without fetching memberships or disclosing folder names.
+internal data class FolderRules(
+    val direct: Boolean = false,
+    val groups: Boolean = false,
+    val excluded: Set<String> = emptySet(),
+) {
+    fun includes(room: MessengerRoom, chosen: Set<String>): Boolean = when {
+        room.membership != MessengerMembership.Joined || room.id in excluded -> false
+        room.id in chosen -> true
+        room.selfNotes -> false
+        room.isGroup -> groups
+        else -> direct && room.peerId != null
+    }
+
+    fun json() = JSONObject().put("direct", direct).put("groups", groups).put("excluded", JSONArray(excluded.toList()))
+    override fun toString() = "FolderRules(redacted)"
+
+    companion object {
+        fun parse(item: JSONObject) = FolderRules(
+            item.get("direct") as Boolean, item.get("groups") as Boolean, item.getJSONArray("excluded").strings().toSet())
+    }
+}
+
+private fun JSONArray.strings() = List(length()) { get(it) as String }
+
 internal const val WALLPAPER_BYTES = 96 * 1024
 private const val WALLPAPER_BUDGET = 640 * 1024
 
@@ -28,8 +53,13 @@ internal data class PersonalInbox(
     val wallpapers: Map<String, String> = emptyMap(),
     val separateRequests: Boolean = false,
     val privateContacts: Map<String, PrivateContact> = emptyMap(),
+    // JSONObject key order is unspecified. A separate list also makes reorder-only changes visible to Compose.
+    val folderOrder: List<String> = folders.keys.toList(),
+    val folderRules: Map<String, FolderRules> = emptyMap(),
 ) {
     init {
+        require(folders.size <= 30 && folderOrder.size == folders.size && folderOrder.toSet() == folders.keys)
+        require(folderRules.all { (key, rule) -> key in folders && rule.excluded.none { it in folders.getValue(key) } })
         require(privateContacts.size <= 1_000 && privateContacts.keys.all { matrixUserId(it) == it })
         require(wallpapers.size <= 128 && wallpapers.values.sumOf { it.length.toLong() } <= WALLPAPER_BUDGET)
         require(wallpapers.all { (id, data) -> id.length in 1..512 && data.length in 8..(WALLPAPER_BYTES * 4 / 3) })
@@ -42,7 +72,9 @@ internal data class PersonalInbox(
         return copy(wallpapers = wallpapers + (id to Base64.getEncoder().encodeToString(jpeg)))
     }
 
-    fun editFolder(old: String?, title: String, roomIds: Set<String>): PersonalInbox {
+    fun editFolder(old: String?, title: String, roomIds: Set<String>,
+        rules: FolderRules = folderRules[old] ?: FolderRules(),
+        position: Int = if (old == null) folders.size else folderOrder.indexOf(old)): PersonalInbox {
         val key = title.trim()
         require(key.length in 1..32 && key.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() })
         require(old == null || folders.containsKey(old))
@@ -50,18 +82,32 @@ internal data class PersonalInbox(
         require(folders.keys.none { it != old && it.equals(key, true) } && InboxView.entries.none {
             it.title.equals(key, true) && !(it == InboxView.Requests && old == key)
         })
-        val next = folders.toMutableMap()
-        if (old != null) next.remove(old)
-        next[key] = roomIds
-        require(next.size <= 30)
-        return copy(folders = next)
+        val order = folderOrder.filterNot { it == old }.toMutableList()
+        require(position in 0..order.size)
+        order.add(position, key)
+        val nextRules = folderRules.toMutableMap()
+        if (old != null) nextRules.remove(old)
+        if (rules != FolderRules()) nextRules[key] = rules
+        return copy(folders = folders.filterKeys { it != old } + (key to roomIds),
+            folderOrder = order, folderRules = nextRules)
     }
+
+    fun removeFolder(key: String): PersonalInbox = copy(folders = folders - key,
+        folderOrder = folderOrder - key, folderRules = folderRules - key)
+
+    override fun toString() = "PersonalInbox(redacted)"
 
     fun serialize(): ByteArray {
         val sets = JSONObject()
         folders.forEach { (key, rooms) -> sets.put(key, JSONArray(rooms.toList())) }
         return JSONObject().put("version", 1).put("folders", sets).put("colours", JSONObject(colours))
             .put("name", name).put("about", about).put("avatar", avatar)
+            .apply {
+                if (folderOrder.size > 1) put("folderOrder", JSONArray(folderOrder))
+                if (folderRules.isNotEmpty()) put("folderRules", JSONObject().apply {
+                    folderRules.forEach { (key, rule) -> put(key, rule.json()) }
+                })
+            }
             .apply {
                 if (privateContacts.isNotEmpty()) put("contacts", JSONObject().apply {
                     privateContacts.forEach { (peer, card) -> put(peer, card.json()) }
@@ -78,24 +124,26 @@ internal data class PersonalInbox(
             val data = JSONObject(bytes.decodeToString())
             require(data.getInt("version") == 1)
             val folders = data.getJSONObject("folders")
+            val members = folders.keys().asSequence().associateWith { key -> folders.getJSONArray(key).strings().toSet() }
+            val order = if (data.has("folderOrder")) data.getJSONArray("folderOrder").strings() else members.keys.toList()
+            val rules = if (data.has("folderRules")) data.getJSONObject("folderRules") else JSONObject()
             val colours = data.getJSONObject("colours")
             val photos = data.optJSONObject("wallpapers") ?: JSONObject()
-            return PersonalInbox(folders.keys().asSequence().associateWith { key ->
-                val array = folders.getJSONArray(key)
-                (0 until array.length()).map { array.getString(it) }.toSet()
-            }, colours.keys().asSequence().associateWith { colours.getInt(it) },
+            return PersonalInbox(members, colours.keys().asSequence().associateWith { colours.getInt(it) },
                 data.getString("name"), data.getString("about"), data.getString("avatar"),
                 photos.keys().asSequence().associateWith { photos.getString(it) },
                 if (data.has("separateRequests")) data.opt("separateRequests") as? Boolean
                     ?: error("Invalid invitation preference") else false,
-                if (data.has("contacts")) PrivateContact.read(data.getJSONObject("contacts")) else emptyMap())
+                if (data.has("contacts")) PrivateContact.read(data.getJSONObject("contacts")) else emptyMap(),
+                order, rules.keys().asSequence().associateWith { key -> FolderRules.parse(rules.getJSONObject(key)) })
         }
     }
 }
 
 internal fun visibleInboxRooms(rooms: List<MessengerRoom>, view: InboxView, ids: Set<String>, query: String,
     separateRequests: Boolean = false,
-    contacts: Map<String, PrivateContact> = emptyMap()): List<MessengerRoom> =
+    contacts: Map<String, PrivateContact> = emptyMap(),
+    rules: FolderRules = FolderRules()): List<MessengerRoom> =
     rooms.filter { room ->
         val pending = room.membership == MessengerMembership.Invited
         if (pending && separateRequests && view != InboxView.Requests) return@filter false
@@ -105,7 +153,7 @@ internal fun visibleInboxRooms(rooms: List<MessengerRoom>, view: InboxView, ids:
             InboxView.Unread -> room.unread && !room.archived
             InboxView.Groups -> room.isGroup && !room.archived
             InboxView.Archive -> room.archived
-            InboxView.Custom -> room.id in ids && !room.archived
+            InboxView.Custom -> !room.archived && rules.includes(room, ids)
         }
         inView && (query.isBlank() || room.privateNickname(contacts)?.contains(query.trim(), true) == true ||
             room.title.contains(query.trim(), true) || room.peerId?.contains(query.trim(), true) == true ||

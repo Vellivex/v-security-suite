@@ -31,6 +31,69 @@ class MessengerEverydayTest {
         assertTrue(runCatching { packScheduled(List(SCHEDULE_LIMIT + 1) { plan }) }.isFailure)
     }
 
+    @Test fun rescheduleRotatesTheWorkerIdAndPreservesDeliveryChecksEvenAtCapacity() {
+        val old = plan.copy(defaultDuration = ChatExpiry.Hour.millis, sharedTimerId = "\$timer")
+        val other = List(SCHEDULE_LIMIT - 1) { plan.copy(id = UUID.randomUUID()) }
+        var stored = other + old
+        val workers = mutableListOf(old.id)
+        assertTrue(replaceScheduledTime(stored, old, 5_000L, 900L, enqueue = {
+            assertEquals(old, stored.last())
+            assertNotEquals(old.id, it.id)
+            assertEquals(old.copy(id = it.id, whenMillis = 5_000L), it)
+            workers.add(it.id)
+        }, save = { items ->
+            assertEquals(items.last().id, workers.last())
+            stored = unpackScheduled(packScheduled(items))
+        }))
+        assertEquals(other, stored.dropLast(1))
+        assertFalse(stored.any { it.id == old.id })
+        val current = stored.single { it.id in workers }
+        assertEquals(ScheduleAction.Wait, current.action(1_000, true, old.defaultDuration, old.sharedTimerId))
+        assertEquals(ScheduleAction.Send, current.action(5_000, true, old.defaultDuration, old.sharedTimerId))
+        assertEquals(ScheduleAction.Hold, current.action(5_000, false, old.defaultDuration, old.sharedTimerId))
+        assertEquals(ScheduleAction.Hold, current.action(5_000, true, 0L, old.sharedTimerId))
+        assertEquals(ScheduleAction.Hold, current.action(5_000, true, old.defaultDuration, "\$next"))
+        assertFalse(replaceScheduledTime(stored, old, 6_000, 900, { fail("Stale edit") }, { fail("Stale write") }))
+    }
+
+    @Test fun rescheduleRefusesStaleAttemptsHeldMessagesAndInvalidTimesBeforeEnqueue() {
+        fun rejected(items: List<ScheduledText>, expected: ScheduledText = plan, next: Long = 4_000, now: Long = 900) {
+            assertFalse(replaceScheduledTime(items, expected, next, now, { fail("Enqueued") }, { fail("Saved") }))
+        }
+        rejected(emptyList())
+        rejected(listOf(plan, plan))
+        for (status in listOf(OutboxStatus.Held, OutboxStatus.Unconfirmed)) {
+            val finished = plan.copy(status = status)
+            rejected(listOf(finished))
+            rejected(listOf(finished), finished)
+        }
+        for (changed in listOf(plan.copy(room = "!other:local"), plan.copy(audience = "changed"),
+            plan.copy(body = "different"), plan.copy(expiry = null), plan.copy(defaultDuration = 1_000),
+            plan.copy(sharedTimerId = "\$timer"), plan.copy(whenMillis = 1_100)))
+            rejected(listOf(plan), changed)
+        for (next in listOf(0L, 899L, 900L, plan.whenMillis)) rejected(listOf(plan), next = next)
+        rejected(listOf(plan), next = 90_000_000, now = plan.whenMillis + 86_400_000)
+    }
+
+    @Test fun failedRescheduleLeavesOnlyOneWorkerWithAuthority() {
+        val workers = mutableListOf(plan.id)
+        var stored = listOf(plan)
+        assertTrue(runCatching {
+            replaceScheduledTime(stored, plan, 2_000, 500, { error("No work slot") }, { stored = it })
+        }.isFailure)
+        assertEquals(listOf(plan), stored)
+        for (committed in listOf(false, true)) {
+            assertTrue(runCatching {
+                replaceScheduledTime(stored, plan, 2_000, 500, { workers.add(it.id) }, {
+                    if (committed) stored = it
+                    error("Storage acknowledgement lost")
+                })
+            }.isFailure)
+            assertEquals(if (committed) workers.last() else plan.id, stored.single().id)
+            assertEquals(1, workers.count { worker -> stored.any { it.id == worker } })
+        }
+    }
+
     @Test fun skipInvalidOrAmbiguousLocalClockTimes() {
         val london = ZoneId.of("Europe/London")
         assertNull(scheduledInstant("2026-02-30", "10:00", london))

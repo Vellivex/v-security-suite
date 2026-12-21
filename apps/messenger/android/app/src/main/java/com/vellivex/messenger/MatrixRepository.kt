@@ -898,16 +898,29 @@ class MatrixRepository internal constructor(
             scheduledStorage(c).read().sortedBy { it.whenMillis }
         }
 
-    internal suspend fun cancelScheduled(owner: String, id: java.util.UUID): Boolean =
+    internal suspend fun cancelScheduled(owner: String, expected: ScheduledText): Boolean =
         operation(false, "Could not cancel that scheduled message.") {
             val c = requireConnection()
             check(c.client.userId() == owner)
             val store = scheduledStorage(c)
             val items = store.read()
-            if (items.none { it.id == id }) fail("The message has already left the queue. Check this conversation.")
+            if (expected !in items) fail("The scheduled message changed. Check this conversation.")
             // Delete the authority to send before cancellation. A running worker also takes this gate.
-            store.write(items.filterNot { it.id == id })
-            runCatching { androidx.work.WorkManager.getInstance(appContext).cancelWorkById(id) }
+            store.write(items - expected)
+            runCatching { androidx.work.WorkManager.getInstance(appContext).cancelWorkById(expected.id) }
+            true
+        }
+
+    internal suspend fun rescheduleText(owner: String, expected: ScheduledText, whenMillis: Long): Boolean =
+        operation(false, "Could not change the scheduled time. Check the queue before trying again.") {
+            val c = requireConnection()
+            check(primarySession && c.client.userId() == owner)
+            val store = scheduledStorage(c)
+            // This is a local time change only. The worker revalidates the original recipient
+            // keys and both timers at delivery. Never take a replacement audience from the UI.
+            if (!replaceScheduledTime(store.read(), expected, whenMillis, System.currentTimeMillis(),
+                    enqueue = { enqueueText(appContext, it) }, save = store::write)) return@operation false
+            runCatching { androidx.work.WorkManager.getInstance(appContext).cancelWorkById(expected.id) }
             true
         }
 

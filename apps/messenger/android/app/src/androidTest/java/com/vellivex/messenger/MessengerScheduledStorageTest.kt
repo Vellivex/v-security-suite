@@ -31,9 +31,44 @@ class MessengerScheduledStorageTest {
             assertFalse(data.decodeToString().contains(row.body))
             assertFalse(data.decodeToString().contains(row.room))
             assertEquals(listOf(row), ScheduledStorage(context, namespace, record.storeId).read())
+            // Use the actual Keystore file with no signed-in network client. The
+            // scheduler callback must see the previous record until it succeeds.
+            var enqueued: ScheduledText? = null
+            assertTrue(replaceScheduledTime(queue.read(), row, 4_500L, 1_000L, enqueue = {
+                assertEquals(listOf(row), queue.read())
+                enqueued = it
+            }, save = queue::write))
+            val reopened = ScheduledStorage(context, namespace, record.storeId)
+            val updated = reopened.read().single()
+            assertTrue(updated.id != row.id)
+            assertEquals(enqueued, updated)
+            assertEquals(row.copy(id = updated.id, whenMillis = 4_500L), updated)
+            assertFalse(replaceScheduledTime(reopened.read(), row, 6_000L, 1_000L,
+                enqueue = { fail("Old queue entry was scheduled") }, save = reopened::write))
+            assertEquals(listOf(updated), reopened.read())
+            assertEquals(ScheduleAction.Wait, updated.action(row.whenMillis, true, row.defaultDuration))
+            assertEquals(ScheduleAction.Hold, updated.action(updated.whenMillis, false, row.defaultDuration))
+            assertEquals(ScheduleAction.Hold, updated.action(updated.whenMillis, true, ChatExpiry.Week.millis))
+            val replacement = file.readBytes()
+            assertFalse(data.contentEquals(replacement))
+            for (value in listOf(row.body, row.room, row.audience, updated.id.toString()))
+                assertFalse(replacement.decodeToString().contains(value))
+
+            val automatic = "Synthetic private folder"
+            val settings = PersonalInbox().editFolder(null, "Manual", setOf(row.room))
+                .editFolder(null, automatic, emptySet(), FolderRules(true, true, setOf(row.room)), 0)
+            sessions.saveInbox(record.storeId, settings)
+            val restored = MessengerSessionStore(context, namespace).loadInbox(record.storeId)
+            assertEquals(settings, restored)
+            assertEquals(listOf(automatic, "Manual"), restored.folderOrder)
+            val local = dir.resolve("inbox-v1.gcm").readBytes()
+            assertFalse(local.decodeToString().contains(automatic))
+            assertFalse(local.decodeToString().contains(row.room))
             val other = UUID.randomUUID().toString()
             val otherDir = dir.parentFile!!.resolve(other)
             assertTrue(otherDir.mkdirs())
+            otherDir.resolve("inbox-v1.gcm").writeBytes(local)
+            assertTrue(runCatching { sessions.loadInbox(other) }.isFailure)
             otherDir.resolve("scheduled.gcm").writeBytes(data)
             assertTrue(runCatching { ScheduledStorage(context, namespace, other).read() }.isFailure)
             queue.write(listOf(row.copy(status = OutboxStatus.Unconfirmed)))

@@ -96,8 +96,8 @@ internal val palettes = listOf(
 
 @Composable
 internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
-    var editing by remember { mutableStateOf(false) }
-    var original by remember { mutableStateOf<String?>(null) }
+    var editing by remember(inbox) { mutableStateOf(false) }
+    var original by remember(inbox) { mutableStateOf<String?>(null) }
     val local = inbox.value
     val requests = state.rooms.count { it.membership == MessengerMembership.Invited }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
@@ -106,16 +106,17 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
             FilterChip(selected = mode == inbox.view, onClick = { inbox.choose(mode) },
                 label = { Text(if (mode == InboxView.Requests && requests > 0) "Requests · $requests" else mode.title) })
         }
-        local?.folders?.keys?.forEach { name ->
+        local?.folderOrder?.forEach { name ->
             FilterChip(selected = inbox.selectedFolder == name, label = {
                 Text(if (name.equals(InboxView.Requests.title, ignoreCase = true)) "Folder · $name" else name)
             },
                 onClick = { inbox.choose(InboxView.Custom, name) })
         }
-        if (inbox.selectedFolder != null) TextButton(onClick = { original = inbox.selectedFolder; editing = true }) {
+        if (inbox.selectedFolder != null) TextButton(enabled = !inbox.writing,
+            onClick = { original = inbox.selectedFolder; editing = true }) {
             Text("Edit folder")
         }
-        TextButton(enabled = local != null, onClick = { original = null; editing = true }) { Text("New folder") }
+        TextButton(enabled = local != null && !inbox.writing, onClick = { original = null; editing = true }) { Text("New folder") }
     }
     if (inbox.view == InboxView.Requests) {
         Row(Modifier.fillMaxWidth().toggleable(
@@ -224,37 +225,87 @@ internal fun InboxRequestReview(room: MessengerRoom, state: MessengerState, inbo
 }
 
 @Composable
+private fun FolderChoice(label: String, checked: Boolean, enabled: Boolean,
+    modifier: Modifier = Modifier, detail: String? = null, choose: (Boolean) -> Unit) {
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+        value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = choose),
+        verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+            Text(label, maxLines = 2)
+            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
 private fun FolderEditor(inbox: InboxController, local: PersonalInbox, original: String?,
     rooms: List<MessengerRoom>, close: () -> Unit) {
     var title by remember { mutableStateOf(original.orEmpty()) }
     var members by remember { mutableStateOf(local.folders[original].orEmpty()) }
-    val candidate = runCatching { local.editFolder(original, title, members) }.getOrNull()
-    AlertDialog(onDismissRequest = close, title = { Text(original ?: "New folder") }, text = {
-        Column {
-            OutlinedTextField(title, { title = it.take(32) }, label = { Text("Folder name") }, singleLine = true,
-                isError = title.isNotBlank() && candidate == null)
-            Text("Folders are private to this phone. Removing one keeps your chats.", style = MaterialTheme.typography.bodySmall)
-            if (title.isNotBlank() && candidate == null) Text("Use a unique name. You can create up to 30 folders.")
-            LazyColumn(Modifier.heightIn(max = 260.dp)) {
-                items(rooms.filter { it.membership == MessengerMembership.Joined }, key = { it.id }) { room ->
-                    Row(Modifier.fillMaxWidth().clickable {
-                        members = if (room.id in members) members - room.id else members + room.id
-                    }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = room.id in members, onCheckedChange = null)
-                        Text(room.title + if (room.archived) " (archived)" else "", Modifier.padding(start = 10.dp))
+    var rules by remember { mutableStateOf(local.folderRules[original] ?: FolderRules()) }
+    var position by remember { mutableIntStateOf(if (original == null) local.folderOrder.size else local.folderOrder.indexOf(original)) }
+    val count = local.folders.size + if (original == null) 1 else 0
+    val candidate = remember(local, original, title, members, rules, position) {
+        runCatching { local.editFolder(original, title, members, rules, position) }.getOrNull()
+    }
+    val editable = !inbox.writing && inbox.value === local
+    AlertDialog(properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { if (editable) close() }, title = { Text(if (original == null) "New folder" else "Edit folder") }, text = {
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 460.dp)) {
+            item {
+                OutlinedTextField(title, { title = it.take(32) }, label = { Text("Folder name") },
+                    enabled = editable, singleLine = true, isError = title.isNotBlank() && candidate == null)
+                if (title.isNotBlank() && candidate == null) Text("Use a unique name. You can create up to 30 folders.")
+                Text("Folders stay on this phone. Removing one keeps your chats.", style = MaterialTheme.typography.bodySmall)
+                if (count > 1) {
+                    Text("Position ${position + 1} of $count", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(enabled = editable && position > 0, onClick = { position-- }) { Text("Move earlier") }
+                        TextButton(enabled = editable && position < count - 1, onClick = { position++ }) { Text("Move later") }
                     }
                 }
+                Text("Include automatically", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
+                FolderChoice("Direct chats", rules.direct, editable) { rules = rules.copy(direct = it) }
+                FolderChoice("Group chats", rules.groups, editable) { rules = rules.copy(groups = it) }
+                HorizontalDivider()
+                Text("Individual chats", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
+                Text("Tick or untick a chat to override the settings above. Reset follows them again. Archived chats stay hidden until unarchived.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (inbox.failure) Text("Save failed. Please try again.", color = MaterialTheme.colorScheme.error)
             }
-            if (inbox.failure) Text("Save failed. Please try again.")
+            items(rooms.filter { it.membership == MessengerMembership.Joined }, key = { it.id }) { room ->
+                val chosen = room.id in members
+                val excluded = room.id in rules.excluded
+                val status = when {
+                    chosen -> "Always included"
+                    excluded -> "Always excluded"
+                    else -> "Automatic"
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FolderChoice(room.privateNickname(local.privateContacts) ?: room.title, rules.includes(room, members),
+                        editable, Modifier.weight(1f), status + if (room.archived) " · Archived" else "") { include ->
+                        members = if (include) members + room.id else members - room.id
+                        rules = rules.copy(excluded = if (include) rules.excluded - room.id else rules.excluded + room.id)
+                    }
+                    if (chosen || excluded) TextButton(enabled = editable, onClick = {
+                        members = members - room.id
+                        rules = rules.copy(excluded = rules.excluded - room.id)
+                    }) { Text("Reset") }
+                }
+            }
         }
-    }, confirmButton = { TextButton(enabled = candidate != null && !inbox.writing, onClick = {
-        if (candidate != null) inbox.save(candidate) { inbox.choose(InboxView.Custom, title.trim()); close() }
+    }, confirmButton = { TextButton(enabled = candidate != null && editable, onClick = {
+        if (candidate != null && inbox.value === local) {
+            val savedName = title.trim()
+            inbox.save(candidate) { inbox.choose(InboxView.Custom, savedName); close() }
+        }
     }) { Text("Save") } }, dismissButton = {
         Row {
-            if (original != null) TextButton(enabled = !inbox.writing, onClick = {
-                inbox.save(local.copy(folders = local.folders - original)) { inbox.choose(InboxView.All); close() }
+            if (original != null) TextButton(enabled = editable, onClick = {
+                if (inbox.value === local) inbox.save(local.removeFolder(original)) { inbox.choose(InboxView.All); close() }
             }) { Text("Remove folder") }
-            TextButton(onClick = close) { Text("Cancel") }
+            TextButton(enabled = editable, onClick = close) { Text("Cancel") }
         }
     })
 }

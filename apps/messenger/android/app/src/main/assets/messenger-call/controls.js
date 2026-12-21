@@ -6,11 +6,15 @@
   const allowed = new Set(['up', 'down', 'wave', 'heart', 'clap', 'laugh', 'yes', 'no']);
   const channels = new Map();
   const helloDelays = [150, 400, 900, 1800];
-  function attach(pc, offerer, seat, notify) {
+  function attach(pc, offerer, seat, notify, recovery) {
+    // The direct call alone opts in. These three fixed messages never reach
+    // native gestures, group calls, SDP or a signalling server.
+    let direct, requested = false;
     function bind(channel) {
       if (channel.label !== label || channels.has(seat)) { channel.close(); return; }
       const entry = {channel,ready:false};
       channels.set(seat,entry);
+      if (recovery && seat === 0) direct = entry;
       let last = -Infinity;
       let started = false, heard = false, sent = false, sending = false;
       let timer = null, retry = 0;
@@ -69,7 +73,26 @@
           ready();
           return;
         }
-        if (!entry.ready || !live() || !allowed.has(value)) return;
+        if (!entry.ready || !live()) return;
+        if (entry === direct) {
+          // A delayed report alone cannot consume the single restart. Ask for
+          // a fresh check on this exact channel and accept one timely reply.
+          if (offerer && value === 'stall' && !requested && recovery.canRetry()) {
+            requested = true;
+            entry.until = performance.now() + 3000;
+            if (!send('check')) entry.until = 0;
+          } else if (offerer && value === 'still' && performance.now() < entry.until) {
+            entry.until = 0;
+            if (recovery.canRetry()) recovery.retry();
+          } else if (!offerer && value === 'check' && entry.confirm && performance.now() < entry.until) {
+            const confirm = entry.confirm;
+            entry.confirm = null;
+            confirm().then(valid => {
+              if (valid && performance.now() < entry.until) send('still');
+            }).catch(() => {}); // No stats or closed transport: keep the original deadline.
+          }
+        }
+        if (!allowed.has(value)) return;
         const now = performance.now();
         if (now - last < 125) return;
         last = now;
@@ -84,6 +107,13 @@
         try { bind(pc.createDataChannel(label)); } catch { /* optional on older WebViews */ }
       }
     } else pc.ondatachannel = event => bind(event.channel);
+    if (!offerer && recovery && seat === 0) return confirm => {
+      if (requested || !direct?.ready) return;
+      requested = true;
+      direct.until = performance.now() + 3000;
+      direct.confirm = confirm;
+      if (!direct.send('stall')) direct.confirm = null;
+    };
   }
   function share(value) {
     if (!allowed.has(value)) return;

@@ -1120,10 +1120,11 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val inboxScope = rememberCoroutineScope()
     val mode = inbox?.view ?: InboxView.All
     val folder = inbox?.value?.folders?.get(inbox.selectedFolder).orEmpty()
+    val rules = inbox?.value?.folderRules?.get(inbox.selectedFolder) ?: FolderRules()
     val separateRequests = inbox != null && inbox.value?.separateRequests != false
     val contacts = inbox?.value?.privateContacts.orEmpty()
-    val rooms = remember(state.rooms, mode, folder, query, separateRequests, contacts) {
-        visibleInboxRooms(state.rooms, mode, folder, query, separateRequests, contacts)
+    val rooms = remember(state.rooms, mode, folder, query, separateRequests, contacts, rules) {
+        visibleInboxRooms(state.rooms, mode, folder, query, separateRequests, contacts, rules)
     }
     BackHandler(enabled = search != null) { search = null }
     Column(Modifier.fillMaxSize()) {

@@ -31,6 +31,11 @@ import kotlinx.coroutines.launch
 private val clock = DateTimeFormatter.ofPattern("HH:mm")
 private val dayTime = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm z")
 
+private class SendTime(start: LocalDateTime) {
+    var date by mutableStateOf(start.toLocalDate().toString())
+    var time by mutableStateOf(clock.format(start))
+}
+
 @Composable
 internal fun ScheduledMessagesDialog(
     repository: MatrixRepository, owner: String, currentRoom: MessengerRoom, state: MessengerState,
@@ -38,63 +43,91 @@ internal fun ScheduledMessagesDialog(
 ) {
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
-    var entries by remember { mutableStateOf<List<ScheduledText>?>(null) }
+    var entries by remember(owner) { mutableStateOf<List<ScheduledText>?>(null) }
+    var editing by remember(owner) { mutableStateOf<ScheduledText?>(null) }
     var processing by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     val captured = remember { currentRoom }
     val zone = remember { ZoneId.systemDefault() }
-    val here = remember { LocalDateTime.now(zone).plusHours(1) }
-    var date by remember { mutableStateOf(here.toLocalDate().toString()) }
-    var time by remember { mutableStateOf(clock.format(here)) }
-    val instant = remember(date, time, zone) { scheduledInstant(date, time, zone) }
+    val draftTime = remember { SendTime(LocalDateTime.now(zone).plusHours(1)) }
+    val edit = editing
+    val input = if (edit == null) draftTime else remember(edit.id) {
+        SendTime(LocalDateTime.ofInstant(Instant.ofEpochMilli(edit.whenMillis), zone))
+    }
+    val instant = remember(input.date, input.time, zone) { scheduledInstant(input.date, input.time, zone) }
     val canSchedule = draft.isNotBlank() && messengerTransferName(draft) == null && !replying &&
         timer != null && state.canSend && captured.sameLocationAudience(currentRoom)
+    fun visibleRoom(item: ScheduledText) = state.rooms.firstOrNull {
+        it.id == item.room && it.encrypted && it.peerVerified && !it.contactKeyChanged &&
+            !it.contactComparison.requiresCheck && it.membership == MessengerMembership.Joined &&
+            (!it.isGroup || it.canReadHistory)
+    }
+    val destination = edit?.let { visibleRoom(it) }
+    val ready = if (edit == null) canSchedule && state.connection == MessengerConnection.Synced
+        else destination != null && edit.canReschedule(System.currentTimeMillis()) && instant?.toEpochMilli() != edit.whenMillis
+    fun back() {
+        if (edit == null) close() else editing = null
+    }
     LaunchedEffect(owner, reload) {
         entries = repository.scheduledTexts(owner)
         if (entries == null) note = "Could not read the schedule. Try again."
     }
-    AlertDialog(onDismissRequest = { if (!processing) close() }, title = { Text("Scheduled messages") }, text = {
+    AlertDialog(onDismissRequest = { if (!processing) back() }, title = {
+        Text(if (edit == null) "Scheduled messages" else "Reschedule message")
+    }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            if (canSchedule) {
-                Text("Send to ${captured.title}", fontWeight = FontWeight.SemiBold)
-                Text(parseChatDisplay(draft).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                timer?.duration?.let { Text("Disappears after ${it.label} once sent.") }
+            if (edit != null && destination == null) {
+                Text("The conversation is unavailable. Go back and check the schedule.")
+            } else if (edit != null || canSchedule) {
+                Text("Send to ${destination?.title ?: captured.title}", fontWeight = FontWeight.SemiBold)
+                Text(parseChatDisplay(edit?.body ?: draft).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                val expiry = if (edit == null) timer?.duration else edit.expiry
+                expiry?.let { Text("Disappears after ${it.label} once sent.") }
+                if (edit != null) Text("Currently scheduled for ${dayTime.format(Instant.ofEpochMilli(edit.whenMillis).atZone(zone))}. The original time stays active until you save.")
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     for (minutes in listOf(10L, 60L, 1_440L))
-                        TextButton(onClick = {
+                        TextButton(enabled = !processing, onClick = {
                             val future = LocalDateTime.now(zone).plusMinutes(minutes)
-                            date = future.toLocalDate().toString()
-                            time = clock.format(future)
+                            input.date = future.toLocalDate().toString()
+                            input.time = clock.format(future)
                         }) { Text(when (minutes) { 10L -> "In 10 min"; 60L -> "In an hour"; else -> "Tomorrow" }) }
                 }
-                OutlinedTextField(date, { if (it.length <= 10) date = it }, label = { Text("Date (YYYY-MM-DD)") },
+                OutlinedTextField(input.date, { if (it.length <= 10) input.date = it }, label = { Text("Date (YYYY-MM-DD)") },
                     singleLine = true, enabled = !processing, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(time, { if (it.length <= 5) time = it }, label = { Text("Time (HH:mm)") },
+                OutlinedTextField(input.time, { if (it.length <= 5) input.time = it }, label = { Text("Time (HH:mm)") },
                     singleLine = true, enabled = !processing, modifier = Modifier.fillMaxWidth())
-                Text(if (instant != null) dayTime.format(instant.atZone(zone)) else "Enter a valid, unambiguous local date and time.")
+                Text(when {
+                    instant == null -> "Enter a valid, unambiguous local date and time."
+                    instant.toEpochMilli() <= System.currentTimeMillis() -> "Choose a future date and time."
+                    else -> dayTime.format(instant.atZone(zone))
+                })
                 Text("This phone must be online. Android may delay delivery. The message is held if recipients, verification or either timer change, if the shared timer can’t be checked, or if delivery is a day late.",
                     style = MaterialTheme.typography.bodySmall)
             } else {
                 Text("To schedule a new text, write it in a verified conversation first. Replies and tool packages cannot be scheduled.")
             }
+            if (edit != null) return@Column
             note?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             TextButton(enabled = !processing, onClick = { note = null; reload++ }) { Text("Refresh all scheduled texts") }
             val queue = entries
             if (queue?.isEmpty() == true) Text("Nothing scheduled on this phone.")
             queue?.forEach { item ->
-                val room = state.rooms.firstOrNull { it.id == item.room && it.peerVerified }
+                val room = visibleRoom(item)
                 Text(room?.title ?: "Unavailable conversation", fontWeight = FontWeight.SemiBold)
                 if (room != null) Text(parseChatDisplay(item.body).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Text(dayTime.format(Instant.ofEpochMilli(item.whenMillis).atZone(zone)))
                 when (item.status) {
                     OutboxStatus.Held -> Text("Held for review. Cancel and schedule again after checking the recipients and timer.")
                     OutboxStatus.Unconfirmed -> Text("Delivery unconfirmed. Check the chat before sending again.")
-                    OutboxStatus.Pending -> Unit
+                    OutboxStatus.Pending -> if (room != null && item.canReschedule(System.currentTimeMillis())) {
+                        TextButton(enabled = !processing, onClick = { note = null; editing = item }) { Text("Reschedule") }
+                    }
                 }
                 TextButton(enabled = !processing, onClick = {
                     processing = true
                     scope.launch {
-                        note = if (repository.cancelScheduled(owner, item.id)) null else "The entry changed. Check the conversation."
+                        note = if (repository.cancelScheduled(owner, item)) null else "The entry changed. Check the conversation."
+                        entries = null
                         processing = false
                         reload++
                     }
@@ -102,16 +135,24 @@ internal fun ScheduledMessagesDialog(
             }
         }
     }, confirmButton = {
-        if (canSchedule) TextButton(enabled = instant != null && !processing && !state.busy &&
-            state.connection == MessengerConnection.Synced && entries != null, onClick = {
+        if (edit != null || canSchedule) TextButton(enabled = ready && instant != null &&
+            instant.toEpochMilli() > System.currentTimeMillis() && !processing && !state.busy && entries != null, onClick = {
             if (instant != null && !processing) {
                 processing = true
                 scope.launch {
-                    if (repository.scheduleText(owner, captured, draft, instant.toEpochMilli(), timer?.duration)) onSaved()
+                    if (edit != null) {
+                        val saved = repository.rescheduleText(owner, edit, instant.toEpochMilli())
+                        note = if (saved) null else "Time change not confirmed. Check the schedule and conversation."
+                        editing = null
+                        entries = null
+                        reload++
+                    } else if (repository.scheduleText(owner, captured, draft, instant.toEpochMilli(), timer?.duration)) onSaved()
                     else note = "Check the time, connection and recipients before trying again."
                     processing = false
                 }
             }
-        }) { Text("Schedule send") }
-    }, dismissButton = { TextButton(onClick = close, enabled = !processing) { Text("Close") } })
+        }) { Text(if (edit == null) "Schedule send" else "Save new time") }
+    }, dismissButton = {
+        TextButton(onClick = { back() }, enabled = !processing) { Text(if (edit == null) "Close" else "Back") }
+    })
 }

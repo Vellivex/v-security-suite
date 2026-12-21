@@ -51,7 +51,9 @@ try {
     [false,[false,false],[null,null],false,0],
     [true,[false,false],[null,null],false,1],
   );
-  cases.push([true,[Boolean(turnFixture),Boolean(turnFixture)],[null,'audioOnly'],false,-1,true]);
+  for (const endpoint of ['caller','recipient']) {
+    cases.push([true,[Boolean(turnFixture),Boolean(turnFixture)],[null,'audioOnly'],false,-1,endpoint]);
+  }
   for (const [video, consent, pauses = [null,null], loseRoutes = false, hideCandidates = -1, handoff = false] of cases) {
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
@@ -192,24 +194,33 @@ try {
         }
       }
       if (handoff) {
-        // Stop sending audio on the answerer's actual RTP sender while ICE
-        // still looks connected. Exercise the same no-data hint as Android
-        // on a default network switch. The test uses only local transports.
+        // Only the endpoint that loses audio gets the Android network hint.
+        // The opposite direction keeps receiving audio over the original ICE pair.
+        const receiver=handoff==='caller'?0:1;
+        const sender=1-receiver;
+        await Promise.all(pages.map(p=>p.waitForFunction(()=>window.receivedGestures.some(([s,v])=>s===0&&v==='ready'),undefined,{timeout:8000})));
         await Promise.all(pages.map(page=>page.evaluate(() => {
           window.originalPeer = window.testPeer;
+          window.hints = [];
+          const send = RTCDataChannel.prototype.send;
+          RTCDataChannel.prototype.send = function(token) {
+            if (['stall','check','still'].includes(token)) window.hints.push(token);
+            return send.call(this,token);
+          };
           window.audioPackets = async () => [...(await window.testPeer.getStats()).values()]
             .filter(row=>row.type==='inbound-rtp' && row.kind==='audio')
             .reduce((total,row)=>total+row.packetsReceived,0);
         })));
-        await pages[0].evaluate(()=>window.callMute(true));
-        await pages[1].evaluate(async()=>{
+        await pages[receiver].evaluate(()=>window.callMute(true));
+        await pages[sender].evaluate(async()=>{
+          window.beforeStall = await window.audioPackets();
           window.sender = window.testPeer.getSenders().find(sender=>sender.track?.kind==='audio');
           window.originalMic = window.sender.track;
           await window.sender.replaceTrack(null);
         });
         // Drain packets in flight before sending the network hint.
         await pages[0].waitForTimeout(650);
-        await pages[0].evaluate(()=>{window.callNetworkChanged(); window.callNetworkChanged();});
+        await pages[receiver].evaluate(()=>{window.callNetworkChanged(); window.callNetworkChanged();});
         const until = Date.now()+20000;
         while (!signals[1].includes('answer-restart')) {
           assert.deepEqual(failures,[]);
@@ -217,10 +228,13 @@ try {
           await new Promise(resolve=>setTimeout(resolve,100));
         }
         assert.deepEqual(signals,[['offer','offer-restart'],['accept','answer','answer-restart']]);
-        assert.equal(await pages[0].evaluate(()=>window.testStatus),'reconnecting',
+        assert.equal(await pages[receiver].evaluate(()=>window.testStatus),'reconnecting',
           'Old packet counts must not end recovery while incoming audio is absent');
+        assert.ok(await pages[sender].evaluate(async()=>await window.audioPackets()>window.beforeStall));
+        assert.deepEqual(await Promise.all(pages.map(page=>page.evaluate(()=>window.hints))),
+          receiver===1?[['check'],['stall','still']]:[[],[]]);
         for (const page of pages) await page.evaluate(async()=>{window.beforeRestore = await window.audioPackets();});
-        await pages[1].evaluate(()=>window.sender.replaceTrack(window.originalMic));
+        await pages[sender].evaluate(()=>window.sender.replaceTrack(window.originalMic));
         const recoveryDeadline=Date.now()+12000;
         while (true) {
           const resumed = await Promise.all(pages.map(page=>page.evaluate(async()=>
@@ -232,7 +246,7 @@ try {
           await new Promise(resolve=>setTimeout(resolve,100));
         }
         assert.deepEqual(failures,[]);
-        assert.equal(await pages[0].evaluate(()=>window.testTracks.find(t=>t.kind==='audio').enabled),false);
+        assert.equal(await pages[receiver].evaluate(()=>window.testTracks.find(t=>t.kind==='audio').enabled),false);
         assert.equal(await pages[0].evaluate(()=>window.testStates.includes('reconnecting')),true);
         for (const [i,page] of pages.entries()) {
           assert.equal(await page.evaluate(()=>window.testPeer===window.originalPeer),true);
@@ -278,7 +292,7 @@ try {
         assert.equal(await page.evaluate(()=>{window.callStop();return window.testTracks.every(t=>t.readyState==='ended');}),true);
       }
       console.log('Passed two-peer '+(video?'video and audio':'audio')+' media, consent, mute and track release.'+
-        (handoff?' Recovered an established audio interruption with mute and camera-free answer intact.':
+        (handoff?' Recovered a '+handoff+' audio interruption with mute and camera-free answer intact.':
         pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
         (hideCandidates>=0?' Recovered after temporarily hiding local candidates on endpoint '+hideCandidates+'.':'')+
         (loseRoutes?' Recovered from initial route loss with one ICE restart and no new capture.':'')+

@@ -24,6 +24,8 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.json.JSONObject
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -34,11 +36,17 @@ class MessengerCallWebViewTest {
     @get:Rule val mic = GrantPermissionRule.grant(Manifest.permission.RECORD_AUDIO)
 
     /** Two separate WebRTC engines exchange authenticated SDP, then each must receive actual audio RTP. */
-    @Test fun acceptedVoiceCallExchangesMediaAndReleasesBothMicrophones() {
+    @Test fun acceptedVoiceCallExchangesMediaAndReleasesBothMicrophones() = exerciseCall(false)
+
+    @Test fun recipientOnlyAudioLossRecoversWithMuteAndCameraFreeAnswerIntact() = exerciseCall(true)
+
+    private fun exerciseCall(recover: Boolean) {
         val problem = AtomicReference<String?>(null)
-        val clients = List(2) { index -> MessengerCallWebView(false, {}, { reason ->
-            problem.compareAndSet(null, "peer $index: $reason")
-        }) }
+        val stages = List(2) { CopyOnWriteArrayList<String>() }
+        val clients = List(2) { index -> MessengerCallWebView(video = recover,
+            onStatus = { stages[index].add(it) },
+            onFailure = { reason -> problem.compareAndSet(null, "peer $index: $reason") },
+            audioOnly = recover && index == 1) }
         val views = arrayOfNulls<WebView>(2)
         compose.setContent {
             Column {
@@ -47,7 +55,7 @@ class MessengerCallWebViewTest {
                 }, modifier = Modifier.fillMaxWidth().height(120.dp)) }
             }
         }
-        val invite = newMessengerCallInvite("!call:test", "@one:test", "@two:test", false)
+        val invite = newMessengerCallInvite("!call:test", "@one:test", "@two:test", recover)
         val ciphers = listOf(MessengerCallCipher(invite,invite.caller), MessengerCallCipher(invite,invite.callee))
         try {
             runBlocking { withTimeout(20_000) { clients.forEach { it.ready.await() } } }
@@ -63,7 +71,11 @@ class MessengerCallWebViewTest {
                         constructor(...args) { super(...args); window.testConnection = this; }
                     };
                     const get = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                    window.captures = 0;
+                    window.cameraRequests = 0;
                     navigator.mediaDevices.getUserMedia = async (...args) => {
+                        window.captures++;
+                        if (args[0]?.video) window.cameraRequests++;
                         window.captureState = 'requesting';
                         try {
                             const stream = await get(...args);
@@ -80,7 +92,11 @@ class MessengerCallWebViewTest {
                 })()
                 """.trimIndent())
             }
-            compose.runOnUiThread { clients[0].start(true,false) }
+            compose.runOnUiThread {
+                // Negotiate a video slot without requesting a physical camera on either side.
+                if (recover) clients[0].camera(false)
+                clients[0].start(true,false)
+            }
             assertEquals("false",js(requireNotNull(views[0]),"Boolean(window.testTracks || window.testConnection)"))
             compose.runOnUiThread { clients[1].start(false,false) }
             runBlocking {
@@ -105,6 +121,7 @@ class MessengerCallWebViewTest {
                         delay(150)
                     }
                 }
+                if (recover) exerciseRecipientRecovery(clients, ciphers, views.map { requireNotNull(it) }, stages, problem)
             }
             for (view in views) {
                 val web = requireNotNull(view)
@@ -118,6 +135,96 @@ class MessengerCallWebViewTest {
         } finally {
             compose.runOnUiThread { clients.forEach { it.close() } }
             ciphers.forEach { it.close() }
+        }
+    }
+
+    private suspend fun exerciseRecipientRecovery(clients: List<MessengerCallWebView>, ciphers: List<MessengerCallCipher>,
+        views: List<WebView>, stages: List<List<String>>, problem: AtomicReference<String?>) {
+        val caller = views[0]
+        val recipient = views[1]
+        suspend fun awaitCondition(ready: () -> Boolean) {
+            while (!ready()) {
+                check(problem.get() == null) { "WebView failed during recovery: ${problem.get()}" }
+                delay(100)
+            }
+        }
+        suspend fun forwardRestart(index: Int, kind: String) {
+            val receiver = 1 - index
+            val plain = ciphers[receiver].open(ciphers[index].seal(clients[index].outgoing.receive()))
+            val message = JSONObject(plain)
+            assertEquals(kind, message.getString("type"))
+            assertTrue(message.getBoolean("restart"))
+            withContext(Dispatchers.IO) { clients[receiver].receive(plain) }
+        }
+        // Sample the actual RTP stream without exporting ICE candidates, SDP or media.
+        suspend fun packets(web: WebView): Long {
+            js(web, """
+                window.packetCount = null;
+                window.testConnection.getStats().then(stats => {
+                    window.packetCount = Array.from(stats.values())
+                        .filter(r => r.type === 'inbound-rtp' && r.kind === 'audio')
+                        .reduce((sum, r) => sum + r.packetsReceived, 0);
+                }); true
+            """.trimIndent())
+            awaitCondition { js(web, "Number.isFinite(window.packetCount)") == "true" }
+            return js(web, "window.packetCount").toLong()
+        }
+        withTimeout(12_000) {
+            awaitCondition { stages.all { it.lastOrNull() == "connected" } && clients.all { 0 in it.events.ready } }
+            for (web in views) {
+                js(web, """
+                    (() => {
+                        window.initialPeer = window.testConnection;
+                        window.recoveryHints = [];
+                        const send = RTCDataChannel.prototype.send;
+                        RTCDataChannel.prototype.send = function(value) {
+                            if (['stall','check','still'].includes(value)) window.recoveryHints.push(value);
+                            return send.call(this, value);
+                        };
+                    })()
+                """.trimIndent())
+            }
+            clients[1].mute(true)
+            awaitCondition { js(recipient, "window.testTracks.find(t => t.kind === 'audio').enabled") == "false" }
+        }
+        withTimeout(24_000) {
+            val before = packets(caller)
+            // Stop one actual sender while its return path and control channel keep working.
+            js(caller, """
+                window.sending = window.testConnection.getSenders().find(s => s.track?.kind === 'audio');
+                window.originalMic = window.sending.track;
+                window.sending.replaceTrack(null).then(() => window.detached = true); true
+            """.trimIndent())
+            awaitCondition { js(caller, "window.detached === true") == "true" }
+            // Drain packets already in flight before reporting a change on the answerer's side only.
+            delay(700)
+            repeat(2) { clients[1].networkChanged() }
+            forwardRestart(0, "offer")
+            forwardRestart(1, "answer")
+            assertEquals("reconnecting", stages[1].last())
+            assertEquals("true", js(caller, "window.recoveryHints.join(',') === 'check'"))
+            assertEquals("true", js(recipient, "window.recoveryHints.join(',') === 'stall,still'"))
+            assertTrue("Return audio stopped with the forward path", packets(caller) > before)
+        }
+        withTimeout(15_000) {
+            val baseline = views.map { packets(it) }
+            js(caller, "window.sending.replaceTrack(window.originalMic); true")
+            awaitCondition { stages.all { "reconnecting" in it && it.lastOrNull() == "connected" } }
+            for ((i, web) in views.withIndex()) {
+                while (packets(web) <= baseline[i]) delay(150)
+            }
+            clients[1].camera(true)
+            clients[1].switchCamera()
+            assertEquals("false", js(recipient, "window.MessengerCall.canCaptureCamera()"))
+            assertEquals("false", js(recipient, "window.testTracks.find(t => t.kind === 'audio').enabled"))
+            for ((i, web) in views.withIndex()) {
+                assertEquals("true", js(web, """
+                    window.testConnection === window.initialPeer && window.captures === 1 &&
+                    window.cameraRequests === 0 && window.testConnection.getSenders().every(s => s.track?.kind !== 'video')
+                """.trimIndent()))
+                assertTrue("Extra call signal after recovery", clients[i].outgoing.tryReceive().isFailure)
+            }
+            assertNull(problem.get())
         }
     }
 

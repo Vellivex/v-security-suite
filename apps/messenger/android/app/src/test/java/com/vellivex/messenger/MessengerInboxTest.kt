@@ -127,6 +127,76 @@ class MessengerInboxTest {
         assertEquals(mapOf("Friends" to setOf("d")),prefs.editFolder("Local","Friends",setOf("d")).folders)
     }
 
+    @Test fun folderOrderSurvivesMovesRenamesRemovalAndOldStorage() {
+        val old = """{"version":1,"folders":{"Old":["a"]},"colours":{},"name":"","about":"","avatar":""}"""
+        val restored = PersonalInbox.parse(old.encodeToByteArray())
+        assertEquals(listOf("Old"), restored.folderOrder)
+        assertEquals(setOf(a.id), restored.folders["Old"])
+        assertTrue(restored.folderRules.isEmpty())
+        val groupRule = FolderRules(groups = true, excluded = setOf(d.id))
+        val start = restored.copy(separateRequests = true)
+            .editFolder(null, "Teams", setOf(b.id), groupRule)
+            .editFolder(null, "Weekend", emptySet())
+        val moved = start.editFolder("Teams", "Teams", setOf(b.id), position = 0)
+        assertNotEquals(start, moved)
+        assertEquals(listOf("Teams", "Old", "Weekend"), moved.folderOrder)
+        val renamed = moved.editFolder("Teams", "Clubs", setOf(b.id))
+        assertEquals(listOf("Clubs", "Old", "Weekend"), renamed.folderOrder)
+        assertEquals(mapOf("Clubs" to groupRule), renamed.folderRules)
+        assertEquals(renamed, PersonalInbox.parse(renamed.serialize()))
+        val removed = renamed.removeFolder("Clubs")
+        assertEquals(listOf("Old", "Weekend"), removed.folderOrder)
+        assertTrue(removed.folderRules.isEmpty())
+        assertTrue(removed.separateRequests)
+        assertEquals(setOf(a.id), removed.folders.getValue("Old"))
+        assertEquals(removed, PersonalInbox.parse(removed.serialize()))
+    }
+
+    @Test fun automaticFoldersFollowNewChatsAndRespectManualOverridesAndSearch() {
+        val otherGroup = d.copy(id = "g", title = "Football")
+        val notes = a.copy(id = "n", peerId = null, selfNotes = true)
+        val rooms = all + listOf(otherGroup, notes, invite, groupInvite)
+        fun selected(rules: FolderRules, chosen: Set<String> = emptySet(), query: String = "") =
+            visibleInboxRooms(rooms, InboxView.Custom, chosen, query, rules = rules)
+        val directs = FolderRules(direct = true)
+        assertEquals(listOf(a, b), selected(directs))
+        assertEquals(listOf(d, otherGroup), selected(FolderRules(groups = true)))
+        val custom = directs.copy(excluded = setOf(a.id))
+        assertEquals(listOf(b, d, notes), selected(custom, setOf(d.id, notes.id, c.id)))
+        assertEquals(listOf(d), selected(custom, setOf(d.id), "teAM"))
+        // The two direct rooms share a peer. Excluding one room must not hide the other.
+        assertEquals(listOf(b), selected(custom, query = "Kit"))
+        assertEquals(listOf(a, b, d, otherGroup), selected(FolderRules(direct = true, groups = true)))
+        assertEquals("FolderRules(redacted)", custom.toString())
+    }
+
+    @Test fun evenExplicitSelectionNeverIncludesAnInvitationUntilAccepted() {
+        val both = FolderRules(direct = true, groups = true)
+        for (room in listOf(invite, groupInvite)) {
+            for (separate in listOf(true, false)) {
+                fun select(value: MessengerRoom) = visibleInboxRooms(listOf(value), InboxView.Custom,
+                    setOf(value.id), "", separateRequests = separate, rules = both)
+                assertTrue(select(room).isEmpty())
+                val joined = room.copy(membership = MessengerMembership.Joined)
+                assertEquals(listOf(joined), select(joined))
+                assertTrue(select(joined.copy(archived = true)).isEmpty())
+            }
+        }
+    }
+
+    @Test fun invalidFolderMetadataCannotAddFoldersOrChangeMembership() {
+        val prefs = PersonalInbox().editFolder(null, "Test", setOf("a"), FolderRules(direct = true))
+            .editFolder(null, "Private", emptySet())
+        assertTrue(runCatching { prefs.editFolder("Test", "Test", setOf("a"), position = 2) }.isFailure)
+        assertTrue(runCatching { prefs.copy(folderOrder = listOf("Test", "Test")) }.isFailure)
+        assertTrue(runCatching { prefs.copy(folderRules = mapOf("Unknown" to FolderRules(groups = true))) }.isFailure)
+        assertTrue(runCatching { prefs.editFolder("Test", "Test", setOf("a"), FolderRules(excluded = setOf("a"))) }.isFailure)
+        val json = org.json.JSONObject(prefs.serialize().decodeToString())
+        json.getJSONObject("folderRules").getJSONObject("Test").put("groups", "true")
+        assertTrue(runCatching { PersonalInbox.parse(json.toString().encodeToByteArray()) }.isFailure)
+        assertFalse(prefs.toString().contains("Private"))
+    }
+
     @Test fun privateWallpapersRoundTripAndCanBeRemovedIndividually() {
         val legacy = """{"version":1,"folders":{},"colours":{},"name":"","about":"","avatar":""}"""
         val initial = PersonalInbox.parse(legacy.encodeToByteArray())

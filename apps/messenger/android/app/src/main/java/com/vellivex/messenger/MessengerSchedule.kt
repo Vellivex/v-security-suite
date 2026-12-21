@@ -23,6 +23,8 @@ internal data class ScheduledText(
 ) {
     override fun toString() = "ScheduledText(redacted)"
 
+    fun canReschedule(now: Long) = status == OutboxStatus.Pending && now - whenMillis < SCHEDULE_MAX_AGE
+
     fun action(now: Long, sameAudience: Boolean, timer: Long?, sharedId: String? = null): ScheduleAction = when {
         status != OutboxStatus.Pending -> ScheduleAction.Stop
         now < whenMillis -> ScheduleAction.Wait
@@ -32,6 +34,22 @@ internal data class ScheduledText(
 }
 
 internal enum class ScheduleAction { Stop, Wait, Hold, Send }
+
+/** Under the delivery gate, only the ID in the encrypted queue authorises a worker to send.
+ * Enqueue first so a crash leaves either the original or the replacement runnable, never both. */
+internal fun replaceScheduledTime(
+    items: List<ScheduledText>, expected: ScheduledText, whenMillis: Long, now: Long,
+    enqueue: (ScheduledText) -> Unit, save: (List<ScheduledText>) -> Unit,
+): Boolean {
+    val current = items.singleOrNull { it.id == expected.id } ?: return false
+    if (current != expected || !current.canReschedule(now) || whenMillis <= now || whenMillis == current.whenMillis)
+        return false
+    val replacement = current.copy(id = UUID.randomUUID(), whenMillis = whenMillis)
+    check(items.none { it.id == replacement.id })
+    enqueue(replacement)
+    save(items.map { if (it.id == current.id) replacement else it })
+    return true
+}
 
 internal fun packScheduled(items: List<ScheduledText>): ByteArray {
     require(items.size <= SCHEDULE_LIMIT)

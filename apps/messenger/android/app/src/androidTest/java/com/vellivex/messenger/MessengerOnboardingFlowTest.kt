@@ -223,7 +223,8 @@ class MessengerOnboardingFlowTest {
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
             }
-            if (seedVersion == 5L || seedVersion == 20L || seedVersion == 22L || seedVersion == 23L || seedVersion == 24L || seedVersion == 25L || seedVersion == 26L || seedVersion == 27L) {
+            if (seedVersion == 31L) seedLocalUpgradeData(device, deviceId, roomId)
+            if (checksUpgradeFingerprint(seedVersion)) {
                 val fingerprintFile = upgradeStateFile()
                 assertFalse("Use a fresh upgrade fixture", fingerprintFile.exists())
                 fingerprintFile.writeText(savedSessionFingerprint())
@@ -269,7 +270,8 @@ class MessengerOnboardingRestartTest {
                 "29" -> 29L
                 "30" -> 30L
                 "31" -> 31L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6, 22, 23, 24, 25, 26, 27, 28, 29, 30 or 31")
+                "32" -> 32L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 or 32")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -279,13 +281,13 @@ class MessengerOnboardingRestartTest {
         }
         reportUiStage("Restoring the saved session and encrypted conversation")
         compose.waitForText("Messages")
-        if (upgradeFromVersion == 4L || upgradeFromVersion == 5L || upgradeFromVersion == 20L || upgradeFromVersion == 22L || upgradeFromVersion == 23L || upgradeFromVersion == 24L || upgradeFromVersion == 25L || upgradeFromVersion == 26L || upgradeFromVersion == 27L) {
+        if (upgradeFromVersion == 4L || checksUpgradeFingerprint(upgradeFromVersion)) {
             assertEquals("The update did not retain its recovery-ready session",
                 MessengerRecovery.Ready, device.state.value.recovery)
             compose.onNodeWithText("Secure your account").assertDoesNotExist()
             compose.onNodeWithText("Recover your account").assertDoesNotExist()
         }
-        if (upgradeFromVersion == 5L || upgradeFromVersion == 20L || upgradeFromVersion == 22L || upgradeFromVersion == 23L || upgradeFromVersion == 24L || upgradeFromVersion == 25L || upgradeFromVersion == 26L || upgradeFromVersion == 27L) {
+        if (checksUpgradeFingerprint(upgradeFromVersion)) {
             val fingerprintFile = upgradeStateFile()
             assertTrue("The original version $upgradeFromVersion session evidence is missing", fingerprintFile.isFile)
             assertTrue("The update replaced the original session, device or local store key",
@@ -303,6 +305,7 @@ class MessengerOnboardingRestartTest {
             compose.waitForText(UI_MESSAGE)
             compose.onNodeWithText(UI_MESSAGE).assertIsDisplayed()
             compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertDoesNotExist()
+            if (upgradeFromVersion == 31L) runBlocking { verifyLocalUpgradeData(device) }
         } else {
             compose.waitForText(RECOVERED_HISTORY_NOTE)
             compose.waitForText(RECOVERED_MESSAGE)
@@ -315,6 +318,83 @@ class MessengerOnboardingRestartTest {
         compose.onNodeWithContentDescription("Back to messages").performClick()
         compose.signOutThroughUi()
     }
+}
+
+private fun checksUpgradeFingerprint(version: Long?) =
+    version == 5L || version == 20L || (version != null && version in 22L..31L)
+
+private const val LEGACY_FOLDER = "Saved before update"
+private const val SCHEDULED_MESSAGE = "Fictional scheduled message retained across the update."
+
+private suspend fun seedLocalUpgradeData(device: MatrixRepository, owner: String, roomId: String) {
+    // This code executes inside the Alpha 31 process. Its folder constructor and
+    // editFolder signature differ from the current build. Use the common v1 codec.
+    val room = checkNotNull(awaitPeer(device, "a verified room for scheduled delivery") {
+        it.canSend && it.connection == MessengerConnection.Synced && it.selectedRoomId == roomId
+    }.selectedRoom)
+    val data = org.json.JSONObject(checkNotNull(device.readPersonalInbox(owner)).serialize().decodeToString())
+    data.getJSONObject("folders").put(LEGACY_FOLDER, org.json.JSONArray().put(roomId))
+    assertTrue(device.savePersonalInbox(owner, PersonalInbox.parse(data.toString().encodeToByteArray())))
+    assertTrue(device.scheduleText(owner, room, SCHEDULED_MESSAGE, System.currentTimeMillis() + 3_600_000L, null))
+    assertTrue(checkNotNull(device.scheduledTexts(owner)).single().room == roomId)
+    reportUiStage("Saved an encrypted folder and scheduled message in the original app")
+}
+
+private suspend fun verifyLocalUpgradeData(device: MatrixRepository) {
+    val state = awaitPeer(device, "a synced conversation after the update") {
+        it.canSend && it.connection == MessengerConnection.Synced
+    }
+    val owner = checkNotNull(state.userId)
+    val room = checkNotNull(state.selectedRoom)
+    val prior = checkNotNull(device.readPersonalInbox(owner))
+    assertEquals(listOf(LEGACY_FOLDER), prior.folderOrder)
+    assertTrue(prior.folders[LEGACY_FOLDER] == setOf(room.id) && prior.folderRules.isEmpty())
+    val rules = FolderRules(direct = true, groups = true, excluded = setOf(room.id))
+    val edited = prior.editFolder(null, "Automatic", emptySet(), rules, 0)
+        .editFolder(LEGACY_FOLDER, "Renamed", setOf(room.id))
+    assertTrue(device.savePersonalInbox(owner, edited))
+    val reloaded = checkNotNull(device.readPersonalInbox(owner))
+    assertEquals(edited, reloaded)
+    assertEquals(listOf("Automatic", "Renamed"), reloaded.folderOrder)
+    val automatic = reloaded.folderRules.getValue("Automatic")
+    assertFalse(automatic.includes(room, emptySet()))
+    val reset = reloaded.editFolder("Automatic", "Automatic", emptySet(), automatic.copy(excluded = emptySet()))
+        .removeFolder("Renamed")
+    assertTrue(device.savePersonalInbox(owner, reset))
+    val saved = checkNotNull(device.readPersonalInbox(owner))
+    assertEquals(reset, saved)
+    assertTrue(saved.folderRules.getValue("Automatic").includes(room, emptySet()))
+    reportUiStage("Verified saved folder migration, ordering and local exceptions")
+
+    suspend fun queued() = checkNotNull(device.scheduledTexts(owner)).single()
+    val original = queued()
+    assertTrue(original.room == room.id && original.body == SCHEDULED_MESSAGE && original.status == OutboxStatus.Pending)
+    val later = original.whenMillis + 3_600_000L
+    assertTrue(device.rescheduleText(owner, original, later))
+    val moved = queued()
+    assertTrue(moved.id != original.id)
+    assertEquals(original.copy(id = moved.id, whenMillis = later), moved)
+    assertFalse(device.rescheduleText(owner, original, later + 1_000L))
+    assertTrue(device.deliverScheduled(original.id))
+    assertFalse(device.deliverScheduled(moved.id))
+    assertEquals(moved, queued())
+    assertTrue(device.state.value.messages.none { it.text == SCHEDULED_MESSAGE })
+
+    val due = System.currentTimeMillis() + 5_000L
+    assertTrue(device.rescheduleText(owner, moved, due))
+    val current = queued()
+    assertTrue(current.id != original.id && current.id != moved.id)
+    assertEquals(original.copy(id = current.id, whenMillis = due), current)
+    delay((due - System.currentTimeMillis()).coerceAtLeast(0L) + 250L)
+    // Android may have already run the current worker. Invoke its exact entry
+    // point too, and require retries and both stale work IDs to be harmless.
+    for (id in listOf(moved.id, current.id, original.id, current.id)) assertTrue(device.deliverScheduled(id))
+    assertTrue(checkNotNull(device.scheduledTexts(owner)).isEmpty())
+    val sent = awaitPeer(device, "one acknowledged rescheduled text") { latest ->
+        latest.messages.any { it.text == SCHEDULED_MESSAGE && it.own && it.delivery == MessengerDelivery.Sent }
+    }
+    assertEquals(1, sent.messages.count { it.text == SCHEDULED_MESSAGE })
+    reportUiStage("Confirmed the new delivery time, stale worker rejection and a single acknowledged message")
 }
 
 private const val UI_MESSAGE = "Fictional message sent through the Android interface."
@@ -671,7 +751,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "28" -> 28L
         "29" -> 29L
         "30" -> 30L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20, 22, 23, 24, 25, 26, 27, 28, 29 or 30")
+        "31" -> 31L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30 or 31")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))
