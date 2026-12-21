@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bounded SFU smoke test in a disposable Linux network namespace, with no physical devices."""
 import asyncio
+from collections import Counter
 from contextlib import AsyncExitStack, aclosing, contextmanager
 import json
 import logging
@@ -103,12 +104,15 @@ def picture_phase(frame, seat):
 
 
 async def capture(seat, audio, video, stopped):
-    sound = tone(seat)
+    # Batch five 20 ms blocks per callback, which wakes every Room listener.
+    # The encoder still consumes the same number of samples in real time.
+    sound = rtc.AudioFrame(tone(seat).data.tobytes() * 5, RATE, 1, SAMPLES * 5)
     images = (picture(seat, False), picture(seat, True))
     counter = 0
+    await asyncio.sleep(seat * .005)
     while not stopped.is_set():
-        if counter % 10 == 0:
-            video.capture_frame(images[(counter // 10) % 2])
+        if counter % 2 == 0:
+            video.capture_frame(images[(counter // 2) % 2])
         await audio.capture_frame(sound)
         counter += 1
 
@@ -155,19 +159,51 @@ async def subscribe(client, ids, seat):
     return tracks
 
 
-async def verify_paths(routes):
+# Never publish raw SDK logs, media, credentials, network addresses or participant identifiers.
+async def diagnose_video(tasks, state_counts):
+    await asyncio.sleep(10)
+    stalled = [(task, pub) for task, pub in tasks if not task.done()]
+    if not stalled:
+        return
+    # The public SDK maps InboundRtp.inbound into InboundRtpStreamStats.
+    async def counters(pub):
+        if not pub.track:
+            return (0, 0, 0, 0, 0)
+        try:
+            async with asyncio.timeout(3):
+                stats = [s.inbound_rtp.inbound for s in await pub.track.get_stats()
+                         if s.HasField("inbound_rtp") and s.inbound_rtp.stream.kind == "video"]
+            return (1, int(bool(stats)), int(any(s.bytes_received for s in stats)),
+                    int(any(s.frames_received for s in stats)), int(any(s.frames_decoded for s in stats)))
+        except Exception:
+            return (1, 0, 0, 0, 0)
+    flags = await asyncio.gather(*(counters(pub) for _, pub in stalled))
+    print("Video waiting:", len(stalled), "tracks/stats/bytes/received/decoded:", *(sum(v) for v in zip(*flags)),
+          "encryption status counts:", *[state_counts.get(i, 0) for i in range(7)], flush=True)
+
+
+async def verify_paths(routes, state_counts):
     # All senders and subscriptions stay live. Bound Python PCM copies to 20 streams at a time.
     print("Checking 40 moving video paths", flush=True)
-    async with asyncio.TaskGroup() as checks:
-        for i in SEATS:
-            for j in neighbours(i):
-                checks.create_task(check_video(routes[i][j, CAMERA].track, j))
+    tasks = []
+    reporter = asyncio.create_task(diagnose_video(tasks, state_counts))
+    try:
+        async with asyncio.TaskGroup() as checks:
+            for i in SEATS:
+                for j in neighbours(i):
+                    pub = routes[i][j, CAMERA]
+                    tasks.append((checks.create_task(check_video(pub.track, j)), pub))
+    finally:
+        reporter.cancel()
+        await asyncio.gather(reporter, return_exceptions=True)
     print("Checking 380 audio paths", flush=True)
     for offset in range(1, PARTICIPANTS):
         async with asyncio.TaskGroup() as checks:
             for i in SEATS:
                 j = (i + offset) % PARTICIPANTS
                 checks.create_task(check_audio(routes[i][j, MIC].track, j))
+        if offset % 5 == 0 or offset == PARTICIPANTS - 1:
+            print(f"Audio paths verified: {offset * PARTICIPANTS}/380", flush=True)
     require(all(pub.track is not None and pub.encryption_type == rtc.EncryptionType.GCM
                 for route in routes for pub in route.values()))
 
@@ -176,9 +212,12 @@ async def publish(client, audio, video):
     microphone = rtc.LocalAudioTrack.create_audio_track("tone", audio)
     camera = rtc.LocalVideoTrack.create_video_track("pattern", video)
     publisher = client.local_participant
-    await publisher.publish_track(microphone, rtc.TrackPublishOptions(source=MIC, dtx=False, red=False))
-    await publisher.publish_track(camera, rtc.TrackPublishOptions(source=CAMERA, simulcast=False,
-                                                                  video_codec=rtc.VideoCodec.VP8))
+    sound = rtc.TrackPublishOptions(source=MIC, dtx=False, red=False)
+    sound.audio_encoding.max_bitrate = 18000
+    await publisher.publish_track(microphone, sound)
+    await publisher.publish_track(camera, rtc.TrackPublishOptions(
+        source=CAMERA, simulcast=False, video_codec=rtc.VideoCodec.VP8,
+        video_encoding=rtc.VideoEncoding(max_bitrate=90000, max_framerate=6)))
 
 
 async def wait_roster(media, room, members):
@@ -196,7 +235,13 @@ async def exercise(media, room):
     clients = [rtc.Room() for _ in SEATS]
     keys = [secrets.token_bytes(32) for _ in SEATS]
 
+    state_counts = Counter()
+
+    def count_state(_participant, state):
+        state_counts[int(state)] += 1
+
     async def connect(client, ticket):
+        client.on("e2ee_state_changed", count_state)
         options = rtc.RoomOptions(auto_subscribe=False, encryption=rtc.E2EEOptions(), connect_timeout=8,
             rtc_config=rtc.RtcConfiguration(ice_servers=[rtc.IceServer(urls=["stun:127.0.0.1:3478"])]))
         await client.connect(url, ticket, options)
@@ -222,7 +267,7 @@ async def exercise(media, room):
             # Synthetic keys stay in this process. Android's authenticated key exchange is tested separately.
             for j in SEATS:
                 client.e2ee_manager.key_provider.set_key(ids[j], keys[j], 0)
-            sources.append((rtc.AudioSource(RATE, 1, queue_size_ms=100), rtc.VideoSource(WIDTH, HEIGHT)))
+            sources.append((rtc.AudioSource(RATE, 1, queue_size_ms=200), rtc.VideoSource(WIDTH, HEIGHT)))
             for source in sources[-1]:
                 resources.push_async_callback(source.aclose)
         async with asyncio.TaskGroup() as publishing:
@@ -237,7 +282,7 @@ async def exercise(media, room):
                 async with asyncio.timeout(60):
                     async with asyncio.TaskGroup() as subscribers:
                         routes = [subscribers.create_task(subscribe(clients[i], ids, i)) for i in SEATS]
-                    await verify_paths([route.result() for route in routes])
+                    await verify_paths([route.result() for route in routes], state_counts)
                 require(await wait_roster(media, room, ids[:20]) == roster)
                 print("Testing the 21st seat at capacity", flush=True)
                 extra = rtc.Room()
