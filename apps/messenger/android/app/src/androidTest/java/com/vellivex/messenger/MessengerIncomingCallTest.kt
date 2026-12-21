@@ -328,17 +328,21 @@ class MessengerIncomingCallTest {
     @Test fun screenOffBeforeConnectionKeepsVideoCallAudio() = runBlocking<Unit> {
         grant(Manifest.permission.POST_NOTIFICATIONS)
         grant(Manifest.permission.RECORD_AUDIO)
-        grant(Manifest.permission.CAMERA)
         withAccounts { pair ->
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 awaitText("Messages")
+                val cameraBefore = context.checkSelfPermission(Manifest.permission.CAMERA)
+                exerciseSleepingSetup(scenario, pair, outgoing = false, withoutCamera = true)
+                assertEquals(cameraBefore, context.checkSelfPermission(Manifest.permission.CAMERA))
+                grant(Manifest.permission.CAMERA)
                 exerciseSleepingSetup(scenario, pair, outgoing = false)
                 exerciseSleepingSetup(scenario, pair, outgoing = true)
             }
         }
     }
 
-    private suspend fun exerciseSleepingSetup(scenario: ActivityScenario<MainActivity>, pair: CallPair, outgoing: Boolean) {
+    private suspend fun exerciseSleepingSetup(scenario: ActivityScenario<MainActivity>, pair: CallPair, outgoing: Boolean,
+        withoutCamera: Boolean = false) {
         val role = if (outgoing) "caller" else "recipient"
         val fault = AtomicReference<String?>()
         val peer = MessengerCallWebView(true, {}, fault::set)
@@ -371,12 +375,14 @@ class MessengerIncomingCallTest {
             } else {
                 val incoming = pair.ring(true)
                 awaitText("Incoming video call")
-                compose.onNodeWithTag("incoming_call_answer").performClick()
+                compose.onNodeWithTag(if (withoutCamera) "incoming_call_audio_answer" else "incoming_call_answer").performClick()
                 awaitText("End call")
                 incoming
             }
             val call = requireNotNull(app.calls.current)
             assertTrue(call.invite == invite && call.connectedAt == null)
+            assertEquals(withoutCamera, call.withoutCamera)
+            if (withoutCamera) assertFalse(call.camera)
             val appWeb = observeRecipient(peerWeb)
             val cipher = MessengerCallCipher(invite, pair.callerId)
             try {
@@ -437,16 +443,30 @@ class MessengerIncomingCallTest {
                 mark("$role exchanged two-way audio before wake with no camera request")
                 wakeDisplay()
                 awaitText("Connected")
-                awaitText("Camera on")
                 assertSame(call, app.calls.current)
                 assertSame(appWeb, observeRecipient(peerWeb))
                 assertCameraStayedOff(call, appWeb)
-                compose.onNodeWithText("Camera on").performClick()
-                withTimeout(25_000) {
-                    while (evaluate(peerWeb, "window.inspectFixtureMedia(true)") != "true") delay(250)
+                if (withoutCamera) {
+                    awaitText("Your camera stays off for this call.")
+                    compose.onNodeWithText("Camera on").assertDoesNotExist()
+                    compose.onNodeWithText("Flip").assertDoesNotExist()
+                    scenario.onActivity {
+                        call.toggleCamera()
+                        call.browser.camera(true)
+                        call.switchCamera()
+                    }
+                    assertCameraStayedOff(call, appWeb)
+                    assertEquals("false", evaluate(appWeb, "window.MessengerCall.canCaptureCamera()"))
+                    mark("camera-free Answer retained audio through sleep and refused camera restart")
+                } else {
+                    awaitText("Camera on")
+                    compose.onNodeWithText("Camera on").performClick()
+                    withTimeout(25_000) {
+                        while (evaluate(peerWeb, "window.inspectFixtureMedia(true)") != "true") delay(250)
+                    }
+                    assertTrue(call.camera && call.connected)
+                    mark("$role resumed sending video only after an explicit tap")
                 }
-                assertTrue(call.camera && call.connected)
-                mark("$role resumed sending video only after an explicit tap")
                 compose.onNodeWithText("End call").performClick()
                 awaitCallClosed()
                 withTimeout(10_000) { while (ongoingCallNotification() != null || app.calls.current != null) delay(100) }
@@ -517,10 +537,14 @@ class MessengerIncomingCallTest {
 
         assertTrue(lock.enroll(pin))
         try {
+            withTimeout(10_000) {
+                while (ongoingCallNotification()?.actions?.none { it.title.toString() == "Mute" } != false) delay(100)
+            }
             val notice = requireNotNull(ongoingCallNotification())
             assertTrue(notice.flags and Notification.FLAG_FOREGROUND_SERVICE != 0)
             assertEquals("Vellivex call", notice.extras.getCharSequence(Notification.EXTRA_TITLE))
-            assertEquals("End call", notice.actions.single().title.toString())
+            assertEquals(listOf("Mute", "End call"), notice.actions.map { it.title.toString() })
+            val muteAction = notice.actions.single { it.title.toString() == "Mute" }.actionIntent
             if (video) assertTrue(cameraActive())
             assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
             compose.waitUntil(12_000) { scenario.state == Lifecycle.State.CREATED }
@@ -531,6 +555,20 @@ class MessengerIncomingCallTest {
             withTimeout(10_000) { while (manager.isInteractive) delay(100) }
             proveAudio()
             mark("two-way audio advances at Home and while the screen is off")
+            muteAction.send()
+            withTimeout(10_000) {
+                while (app.calls.current?.muted != true ||
+                    ongoingCallNotification()?.actions?.singleOrNull()?.title?.toString() != "End call" ||
+                    evaluate(recipient, "window.fixturePeer.getSenders().find(s => s.track?.kind === 'audio')?.track.enabled") != "false")
+                    delay(100)
+            }
+            muteAction.send()
+            delay(500)
+            assertFalse(manager.isInteractive)
+            assertTrue(app.calls.current?.muted == true)
+            assertEquals("false", evaluate(recipient,
+                "window.fixturePeer.getSenders().find(s => s.track?.kind === 'audio')?.track.enabled"))
+            mark("ongoing notification muted during sleep, duplicate action could not reopen the microphone")
             shell("input keyevent KEYCODE_WAKEUP")
             shell("wm dismiss-keyguard")
             withTimeout(10_000) { while (!manager.isInteractive || context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) delay(100) }
@@ -538,7 +576,10 @@ class MessengerIncomingCallTest {
             awaitText("Messenger is locked")
             compose.onNodeWithText("End call").assertDoesNotExist()
             if (video) assertFalse(cameraActive())
+            assertTrue(app.calls.current?.muted == true)
             unlock(pin)
+            awaitText("Unmute")
+            compose.onNodeWithText("Unmute").performClick()
             awaitText("Mute")
             compose.onNodeWithText("Mute").performClick()
             awaitText("Unmute")

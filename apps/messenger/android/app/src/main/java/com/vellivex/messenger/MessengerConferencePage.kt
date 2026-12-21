@@ -126,7 +126,11 @@ internal class MessengerConferencePage(
 
     fun open() {
         check(!retired)
-        checkNotNull(view).loadUrl(session.url)
+        // Group capture is foreground-only. Avoid an automatic pause from the idle timer.
+        checkNotNull(view).apply {
+            keepScreenOn = true
+            loadUrl(session.url)
+        }
     }
 
     suspend fun send(message: String) = withContext(Dispatchers.Main.immediate) {
@@ -139,6 +143,7 @@ internal class MessengerConferencePage(
     fun close() {
         retired = true
         view?.apply {
+            keepScreenOn = false
             WebViewCompat.removeWebMessageListener(this, "VellivexCallHost")
             stopLoading()
             loadUrl("about:blank")

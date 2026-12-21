@@ -13,7 +13,7 @@ internal fun personalRoomIsSafe(
     services == 0uL && humans == listOf(account)
 
 internal enum class InboxView(val title: String) {
-    All("All"), Unread("Unread"), Groups("Groups"), Archive("Archived"), Custom("Folder")
+    All("All"), Requests("Requests"), Unread("Unread"), Groups("Groups"), Archive("Archived"), Custom("Folder")
 }
 
 internal const val WALLPAPER_BYTES = 96 * 1024
@@ -26,8 +26,11 @@ internal data class PersonalInbox(
     val about: String = "",
     val avatar: String = "",
     val wallpapers: Map<String, String> = emptyMap(),
+    val separateRequests: Boolean = false,
+    val privateContacts: Map<String, PrivateContact> = emptyMap(),
 ) {
     init {
+        require(privateContacts.size <= 1_000 && privateContacts.keys.all { matrixUserId(it) == it })
         require(wallpapers.size <= 128 && wallpapers.values.sumOf { it.length.toLong() } <= WALLPAPER_BUDGET)
         require(wallpapers.all { (id, data) -> id.length in 1..512 && data.length in 8..(WALLPAPER_BYTES * 4 / 3) })
     }
@@ -43,7 +46,10 @@ internal data class PersonalInbox(
         val key = title.trim()
         require(key.length in 1..32 && key.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() })
         require(old == null || folders.containsKey(old))
-        require(folders.keys.none { it != old && it.equals(key, true) } && InboxView.entries.none { it.title.equals(key, true) })
+        // A folder created before the Requests filter existed must remain editable.
+        require(folders.keys.none { it != old && it.equals(key, true) } && InboxView.entries.none {
+            it.title.equals(key, true) && !(it == InboxView.Requests && old == key)
+        })
         val next = folders.toMutableMap()
         if (old != null) next.remove(old)
         next[key] = roomIds
@@ -56,6 +62,12 @@ internal data class PersonalInbox(
         folders.forEach { (key, rooms) -> sets.put(key, JSONArray(rooms.toList())) }
         return JSONObject().put("version", 1).put("folders", sets).put("colours", JSONObject(colours))
             .put("name", name).put("about", about).put("avatar", avatar)
+            .apply {
+                if (privateContacts.isNotEmpty()) put("contacts", JSONObject().apply {
+                    privateContacts.forEach { (peer, card) -> put(peer, card.json()) }
+                })
+            }
+            .apply { if (separateRequests) put("separateRequests", true) }
             .put("wallpapers", JSONObject(wallpapers)).toString().encodeToByteArray()
             .also { require(it.size <= 1024 * 1024) }
     }
@@ -73,22 +85,89 @@ internal data class PersonalInbox(
                 (0 until array.length()).map { array.getString(it) }.toSet()
             }, colours.keys().asSequence().associateWith { colours.getInt(it) },
                 data.getString("name"), data.getString("about"), data.getString("avatar"),
-                photos.keys().asSequence().associateWith { photos.getString(it) })
+                photos.keys().asSequence().associateWith { photos.getString(it) },
+                if (data.has("separateRequests")) data.opt("separateRequests") as? Boolean
+                    ?: error("Invalid invitation preference") else false,
+                if (data.has("contacts")) PrivateContact.read(data.getJSONObject("contacts")) else emptyMap())
         }
     }
 }
 
-internal fun visibleInboxRooms(rooms: List<MessengerRoom>, view: InboxView, ids: Set<String>, query: String): List<MessengerRoom> =
+internal fun visibleInboxRooms(rooms: List<MessengerRoom>, view: InboxView, ids: Set<String>, query: String,
+    separateRequests: Boolean = false,
+    contacts: Map<String, PrivateContact> = emptyMap()): List<MessengerRoom> =
     rooms.filter { room ->
+        val pending = room.membership == MessengerMembership.Invited
+        if (pending && separateRequests && view != InboxView.Requests) return@filter false
         val inView = when (view) {
             InboxView.All -> !room.archived
+            InboxView.Requests -> pending
             InboxView.Unread -> room.unread && !room.archived
             InboxView.Groups -> room.isGroup && !room.archived
             InboxView.Archive -> room.archived
             InboxView.Custom -> room.id in ids && !room.archived
         }
-        inView && (query.isBlank() || room.title.contains(query.trim(), true) || room.peerId?.contains(query.trim(), true) == true)
+        inView && (query.isBlank() || room.privateNickname(contacts)?.contains(query.trim(), true) == true ||
+            room.title.contains(query.trim(), true) || room.peerId?.contains(query.trim(), true) == true ||
+            (pending && room.isGroup && room.members.singleOrNull { it.membership == MessengerMembership.Joined }
+                ?.userId?.contains(query.trim(), true) == true))
     }
+
+// Bind an action to the actual inviter and room from the SDK. Display names
+// and invitation text never establish identity or authorise a join.
+internal data class InboxRequest(
+    val account: String, val room: String, val inviter: String,
+    val group: Boolean, val encrypted: Boolean, val verifiedInviter: Boolean,
+) {
+    override fun toString() = "InboxRequest(redacted)"
+
+    fun current(state: MessengerState): Boolean =
+        state.userId == account && state.recovery == MessengerRecovery.Ready &&
+            state.rooms.singleOrNull { it.id == room }?.inboxRequest(account) == this
+
+    // Use only already visible, verified groups. No membership query, history
+    // fetch, verification request, read receipt or message goes to the inviter.
+    fun sharedGroups(state: MessengerState): List<MessengerRoom> {
+        if (!current(state)) return emptyList()
+        return state.rooms.filter { chat ->
+            chat.id != room && chat.isGroup && chat.peerId == null && !chat.selfNotes &&
+                chat.membership == MessengerMembership.Joined && chat.encrypted && chat.peerVerified &&
+                chat.canReadHistory && !chat.contactKeyChanged && !chat.contactComparison.requiresCheck &&
+                chat.members.size in 2..GROUP_MAX_MEMBERS &&
+                chat.members.distinctBy { it.userId }.size == chat.members.size &&
+                chat.members.all { it.verified } &&
+                chat.members.any { it.userId == account && it.membership == MessengerMembership.Joined } &&
+                chat.members.any { it.userId == inviter && it.membership == MessengerMembership.Joined }
+        }.distinctBy { it.id }
+    }
+
+    fun nameCollision(state: MessengerState, contacts: Map<String, PrivateContact> = emptyMap()): Boolean {
+        if (group || !current(state)) return false
+        val title = state.rooms.first { it.id == room }.title.trim()
+        return title.isNotBlank() && state.rooms.any { chat ->
+            !chat.isGroup && chat.membership == MessengerMembership.Joined &&
+                (chat.selfNotes || (chat.peerVerified && !chat.contactKeyChanged &&
+                    !chat.contactComparison.requiresCheck && chat.encrypted &&
+                    chat.peerId != null && chat.peerId != inviter)) &&
+                (chat.title.trim().equals(title, ignoreCase = true) ||
+                    chat.privateNickname(contacts)?.equals(title, ignoreCase = true) == true)
+        }
+    }
+}
+
+internal fun MessengerRoom.inboxRequest(owner: String): InboxRequest? {
+    if (membership != MessengerMembership.Invited || selfNotes || !BlockList.Groups.valid(id) ||
+        matrixUserId(owner) != owner) return null
+    // Before joining a group the SDK only exposes the inviter and this account.
+    val sender = if (isGroup) {
+        if (peerId != null || members.size != 2 ||
+            members.none { it.userId == owner && it.membership == MessengerMembership.Invited }) return null
+        members.singleOrNull { it.membership == MessengerMembership.Joined } ?: return null
+    } else null
+    val user = sender?.userId ?: peerId ?: return null
+    if (user == owner || matrixUserId(user) != user || user.substringAfter(':') != owner.substringAfter(':')) return null
+    return InboxRequest(owner, id, user, isGroup, encrypted, sender?.verified == true)
+}
 
 internal const val PROFILE_SHARE_FIELD = "com.vellivex.profile.v1"
 

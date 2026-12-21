@@ -42,6 +42,12 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+private class BatchPhotoEdit(val index: Int, val photo: BatchPhoto) {
+    // The batch owns this buffer. Cancelling leaves it intact. Applying an
+    // edit replaces and wipes it, and closing Messenger clears the batch.
+    val draft = MessengerMediaDraft("Photo.jpg", "image/jpeg", photo.jpeg)
+}
+
 @Composable
 internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Unit, close: () -> Unit,
     expiry: ChatExpiry? = null, setExpiry: ((ChatExpiry?) -> Unit)? = null, sharedDuration: ChatExpiry? = null) {
@@ -51,6 +57,19 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
     val index = requested.coerceIn(photos.indices)
     var confirm by remember(batch) { mutableStateOf(false) }
     val photo = photos[index]
+    var editing by remember(batch) { mutableStateOf<BatchPhotoEdit?>(null) }
+    val edit = editing
+    if (edit != null) {
+        MessengerPhotoEditor(edit.draft,
+            encode = { MessengerMediaDraft("Photo.jpg", "image/jpeg", encodeBatchPhoto(it)) },
+            save = { output ->
+                // A cancelled encoder can complete after Back or after a new selection.
+                check(editing === edit && batch.applyEdit(edit.index, edit.photo, output.bytes))
+                editing = null
+            },
+            close = { editing = null })
+        return
+    }
     val room = batch.selection.room
     val to = if (room.selfNotes) room.title else "${room.title} · ${room.peerId ?: "group"}"
     val count = if (photos.size == 1) "1 photo" else "${photos.size} photos"
@@ -78,6 +97,9 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
         }
         key(photo) {
             MessengerMediaPreview(attachmentMetadata("Photo.jpg", "image/jpeg", photo.jpeg.size.toLong(), false, null), photo.jpeg)
+            TextButton(onClick = { editing = BatchPhotoEdit(index, photo) }) {
+                Text("Edit photo ${index + 1}")
+            }
             if (!batch.viewOnce) {
                 var invalid by remember { mutableStateOf(false) }
                 OutlinedTextField(photo.caption, { invalid = !photo.updateCaption(it) },

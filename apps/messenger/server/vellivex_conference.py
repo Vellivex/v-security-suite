@@ -31,6 +31,19 @@ JOIN_SECONDS = 30
 ROOM_PREFIX = "vx-conference-"
 SLOTS = ("m.call#ROOM", "m.call#room")
 MEMBER_EVENT = "org.matrix.msc3401.call.member"
+VOLATILE_PROTOCOL = "matrixrtc-volatile-v1"
+
+# The packaged widget's legacy, sticky and stable conference event families.
+# Ordinary reactions, encrypted chat and the authenticated to-device path stay independent.
+CONFERENCE_ROOM_EVENTS = frozenset({
+    MEMBER_EVENT, "m.call.member", "m.call", "org.matrix.msc3401.call",
+    "m.rtc.slot", "m.rtc.member", "org.matrix.msc4143.rtc.slot", "org.matrix.msc4143.rtc.member",
+    "org.matrix.msc4354.rtc.member", "m.call.notify", "org.matrix.msc4075.call.notify",
+    "m.rtc.notification", "org.matrix.msc4075.rtc.notification", "m.rtc.decline",
+    "org.matrix.msc4310.rtc.decline", "io.element.call.reaction", "io.element.call.encryption_keys",
+    "com.vellivex.conference.gesture.v1", "com.vellivex.conference.challenge.v1",
+    "com.vellivex.conference.response.v1",
+})
 
 
 def identity_for(user, member):
@@ -174,6 +187,9 @@ class ConferenceAuthority:
         self.relay, self.api = relay, relay.api
         self.service = origin(config["service_url"], "https")
         self.transport = origin(config["sfu_url"], "wss")
+        self.volatile_membership = config.get("volatile_membership", False)
+        if type(self.volatile_membership) is not bool:
+            raise ValueError("Conference volatile_membership must be a boolean")
         self.max_rooms = config.get("max_rooms", MAX_ROOMS)
         if type(self.max_rooms) is not int or not 1 <= self.max_rooms <= MAX_ROOMS:
             raise ValueError("Conference max_rooms must be an integer between 1 and 6")
@@ -186,12 +202,30 @@ class ConferenceAuthority:
         # Keep these admissions isolated from ordinary/legacy call and email budgets.
         self.ip = AddressBudget(per_address=3000, total=18000)
         self.users = AddressBudget(per_address=180, total=18000)
+        if self.volatile_membership:
+            # In pinned Synapse the spam hook is too late for state-group snapshots and
+            # delayed events. create_event invokes this earlier hook before either write.
+            self.api.register_third_party_rules_callbacks(check_event_allowed=self.check_room_event,
+                                                          on_create_room=self.check_initial_state)
         self.api.register_spam_checker_callbacks(check_event_for_spam=self.member_event)
         for path in ("token", "devices", "enable"):
             self.api.register_web_resource(BASE + path, ConferenceResource(self, path))
         self.api.looping_background_call(self.sweep, 4000, desc="vellivex_check_conference_admission")
 
+    async def check_initial_state(self, requester, config, is_requester_admin):
+        for entry in config.get("initial_state", []):
+            if isinstance(entry, dict) and entry.get("type") in CONFERENCE_ROOM_EVENTS:
+                raise denied()
+
+    async def check_room_event(self, event, state):
+        if event.type in CONFERENCE_ROOM_EVENTS:
+            # Raising a fixed error also avoids logging the denied event object.
+            raise denied()
+        return True, None
+
     async def member_event(self, event):
+        if self.volatile_membership and event.type in CONFERENCE_ROOM_EVENTS:
+            return Codes.FORBIDDEN
         if event.type == "m.room.power_levels" and event.room_id in self.power_edits:
             expected = self.power_edits[event.room_id]
             if (not expected or event.sender != expected[0] or event.content != expected[2]
@@ -217,6 +251,9 @@ class ConferenceAuthority:
         return "NOT_SPAM"
 
     async def enable(self, body, actor, requester):
+        if self.volatile_membership:
+            # No state-event permission is needed to use the active-only devices lease.
+            raise denied()
         room, expected = body["room"], body["expectedPowerEvent"]
         if (not isinstance(room, str) or not re.fullmatch(r"![!-~]{1,254}", room)
                 or not isinstance(expected,str) or not re.fullmatch(r"\$[!-~]{1,254}", expected)):
@@ -255,7 +292,9 @@ class ConferenceAuthority:
             self.power_edits.pop(room, None)
 
     def capabilities(self):
-        return {"protocol": "matrixrtc", "maxParticipants": PARTICIPANTS,
+        # An older client must reject this transport before trying a persistent membership write.
+        return {"protocol": VOLATILE_PROTOCOL if self.volatile_membership else "matrixrtc",
+                "maxParticipants": PARTICIPANTS,
                 "serviceUrl": self.service, "sfuUrl": self.transport}
 
     async def rpc(self, operation, **fields):
@@ -398,6 +437,10 @@ class ConferenceAuthority:
                 active = await self.active(call)
                 if call.grants.get(actor.user) is None or call.grants[actor.user].identity not in active:
                     return {"epoch": call.sid, "devices": []}
+                if self.volatile_membership:
+                    # The SFU read awaited network I/O. Recheck the same Matrix join,
+                    # device and token bindings before using this as the widget roster.
+                    await self.current(room, call)
                 return {"epoch": call.sid, "devices": sorted([g.actor.user, g.actor.device, active[g.identity], g.member]
                                                             for g in call.grants.values() if g.identity in active)}
             if call is None:

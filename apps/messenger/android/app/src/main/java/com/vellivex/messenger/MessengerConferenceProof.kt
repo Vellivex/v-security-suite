@@ -228,6 +228,14 @@ internal class MessengerConferenceProof internal constructor(
 
     suspend fun audience(): ConferenceAudience? = roster()?.audience()
 
+    // One authenticated ACTIVE snapshot for both the attendance UI and the local
+    // widget. The compatibility widget identifies a member by this exact pair.
+    // A row from another membership protocol cannot be projected into it.
+    suspend fun widgetRoster(): ConferenceWidgetRoster? = roster()?.let { current ->
+        if (current.seats.values.any { it.member != "${it.id.user}:${it.id.device}" }) return@let null
+        ConferenceWidgetRoster(roomId, current.audience(), current.seats.keys.toSet())
+    }
+
     private suspend fun answer(event: Event) {
         val body = event.body
         val pair = Pairing.parse(body)

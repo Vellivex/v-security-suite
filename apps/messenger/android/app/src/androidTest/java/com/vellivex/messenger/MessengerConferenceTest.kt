@@ -23,10 +23,11 @@ class MessengerConferenceTest {
 
     @Test fun transportRequiresAuthenticatedDiscoveryWithTheAgreedCapacity() {
         val origin = "https://messenger.example.test"
-        fun service(api: String = "matrixrtc", limit: Int = 20, auth: String = origin, sfu: String = "wss://conference.example.test") =
+        fun service(api: String = "matrixrtc-volatile-v1", limit: Int = 20, auth: String = origin, sfu: String = "wss://conference.example.test") =
             ConferenceService.parse(JSONObject().put("protocol", api).put("maxParticipants", limit)
                 .put("serviceUrl", auth).put("sfuUrl", sfu), origin)
-        assertNotNull(service())
+        assertTrue(requireNotNull(service()).volatileMembership)
+        assertNull(service(api = "matrixrtc"))
         assertNull(service(api = "public"))
         assertNull(service(limit = 19))
         assertNull(service(limit = 21))
@@ -79,6 +80,7 @@ class MessengerConferenceTest {
             val iceIsPrivate = AtomicBoolean()
             compose.runOnUiThread {
                 assertTrue(installed.get().url?.startsWith("$CONFERENCE_ENTRY#?") == true)
+                assertTrue(installed.get().keepScreenOn)
                 assertFalse(installed.get().settings.allowFileAccess)
                 assertFalse(installed.get().settings.allowContentAccess)
                 installed.get().evaluateJavascript("""
@@ -107,6 +109,11 @@ class MessengerConferenceTest {
             }
             assertTrue(checkedIce.await(10, TimeUnit.SECONDS))
             assertTrue("A third-party ICE endpoint reached the WebRTC configuration", iceIsPrivate.get())
-        } finally { compose.runOnUiThread { page.close() } }
+        } finally {
+            compose.runOnUiThread {
+                page.close()
+                installed.get()?.let { assertFalse(it.keepScreenOn) }
+            }
+        }
     }
 }

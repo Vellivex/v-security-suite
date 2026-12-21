@@ -8,7 +8,9 @@ import secrets
 
 
 def prepare(state, signal_port=7880, tcp_port=0, udp_port=7882, service_url="https://localhost:8448",
-            sfu_url="wss://localhost:8449"):
+            sfu_url="wss://localhost:8449", *, volatile_membership=False):
+    if type(volatile_membership) is not bool:
+        raise ValueError("volatile_membership must be a boolean")
     if tcp_port:
         raise ValueError("LiveKit 1.13 binds ICE TCP on all interfaces. Use UDP for the loopback fixture.")
     state = Path(state).resolve()
@@ -32,7 +34,7 @@ def prepare(state, signal_port=7880, tcp_port=0, udp_port=7882, service_url="htt
     put("livekit.yaml", json.dumps(config))
     put("conference.json", json.dumps({"control_url": f"http://127.0.0.1:{signal_port}",
           "service_url": service_url, "sfu_url": sfu_url, "key_file": str(state / "api-key"),
-          "secret_file": str(state / "api-secret")}))
+          "secret_file": str(state / "api-secret"), "volatile_membership": volatile_membership}))
     return state / "conference.json"
 
 
@@ -42,5 +44,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=7880)
     parser.add_argument("--tcp-port", type=int, choices=[0], default=0)
     parser.add_argument("--udp-port", type=int, default=7882)
+    parser.add_argument("--volatile-membership", action="store_true",
+                        help="Derive conference membership from active devices and refuse room call records")
     args = parser.parse_args()
-    prepare(args.state, args.port, args.tcp_port, args.udp_port)
+    prepare(args.state, args.port, args.tcp_port, args.udp_port, volatile_membership=args.volatile_membership)

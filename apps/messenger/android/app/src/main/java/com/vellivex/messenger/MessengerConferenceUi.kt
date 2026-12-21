@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.os.PowerManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -92,7 +94,7 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
         unavailable = offer == null
     }
     if (unavailable) TextButton(onClick = {
-        onStatus("Check the group’s permissions and conference service. A verified group of three can call separately.")
+        onStatus("This group needs a conference service that keeps attendance out of chat history. Check your connection and try again.")
         retry++
     }) { Text("Conference unavailable · Retry") }
     val capability = offer ?: return
@@ -124,17 +126,25 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
     }
     Row {
         TextButton(onClick = { asking = ConferenceChoice(endpoint, false) }) {
-            Text(if (room.hasConferenceCall) "Join with voice" else "Group voice call")
+            Text(if (!endpoint.volatileMembership && room.hasConferenceCall) "Join with voice" else "Group voice call")
         }
         TextButton(onClick = { asking = ConferenceChoice(endpoint, true) }) {
-            Text(if (room.hasConferenceCall) "Join with video" else "Group video call")
+            Text(if (!endpoint.volatileMembership && room.hasConferenceCall) "Join with video" else "Group video call")
         }
     }
     asking?.let { choice ->
         val label = if (choice.video) "video" else "voice"
         AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Join group $label call?") },
-            text = { Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. Check your microphone and camera in the lobby before joining. The conference server at ${java.net.URI(endpoint.sfu).host} receives your IP address and forwards end-to-end encrypted media.") },
+            text = {
+                val attendance = if (choice.service.volatileMembership)
+                    "People in the call can see who joins. Messenger keeps attendance out of the group’s chat history."
+                else "This test server records call membership in the room."
+                Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. $attendance\n\n" +
+                    "The conference server at ${java.net.URI(choice.service.sfu).host} sees your IP address and forwards end-to-end encrypted media.\n\n" +
+                    "Check your microphone and camera in the lobby. The screen stays on. Locking your phone or leaving Messenger ends the call for you.",
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
             confirmButton = { Button(onClick = {
                 asking = null
                 if (unlocked()) {
@@ -221,6 +231,8 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
                             current.run(page::send) { latestFinish(null) }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: ConferenceJoinTimeout) {
+                            latestFinish("Couldn’t join the group call in time. Check your connection and try again.")
                         } catch (_: Exception) {
                             latestFinish("The group call could not continue.")
                         }

@@ -14,7 +14,35 @@ LIVEKIT_SERVER=/absolute/path/to/livekit-server \
   python apps/messenger/pilots/conference/test_admission.py ConferenceMatrixIntegration -v
 ```
 
-This test starts isolated Synapse and LiveKit instances, signs in disposable Matrix accounts, joins 100 ordinary accounts to an encrypted group, registers actual Matrix device and cross-signing keys for a subset, and checks admission, private-room restrictions, power migration, token grants and removal after membership loss. A separate check opens an authenticated LiveKit signaling connection and reads the actual ICE server URLs supplied to a caller. It requires exactly `stun:localhost:3478`. A separate media load test must verify 20 encrypted senders and receivers and the rejection of a 21st join.
+This test starts isolated Synapse and LiveKit instances, signs in disposable Matrix accounts, joins 100 ordinary accounts to an encrypted group, registers actual Matrix device and cross-signing keys for a subset, and checks admission, private-room restrictions, power migration, token grants and removal after membership loss. A separate check opens an authenticated LiveKit signaling connection and reads the actual ICE server URLs supplied to a caller. It requires exactly `stun:localhost:3478`.
+
+### Exercise 20 encrypted media clients
+
+Prepare Python 3.12 with `apps/messenger/server/requirements.txt` and `apps/messenger/pilots/conference/requirements-media.txt`. Provide the verified LiveKit executable above and coturn’s `turnserver` on PATH. Leave the system coturn service disabled. Inside a fresh Linux network namespace with only the loopback interface enabled, run this command from the repository root.
+
+```sh
+LIVEKIT_SERVER=/absolute/path/to/livekit-server OPENBLAS_NUM_THREADS=1 \
+  PYTHONPATH=apps/messenger/server timeout 165s \
+  python apps/messenger/pilots/conference/test_media.py
+```
+
+The check starts a loopback-only STUN responder with TURN disabled, then a disposable SFU using the conference configuration. Twenty synthetic callers publish distinct tones and moving video patterns with per-sender keys. Every caller subscribes to the other 19 microphones and two neighbouring cameras. The test requires GCM on every selected track, verifies 40 moving video paths and checks the expected tone on all 380 audio paths in batches while subscriptions stay active. It also checks that the original 20 connections survive a refused extra join, then retries the same ticket after one caller leaves.
+
+All test identities, grants and media sources are disposable. This check supplies the synthetic sender keys directly in the client process. Run the separate Matrix admission and Android device checks for authenticated key distribution and handset interoperability. The small video frames and isolated network cannot establish public capacity, data allowances or real-world call quality.
+
+## Volatile conference membership
+
+For a fresh Android fixture, set `MESSENGER_VOLATILE_CONFERENCE=true` when running the `conference-capacity` suite. For manual setup add `--volatile-membership` to the `loopback.py` command below. This sets `volatile_membership: true` on the conference module and advertises `matrixrtc-volatile-v1`. The standard Android client requires this protocol. Leaving the flag off exercises the legacy debug fixture.
+
+The widget derives its participant list from the authenticated active-device lease. The server keeps conference grants in process memory. A departed participant disappears from the next confirmed roster. An unused grant expires after the 30-second ticket lifetime and a 60-second provider grace period, checked during roster reads and periodic sweeps. This mode refuses power migration and recognized conference room writes, including initial state, delayed events, sticky membership and call notices. Existing Matrix records are unaffected. Ordinary encrypted chat, pending to-device delivery and infrastructure logs remain outside this check.
+
+The Android test requires a clean read-only scan of the disposable Synapse database by `check_volatile.py`. To test the write restrictions separately without an SFU, install the admission test dependencies above and run from the repository root.
+
+```sh
+PYTHONPATH=apps/messenger/server:apps/messenger/server/tests \
+  python apps/messenger/pilots/conference/test_admission.py \
+  ConferenceMatrixIntegration.test_volatile_membership_rejects_room_records_before_storage -v
+```
 
 ## Local application wiring
 
@@ -26,13 +54,13 @@ Clients on the same machine can use the SFU's host candidate. The fixture explic
 
 A production conference requires a separate network configuration. Use only an approved Vellivex-operated discovery endpoint that callers can reach, verify its exact address in the SFU's authenticated join response, and test media from real external devices. The loopback fixture and its test do not authorize public relay access.
 
-The `conference` field is absent from v1 group call capabilities on existing installations. When explicitly configured, it contains `protocol: matrixrtc`, `maxParticipants: 20`, `serviceUrl` (the HTTPS homeserver origin) and `sfuUrl` (the WSS SFU origin). Synapse's authenticated `/rtc/transports` returns one URL-only `livekit` transport. The loopback proxy forwards both stable and unstable Matrix client `rtc/livekit/get_token` paths to the native, bearer-authenticated conference resource. It never proxies the media server's control API.
+The `conference` field is absent from v1 group call capabilities on existing installations. When configured, it contains `protocol` (legacy `matrixrtc` or `matrixrtc-volatile-v1`), `maxParticipants: 20`, `serviceUrl` (the HTTPS homeserver origin) and `sfuUrl` (the WSS SFU origin). Synapse's authenticated `/rtc/transports` returns one URL-only `livekit` transport. The loopback proxy forwards both stable and unstable Matrix client `rtc/livekit/get_token` paths to the native, bearer-authenticated conference resource. It never proxies the media server's control API.
 
 The server accepts only the local room-wide call slot. It checks the authenticated native Matrix device, valid token, live Megolm/invite-only group, current join event, and the account's current master → self-signing → device Ed25519 chain. A grant is for a single opaque SFU room and MatrixRTC member. It permits microphone/camera publication and subscription. The SFU counts joined connections atomically; outstanding credentials or the number of people in the chat do not reserve all seats. No credentials grant room management or recording.
 
 The authenticated `/_synapse/client/vellivex/conference/v1/devices` POST accepts `{"room":"…"}`. An admitted, connected device receives a room epoch and rows of `[Matrix user, Matrix device, active SFU participant SID, MatrixRTC member ID]`. A client must check recipients' trusted Matrix identities and the current connection before releasing a frame key. The roster never contains nonparticipants. Clients must fail closed on refused or stale leases. A device joining the SFU can receive an empty roster briefly until its connection becomes active.
 
-For an existing group, its creator can enable call membership writes with an authenticated POST to `/_synapse/client/vellivex/conference/v1/enable` containing `room` and `expectedPowerEvent`. The module compares the current power-event revision, retains all unrelated permissions and updates only `org.matrix.msc3401.call.member`. A change in revision returns 409. A short room-local write barrier drains already admitted edits; competing power changes may retry. This requires the pinned, single-writer nonfederated Synapse installation. The call membership event must carry the sender's own device, state key and approved transport. An empty leave event can clear only that same device's state.
+In the legacy fixture only, an existing group's creator can enable call membership writes with an authenticated POST to `/_synapse/client/vellivex/conference/v1/enable` containing `room` and `expectedPowerEvent`. The module compares the current power-event revision, retains all unrelated permissions and updates only `org.matrix.msc3401.call.member`. A change in revision returns 409. A short room-local write barrier drains already admitted edits; competing power changes may retry. This requires the pinned, single-writer nonfederated Synapse installation. The call membership event must carry the sender's own device, state key and approved transport. An empty leave event can clear only that same device's state.
 
 An ordinary caller leaving returns their media seat. Loss of room entitlement, trusted device keys or an active grant's Matrix session retires that SFU room. The old SFU alias is never reused. Membership is rechecked at admission, on key roster requests and during a four-second sweep. A dedicated SFU with auto-create disabled is required so a stale ticket cannot reopen a retired room. When Synapse restarts it removes any old Vellivex conference sessions before admitting new calls. Server logs and remote media address exposure need a separate review before operating outside loopback.
 

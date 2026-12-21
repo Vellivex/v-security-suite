@@ -277,7 +277,7 @@ if (( $# >= 3 )); then
   fi
 elif [[ $suite == standard-upgrade ]]; then
   upgrade_source=${MESSENGER_UPGRADE_SOURCE:-22}
-  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 || $upgrade_source == 25 || $upgrade_source == 26 || $upgrade_source == 27 || $upgrade_source == 28 || $upgrade_source == 29 ]] || exit 2
+  [[ $upgrade_source == 22 || $upgrade_source == 23 || $upgrade_source == 24 || $upgrade_source == 25 || $upgrade_source == 26 || $upgrade_source == 27 || $upgrade_source == 28 || $upgrade_source == 29 || $upgrade_source == 30 ]] || exit 2
   previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built previous debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
 else
@@ -434,7 +434,7 @@ case "$suite" in
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 30
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 31
     exit ;;
   everyday-groups)
     start_synapse groups --group-call-pilot

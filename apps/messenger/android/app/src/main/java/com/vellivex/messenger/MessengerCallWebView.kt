@@ -12,6 +12,7 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
@@ -49,29 +50,68 @@ internal fun needsCallMulticast(sdp: String, relayOnly: Boolean): Boolean {
     }
 }
 
-/** Main-thread only. Both limits start at acceptance, never while a phone is ringing. */
+// A caller can use the single restart during initial setup or a later handoff.
+// Only the latter may reacquire setup resources, for the remaining time.
+internal class CallRecoveryLease {
+    private var established = false
+    private var interruptedAt: Long? = null
+    private var used = false
+
+    fun status(value: String, now: Long) {
+        if (value == "connected") {
+            established = true
+            interruptedAt = null
+        } else if (value == "reconnecting" && established && interruptedAt == null) {
+            interruptedAt = now
+        }
+    }
+
+    fun claim(signal: JSONObject, now: Long): Long? {
+        if (used || signal.opt("type") != "offer" || signal.opt("restart") != true) return null
+        used = true
+        if (!established) return null
+        val left = CALL_RECONNECT_MS - (now - (interruptedAt ?: now))
+        return left.takeIf { it in 1..CALL_RECONNECT_MS }
+    }
+}
+
+/** Main-thread only. No lock while ringing. Setup and recovery have distinct, bounded lifetimes. */
 private class CallSetupResources(private val context: Context, private val handler: Handler) {
     private var cpu: PowerManager.WakeLock? = null
     private var multicast: WifiManager.MulticastLock? = null
     private val timeout = Runnable { release() }
     private var accepted = false
     private var finished = false
+    private val recovery = CallRecoveryLease()
+
+    fun status(value: String) {
+        recovery.status(value, SystemClock.elapsedRealtime())
+        if (value == "connected") release()
+    }
+
+    private fun start(duration: Long) {
+        finished = false
+        if (!handler.postDelayed(timeout, duration)) return release()
+        // Keep setup going through sleep, without lighting the screen,
+        // resuming a camera, or changing any call expiry deadline.
+        cpu = runCatching {
+            context.getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vellivex:CallSetup")
+                ?.apply { setReferenceCounted(false); acquire(duration) }
+        }.getOrNull()
+    }
 
     fun signal(data: String, relayOnly: Boolean) {
-        if (finished || data.length !in 1..68_000) return
+        if (data.length !in 1..68_000) return
         val signal = runCatching { JSONObject(data) }.getOrNull() ?: return
+        val duration = recovery.claim(signal, SystemClock.elapsedRealtime())
+        if (finished && accepted && duration != null) start(duration)
+        if (finished) return
         when (signal.optString("type")) {
             "accept" -> {
                 if (accepted) return
                 accepted = true
-                if (!handler.postDelayed(timeout, SETUP_LIMIT_MS)) return release()
-                // Keep setup going through sleep, without lighting the screen,
-                // resuming a camera, or changing any call expiry deadline.
-                cpu = runCatching {
-                    context.getSystemService(PowerManager::class.java)
-                        ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Vellivex:CallSetup")
-                        ?.apply { setReferenceCounted(false); acquire(SETUP_LIMIT_MS) }
-                }.getOrNull()
+                start(SETUP_LIMIT_MS)
             }
             "offer", "answer" -> {
                 if (!accepted || multicast != null || !needsCallMulticast(signal.optString("sdp"), relayOnly)) return
@@ -105,7 +145,8 @@ internal fun callScreenUnlocked(context: Context): Boolean =
 
 /** Only the shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
-    val onFailure: (String) -> Unit, private val onCameraUnavailable: () -> Unit = {}) {
+    val onFailure: (String) -> Unit, private val audioOnly: Boolean = false,
+    private val onCameraUnavailable: () -> Unit = {}) {
     val events = MessengerLiveCallEvents()
     val ready = CompletableDeferred<Unit>()
     val outgoing = Channel<String>(4)
@@ -114,7 +155,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     private var setup: CallSetupResources? = null
     private var onlyRelay = true
     @Volatile private var started = false
-    @Volatile private var cameraAllowed = video
+    @Volatile private var cameraAllowed = video && !audioOnly
     private var rendererGone = false
     @Volatile private var closed = false
 
@@ -137,8 +178,10 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
             }
         }
         @JavascriptInterface fun status(value: String) { handler.post {
-            if (value == "connected") setup?.release()
-            if (!closed && value in setOf("connected", "connecting", "reconnecting")) onStatus(value)
+            if (!closed && started && value in setOf("connected", "connecting", "reconnecting")) {
+                setup?.status(value)
+                onStatus(value)
+            }
         } }
         @JavascriptInterface fun cameraUnavailable() { handler.post {
             if (!closed && cameraAllowed) {
@@ -246,16 +289,19 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         onlyRelay = relayOnly
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed)")
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
+    fun networkChanged() {
+        if (started && !closed) run("window.callNetworkChanged?.()")
+    }
     fun mute(value: Boolean) = run("window.callMute($value)")
     fun switchCamera() {
         if (cameraAllowed && video) run("window.callSwitchCamera()")
     }
     fun gesture(value: String) = run("window.VellivexCallControls.share(${JSONObject.quote(value)})")
     fun camera(value: Boolean) {
-        cameraAllowed = video && value
+        cameraAllowed = video && !audioOnly && value
         if (started) run("window.callCamera($cameraAllowed)")
     }
     private fun run(js: String, signal: String? = null) {

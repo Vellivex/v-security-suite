@@ -5,7 +5,8 @@
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
   let watchdog, deadline, videoSender, mediaRelay, retryTimer, stopGathering;
-  let restartAllowed = false, restarted = false, connected = false, localNamesOnly = false;
+  let restartAllowed = false, restarted = false, established = false, localNamesOnly = false;
+  let interrupted = false, audioOnly = false, handoffTimer, probe;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
@@ -18,6 +19,7 @@
     clearTimeout(watchdog);
     clearTimeout(deadline);
     clearTimeout(retryTimer);
+    cancelProbe();
     stopGathering?.();
     if (stream) stream.getTracks().forEach(track => track.stop());
     if (pc) pc.close();
@@ -39,7 +41,7 @@
     };
   }
   function foregroundCamera() {
-    if (closed || !video || document.hidden || document.visibilityState === 'hidden') return false;
+    if (closed || !video || audioOnly || interrupted || document.hidden || document.visibilityState === 'hidden') return false;
     try { return !bridge.canCaptureCamera || bridge.canCaptureCamera() === true; }
     catch { return false; }
   }
@@ -105,32 +107,27 @@
       } else remote.srcObject.addTrack(event.track);
       if (event.track.kind === 'audio') {
         event.track.onunmute = checkConnection;
+        event.track.onmute = () => {
+          if (transport === pc && established) networkChanged();
+        };
         checkConnection();
       }
     };
     function checkConnection() {
       if (closed || transport !== pc) return;
-      const state = pc.iceConnectionState;
-      if (state === 'connected' || state === 'completed') {
-        // A working ICE pair alone is insufficient. Wait for the secure
-        // transport and an incoming microphone track before showing Connected.
-        if ((pc.connectionState && pc.connectionState !== 'connected') ||
-            !remote.srcObject?.getAudioTracks().some(t => !t.muted && t.readyState === 'live')) return;
-        connected = true;
-        clearTimeout(watchdog);
-        clearTimeout(deadline);
-        clearTimeout(retryTimer);
-        bridge.status('connected');
-      } else if (state === 'failed') {
-        if (connected || (restarted && stage === 'negotiated')) return fail(routeFailure());
+      if (playable()) {
+        if (!established || interrupted) verifyAudio();
+        return;
+      }
+      const failed = pc.iceConnectionState === 'failed' || pc.connectionState === 'failed';
+      const disconnected = pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected';
+      if (established && (failed || disconnected)) return interrupt();
+      if (!established && failed) {
+        if (restarted && stage === 'negotiated') return fail(routeFailure());
         if (caller && stage === 'negotiated') {
           if (!restartAllowed) return fail(routeFailure());
           restart();
         } else bridge.status('reconnecting');
-      } else if (connected && state === 'disconnected') {
-        clearTimeout(watchdog);
-        watchdog = setTimeout(() => fail('route'), 10000);
-        bridge.status('reconnecting');
       }
     }
     pc.oniceconnectionstatechange = checkConnection;
@@ -148,6 +145,101 @@
     }
     bridge.status('connecting');
   }
+  function playable() {
+    return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
+      (!pc.connectionState || pc.connectionState === 'connected') &&
+      remote.srcObject?.getAudioTracks().some(t => !t.muted && t.readyState === 'live');
+  }
+  function cancelProbe() {
+    clearTimeout(handoffTimer);
+    clearTimeout(probe?.timer);
+    probe = null;
+  }
+  function verifyAudio(confirmRestart = false) {
+    if (closed || probe || stage !== 'negotiated' || !playable()) return;
+    // ICE can still look healthy after a default network switch. During
+    // setup or recovery compare only a transient inbound audio counter. No
+    // addresses, track IDs, timing history or media leave this WebView.
+    const transport = pc;
+    const check = {previous:null};
+    probe = check;
+    async function sample() {
+      if (closed || probe !== check || transport !== pc) return;
+      const canRead = typeof transport.getStats === 'function';
+      let packets = null;
+      if (canRead) {
+        try {
+          const stats = await transport.getStats();
+          packets = 0;
+          stats.forEach(row => {
+            if (row.type === 'inbound-rtp' && (row.kind || row.mediaType) === 'audio' &&
+                Number.isFinite(row.packetsReceived)) packets += row.packetsReceived;
+          });
+        } catch {
+          // A failed sample cannot prove recovery. Recheck under the
+          // original setup or interruption deadline.
+          packets = null;
+        }
+      }
+      if (closed || probe !== check || transport !== pc) return;
+      if (stage !== 'negotiated' || !playable()) {
+        probe = null;
+        return;
+      }
+      const received = packets !== null && (established
+        ? check.previous !== null && packets > check.previous : packets > 0);
+      // WebViews without getStats still require a secure transport and
+      // a live, unmuted remote track. A stale sample is never sufficient.
+      if (canRead && !received) {
+        if (packets !== null) check.previous = packets;
+        check.timer = setTimeout(sample, 300);
+        return;
+      }
+      const notify = !established || interrupted || confirmRestart;
+      cancelProbe();
+      clearTimeout(watchdog);
+      clearTimeout(deadline);
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      established = true;
+      interrupted = false;
+      if (notify) bridge.status('connected');
+    }
+    sample();
+  }
+  function scheduleRecovery() {
+    if (!caller || restarted || !restartAllowed || retryTimer !== undefined || navigator.onLine === false) return;
+    // Keep the remaining restart for a persistent break. During a brief
+    // radio handover the existing ICE pair can recover on its own.
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      if (interrupted && navigator.onLine !== false) restart();
+    }, 1800);
+  }
+  function interrupt() {
+    if (closed || !established) return;
+    if (!interrupted) {
+      interrupted = true;
+      cancelProbe();
+      bridge.status('reconnecting');
+      // Keep in step with MessengerCallContinuity even if a WebView sleeps.
+      // Duplicate network and ICE notifications cannot move this deadline.
+      watchdog = setTimeout(() => fail('route'), 25000);
+    }
+    scheduleRecovery();
+    verifyAudio();
+  }
+  function networkChanged(confirmRestart = false) {
+    if (closed || !established || !pc) return;
+    if (interrupted || !playable()) return interrupt();
+    if (probe || stage !== 'negotiated') return;
+    // The native hint carries no network details. Check for continuing
+    // traffic before interrupting a call that is still working.
+    handoffTimer = setTimeout(interrupt, 1500);
+    verifyAudio(confirmRestart);
+  }
+  window.callNetworkChanged = () => networkChanged();
+  window.addEventListener('online', window.callNetworkChanged);
   function onlyLocalNames(sdp) {
     const candidates = sdp.split(/\r?\n/).filter(line => line.startsWith('a=candidate:'));
     return candidates.length > 0 && candidates.every(line => /\.local\.?\s/i.test(line));
@@ -159,10 +251,11 @@
     queue(async () => {
       // Only the caller can restart. One attempt fits the encrypted service's
       // two offers and three replies (including accept). Older peers never opt in.
-      if (connected || restarted || !caller || !restartAllowed || stage !== 'negotiated') return;
+      if ((established && !interrupted) || restarted || !caller || !restartAllowed || stage !== 'negotiated') return;
       restarted = true;
       stage = 'awaitAnswer';
-      bridge.status('reconnecting');
+      cancelProbe();
+      if (!interrupted) bridge.status('reconnecting');
       await sendDescription(await pc.createOffer({iceRestart:true}));
     });
   }
@@ -242,18 +335,23 @@
       // Use the caller's video section, not a second unmatched transceiver.
       const slot = pc.getTransceivers().find(t => t.receiver.track.kind === 'video' && t.mid !== null);
       if (!slot) throw Error();
-      slot.direction = 'sendrecv';
+      slot.direction = audioOnly ? 'recvonly' : 'sendrecv';
+      if (audioOnly) return;
       videoSender = slot.sender;
       videoSender.setStreams?.(stream);
     }
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
     relayOnly = requireRelay === true;
     mediaRelay = useStun || relayOnly ? relay : undefined;
     if (relayOnly && !mediaRelay) return fail('route');
-    cameraWanted = cameraWanted && video && enableCamera === true;
+    // Answering a video call without a camera is a permanent local choice
+    // for this call. A later offer, foreground event or camera command cannot
+    // turn a receive-only track into a local capture.
+    audioOnly = !caller && video && answerWithoutCamera === true;
+    cameraWanted = cameraWanted && video && enableCamera === true && !audioOnly;
     local.hidden = !cameraWanted;
     remote.hidden = !video;
     if (!caller) {
@@ -275,6 +373,7 @@
     if ((!offer && !answer) || typeof event.sdp !== 'string' || event.sdp.length > 65000 ||
         !event.sdp.includes('a=fingerprint:sha-256 ')) return fail('negotiation');
     stage = 'negotiating';
+    cancelProbe();
     if (offer && !retry) await makePeer();
     if (closed) return;
     if (retry) restarted = true;
@@ -283,16 +382,21 @@
     if (offer) await sendDescription(await pc.createAnswer(), event);
     if (closed) return;
     stage = 'negotiated';
-    if (answer && !retry && event.allowRestart === true && !connected) {
+    if (answer && !retry && event.allowRestart === true) {
       restartAllowed = true;
-      retryTimer = setTimeout(restart, 6500);
+      if (!established) retryTimer = setTimeout(restart, 6500);
     }
+    if (!established || interrupted) verifyAudio();
+    // The answering phone may have kept receiving audio throughout the
+    // restart. Confirm new packets to release its temporary setup lease
+    // without pretending the healthy side disconnected.
+    else if (offer && retry) networkChanged(true);
   });
   window.callMute = value => {
     if (stream) stream.getAudioTracks().forEach(track => { track.enabled = !value; });
   };
   window.callSwitchCamera = () => {
-    if (!videoSender || !stream || closed || !stream.getVideoTracks().length) return;
+    if (audioOnly || interrupted || !videoSender || !stream || closed || !stream.getVideoTracks().length) return;
     window.callCamera(false);
     rear = !rear;
     window.callCamera(true);
@@ -306,7 +410,7 @@
       if (videoSender) videoSender.replaceTrack(null).catch(() => {});
       return;
     }
-    if (!video || !videoSender || !stream || cameraWanted) return;
+    if (audioOnly || !video || !videoSender || !stream || cameraWanted || interrupted) return;
     if (!foregroundCamera()) { bridge.cameraUnavailable?.(); return; }
     cameraWanted = true;
     const change = ++cameraChange;

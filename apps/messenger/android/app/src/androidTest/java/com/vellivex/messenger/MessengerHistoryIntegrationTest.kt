@@ -82,7 +82,7 @@ class MessengerHistoryIntegrationTest {
                 target.blockSync.first { it.current }
             }
             val local = target.historyFile(owner)
-            saved.copyTo(local)
+            verifyRecoveryChoices(target, owner, room, saved, local, historyCode)
             val reopened = target.transferHistory(context.contentResolver, HistorySelection(owner, HistoryAction.Reopen), historyCode) {}
             val localIndex = requireNotNull(reopened.history)
             val rows = localIndex.rows
@@ -133,6 +133,58 @@ class MessengerHistoryIntegrationTest {
             recovery.fill('\u0000')
             clients.forEach { it.close() }
             names.forEach { MessengerSessionStore(context, it).clear() }
+        }
+    }
+
+    private suspend fun verifyRecoveryChoices(
+        target: MatrixRepository, owner: String, room: String, saved: File, local: File, code: String,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val resolver = context.contentResolver
+        val damaged = File.createTempFile("bad-", ".vxh", context.cacheDir)
+        val alternative = File.createTempFile("second-", ".vxh", context.cacheDir)
+        val store = checkNotNull(target.historyStoreId(owner))
+        fun request() = HistorySelection(owner, HistoryAction.Import, store = store,
+            copies = listOf(damaged, saved, alternative).map { Uri.fromFile(it) })
+        try {
+            check(!local.exists())
+            val original = saved.readBytes()
+            damaged.writeBytes(original.copyOf(original.size - 1))
+            HistoryWriter(alternative.outputStream(), owner, code).use {
+                it.append(HistoryLine(room, "Test", "\$other", owner, 99L, "Earlier copy"), null)
+                it.finish(0)
+            }
+            alternative.copyTo(local)
+            val before = local.readBytes()
+            val selection = request()
+            val checks = target.checkHistoryCopies(resolver, selection, code) {}
+            assertEquals(listOf(false, true, true), checks.map { it.check != null })
+            assertEquals(1, requireNotNull(checks[1].check).counts.attachments)
+            assertEquals(0, requireNotNull(checks[2].check).counts.attachments)
+            assertTrue(target.checkHistoryCopies(resolver, selection, newHistoryCode()) {}.all { it.check == null })
+            assertArrayEquals(before, local.readBytes())
+            assertTrue(runCatching { target.transferHistory(resolver, selection, code) {} }.isFailure)
+            assertTrue(runCatching {
+                target.transferHistory(resolver, selection, code, choice = checks[0]) {}
+            }.isFailure)
+            // A new picker result, even for the same documents, must be checked separately.
+            assertTrue(runCatching {
+                target.transferHistory(resolver, request(), code, choice = checks[1]) {}
+            }.isFailure)
+            // The provider swapped one valid backup for another with the same code.
+            alternative.writeBytes(original)
+            assertTrue(runCatching {
+                target.transferHistory(resolver, selection, code, choice = checks[2]) {}
+            }.isFailure)
+            assertArrayEquals(before, local.readBytes())
+            val result = target.transferHistory(resolver, selection, code, choice = checks[1]) {}
+            assertEquals(store, requireNotNull(result.history).storeId)
+            assertArrayEquals(original, local.readBytes())
+            assertArrayEquals(original, saved.readBytes())
+            assertNull(target.state.value.selectedRoomId)
+        } finally {
+            damaged.delete()
+            alternative.delete()
         }
     }
 
@@ -189,11 +241,18 @@ class MessengerHistoryIntegrationTest {
             try {
                 val liveCode = newHistoryCode()
                 val onlyLive = HistorySelection(owner, HistoryAction.Export, Uri.fromFile(ordinary), store = request.store)
-                val receipt = source.transferHistory(resolver, onlyLive, liveCode, localCode = restoreCode) {}
+                val receipt = source.transferHistory(resolver, onlyLive, liveCode, localCode = restoreCode,
+                    confirmMissingMedia = { error("Timed and private omissions must not trigger media confirmation") }) {}
+                assertEquals(0, receipt.summary.unavailable)
                 assertEquals(0, receipt.restoredAdded)
                 val live = readHistoryIndex(ordinary, owner, liveCode)
                 assertTrue(live.rows.any { it.id == current.id })
                 assertTrue(live.rows.none { it.id == "\$archive-file" || it.id == timedFile.id || it.id == timed.id })
+                val priorBytes = ordinary.readBytes()
+                assertTrue(runCatching {
+                    source.transferHistory(resolver, onlyLive, newHistoryCode(), confirmMissingMedia = { true }) {}
+                }.isFailure)
+                assertArrayEquals(priorBytes, ordinary.readBytes())
             } finally { ordinary.delete() }
             verifyScheduledArchive(source, request, local, restoreCode, current, timed, timedFile, oldFile)
             assertArrayEquals(sourceBytes, local.readBytes())

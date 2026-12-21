@@ -42,6 +42,7 @@ conference_isolated_device() {
       ANDROID_HOME="$sdk" JAVA_HOME="${JAVA_HOME:-}" ANDROID_SDK_ROOT="$sdk" \
       MESSENGER_INTEGRATION_SUITE=conference-capacity MESSENGER_CONFERENCE_RUNTIME_DIR="$temporary" \
       MESSENGER_CONFERENCE_DEVICE_COUNT="${MESSENGER_CONFERENCE_DEVICE_COUNT:-2}" \
+      MESSENGER_VOLATILE_CONFERENCE="${MESSENGER_VOLATILE_CONFERENCE:-false}" \
       MESSENGER_DEBUG_APK_DIR="$apks" CADDY_BIN="$CADDY_BIN" LIVEKIT_SERVER="$LIVEKIT_SERVER" \
       /bin/bash "$script" "$evidence"
 }
@@ -59,7 +60,7 @@ start_conference() {
   conference_require_isolation
   local state="$work_dir/conference-runtime" tls="$conference_prepared/conference-tls" pilots="$messenger_dir/pilots/conference"
   mkdir -m 700 "$state"
-  "$python" - "$pilots" "$state" <<'PY'
+  "$python" - "$pilots" "$state" "${MESSENGER_VOLATILE_CONFERENCE:-false}" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -68,7 +69,9 @@ sys.path.insert(0, sys.argv[1])
 from loopback import prepare
 
 state = Path(sys.argv[2])
-prepare(state)
+if sys.argv[3] not in ("true", "false"):
+    raise SystemExit("MESSENGER_VOLATILE_CONFERENCE must be true or false")
+prepare(state, volatile_membership=sys.argv[3] == "true")
 p = state / "livekit.yaml"
 config = json.loads(p.read_text())
 # 10.0.2.2 in Android's emulator NAT reaches its host loopback, i.e. this
@@ -139,7 +142,7 @@ progress = {"bootstrap_stage", "signin_stage", "peer_stage", "session_saved", "s
             "identity_setup_failed", "native_versions_ok", "native_versions_timeout", "native_tls_rejected",
             "signed_in_devices", "verified_pairs", "joined_room_members",
             "service_discovered", "widget_join_gestures", "verified_widgets", "audio_directions",
-            "video_directions", "hangups"}
+            "video_directions", "hangups", "volatile_membership"}
 progress.update("media_" + stage for stage in (
     "observed", "join_clicked", "token_requested", "token_denied", "admitted", "capture_audio", "capture_video",
     "peer_created", "connected", "key_requested", "received_key", "protected_tracks",
@@ -266,6 +269,7 @@ conference_instrument() {
   timeout 14m "${adb[0]}" -s "$serial" shell am instrument -w -r \
     -e class com.vellivex.messenger.MessengerConferenceMediaTest \
     -e disableAnalytics true -e messengerMailboxKey "$mailbox_key" \
+    -e messengerVolatileMembership "${MESSENGER_VOLATILE_CONFERENCE:-false}" \
     -e messengerConferenceHomeserver https://localhost:8448 -e messengerConferenceSfu wss://localhost:8449 \
     -e messengerConferenceCa "$(base64 -w0 "$conference_prepared/conference-tls/issuer.der")" "$@" "$runner" 2>&1 \
     | tr -d '\r' >"$log"
@@ -280,6 +284,9 @@ conference_check_result() {
   for marker in verified_widgets audio_directions video_directions hangups; do
     grep -Fqx "INSTRUMENTATION_STATUS: conference_$marker=$expected" "$log" || return 1
   done
+  if [[ ${MESSENGER_VOLATILE_CONFERENCE:-false} == true ]]; then
+    grep -Fqx "INSTRUMENTATION_STATUS: conference_volatile_membership=$expected" "$log" || return 1
+  fi
   if [[ $expected == 1 ]]; then
     for marker in source_marker remote_marker playing_audio received_audio_samples decoded_audio decoded_video; do
       grep -Fqx "INSTRUMENTATION_STATUS: conference_media_$marker=1" "$log" || return 1
@@ -310,7 +317,18 @@ run_conference_device() {
     conference_instrument emulator-5554 "$first" || verdict=FAIL
     conference_check_result "$first" 2 || verdict=FAIL
   fi
+  local storage=""
+  if [[ ${MESSENGER_VOLATILE_CONFERENCE:-false} == true ]]; then
+    if PYTHONPATH="$messenger_dir/server" "$python" -B "$messenger_dir/pilots/conference/check_volatile.py" \
+        "$work_dir/conference-synapse/homeserver.sqlite"; then
+      storage=PASS
+    else
+      storage=FAIL
+      verdict=FAIL
+    fi
+  fi
   {
+    if [[ -n $storage ]]; then echo "$storage volatile conference storage check"; fi
     if [[ $count == 2 ]]; then echo 'First Android installation'; fi
     conference_diagnostics "$first" "$verdict" "$work_dir/conference-synapse"
     if [[ $count == 2 ]]; then
@@ -320,6 +338,9 @@ run_conference_device() {
         for marker in verified_widgets audio_directions video_directions hangups; do
           printf 'INSTRUMENTATION_STATUS: conference_%s=2\n' "$marker"
         done
+        if [[ $storage == PASS ]]; then
+          echo 'INSTRUMENTATION_STATUS: conference_volatile_membership=2'
+        fi
       fi
     fi
     echo "$verdict Android conference instrumentation on isolated TLS, Synapse and SFU"

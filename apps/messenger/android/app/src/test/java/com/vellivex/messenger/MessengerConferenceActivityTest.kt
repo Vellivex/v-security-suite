@@ -42,6 +42,62 @@ class MessengerConferenceActivityTest {
         }
     }
 
+    @Test fun onlyTheFirstTicketStartsAJoinDeadlineAndSuccessfulAdmissionClearsIt() {
+        panel().use { ui ->
+            time += 90_000
+            assertFalse(ui.state.value.checkingSeat)
+            assertFalse(ui.joinTimedOut())
+            ui.ticketIssued()
+            assertTrue(ui.state.value.checkingSeat)
+            time += 29_999
+            ui.update(null)
+            ui.ticketIssued()
+            assertFalse(ui.joinTimedOut())
+            time++
+            assertTrue(ui.joinTimedOut())
+            ui.close()
+            assertFalse(ui.joinTimedOut())
+            assertEquals(ConferenceAttendance(), ui.state.value)
+        }
+        panel().use { ui ->
+            ui.ticketIssued()
+            ui.update(seats)
+            assertFalse(ui.state.value.checkingSeat)
+            ui.ticketIssued()
+            time += 45_000
+            ui.update(null)
+            assertTrue(ui.state.value.checkingSeat)
+            assertFalse(ui.joinTimedOut())
+            ui.update(seats)
+            assertFalse(ui.state.value.checkingSeat)
+        }
+    }
+
+    @Test fun hidingReactionsIsLocalAndDoesNotSuppressHandsOrAllowDelayedReplay() {
+        panel().use { ui ->
+            ui.update(seats)
+            fun send(code: String, seq: Int) = ui.receive("epoch", "local", peer, "remote", signal(code, seq))
+            send("clap", 1)
+            assertEquals("👏", ui.state.value.reactions[peer])
+            ui.showReactions(false)
+            send("up", 2)
+            send("clap", 3)
+            assertEquals(listOf(peer), ui.state.value.hands)
+            assertTrue(ui.state.value.reactions.isEmpty())
+            assertTrue(ui.outgoing.tryReceive().isFailure)
+            ui.update(null)
+            ui.update(seats)
+            assertFalse(ui.state.value.showReactions)
+            ui.showReactions(true)
+            send("clap", 3)
+            assertTrue(ui.state.value.reactions.isEmpty())
+            send("clap", 4)
+            assertEquals("👏", ui.state.value.reactions[peer])
+            ui.close()
+            assertEquals(ConferenceAttendance(), ui.state.value)
+        }
+    }
+
     @Test fun signalIsStrictlyBoundToSeatEpochTimeAndSequence() {
         panel().use { ui ->
             ui.update(seats)

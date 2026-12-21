@@ -2,6 +2,7 @@ package com.vellivex.messenger
 
 import android.Manifest
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import android.os.Build
 import android.util.Base64
@@ -12,8 +13,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import java.net.URL
 import java.util.UUID
+import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -24,6 +28,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -47,6 +52,7 @@ class MessengerConferenceMediaTest {
         val args = InstrumentationRegistry.getArguments()
         val origin = requireNotNull(args.getString("messengerConferenceHomeserver"))
         val sfu = requireNotNull(args.getString("messengerConferenceSfu"))
+        val volatileMembership = requireNotNull(args.getString("messengerVolatileMembership")).toBooleanStrict()
         check(origin == "https://localhost:8448" && sfu == "wss://localhost:8449") {
             "Requires the isolated TLS homeserver and conference service."
         }
@@ -83,7 +89,9 @@ class MessengerConferenceMediaTest {
                 builder.addRootCertificates(listOf(fixtureCa)).use { it.disableBuiltInRootCertificates() }
             }
         }
-        val clients = namespaces.map { namespace -> MatrixRepository(context, namespace, newFixtureClient) }
+        val clients = namespaces.map { namespace ->
+            MatrixRepository(context, namespace, newFixtureClient, allowLegacyConferenceFixture = !volatileMembership)
+        }
         report("conference_bootstrap_stage", 6)
         try {
             withTimeout(8 * 60_000L) {
@@ -124,6 +132,18 @@ class MessengerConferenceMediaTest {
                 val service = awaitService(caller, roomId)
                 assertEquals(origin, service.service.homeserver)
                 assertEquals(sfu, service.service.sfu)
+                assertEquals("An incompatible conference protocol was offered", volatileMembership, service.service.volatileMembership)
+                if (volatileMembership) {
+                    assertNull(service.powerEvent)
+                    assertFalse(service.mayEnable)
+                    assertFalse(caller.enableConference(roomId, service.copy(powerEvent = "\$stale", mayEnable = true)))
+                    val downgraded = try {
+                        caller.openConference(roomId, service.service.copy(volatileMembership = false), video = true)
+                    } catch (_: IllegalArgumentException) { null }
+                    downgraded?.close()
+                    assertNull("A stale Matrix membership choice must not open the widget", downgraded)
+                    checkPrivateRoomPowers(context, namespaces.first(), roomId)
+                }
                 if (service.powerEvent != null && peer?.role != "B") {
                     assertTrue("Creator could not enable group calls", service.mayEnable && caller.enableConference(roomId, service))
                 }
@@ -136,6 +156,10 @@ class MessengerConferenceMediaTest {
                 }
                 report("conference_service_discovered", callers.size)
                 exerciseWidgets(context, callers, namespaces.first(), roomId, enabled.service, peer)
+                if (volatileMembership) {
+                    checkPrivateRoomPowers(context, namespaces.first(), roomId)
+                    report("conference_volatile_membership", callers.size)
+                }
             }
         } catch (error: Throwable) {
             runCatching { peer?.failed() }
@@ -147,6 +171,26 @@ class MessengerConferenceMediaTest {
                 }
             }
         }
+    }
+
+    // Inspect the fixture's actual room state independently of the UI's
+    // projected permission flags, both before any calls and after hangup.
+    private suspend fun checkPrivateRoomPowers(context: Context, namespace: String, room: String) = withContext(Dispatchers.IO) {
+        val record = checkNotNull(MessengerSessionStore(context, namespace).read())
+        record.storeKey.fill(0)
+        check(record.session.homeserverUrl.removeSuffix("/") == "https://localhost:8448")
+        val url = URL("https://localhost:8448/_matrix/client/v3/rooms/${Uri.encode(room)}/state/m.room.power_levels")
+        val request = url.openConnection() as HttpsURLConnection
+        try {
+            request.instanceFollowRedirects = false
+            request.useCaches = false
+            request.connectTimeout = 5_000
+            request.readTimeout = 10_000
+            request.setRequestProperty("Authorization", "Bearer ${record.session.accessToken}")
+            assertEquals(200, request.responseCode)
+            val power = request.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+            assertFalse("Room creation granted call membership writes", ordinaryMembersCanCall(power))
+        } finally { request.disconnect() }
     }
 
     private suspend fun joinVerifiedGroup(clients: List<MatrixRepository>): String {
@@ -206,6 +250,10 @@ class MessengerConferenceMediaTest {
                 for (client in members) {
                     val session = client.openConference(room, service, video = true)
                     sessions.add(session)
+                    if (service.volatileMembership) {
+                        assertEquals(listOf("intent=start_call"),
+                            session.url.substringAfter("#?").split('&').filter { it.startsWith("intent=") })
+                    }
                     assertEquals("The packaged widget must route the call through WebView audio devices",
                         listOf("controlledAudioDevices=false"),
                         session.url.substringAfter("#?").split('&').filter { it.startsWith("controlledAudioDevices=") })

@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import androidx.compose.ui.geometry.Offset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -88,6 +89,87 @@ class MessengerPhotoBatchTest {
         assertEquals(1, batch.deliver { bytes, text, _ -> bytes.first().toInt() == 1 && text == "one" })
         assertTrue(batch.remaining.isEmpty())
         assertEquals(0, first.jpeg.first().toInt())
+    }
+
+    @Test fun editedPixelsReplaceOnlyTheSelectedItemAndStayWithTheirCaptionOnRetry() = runBlocking {
+        val original = BatchPhoto(byteArrayOf(1, 2)).apply { updateCaption("Do not lose this caption") }
+        val other = BatchPhoto(byteArrayOf(7)).apply { updateCaption("second") }
+        val batch = PhotoBatch(target, listOf(original, other))
+        val edited = byteArrayOf(3, 4)
+        assertTrue(batch.applyEdit(0, original, edited))
+        assertTrue(original.jpeg.all { it == 0.toByte() })
+        assertEquals("", original.caption)
+        assertSame(other, batch.remaining[1])
+        assertArrayEquals(byteArrayOf(7), other.jpeg)
+        assertEquals("Do not lose this caption", batch.remaining.first().caption)
+        assertSame(edited, batch.remaining.first().jpeg)
+        batch.move(0, 1)
+        val attempted = mutableListOf<String>()
+        assertEquals(1, batch.deliver { data, caption, once ->
+            assertFalse(once)
+            attempted += "${data.first()} $caption"
+            data.first().toInt() == 7
+        })
+        assertEquals(listOf("7 second", "3 Do not lose this caption"), attempted)
+        assertSame(edited, batch.remaining.single().jpeg)
+        assertEquals(1, batch.deliver { data, caption, _ ->
+            assertArrayEquals(byteArrayOf(3, 4), data)
+            assertEquals("Do not lose this caption", caption)
+            true
+        })
+        assertTrue(edited.all { it == 0.toByte() })
+        assertTrue(batch.remaining.isEmpty())
+    }
+
+    @Test fun staleOrOversizedEditsAreWipedAndCannotChangeAnotherPhotoOrAnUpload() = runBlocking {
+        val first = BatchPhoto(byteArrayOf(7))
+        val second = BatchPhoto(byteArrayOf(8))
+        val batch = PhotoBatch(target, listOf(first, second))
+        assertThrows(IllegalArgumentException::class.java) { PhotoBatch(target, listOf(first, BatchPhoto(first.jpeg))) }
+        batch.setOnce(true)
+        fun rejected(data: ByteArray) {
+            assertFalse(batch.applyEdit(0, first, data))
+            assertTrue(data.all { it == 0.toByte() })
+        }
+        assertFalse(batch.applyEdit(0, first, second.jpeg))
+        assertEquals(8, second.jpeg.first().toInt())
+        rejected(ByteArray(BATCH_JPEG_LIMIT + 1) { 5 })
+        batch.move(0, 1)
+        rejected(byteArrayOf(6))
+        batch.move(1, 0)
+        assertEquals(0, batch.deliver { payload, caption, once ->
+            rejected(byteArrayOf(4))
+            assertArrayEquals(byteArrayOf(7), payload)
+            assertEquals("", caption)
+            assertTrue(once)
+            false
+        })
+        assertTrue(batch.applyEdit(0, first, byteArrayOf(3)))
+        assertTrue(batch.viewOnce)
+        rejected(byteArrayOf(9))
+        assertEquals(3, batch.remaining.first().jpeg.first().toInt())
+        batch.clear()
+        rejected(byteArrayOf(8))
+        assertTrue(batch.remaining.isEmpty())
+    }
+
+    @Test fun drawingIsBoundedAndClippedToThePhoto() {
+        val start = Offset(1f, 2f)
+        var points = listOf(start)
+        repeat(3000) { points = extendPhotoStroke(points, Offset(it.toFloat(), it / 2f)) }
+        assertTrue(points.size in 2..512)
+        assertEquals(start, points.first())
+        assertEquals(Offset(2999f, 1499.5f), points.last())
+        val stroke = requireNotNull(photoStroke(640, 360, points, PhotoInk.Blue))
+        assertEquals(PhotoTool.Draw, stroke.tool)
+        assertEquals(PhotoInk.Blue, stroke.ink)
+        assertEquals(Offset(640f, 360f), stroke.points.last())
+        assertTrue(stroke.points.all { it.x in 0f..640f && it.y in 0f..360f })
+        assertNull(photoStroke(100, 100, listOf(start, Offset(Float.POSITIVE_INFINITY, 0f)), PhotoInk.White))
+        assertNull(photoStroke(100, 100, listOf(start, start), PhotoInk.Black))
+        assertNull(photoStroke(0, 100, points, PhotoInk.Black))
+        assertNull(photoStroke(100, 100, List(513) { start }, PhotoInk.Black))
+        assertNull(changeArea(PhotoTool.Draw, 80, 80, 1f, 2f, 30f, 30f))
     }
 
     @Test fun cancellationStopsAtOnePhotoAndWipesTheUploadBuffer() {

@@ -30,10 +30,10 @@ internal enum class CallOption(val description: String, val mayShare: Boolean = 
     Checking("Checking call options…"),
     Private("Private call", true),
     Three("Three-person call", true),
-    Group("Conference service offers up to $CONFERENCE_LIMIT callers. Check your group permissions in chat.", true),
+    Group("Up to $CONFERENCE_LIMIT verified group members can join the call.", true),
     NotAllowed("Check membership and posting permissions first."),
     NoService("Could not confirm group calling. Check services and try again."),
-    NoConference("This server supports three-person calls only. Use a verified group of three."),
+    NoConference("A private conference is unavailable on this server. A verified group of three can call separately."),
     Unsupported("Update Android System WebView to use conferences."),
     RelayUnavailable("Relay unavailable. Relay-only calls stay disabled."),
 }

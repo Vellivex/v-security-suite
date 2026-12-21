@@ -103,6 +103,8 @@ class MessengerCallLinksTest {
         val conference = JSONObject().put("protocol", "matrixrtc").put("serviceUrl", origin)
             .put("sfuUrl", "wss://voice.example.test").put("maxParticipants", 20)
         response.put("conference", conference)
+        assertEquals(CallServices.Three, CallServices.advertised(response, origin))
+        conference.put("protocol", "matrixrtc-volatile-v1")
         assertEquals(CallServices.Both, CallServices.advertised(response, origin))
         assertEquals(CallServices.Three, CallServices.advertised(response, "https://other.test"))
         conference.put("maxParticipants", 21)
@@ -110,6 +112,35 @@ class MessengerCallLinksTest {
         conference.put("maxParticipants", 20).put("sfuUrl", "ws://voice.example.test")
         assertEquals(CallServices.Three, CallServices.advertised(response, origin))
         assertEquals(CallServices.Unreachable, CallServices.advertised(response.put("maxMembers", "3"), origin))
+    }
+
+    @Test fun conferenceRequiresVolatileProtocolAndCannotDowngradeOnRefresh() {
+        val home = "https://messenger.example.test"
+        val endpoint = "wss://conference.example.test"
+        fun discover(protocol: String, server: String = home, sfu: String = endpoint, fixture: Boolean = false) =
+            ConferenceService.parse(JSONObject().put("protocol", protocol).put("serviceUrl", server)
+                .put("maxParticipants", 20).put("sfuUrl", sfu), server, legacyFixture = fixture)
+        val service = requireNotNull(discover("matrixrtc-volatile-v1"))
+        assertTrue(service.volatileMembership && service.permittedForSession())
+        assertFalse(service.copy(volatileMembership = false).permittedForSession())
+        for (protocol in listOf("", "matrixrtc", "matrixrtc-volatile", "matrixrtc-volatile-v2", "matrixrtc-volatile-v1 ")) {
+            assertNull(discover(protocol))
+        }
+        val local = "https://localhost:8448"
+        val loopbackSfu = "wss://localhost:8449"
+        assertNull(discover("matrixrtc", local, loopbackSfu))
+        assertNull(discover("matrixrtc", home, loopbackSfu, fixture = true))
+        assertNull(discover("matrixrtc", local, endpoint, fixture = true))
+        assertNull(discover("matrixrtc", local, "$loopbackSfu/path", fixture = true))
+        assertNull(discover("matrixrtc-volatile-v1", local, loopbackSfu, fixture = true))
+        val volatileService = requireNotNull(discover("matrixrtc-volatile-v1", local, loopbackSfu))
+        val legacy = discover("matrixrtc", local, loopbackSfu, fixture = true)
+        assertNotEquals(volatileService, legacy)
+        if (BuildConfig.DEBUG) {
+            val fixtureService = requireNotNull(legacy)
+            assertFalse(fixtureService.volatileMembership)
+            assertTrue(fixtureService.permittedForSession())
+        } else assertNull(legacy)
     }
 
     @Test fun optionsRespectTheRelayPreferenceOfflineStateAndCurrentGroupSize() {

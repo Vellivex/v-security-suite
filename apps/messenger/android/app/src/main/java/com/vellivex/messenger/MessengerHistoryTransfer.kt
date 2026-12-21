@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
@@ -15,6 +16,7 @@ import androidx.lifecycle.ViewModelProvider
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -43,9 +45,25 @@ private fun MatrixRepository.canOpenHistoryMedia(owner: String, line: HistoryLin
 internal class HistorySelection(
     val owner: String, val action: HistoryAction, val uri: Uri? = null,
     val room: String? = null, val event: String? = null, val at: Long = SystemClock.elapsedRealtime(),
-    val store: String? = null,
+    val store: String? = null, val copies: List<Uri> = emptyList(),
 ) {
     fun valid() = SystemClock.elapsedRealtime() - at in 0L..900_000L
+}
+
+// Android can return data, ClipData, or both. Never quietly truncate an oversized
+// choice or follow a file path supplied by another app.
+internal fun historyPickerCopies(data: Intent?): List<Uri> {
+    val clip = data?.clipData
+    if (clip != null && clip.itemCount > HISTORY_KEEP) return emptyList()
+    val result = linkedSetOf<Uri>()
+    data?.data?.let(result::add)
+    if (clip != null) {
+        for (i in 0 until clip.itemCount) result.add(clip.getItemAt(i).uri ?: return emptyList())
+    }
+    if (result.size !in 1..HISTORY_KEEP || result.any {
+            it.scheme != ContentResolver.SCHEME_CONTENT || it.authority.isNullOrBlank() || it.toString().length > 8192
+        }) return emptyList()
+    return result.toList()
 }
 
 // Store only routing information across Android document picker and App Lock. Keys and message
@@ -62,8 +80,11 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
         val request = state.pending ?: return@registerForActivityResult
         state.pending = null
         val uri = reply.data?.data
-        if (reply.resultCode == Activity.RESULT_OK && request.valid() && uri?.scheme == ContentResolver.SCHEME_CONTENT &&
-            uri.authority?.isNotEmpty() == true) {
+        if (reply.resultCode != Activity.RESULT_OK || !request.valid()) return@registerForActivityResult
+        if (request.action == HistoryAction.Import) {
+            val copies = historyPickerCopies(reply.data)
+            state.result = HistorySelection(request.owner, request.action, store = request.store, copies = copies)
+        } else if (uri?.scheme == ContentResolver.SCHEME_CONTENT && uri.authority?.isNotEmpty() == true) {
             state.result = HistorySelection(request.owner, request.action, uri, request.room, request.event, store = request.store)
         }
     }
@@ -75,7 +96,9 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
             HistoryAction.Export, HistoryAction.ExportWithRestored -> Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
                 .putExtra(Intent.EXTRA_TITLE, "Vellivex-" + System.currentTimeMillis() + ".vxh")
-            HistoryAction.Import, HistoryAction.Combine -> Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+            HistoryAction.Import -> Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            HistoryAction.Combine -> Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
             HistoryAction.SaveAttachment -> {
                 val metadata = requireNotNull(line?.attachment)
                 Intent(Intent.ACTION_CREATE_DOCUMENT).setType(safeMediaMime(metadata.mimeType))
@@ -101,25 +124,76 @@ internal class HistoryOutcome(
 internal class HistoryOutput(val checkActive: () -> Unit, val create: () -> Uri,
     val archive: ScheduledArchive? = null)
 
+/** Never store this result, the entered code or a verified index in the picker ViewModel. */
+internal class HistoryChoice(val request: HistorySelection, val source: Uri, val label: String?, val check: CheckedHistory?) {
+    override fun toString() = "HistoryChoice(redacted)"
+}
+
+/** One temporary file at a time. A corrupt or inaccessible copy must not hide the other choices. */
+internal suspend fun MatrixRepository.checkHistoryCopies(
+    resolver: ContentResolver, request: HistorySelection, code: String, progress: (String) -> Unit,
+): List<HistoryChoice> = withContext(Dispatchers.IO) {
+    require(request.action == HistoryAction.Import && request.store != null && request.valid())
+    require(request.copies.size in 1..HISTORY_KEEP && request.copies.distinct().size == request.copies.size)
+    val operation = currentCoroutineContext()
+    val revision = MessengerErasure.revision.value
+    fun active() {
+        operation.ensureActive()
+        check(request.valid() && MessengerErasure.revision.value == revision)
+        check(historyStoreId(request.owner) == request.store)
+    }
+    active()
+    val local = historyFile(request.owner)
+    val directory = checkNotNull(local.parentFile)
+    check(directory.name == request.store)
+    request.copies.mapIndexed { index, uri ->
+        active()
+        progress("Checking backup " + (index + 1) + " of " + request.copies.size + "…")
+        val label = try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.take(256)?.let(::safeMediaName) else null
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+        active()
+        val checked = try {
+            CheckedHistory.inspect(directory, request.owner, code,
+                { checkNotNull(resolver.openInputStream(uri)) }, ::active)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
+        // Session loss and erasure invalidate every result, including earlier successes.
+        active()
+        check(local == historyFile(request.owner))
+        active()
+        HistoryChoice(request, uri, label, checked)
+    }
+}
+
 internal suspend fun MatrixRepository.transferHistory(
     resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput? = null,
-    localCode: String? = null, progress: (String) -> Unit,
+    localCode: String? = null, choice: HistoryChoice? = null,
+    confirmMissingMedia: suspend (HistoryCount) -> Boolean = { false }, progress: (String) -> Unit,
 ): HistoryOutcome {
+    if (request.action == HistoryAction.Import) {
+        require(choice != null && choice.check != null && choice.request === request)
+        require(request.store != null && choice.source in request.copies && background == null)
+    } else require(choice == null)
     if (request.action == HistoryAction.ExportWithRestored) {
         // A manual export cannot grant a future worker access. Only an explicitly
         // bound schedule may include the same, unchanged archive on this account.
         require(request.store != null && localCode != null)
         if (background != null) require(background.archive?.code == localCode)
         return historyArchiveChanges.withLock {
-            transferCheckedHistory(resolver, request, code, background, localCode, progress)
+            transferCheckedHistory(resolver, request, code, background, localCode, null, confirmMissingMedia, progress)
         }
     }
-    return transferCheckedHistory(resolver, request, code, background, localCode, progress)
+    return transferCheckedHistory(resolver, request, code, background, localCode, choice, confirmMissingMedia, progress)
 }
 
 private suspend fun MatrixRepository.transferCheckedHistory(
     resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput?,
-    localCode: String?, progress: (String) -> Unit,
+    localCode: String?, choice: HistoryChoice?, confirmMissingMedia: suspend (HistoryCount) -> Boolean,
+    progress: (String) -> Unit,
 ): HistoryOutcome = withContext(Dispatchers.IO) {
     val owner = request.owner
     val saved = historyFile(owner)
@@ -182,15 +256,19 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             } else null
             stage.outputStream().use { output ->
                 HistoryWriter(output, owner, code).use { writer ->
-                    writeHistory(owner, writer, automatic = background != null, restored = restored, progress = progress)
+                    writeHistory(owner, writer, restored = restored, progress = progress)
                 }
             }
             restoredAdded = restored?.included ?: 0
             restoredExcluded = restored?.excluded ?: 0
         } else {
-            checkNotNull(resolver.openInputStream(checkNotNull(request.uri))).use { input ->
+            val source = choice?.source ?: checkNotNull(request.uri)
+            val digest = checkNotNull(resolver.openInputStream(source)).use { input ->
                 stage.outputStream().use { copyHistory(input, it, ::active) }
             }
+            // A document provider can return different valid backups under the
+            // same URI and code. Only the exact copy the owner checked may replace history.
+            if (choice != null) check(checkNotNull(choice.check).matches(digest))
         }
         progress("Checking the encrypted file…")
         if (combining) return@withContext historyArchiveChanges.withLock {
@@ -217,6 +295,9 @@ private suspend fun MatrixRepository.transferCheckedHistory(
         val index = readHistoryIndex(stage, owner, code, ::active)
         checkSession()
         if (exporting) {
+            // Resolve omissions before the final privacy checks, so the decision cannot bypass a change.
+            index.counts.checkMediaConsent(background != null, confirmMissingMedia)
+            checkSession()
             // Re-read both account block lists before handing any bytes to a document provider.
             confirmHistoryBlocks(owner, checkNotNull(export))
             active()
@@ -238,16 +319,13 @@ private suspend fun MatrixRepository.transferCheckedHistory(
                     active()
                 }
             }
-            // Automatic runs never rotate a known good backup after an attachment failed to download.
-            if (background != null) check(index.counts.unavailable == 0)
             active()
             val uri = background?.create?.invoke() ?: checkNotNull(request.uri)
             active()
-            if (includeRestored) {
-                // Refuse to truncate an older backup if a provider returns a populated document.
-                checkNotNull(resolver.openInputStream(uri)).use { check(it.read() == -1) }
-                active()
-            }
+            // A provider may hand back an old document even after a new-file request.
+            // Protect it on every path, including retries and incomplete manual exports.
+            checkNotNull(resolver.openInputStream(uri)).use { check(it.read() == -1) }
+            active()
             val (sent, received) = publishHistory(stage,
                 openOutput = { checkNotNull(resolver.openOutputStream(uri, "wt")) },
                 openInput = { checkNotNull(resolver.openInputStream(uri)) }, active = ::publishing)
@@ -258,6 +336,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             // Same directory and filesystem. Keep the previous local copy if authentication fails.
             historyArchiveChanges.withLock {
                 checkSession()
+                check(request.action == HistoryAction.Import && choice != null && request.valid())
                 Files.move(stage.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             }
             HistoryOutcome(index.counts, index)

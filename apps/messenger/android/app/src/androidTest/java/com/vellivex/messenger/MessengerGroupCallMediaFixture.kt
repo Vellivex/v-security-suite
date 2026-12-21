@@ -41,6 +41,7 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
             browsers.forEach { browser ->
                 val frame = browser.create(host)
                 views.add(frame.getChildAt(0) as WebView)
+                check(views.last().keepScreenOn)
                 layout.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
             }
             host.setContentView(layout)
@@ -142,7 +143,11 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
         // The two remaining clients independently discover the closed authenticated seat through their next lease.
         withTimeout(16_000) { sessions.drop(1).forEach { it.join() } }
     } finally {
-        withContext(Dispatchers.Main) { hangingUp = true; browsers.forEach { it.close() } }
+        withContext(Dispatchers.Main) {
+            hangingUp = true
+            browsers.forEach { it.close() }
+            check(views.none { it.keepScreenOn })
+        }
         sessions.forEach { it.cancelAndJoin() }
         activity.close()
     }

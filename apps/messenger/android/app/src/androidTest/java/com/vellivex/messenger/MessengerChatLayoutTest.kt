@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -29,6 +30,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -107,6 +109,50 @@ class MessengerChatLayoutTest {
         compose.onNodeWithContentDescription("Close conversation search").performClick()
         compose.onNodeWithText(direct.title).assertIsDisplayed()
         compose.onNodeWithText(group.title).assertIsDisplayed()
+    }
+
+    @Test
+    fun requestReviewDoesNotOpenOrAcceptAndResetsWhenTheInviterChanges() {
+        val seed = conversation(emptyList())
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = MatrixRepository(context, "review-" + UUID.randomUUID())
+        val owner = requireNotNull(seed.userId)
+        var started = 0
+        var opened: String? = null
+        val inbox = InboxController(owner, repository) { started++ }
+        var pending by mutableStateOf(seed.rooms.single().copy(membership = MessengerMembership.Invited, peerVerified = false))
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalInbox provides inbox) {
+                    Inbox(seed.copy(rooms = listOf(pending), selectedRoomId = null), profile = {}, newChat = {},
+                        nearby = {}, open = { opened = it }, refresh = {})
+                }
+            }
+            // The inbox has no loaded preferences yet. Only Requests may show invitations.
+            compose.onNodeWithText("Review request").assertDoesNotExist()
+            compose.onNodeWithText("Requests · 1").performClick()
+            compose.onNodeWithText("Keep requests separate").assertIsDisplayed()
+            compose.onNodeWithText("Review request").performClick()
+            compose.onNodeWithText(requireNotNull(pending.peerId)).assertIsDisplayed()
+            compose.onNodeWithText("Block inviter").performScrollTo().performClick()
+            compose.onNodeWithText("Block on this phone").assertIsDisplayed()
+            compose.onNodeWithText("Cancel").performClick()
+            compose.onNodeWithText("Decline request").performScrollTo().performClick()
+            compose.onNodeWithText("Decline this request?").assertIsDisplayed()
+            compose.runOnIdle { pending = pending.copy(peerId = "@replacement:example.test") }
+            compose.onNodeWithText("Decline this request?").assertDoesNotExist()
+            compose.onNodeWithText("Review request").performClick()
+            compose.onNodeWithText("@replacement:example.test").assertIsDisplayed()
+            compose.onNodeWithText("Done").performClick()
+            compose.runOnIdle {
+                assertEquals(0, started)
+                assertEquals(null, opened)
+            }
+            compose.onNodeWithText("Conversation invitation").performClick()
+            compose.runOnIdle { assertEquals(pending.id, opened) }
+        } finally {
+            runBlocking { repository.close() }
+        }
     }
 
     @Test

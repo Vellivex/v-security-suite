@@ -22,6 +22,7 @@ import jwt
 from livekit.protocol.rtc import SignalResponse
 from nacl.signing import SigningKey
 
+from check_volatile import check_fixture
 from dev_server import configure
 from loopback import prepare
 from smoke import http
@@ -101,6 +102,13 @@ class ConferenceMatrixIntegration(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("LIVEKIT_SERVER"), "Set LIVEKIT_SERVER to run the isolated media backend")
     def test_current_verified_members_only_and_revocation(self):
+        self.run_fixture(volatile=False)
+
+    def test_volatile_membership_rejects_room_records_before_storage(self):
+        # Storage policy must also protect this homeserver when no SFU is available.
+        self.run_fixture(volatile=True)
+
+    def run_fixture(self, *, volatile):
         with tempfile.TemporaryDirectory() as scratch:
             self.state = Path(scratch)
             ports = set()
@@ -108,7 +116,8 @@ class ConferenceMatrixIntegration(unittest.TestCase):
                 ports.add(port())
             hs, media, udp = ports
             self.origin = f"http://127.0.0.1:{hs}"
-            config = prepare(self.state / "conference", signal_port=media, udp_port=udp)
+            config = prepare(self.state / "conference", signal_port=media, udp_port=udp,
+                             volatile_membership=volatile)
             args = json.loads(config.read_text())
             server = Path(__file__).resolve().parents[2] / "server"
             mask = os.umask(0o077)
@@ -125,10 +134,13 @@ class ConferenceMatrixIntegration(unittest.TestCase):
                             rc_message=burst, rc_room_creation=burst)
             self.assertEqual(settings["rc_invites"]["per_room"]["burst_count"], 99)
             settings["rc_invites"].update(per_user=burst, per_issuer=burst)
+            if volatile:
+                # Exercise sticky and delayed APIs even though the new client never needs them.
+                settings["experimental_features"]["msc4354_enabled"] = True
             hs_config.write_text(json.dumps(settings))
-            commands = [
-                [os.environ["LIVEKIT_SERVER"], "--config", str(config.parent / "livekit.yaml")],
-                [sys.executable, "-m", "synapse.app.homeserver", "--config-path", str(hs_config)]]
+            commands = [[sys.executable, "-m", "synapse.app.homeserver", "--config-path", str(hs_config)]]
+            if not volatile:
+                commands.insert(0, [os.environ["LIVEKIT_SERVER"], "--config", str(config.parent / "livekit.yaml")])
             processes = []
             try:
                 for cmd in commands:
@@ -145,7 +157,10 @@ class ConferenceMatrixIntegration(unittest.TestCase):
                     time.sleep(.25)
                 else:
                     self.fail("Isolated server did not start")
-                self.exercise(args)
+                if volatile:
+                    self.check_storage_policy(args)
+                else:
+                    self.exercise(args)
             finally:
                 for process in reversed(processes):
                     process.terminate()
@@ -177,6 +192,49 @@ class ConferenceMatrixIntegration(unittest.TestCase):
         status, response = self.matrix("POST", "keys/signatures/upload",
                                       {user: {device: sign(device_keys, user, signing)}}, account)
         self.assertEqual((status, response.get("failures")), (200, {}))
+
+    def check_storage_policy(self, config):
+        owner = self.register()
+        self.trusted(owner, self.upload_keys(owner))
+        access = owner["access_token"]
+        status, caps = http("POST", self.origin, "/_synapse/client/vellivex/group-call/v1/capabilities", {}, access)
+        self.assertEqual(status, 200)
+        self.assertEqual(caps["conference"]["protocol"], "matrixrtc-volatile-v1")
+        self.assertEqual(caps["conference"]["maxParticipants"], 20)
+        member = {"application": "m.call", "scope": "m.room", "call_id": "", "device_id": owner["device_id"],
+                  "membershipID": owner["user_id"] + ":" + owner["device_id"],
+                  "foci_preferred": [{"type": "livekit", "url": config["sfu_url"]}]}
+        key = "_" + owner["user_id"] + "_" + owner["device_id"] + "_m.call"
+        initial = {"type": MEMBER_EVENT, "state_key": key, "content": member}
+        self.assertEqual(self.matrix("POST", "createRoom", {"initial_state": [initial]}, owner)[0], 403)
+        room_settings = {"preset": "private_chat", "name": "Storage fixture", "initial_state": [
+            {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}]}
+        status, created = self.matrix("POST", "createRoom", room_settings, owner)
+        self.assertEqual(status, 200)
+        room = created["room_id"]
+        path = "rooms/" + quote(room, safe="") + "/"
+        self.assertEqual(http("POST", self.origin, BASE + "enable",
+                              {"room": room, "expectedPowerEvent": "$prior"}, access)[0], 403)
+        # Positive controls use a real room creator with state write permission and a working delayed queue.
+        self.assertEqual(self.matrix("PUT", path + "state/m.room.topic/", {"topic": "fixture"}, owner)[0], 200)
+        delayed = "?org.matrix.msc4140.delay=60000"
+        self.assertEqual(self.matrix("PUT", path + "state/m.room.topic/" + delayed,
+                                    {"topic": "scheduled"}, owner)[0], 200)
+        state = path + "state/" + MEMBER_EVENT + "/" + quote(key, safe="")
+        for suffix, body in (("", member), ("", {}), (delayed, {})):
+            self.assertEqual(self.matrix("PUT", state + suffix, body, owner)[0], 403)
+        for index, kind in enumerate(("org.matrix.msc4143.rtc.member", "m.rtc.member", "org.matrix.msc4075.call.notify",
+                                      "org.matrix.msc4075.rtc.notification", "m.rtc.notification",
+                                      "org.matrix.msc4310.rtc.decline", "io.element.call.encryption_keys")):
+            target = path + f"send/{kind}/test{index}"
+            self.assertEqual(self.matrix("PUT", target + "?org.matrix.msc4354.sticky_duration_ms=30000",
+                                         member, owner)[0], 403)
+        delayed_path = "/_matrix/client/unstable/org.matrix.msc4140/" + path + "delayed_event/"
+        self.assertEqual(http("PUT", self.origin, delayed_path + MEMBER_EVENT + "/leave",
+                              {"delay_ms": 60000, "state_key": key, "content": {}}, access)[0], 403)
+        self.assertEqual(http("PUT", self.origin, delayed_path + "m.rtc.notification/notice",
+                              {"delay_ms": 60000, "content": {}}, access)[0], 403)
+        check_fixture(self.state / "homeserver.sqlite")
 
     def exercise(self, config):
         def post(path, body, principal=None):

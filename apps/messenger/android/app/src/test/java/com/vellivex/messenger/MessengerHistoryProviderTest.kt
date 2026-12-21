@@ -5,6 +5,7 @@ import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -22,6 +23,22 @@ class MessengerHistoryProviderTest {
     private val initial = HistoryPlan(UUID.randomUUID(), owner, tree, code)
     private val bytes = ByteArray(1_100_001) { (it and 255).toByte() }
 
+    @Test fun startupCleansOnlyAbandonedManualChecksInSignInDirectories() {
+        val root = temp.newFolder()
+        val store = root.resolve(UUID.randomUUID().toString()).apply { mkdir() }
+        val old = File.createTempFile("history-check-", ".partial", store)
+        val other = root.resolve("other").apply { mkdir() }
+        val keep = listOf(store.resolve("personal-history.vxh"), store.resolve("history-check-draft.partial"),
+            store.resolve("history-14.partial"), store.resolve("history-check-16.vxh"),
+            other.resolve("history-check-123.partial"), root.resolve("history-check-99.partial"))
+        keep.forEach { it.writeText("untouched") }
+        clearInterruptedHistoryChecks(root)
+        assertFalse(old.exists())
+        assertTrue(keep.all { it.readText() == "untouched" })
+        clearInterruptedHistoryChecks(root)
+        assertTrue(keep.all { it.exists() })
+    }
+
     private fun archive(day: Int): File {
         val staged = temp.newFile()
         val file = MessengerAttachment(MessengerAttachmentKind.File, "private.txt", "text/plain", bytes.size.toLong())
@@ -35,6 +52,50 @@ class MessengerHistoryProviderTest {
 
     private fun document(folder: File, day: Int): File =
         folder.resolve("Vellivex-auto-" + day + "-" + UUID.randomUUID() + ".vxh").also { check(it.createNewFile()) }
+
+    @Test fun checkingBackupsAuthenticatesEverySegmentAndOnlyPinsTheCheckedFile() {
+        val scratch = temp.newFolder()
+        val source = archive(1)
+        val next = archive(2)
+        val untouched = source.readBytes()
+        val check = CheckedHistory.inspect(scratch, owner, code, source::inputStream) {}
+        assertEquals(1, check.counts.messages)
+        assertEquals(1, check.counts.attachments)
+        assertEquals(0, check.counts.unavailable)
+        assertTrue(check.matches(source.inputStream().use { copyHistory(it, null) {} }))
+        assertFalse(check.matches(next.inputStream().use { copyHistory(it, null) {} }))
+        assertArrayEquals(untouched, source.readBytes())
+        assertFalse(check.toString().contains(code))
+        assertFalse(check.toString().contains(owner))
+        assertThrows(Exception::class.java) { CheckedHistory.inspect(scratch, peer, code, source::inputStream) {} }
+        assertThrows(Exception::class.java) { CheckedHistory.inspect(scratch, owner, newHistoryCode(), source::inputStream) {} }
+        assertThrows(Exception::class.java) {
+            CheckedHistory.inspect(scratch, owner, code, { ByteArrayInputStream(untouched.copyOf(untouched.size - 1)) }) {}
+        }
+        val damaged = untouched.clone()
+        damaged[damaged.lastIndex - 24] = (damaged[damaged.lastIndex - 24].toInt() xor 1).toByte()
+        assertThrows(Exception::class.java) {
+            CheckedHistory.inspect(scratch, owner, code, { ByteArrayInputStream(damaged) }) {}
+        }
+        assertThrows(IOException::class.java) { CheckedHistory.inspect(scratch, owner, code, { throw IOException() }) {} }
+        var steps = 0
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            CheckedHistory.inspect(scratch, owner, code, source::inputStream) {
+                if (++steps == 4) throw java.util.concurrent.CancellationException()
+            }
+        }
+        assertTrue(checkNotNull(scratch.list()).isEmpty())
+        assertArrayEquals(untouched, source.readBytes())
+    }
+
+    @Test fun backupFilenameDatesAreOptionalDisplayHints() {
+        val now = 1_800_000_000_000L
+        assertEquals(now, backupTimeInName("Vellivex-auto-$now-" + UUID.randomUUID() + ".vxh"))
+        assertEquals(now, backupTimeInName("Vellivex-$now.vxh"))
+        assertNull(backupTimeInName("Vellivex-$now.vxh.txt"))
+        assertNull(backupTimeInName("Vellivex-auto-0-" + UUID.randomUUID() + ".vxh"))
+        assertNull(backupTimeInName("Copy of a backup"))
+    }
 
     @Test fun onlyReadBackCopiesRotateAndAllRetainedFilesRestore() {
         val folder = temp.newFolder()
@@ -141,16 +202,70 @@ class MessengerHistoryProviderTest {
         }
     }
 
+    @Test fun aCheckedBackupWithUnavailableAttachmentsRequiresFreshForegroundConsent() = runBlocking<Unit> {
+        val staged = temp.newFile()
+        val output = temp.newFile()
+        HistoryWriter(staged.outputStream(), owner, code).use { writer ->
+            writer.append(HistoryLine(room, "Test", "\$present", peer, 7L, "Available message"), null)
+            writer.finish(2)
+        }
+        val counts = readHistoryIndex(staged, owner, code).counts
+        var asked = 0
+        suspend fun save(automatic: Boolean, accept: Boolean) {
+            counts.checkMediaConsent(automatic) {
+                asked++
+                assertSame(counts, it)
+                assertEquals(2, it.unavailable)
+                assertEquals(1, it.messages)
+                accept
+            }
+            publishHistory(staged, output::outputStream, output::inputStream) {}
+        }
+        val scheduled = runCatching { save(automatic = true, accept = true) }.exceptionOrNull()
+        assertEquals(HistoryProblem.MissingMedia, (scheduled as HistoryExportStopped).problem)
+        assertEquals(0, asked)
+        val declined = runCatching { save(automatic = false, accept = false) }.exceptionOrNull()
+        assertEquals(HistoryProblem.MissingMedia, (declined as HistoryExportStopped).problem)
+        assertEquals(1, asked)
+        assertEquals(0L, output.length())
+        save(automatic = false, accept = true)
+        assertEquals(2, asked)
+        assertArrayEquals(staged.readBytes(), output.readBytes())
+        assertEquals(2, readHistoryIndex(output, owner, code).counts.unavailable)
+        assertTrue(runCatching { save(automatic = false, accept = false) }.isFailure)
+        assertEquals(3, asked)
+        val full = readHistoryIndex(archive(4), owner, code).counts
+        full.checkMediaConsent(false) { error("Complete backup prompted for missing attachments") }
+        full.checkMediaConsent(true) { error("Scheduled backups must never prompt") }
+        val cancelled = runCatching {
+            counts.checkMediaConsent(false) { throw java.util.concurrent.CancellationException() }
+        }.exceptionOrNull()
+        assertTrue(cancelled is java.util.concurrent.CancellationException)
+    }
+
+    @Test fun aBackupWithNothingToRestoreIsRejectedEvenIfMediaCouldBeSkipped() {
+        for (missing in listOf(0, 1)) {
+            val stage = temp.newFile()
+            val issue = assertThrows(HistoryExportStopped::class.java) {
+                HistoryWriter(stage.outputStream(), owner, code).use { it.finish(missing) }
+            }
+            assertEquals(if (missing == 0) HistoryProblem.Empty else HistoryProblem.OnlyMissingMedia, issue.problem)
+            assertThrows(Exception::class.java) { readHistoryIndex(stage, owner, code) }
+        }
+    }
+
     @Test fun initialTimelineAndOutstandingKeysMustActuallyArrive() {
         val wait = HistoryKeyWait()
         assertTrue(wait.ready(false, false))
         assertFalse(wait.ready(true, false))
+        assertEquals(HistoryProblem.Timeline, wait.problem())
         wait.update("event1", true)
         wait.update("event1", true)
         wait.update("event2", true)
         assertFalse(wait.ready(true, true))
         wait.update("event1", false)
         assertFalse(wait.ready(true, true))
+        assertEquals(HistoryProblem.Keys, wait.problem())
         wait.update("event2", false)
         assertTrue(wait.ready(true, true))
         wait.update("event3", true)

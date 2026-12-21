@@ -7,6 +7,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Client
@@ -46,13 +48,23 @@ internal fun MessengerRoom.canUseConference() = isGroup && encrypted && peerVeri
 internal fun MessengerState.permitsConference(room: String) = userId != null && recovery == MessengerRecovery.Ready &&
     connection == MessengerConnection.Synced && selectedRoom?.let { it.id == room && it.canUseConference() } == true
 
-internal data class ConferenceService(val homeserver: String, val sfu: String) {
+private const val VOLATILE_CONFERENCE_PROTOCOL = "matrixrtc-volatile-v1"
+internal const val CONFERENCE_FIXTURE_ORIGIN = "https://localhost:8448"
+private const val CONFERENCE_FIXTURE_SFU = "wss://localhost:8449"
+
+// A production widget must never delegate membership to Matrix room state.
+// The older protocol exists solely for the isolated compatibility fixture.
+internal fun ConferenceService.permittedForSession(): Boolean = volatileMembership ||
+    (BuildConfig.DEBUG && homeserver == CONFERENCE_FIXTURE_ORIGIN && sfu == CONFERENCE_FIXTURE_SFU)
+
+internal data class ConferenceService(val homeserver: String, val sfu: String, val volatileMembership: Boolean = true) {
     val sfuOrigin: String get() = URI(sfu).let { "${it.scheme}://${it.rawAuthority}" }
     val sfuHttps: String get() = "https://" + URI(sfu).rawAuthority
 
     companion object {
-        fun parse(advertised: JSONObject, homeserver: String): ConferenceService? = runCatching {
-            require(advertised.getString("protocol") == "matrixrtc" && advertised.get("maxParticipants") == CONFERENCE_LIMIT)
+        fun parse(advertised: JSONObject, homeserver: String, legacyFixture: Boolean = false): ConferenceService? = runCatching {
+            val requiredProtocol = if (legacyFixture) "matrixrtc" else VOLATILE_CONFERENCE_PROTOCOL
+            require(advertised.opt("protocol") == requiredProtocol && advertised.get("maxParticipants") == CONFERENCE_LIMIT)
             val base = URI(homeserver)
             require(base.scheme == "https" && base.host != null && base.rawUserInfo == null && base.rawQuery == null &&
                 base.rawFragment == null && base.rawPath.orEmpty() in setOf("", "/"))
@@ -62,7 +74,8 @@ internal data class ConferenceService(val homeserver: String, val sfu: String) {
             require(sfu.scheme == "wss" && sfu.host != null && sfu.rawUserInfo == null && sfu.rawFragment == null &&
                 sfu.rawQuery == null && sfu.normalize() == sfu && '%' !in sfu.rawPath.orEmpty() &&
                 sfu.port in -1..65535 && sfu.port != 0)
-            ConferenceService(origin, sfu.toASCIIString())
+            ConferenceService(origin, sfu.toASCIIString(), volatileMembership = !legacyFixture)
+                .also { require(it.permittedForSession()) }
         }.getOrNull()
     }
 }
@@ -76,12 +89,17 @@ internal fun conferenceAdmitted(message: JSONObject, widgetId: String): Boolean 
     if (message.opt("api") != "fromWidget" || message.opt("widgetId") != widgetId ||
         message.opt("action") != "org.matrix.msc4533.rtc_livekit_get_token") return false
     val grant = message.optJSONObject("response") ?: return false
-    return !grant.has("error") && grant.length() > 0
+    return !grant.has("error") && !(grant.opt("jwt") as? String).isNullOrBlank()
 }
 
-private fun conferenceCapabilities(requested: WidgetCapabilities, allowed: WidgetCapabilities): WidgetCapabilities {
+internal fun conferenceCapabilities(requested: WidgetCapabilities, allowed: WidgetCapabilities,
+    volatileMembership: Boolean): WidgetCapabilities {
     fun safe(filters: List<WidgetEventFilter>, maximum: List<WidgetEventFilter>) = filters.filter { filter ->
-        filter in maximum && when (filter) {
+        filter in maximum && if (volatileMembership) when (filter) {
+            is WidgetEventFilter.StateWithType -> filter.eventType in conferenceRoomReads
+            is WidgetEventFilter.StateWithTypeAndStateKey -> filter.eventType in conferenceRoomReads
+            else -> false
+        } else when (filter) {
             // The fallback timeline key is readable by everyone in the chat, including non-callers.
             is WidgetEventFilter.MessageLikeWithType -> filter.eventType !in conferenceDeniedRoomEvents
             is WidgetEventFilter.ToDevice -> filter.eventType == CONFERENCE_MEDIA_KEY
@@ -89,13 +107,15 @@ private fun conferenceCapabilities(requested: WidgetCapabilities, allowed: Widge
         }
     }
     return requested.copy(
-        read = safe(requested.read, allowed.read), send = safe(requested.send, allowed.send),
+        read = safe(requested.read, allowed.read),
+        send = if (volatileMembership) emptyList() else safe(requested.send, allowed.send),
         requiresClient = requested.requiresClient && allowed.requiresClient, downloadFiles = false,
         rtcTransports = requested.rtcTransports && allowed.rtcTransports,
         rtcLivekitGetToken = requested.rtcLivekitGetToken && allowed.rtcLivekitGetToken,
-        rtcLivekitDelegateDelayedLeave = requested.rtcLivekitDelegateDelayedLeave && allowed.rtcLivekitDelegateDelayedLeave,
-        updateDelayedEvent = requested.updateDelayedEvent && allowed.updateDelayedEvent,
-        sendDelayedEvent = requested.sendDelayedEvent && allowed.sendDelayedEvent,
+        rtcLivekitDelegateDelayedLeave = !volatileMembership &&
+            requested.rtcLivekitDelegateDelayedLeave && allowed.rtcLivekitDelegateDelayedLeave,
+        updateDelayedEvent = !volatileMembership && requested.updateDelayedEvent && allowed.updateDelayedEvent,
+        sendDelayedEvent = !volatileMembership && requested.sendDelayedEvent && allowed.sendDelayedEvent,
     )
 }
 
@@ -131,8 +151,11 @@ internal class MessengerConferenceSession private constructor(
         val stop = CompletableDeferred<Unit>()
         val keys = Channel<JSONObject>(CONFERENCE_LIMIT)
         val issued = CompletableDeferred<Unit>()
+        val projection = if (service.volatileMembership) MessengerVolatileConference(settings.widgetId, room.id(),
+            ConferenceDevice(ownId, client.deviceId()), service.sfu) else null
+        val updates = Mutex()
         val proof = MessengerConferenceProof(client, room.id(), lease, this,
-            permitted = { issued.isCompleted && !closed && !end.isCompleted && current() })
+            permitted = { issued.isCompleted && !closed && !end.isCompleted && projection?.left != true && current() })
         try {
             proof.start(activity) { sender, _, content ->
                 launch {
@@ -140,7 +163,7 @@ internal class MessengerConferenceSession private constructor(
                         .put("encrypted", true).put("content", content)
                     val out = JSONObject().put("api", "toWidget").put("widgetId", settings.widgetId)
                         .put("requestId", "vx-proof-" + UUID.randomUUID()).put("action", "send_to_device").put("data", data)
-                    if (!end.isCompleted && current()) send(out.toString())
+                    if (!end.isCompleted && !closed && projection?.left != true && current()) send(out.toString())
                 }
             }
             // Issuing a token does not reserve a media seat. Wait for this authenticated
@@ -151,7 +174,16 @@ internal class MessengerConferenceSession private constructor(
                 var misses = 0
                 while (!end.isCompleted) {
                     check(current())
-                    val seats = proof.audience()
+                    val seats = if (projection == null) proof.audience() else {
+                        val snapshot = proof.widgetRoster()
+                        updates.withLock {
+                            if (!end.isCompleted && !closed && !projection.left) {
+                                check(current())
+                                projection.refresh(snapshot)?.let { send(it.toString()) }
+                            }
+                        }
+                        snapshot?.audience
+                    }
                     if (end.isCompleted) break
                     activity.update(seats)
                     when {
@@ -163,7 +195,10 @@ internal class MessengerConferenceSession private constructor(
             }
             launch {
                 issued.await()
+                activity.ticketIssued()
                 while (!end.isCompleted) {
+                    projection?.checkAlive()
+                    if (activity.joinTimedOut()) throw ConferenceJoinTimeout()
                     activity.tick()
                     delay(250)
                 }
@@ -198,7 +233,7 @@ internal class MessengerConferenceSession private constructor(
             launch(Dispatchers.IO) {
                 bridge.driver.run(room, object : WidgetCapabilitiesProvider {
                     override suspend fun acquireCapabilities(capabilities: WidgetCapabilities) =
-                        conferenceCapabilities(capabilities, maximum)
+                        conferenceCapabilities(capabilities, maximum, service.volatileMembership)
                 })
                 stop.complete(Unit)
             }
@@ -207,13 +242,16 @@ internal class MessengerConferenceSession private constructor(
                     val raw = bridge.handle.recv() ?: break
                     val out = JSONObject(raw)
                     if (conferenceAdmitted(out, settings.widgetId)) issued.complete(Unit)
-                    if (out.optString("action") == "send_to_device" && out.optString("api") == "toWidget" && !out.has("response")) {
+                    if ((out.optString("action") == "send_to_device" ||
+                            (projection != null && out.optString("action") == "send_event")) &&
+                        out.optString("api") == "toWidget" && !out.has("response")) {
                         // The ordinary widget stream has lost the crypto SDK's authenticated sender device.
                         // Acknowledge it privately. Only the separate strictly verified subscription can deliver a key.
                         bridge.handle.send(out.put("response", JSONObject()).toString())
                     } else {
                         check(current())
-                        send(raw)
+                        projection?.filterDriver(out)
+                        send(if (projection == null) raw else out.toString())
                     }
                 }
                 stop.complete(Unit)
@@ -257,7 +295,9 @@ internal class MessengerConferenceSession private constructor(
                         val id = event.optString("requestId")
                         if (action == CONFERENCE_DEVICE_MUTE && id.startsWith("vx-mute-")) {
                             media.observe(event.optJSONObject("response"), responseTo = id)
-                        } else if (!id.startsWith("vx-")) bridge.handle.send(raw)
+                        } else if (!id.startsWith("vx-")) {
+                            bridge.handle.send(if (projection == null) raw else event.toString())
+                        }
                         continue
                     }
                     if (event.optString("api") != "fromWidget" || event.has("response")) continue
@@ -275,6 +315,15 @@ internal class MessengerConferenceSession private constructor(
                         }
                         continue
                     }
+                    if (projection != null && !projection.mayForward(action, data)) {
+                        updates.withLock {
+                            for (frame in projection.reply(event, issued.isCompleted, end.isCompleted)) {
+                                check(current())
+                                send(frame.toString())
+                            }
+                        }
+                        continue
+                    }
                     val ok = when (action) {
                         "get_openid" -> false
                         "org.matrix.msc4533.rtc_livekit_get_token", "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave" ->
@@ -284,7 +333,7 @@ internal class MessengerConferenceSession private constructor(
                         "send_event" -> data.optString("type") !in conferenceDeniedRoomEvents
                         else -> true
                     }
-                    if (ok) check(bridge.handle.send(raw))
+                    if (ok) check(bridge.handle.send(if (projection == null) raw else event.toString()))
                     else {
                         val error = JSONObject().put("message", "This call operation is not authorised.")
                         send(event.put("response", JSONObject().put("error", error)).toString())
@@ -298,6 +347,7 @@ internal class MessengerConferenceSession private constructor(
         } finally {
             keys.cancel()
             proof.close()
+            projection?.close()
             activity.close()
             media.close()
         }
@@ -316,6 +366,7 @@ internal class MessengerConferenceSession private constructor(
     companion object {
         suspend fun open(client: Client, room: Room, service: ConferenceService, video: Boolean, active: Boolean,
             lease: suspend () -> JSONObject, current: () -> Boolean): MessengerConferenceSession {
+            require(service.permittedForSession())
             val widgetId = UUID.randomUUID().toString()
             // Route playback through WebView's audio devices, including Android's current output.
             val config = VirtualElementCallWidgetConfig(intent = if (active) Intent.JOIN_EXISTING else Intent.START_CALL,

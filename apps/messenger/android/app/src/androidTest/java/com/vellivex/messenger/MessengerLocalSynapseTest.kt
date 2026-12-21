@@ -129,6 +129,17 @@ class MessengerLocalSynapseTest {
             compareSas(bob, alice, "fresh reverse-direction attempt after rejection")
             confirmSas(alice, bob)
             awaitState(alice, "Alice's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
+            val checkedRoom = requireNotNull(awaitState(alice, "Automatic local contact check") {
+                it.selectedRoom?.automaticContactCheck == true
+            }.selectedRoom)
+            assertFalse(bob.state.value.selectedRoom?.automaticContactCheck == true)
+            val localCard = PrivateContact(requireNotNull(checkedRoom.contactKeyRevision).localReference(),
+                "Local alias", "Only on the first device")
+            val original = requireNotNull(alice.readPersonalInbox(aliceUserId))
+            assertTrue(alice.savePersonalInbox(aliceUserId, original.copy(privateContacts = mapOf(bobUserId to localCard))))
+            assertEquals(localCard, checkedRoom.privateContact(requireNotNull(alice.readPersonalInbox(aliceUserId)).privateContacts))
+            assertTrue(requireNotNull(bob.readPersonalInbox(bobUserId)).privateContacts.isEmpty())
+            assertTrue(alice.savePersonalInbox(aliceUserId, original))
             awaitState(bob, "Bob's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
             assertEquals(leftCode.qr, alice.contactCode(aliceUserId, roomId, bobUserId)?.qr)
 
@@ -206,7 +217,13 @@ class MessengerLocalSynapseTest {
                 assertFalse("The app accepted a plaintext invite", bob.joinRoom(plainRoom))
                 assertFalse("The app opened a plaintext room", bob.openRoom(plainRoom))
                 assertFalse("The server unexpectedly joined Bob to the plaintext room", fixture.isJoined(plainToken, plainRoom, bobUserId))
-                assertTrue("Could not decline a direct invitation without joining", bob.declineInvitation(plainRoom))
+                val reviewed = requireNotNull(bob.state.value.rooms.single { it.id == plainRoom }.inboxRequest(bobUserId))
+                assertFalse("A changed inviter must cancel the decision",
+                    bob.declineInvitation(plainRoom, reviewed.copy(inviter = aliceUserId)))
+                assertFalse("A changed encryption status must cancel the decision",
+                    bob.declineInvitation(plainRoom, reviewed.copy(encrypted = true)))
+                assertTrue(reviewed.current(bob.state.value))
+                assertTrue("Could not decline a direct invitation without joining", bob.declineInvitation(plainRoom, reviewed))
                 assertFalse("Decline unexpectedly joined the room", fixture.isJoined(plainToken, plainRoom, bobUserId))
             }
 

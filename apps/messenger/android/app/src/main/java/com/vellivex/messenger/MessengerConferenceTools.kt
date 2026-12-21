@@ -5,6 +5,7 @@ import android.media.AudioManager
 import android.os.Build
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,8 +46,20 @@ internal fun ConferenceTools(
     val state by activity.state.collectAsState()
     val capture by session.media.state.collectAsState()
     val self = session.ownId
-    if (self !in state.participants) return
-    LaunchedEffect(session) { joined() }
+    var joinedAt by remember(session) { mutableStateOf<Long?>(null) }
+    if (self !in state.participants) {
+        if (state.checkingSeat) Text(
+            if (joinedAt == null) "Joining the conference…" else "Checking who’s still in the call…",
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        return
+    }
+    LaunchedEffect(session) {
+        if (joinedAt == null) {
+            joinedAt = android.os.SystemClock.elapsedRealtime()
+            joined()
+        }
+    }
     var attendance by remember(session) { mutableStateOf(false) }
     val labels = remember(room.members) { room.members.associate { it.userId to it.label } }
     fun name(user: String) = if (user == self) "You" else labels[user]?.takeIf { it.isNotBlank() } ?: user
@@ -65,7 +78,7 @@ internal fun ConferenceTools(
             }
         }
     }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = { attendance = true }) { Text("People · ${state.participants.size}/$CONFERENCE_LIMIT") }
         capture?.let { current ->
             TextButton(enabled = !current.pending, onClick = {
@@ -75,6 +88,7 @@ internal fun ConferenceTools(
                 if (available()) session.media.toggle(camera = true)
             }) { Text(if (current.video) "Camera off" else "Camera on") }
         }
+        joinedAt?.let { CallTimer(it) }
         if (Build.VERSION.SDK_INT >= 31) CallAudioOutput(available = available)
     }
     if (state.participants.size > 1) {
@@ -97,6 +111,9 @@ internal fun ConferenceTools(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Raised hands appear first and lower after 45 seconds. Reactions appear briefly on updated phones.",
                     style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = {
+                    if (available()) activity.showReactions(!state.showReactions)
+                }) { Text(if (state.showReactions) "Hide reactions for me" else "Show reactions for me") }
                 if (video) Text("Use the camera switch on your own tile to flip between available cameras.",
                     style = MaterialTheme.typography.bodySmall)
                 for (user in (state.hands + state.participants).distinct()) {

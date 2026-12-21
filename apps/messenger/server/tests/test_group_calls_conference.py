@@ -4,15 +4,19 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from synapse.api.errors import SynapseError
-from vellivex_conference import ConferenceAuthority, MAX_ROOMS, PARTICIPANTS, ROOM_PREFIX
+from synapse.api.errors import Codes, SynapseError
+from vellivex_conference import (
+    ConferenceAuthority, CONFERENCE_ROOM_EVENTS, MAX_ROOMS, PARTICIPANTS, ROOM_PREFIX,
+)
 from vellivex_group_calls import Participant
 
 
 class ConferenceRecovery(unittest.IsolatedAsyncioTestCase):
+    options = {}
+
     def setUp(self):
         self.relay = SimpleNamespace(api=Mock())
-        self.config = dict(service_url="https://service.invalid", sfu_url="wss://media.invalid", max_rooms=1)
+        self.config = dict(service_url="https://service.invalid", sfu_url="wss://media.invalid", max_rooms=1, **self.options)
         self.auth = ConferenceAuthority(self.relay, self.config, media=Mock())
         self.auth.policy = AsyncMock(side_effect=lambda room, actors: {a: ("join", ("m", "s")) for a in actors})
         self.auth.rpc = AsyncMock(side_effect=self.rpc)
@@ -150,6 +154,90 @@ class ConferenceRecovery(unittest.IsolatedAsyncioTestCase):
                 ConferenceAuthority(self.relay, {**self.config, "max_rooms": cap}, media=Mock())
         del self.config["max_rooms"]
         self.assertEqual(ConferenceAuthority(self.relay, self.config, media=Mock()).max_rooms, MAX_ROOMS)
+
+
+class VolatileConference(ConferenceRecovery):
+    # Repeat the original room-capacity, outage and revocation tests against the new protocol.
+    options = {"volatile_membership": True}
+
+    def test_mode_is_explicit_and_cannot_be_silently_ignored_by_legacy_clients(self):
+        default = {k: v for k, v in self.config.items() if k != "volatile_membership"}
+        normal = ConferenceAuthority(SimpleNamespace(api=Mock()), default, media=Mock())
+        self.assertEqual(normal.capabilities()["protocol"], "matrixrtc")
+        normal.api.register_third_party_rules_callbacks.assert_not_called()
+        self.assertEqual(self.auth.capabilities(), {
+            **normal.capabilities(), "protocol": "matrixrtc-volatile-v1"})
+        for invalid in (None, 0, 1, "false", "true", {}, []):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ConferenceAuthority(self.relay, {**default, "volatile_membership": invalid}, media=Mock())
+
+    async def test_creation_state_and_timeline_hooks_refuse_only_conference_records(self):
+        hooks = self.auth.api.register_third_party_rules_callbacks.call_args.kwargs
+        check, create = hooks["check_event_allowed"], hooks["on_create_room"]
+        for kind in CONFERENCE_ROOM_EVENTS:
+            event = SimpleNamespace(type=kind)
+            with self.subTest(kind=kind):
+                with self.assertRaises(SynapseError) as rejected:
+                    await check(event, {})
+                self.assertEqual(rejected.exception.code, 403)
+                self.assertEqual(await self.auth.member_event(event), Codes.FORBIDDEN)
+                with self.assertRaises(SynapseError):
+                    await create(None, {"initial_state": [{"type": kind}]}, False)
+        for kind in ("m.room.encryption", "m.room.encrypted", "m.room.member", "m.reaction", "m.room.message"):
+            self.assertEqual(await check(SimpleNamespace(type=kind), {}), (True, None))
+            await create(None, {"initial_state": [{"type": kind}]}, False)
+        with self.assertRaises(SynapseError) as rejected:
+            await self.auth.enable({"room": self.private, "expectedPowerEvent": "$example"}, self.actors[0], None)
+        self.assertEqual(rejected.exception.code, 403)
+        self.assertFalse(self.auth.power_edits)
+
+    async def test_no_spectator_or_replaced_session_can_read_a_roster(self):
+        first, second, spectator = self.actors[:3]
+        await self.seat(first)
+        await self.seat(second)
+        for invalid in (spectator, Participant(first.user, first.device, 900, first.device_key),
+                        Participant(first.user, "replacement", first.token_id, first.device_key)):
+            with self.assertRaises(SynapseError) as rejected:
+                await self.seats(invalid)
+            self.assertEqual(rejected.exception.code, 403)
+        await self.ticket(spectator)
+        self.assertEqual(await self.seats(spectator), [])
+        self.assertEqual([row[0] for row in await self.seats(first)], [first.user, second.user])
+
+    async def test_departure_hides_seat_immediately_and_unused_grant_expires(self):
+        first, second = self.actors[:2]
+        call = await self.seat(first)
+        await self.seat(second)
+        grant = call.grants[second.user]
+        del self.rooms[call.name][grant.identity]
+        self.assertEqual([row[0] for row in await self.seats(first)], [first.user])
+        self.assertEqual(await self.seats(second), [])
+        # Retain the binding only through the provider's token-validation grace period.
+        grant.issued -= 91
+        await self.auth.sweep()
+        self.assertNotIn(second.user, call.grants)
+        with self.assertRaises(SynapseError):
+            await self.seats(second)
+
+    async def test_changed_trust_while_reading_media_retires_room_before_reply(self):
+        first, second = self.actors[:2]
+        call = await self.seat(first)
+        await self.seat(second)
+
+        def revoke(operation, **fields):
+            if operation == "roster":
+                self.auth.policy.side_effect = lambda room, actors: {
+                    actor: ("new-join" if actor == second else "join", ("m", "s")) for actor in actors}
+            return self.rpc(operation, **fields)
+
+        self.auth.rpc.side_effect = revoke
+        with self.assertRaises(SynapseError) as rejected:
+            await self.seats(first)
+        self.assertEqual(rejected.exception.code, 403)
+        self.assertTrue(call.retired)
+        self.assertFalse(call.grants)
+        self.assertFalse(self.rooms)
+        self.assertFalse(self.auth.sessions)
 
 
 class ConferenceCapacity(unittest.TestCase):
