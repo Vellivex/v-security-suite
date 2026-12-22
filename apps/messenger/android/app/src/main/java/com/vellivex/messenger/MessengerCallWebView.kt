@@ -42,9 +42,11 @@ internal fun needsCallMulticast(sdp: String, relayOnly: Boolean): Boolean {
     return sdp.lineSequence().any { line ->
         if (!line.startsWith("a=candidate:") || line.length > 2048) return@any false
         val parts = line.split(' ', limit = 9)
-        parts.size >= 8 && parts[2].equals("udp", ignoreCase = true) &&
-            parts[4].length in 7..69 && parts[4].endsWith(".local", ignoreCase = true) &&
-            parts[4].dropLast(6).all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' } &&
+        if (parts.size < 8 || !parts[2].equals("udp", ignoreCase = true)) return@any false
+        // WebRTC may include a final DNS root dot. Leave the SDP untouched.
+        val host = parts[4].removeSuffix(".")
+        host.length in 7..69 && host.endsWith(".local", ignoreCase = true) &&
+            host.dropLast(6).all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' } &&
             (parts[5].toIntOrNull() ?: 0) in 1..65535 && parts[6] == "typ" && parts[7] == "host"
     }
 }
@@ -145,6 +147,7 @@ internal fun callScreenUnlocked(context: Context): Boolean =
 /** Only the shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
     val onFailure: (String) -> Unit, private val audioOnly: Boolean = false,
+    private val onRouteHint: (DirectCallStage) -> Unit = {},
     private val onCameraUnavailable: () -> Unit = {}) {
     val events = MessengerLiveCallEvents()
     val ready = CompletableDeferred<Unit>()
@@ -182,6 +185,11 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 onStatus(value)
             }
         } }
+        @JavascriptInterface fun routeHint(value: String) {
+            if (value.length <= 7) handler.post {
+                if (!closed && started) callRouteStage(value, onlyRelay)?.let(onRouteHint)
+            }
+        }
         @JavascriptInterface fun cameraUnavailable() { handler.post {
             if (!closed && cameraAllowed) {
                 cameraAllowed = false
@@ -293,6 +301,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
     fun networkChanged() {
         if (started && !closed) run("window.callNetworkChanged?.()")
+    }
+    fun checkAudio() {
+        if (started && !closed) run("window.callCheckAudio?.()")
     }
     fun mute(value: Boolean) = run("window.callMute($value)")
     fun switchCamera() {

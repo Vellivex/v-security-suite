@@ -90,13 +90,20 @@ internal class MessengerCallContinuity {
     // A network change can precede WebRTC's first interruption callback. Give
     // transient reads extra time but never prolong an existing media deadline.
     fun networkChanged(now: Long) {
-        if (established && handoffAt == null) handoffAt = now
+        if ((established || answeredAt != null) && handoffAt == null) handoffAt = now
     }
 
     fun mediaTimeLeft(now: Long): Long? {
         val since = (if (established) interruptedAt else answeredAt) ?: return null
         val limit = if (established) CALL_RECONNECT_MS else CALL_SETUP_MS
         return (limit - (now - since)).coerceIn(0L, limit)
+    }
+
+    // A display waking up or a network handoff can put sync briefly behind
+    // the media connection. Never extend either media timer to wait for it.
+    fun syncWaitMs(now: Long): Long {
+        val left = mediaTimeLeft(now) ?: return 6_000L
+        return if (established) left else minOf(left, 6_000L)
     }
 
     fun timedOut(started: Long, answered: Boolean, now: Long): Boolean {
@@ -114,12 +121,21 @@ internal class MessengerCallContinuity {
         if (!gatewayTimeout && error !is SocketException && error !is SocketTimeoutException &&
                 error !is UnknownHostException && error !is EOFException) return null
         val first = listOfNotNull(interruptedAt, handoffAt).minOrNull()
-        val left = if (now != null && first != null) CALL_RECONNECT_MS - (now - first) else null
+        val left = if (now != null && first != null) {
+            val changeLeft = CALL_RECONNECT_MS - (now - first)
+            minOf(changeLeft, mediaTimeLeft(now) ?: changeLeft)
+        } else null
         if (left != null && left !in 1..CALL_RECONNECT_MS) return null
         val pause = when (failedReads) {
             0 -> if (established) 750L else 400L
             1 -> if (established) 1_500L else 1_000L
-            in 2..10 -> if (established && left != null) 2_500L else return null
+            in 2..10 -> when {
+                established && left != null -> 2_500L
+                // A change after accepting can leave the first Wi-Fi poll
+                // stranded while the mobile network gets a usable route.
+                answeredAt != null && left != null && failedReads < 4 -> 1_500L
+                else -> return null
+            }
             else -> return null
         }
         if (left != null && pause >= left) return null

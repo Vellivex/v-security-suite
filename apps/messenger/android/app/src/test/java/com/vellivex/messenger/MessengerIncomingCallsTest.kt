@@ -62,6 +62,10 @@ class MessengerIncomingCallsTest {
         val candidate = "a=candidate:256 1 udp 2122260223 c94c02df-f498.local 60941 typ host generation 0"
         assertTrue(needsCallMulticast("v=0\r\n${candidate}\r\n", false))
         assertTrue(needsCallMulticast(candidate.replace("udp", "UDP"), false))
+        val absoluteName = candidate.replace(".local", ".LOCAL.")
+        assertTrue(needsCallMulticast(absoluteName, false))
+        assertFalse(needsCallMulticast(absoluteName, true))
+        assertFalse(needsCallMulticast(candidate.replace(".local", ".local.."), false))
         assertFalse(needsCallMulticast(candidate, true))
         for (invalid in listOf(
             candidate.replace("typ host", "typ relay"), candidate.replace("typ host", "typ srflx"),

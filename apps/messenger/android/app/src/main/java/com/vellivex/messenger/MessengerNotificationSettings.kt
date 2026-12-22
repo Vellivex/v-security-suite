@@ -41,6 +41,7 @@ internal fun MessengerNotificationOptions() {
     val scope = rememberCoroutineScope()
     val revision by prefs.revision.collectAsStateWithLifecycle()
     var enabled by remember { mutableStateOf(false) }
+    var replies by remember { mutableStateOf(false) }
     var appLocked by remember { mutableStateOf(true) }
     var systemAllowed by remember { mutableStateOf(false) }
     var messagesAllowed by remember { mutableStateOf(false) }
@@ -51,8 +52,14 @@ internal fun MessengerNotificationOptions() {
     var error by remember { mutableStateOf<String?>(null) }
     LifecycleResumeEffect(revision) {
         systemAllowed = MessengerBackgroundSyncService.canShowNotifications(app)
-        val channel = app.getSystemService(NotificationManager::class.java)
-            ?.getNotificationChannel(MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL)
+        val manager = app.getSystemService(NotificationManager::class.java)
+        val channel = manager?.getNotificationChannel(MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL)
+        messagesAllowed = systemAllowed && manager != null &&
+            MessengerBackgroundSyncService.channelEnabled(manager, MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL)
+        callsAllowed = systemAllowed && manager != null &&
+            MessengerBackgroundSyncService.channelEnabled(manager, MessengerCallNotifications.CHANNEL)
+        if (!messagesAllowed) testResult = null
+        replies = prefs.quickReplies
         sound = channel?.sound != null
         vibration = channel?.shouldVibrate() == true
         enabled = prefs.previews
@@ -60,6 +67,7 @@ internal fun MessengerNotificationOptions() {
         onPauseOrDispose { }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        QuietHoursControl(prefs)
         MessengerAlertSwitch("Show message text while unlocked", enabled && !appLocked, !appLocked) { value ->
             scope.launch {
                 val ok = withContext(Dispatchers.IO) { prefs.setPreviews(value) }
@@ -68,6 +76,17 @@ internal fun MessengerNotificationOptions() {
         }
         Text(if (appLocked) "App Lock keeps message previews hidden." else
             "Text previews require a screen lock. Android notification history and connected devices may retain shown text.")
+        MessengerAlertSwitch("Reply from notifications", replies && enabled && !appLocked, enabled && !appLocked) { value ->
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { prefs.setQuickReplies(value) }
+                error = if (ok) null else "Could not save notification replies."
+            }
+        }
+        Text(when {
+            appLocked -> "App Lock keeps replies inside Messenger."
+            !enabled -> "Turn on unlocked previews to use quick replies."
+            else -> "Shows the sender’s name for eligible verified chats. Unlock your phone to reply. Apps with notification access may see or act on alerts."
+        }, color = VxMuted, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
         Text("Messages " + (if (messagesAllowed) "allowed" else "blocked") +
             " · Calls " + (if (callsAllowed) "allowed" else "blocked") + " in Android")
         OutlinedButton(onClick = { context.startActivity(MessengerBackgroundSyncService.settingsIntent(context)) }) {
@@ -169,7 +188,7 @@ internal fun MessengerChatMuteOption(roomId: String) {
 }
 
 @Composable
-private fun MessengerAlertSwitch(label: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+internal fun MessengerAlertSwitch(label: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = change)
         .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f))

@@ -86,7 +86,8 @@ class MessengerRingingActivity : ComponentActivity() {
     private data class Ring(val video: Boolean, val expiresAt: Long, val group: Boolean)
 
     private fun liveCall(intent: Intent): Ring? {
-        if (app.emergency.phase().blocksMessenger || !app.alertPreferences.enabled.value) return null
+        if (app.emergency.phase().blocksMessenger || !app.alertPreferences.enabled.value ||
+            !app.alertPreferences.callsAllowedNow()) return null
         val state = app.repository.state.value
         val self = state.userId ?: return null
         val direct = app.repository.incomingCall.value
@@ -121,7 +122,7 @@ class MessengerRingingActivity : ComponentActivity() {
         reviewOnResume = call.group && MessengerGroupCallNotifications.requestsReview(intent)
         watch = lifecycleScope.launch {
             combine(app.repository.incomingCall, app.repository.incomingGroupCall, app.repository.state,
-                app.alertPreferences.revision, app.alertPreferences.enabled) { _, _, _, _, _ ->
+                app.alertPreferences.alertRevision, app.alertPreferences.enabled) { _, _, _, _, _ ->
                 liveCall(intent) != null
             }.collect { if (!it) finish() }
         }

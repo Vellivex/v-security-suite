@@ -32,6 +32,7 @@ import org.matrix.rustcomponents.sdk.BackupSteadyStateListener
 import org.matrix.rustcomponents.sdk.BackupUploadState
 import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientBuilder
+import org.matrix.rustcomponents.sdk.ClientDelegate
 import org.matrix.rustcomponents.sdk.ClientException
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
 import org.matrix.rustcomponents.sdk.EnableRecoveryProgress
@@ -84,6 +85,7 @@ import org.matrix.rustcomponents.sdk.TimelineListener
 import org.matrix.rustcomponents.sdk.VerificationState
 import uniffi.matrix_sdk.BackupDownloadStrategy
 import uniffi.matrix_sdk_base.EncryptionState
+import uniffi.matrix_sdk_common.BackgroundTaskFailureReason
 import uniffi.matrix_sdk_crypto.CollectStrategy
 import uniffi.matrix_sdk_crypto.DecryptionSettings
 import uniffi.matrix_sdk_crypto.TrustRequirement
@@ -95,7 +97,7 @@ import uniffi.ruma_events.MessageLikeEventType
 private const val MEDIA_EVENT_RETRY_LIMIT = 3uL
 
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null,
-    val account: String, val sender: String, val timestamp: Long)
+    val account: String, val sender: String, val timestamp: Long, val reply: QuickReplyTarget? = null)
 
 class MatrixRepository internal constructor(
     context: Context,
@@ -118,6 +120,8 @@ class MatrixRepository internal constructor(
     private val gate = Mutex()
     private val mutableState = MutableStateFlow(MessengerState(hasSavedSession = sessionStore.exists()))
     val state: StateFlow<MessengerState> = mutableState.asStateFlow()
+    private val mutableAlertSync = MutableStateFlow(AlertSyncHealth.Managed)
+    internal val alertSync: StateFlow<AlertSyncHealth> = mutableAlertSync.asStateFlow()
     private val mutableBlockSync = MutableStateFlow(BlockSyncStatus())
     internal val blockSync: StateFlow<BlockSyncStatus> = mutableBlockSync.asStateFlow()
     private val mutableBackgroundMessageEvents =
@@ -873,6 +877,50 @@ class MatrixRepository internal constructor(
                     it.sendRaw("m.room.message", outgoing.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
                 }
                 true
+            }
+        }
+
+    // The visible conversation is irrelevant to an Android notification. Keep it
+    // untouched and never enqueue a background send for a future session.
+    internal suspend fun sendQuickReply(target: QuickReplyTarget, text: String, stillActive: () -> Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            gate.withLock {
+                val c = connection ?: return@withLock false
+                val app = appContext as MessengerApplication
+                fun allowed(): Boolean = primarySession && !closed && connection === c && erasure.permitsSessionAccess() &&
+                    !app.emergency.phase().blocksMessenger && !app.emergency.lock.enabled &&
+                    c.client.userId() == target.account && target.event in c.notifiedEvents &&
+                    target.matches(state.value) && target.fresh(System.currentTimeMillis()) &&
+                    c.safety.policy.allows(target.room, target.sender, target.event, target.sentAt) &&
+                    c.safety.policy.incomingTimers.deadline(target.room, target.sentAt) == null &&
+                    chatPrivacy.enabled.value && chatPrivacy.quickReplies && chatPrivacy.messagesAllowedNow() &&
+                    !chatPrivacy.isMuted(target.account, target.room) &&
+                    chatPrivacy.textTimer(target.account, target.room) == ChatTimerChoice(null) && stillActive()
+                if (!validQuickReplyText(text) || !allowed()) return@withLock false
+                val current = state.value.rooms.singleOrNull { it.id == target.room } ?: return@withLock false
+                if (sharedTextTimer(c, current)?.duration != null) return@withLock false
+                requireRoom(c, target.room).use { room ->
+                    // Do not act on a removed, edited, untrusted or unavailable message.
+                    room.timeline().use { timeline ->
+                        val source = timeline.getEventTimelineItemByEventId(target.event)
+                        try {
+                            val kind = (source.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message
+                            if (!source.isRemote || source.isOwn || source.sender != target.sender ||
+                                source.timestamp.toLong() != target.sentAt || kind?.content?.isEdited != false ||
+                                !canRenderStrictTimelineText(true, source.lazyProvider.getShields(true)) ||
+                                originalContent(source)?.let(::isOrdinaryDeliveryText) != true) return@withLock false
+                        } finally { source.destroy() }
+                    }
+                    val relation = JSONObject().put("m.in_reply_to", JSONObject().put("event_id", target.event))
+                    val content = JSONObject().put("msgtype", "m.text").put("body", text).put("m.relates_to", relation)
+                    val info = roomSnapshot(c, room) ?: return@withLock false
+                    if (!target.matches(info) || !hasJoinedPair(room) || room.latestEncryptionState() != EncryptionState.ENCRYPTED)
+                        return@withLock false
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!allowed()) return@withLock false
+                    room.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+                    true
+                }
             }
         }
 
@@ -1986,26 +2034,19 @@ class MatrixRepository internal constructor(
                     c.ignoreObserver = client.subscribeToIgnoredUsers(object : org.matrix.rustcomponents.sdk.IgnoredUsersListener {
                         override fun call(ignoredUserIds: List<String>) { c.nextBlockRead = 0L }
                     })
-                    c.syncObserver = sync.state(object : SyncServiceStateObserver {
-                        @Volatile private var latestState = SyncServiceState.IDLE
+                    c.authObserver = client.setDelegate(object : ClientDelegate {
+                        override fun didReceiveAuthError(isSoftLogout: Boolean) {
+                            // Both a soft logout and a revoked token require user action.
+                            c.authRejected = true
+                            updateSyncState(c)
+                        }
 
+                        override fun onBackgroundTaskErrorReport(taskName: String, error: BackgroundTaskFailureReason) = Unit
+                    })
+                    c.syncObserver = sync.state(object : SyncServiceStateObserver {
                         override fun onUpdate(state: SyncServiceState) {
-                            // IO jobs may acquire the gate in a different order from the SDK callbacks.
-                            latestState = state
-                            scope.launch {
-                                gate.withLock {
-                                    if (connection !== c) return@withLock
-                                    val phase = when (latestState) {
-                                        SyncServiceState.RUNNING -> MessengerConnection.Synced
-                                        SyncServiceState.IDLE -> MessengerConnection.Syncing
-                                        SyncServiceState.OFFLINE, SyncServiceState.ERROR, SyncServiceState.TERMINATED ->
-                                            MessengerConnection.Offline
-                                    }
-                                    if (phase == MessengerConnection.Synced && mutableState.value.connection != phase) c.nextBlockRead = 0L
-                                    if (phase != MessengerConnection.Synced) mutableBlockSync.update { it.copy(current = false) }
-                                    mutableState.update { it.copy(connection = phase) }
-                                }
-                            }
+                            c.syncState = state
+                            updateSyncState(c)
                         }
                     })
                     // The outer sync service can be running while the room list is still being restored.
@@ -2049,6 +2090,49 @@ class MatrixRepository internal constructor(
             throw e
         } finally {
             saved.storeKey.fill(0)
+        }
+    }
+
+    private fun updateSyncState(c: Connection) {
+        scope.launch {
+            gate.withLock {
+                // IO jobs can acquire the gate out of order. Only the current
+                // connection's latest SDK callback can authorise recovery.
+                if (connection !== c) return@withLock
+                val latest = c.syncState
+                val health = latest.alertHealth(c.authRejected)
+                val phase = when {
+                    health == AlertSyncHealth.AuthRejected -> MessengerConnection.Offline
+                    latest == SyncServiceState.RUNNING -> MessengerConnection.Synced
+                    latest == SyncServiceState.IDLE -> MessengerConnection.Syncing
+                    else -> MessengerConnection.Offline
+                }
+                if (phase == MessengerConnection.Synced && mutableState.value.connection != phase) c.nextBlockRead = 0L
+                if (phase != MessengerConnection.Synced) mutableBlockSync.update { it.copy(current = false) }
+                val rejected = health == AlertSyncHealth.AuthRejected && mutableAlertSync.value != health
+                mutableAlertSync.value = health
+                mutableState.update {
+                    if (rejected) it.copy(connection = phase, error = "The server rejected this session. Check your sign-in on this phone.")
+                    else it.copy(connection = phase)
+                }
+            }
+        }
+    }
+
+    /** Never replace the client, sign in again, or interfere with the SDK's own offline mode. */
+    internal suspend fun restartAlertSync(stillEnabled: () -> Boolean) = withContext(Dispatchers.IO) {
+        gate.withLock {
+            val c = connection ?: return@withLock
+            if (closed || !primarySession || !erasure.permitsSessionAccess() || !sessionStore.exists() ||
+                !stillEnabled() || c.syncState.alertHealth(c.authRejected) != AlertSyncHealth.Stopped) return@withLock
+            try {
+                withTimeoutOrNull(5_000L) { c.sync.start() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // The foreground service backs off and rechecks the session before the next attempt.
+            }
+            Unit
         }
     }
 
@@ -2434,7 +2518,11 @@ class MatrixRepository internal constructor(
                 val preview = if (textMessage && !content.has(PROFILE_SHARE_FIELD) && localExpiry == null && !text.contains("||") && !content.has(VIEW_ONCE_FIELD) && !content.has(EXPIRY_FIELD) && primarySession && !groupControl && !content.has("com.vellivex.call") &&
                     messengerTransferName(text) == null) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
                 else null
-                mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview, c.client.userId(), sender, event.timestamp.toLong()))
+                val account = c.client.userId()
+                val reply = if (preview != null && chatPrivacy.quickReplies && isOrdinaryDeliveryText(content) &&
+                    !room.isGroup && chatPrivacy.textTimer(account, roomId) == ChatTimerChoice(null))
+                    QuickReplyTarget.from(account, room, sender, eventId, event.timestamp.toLong()) else null
+                mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview, account, sender, event.timestamp.toLong(), reply))
                 if (localExpiry == null && !encryption.senderDeviceId.isNullOrBlank() &&
                     !encryption.senderCurve25519Key.isNullOrBlank() && !encryption.sessionId.isNullOrBlank()) {
                     val audience = if (room.isGroup) room.groupDeliveryAudience(c.client.userId()) ?: return@withLock else null
@@ -3748,6 +3836,7 @@ class MatrixRepository internal constructor(
     private suspend fun disconnect() = withContext(NonCancellable) {
         val old = connection
         connection = null
+        mutableAlertSync.value = AlertSyncHealth.Managed
         incomingCalls.reset()
         groupInvitations.reset()
         closeTimeline()
@@ -3760,6 +3849,7 @@ class MatrixRepository internal constructor(
             old.roomWatch?.cancel()
             old.historyRoomObserver?.apply { cancel(); close() }
             old.syncObserver?.apply { cancel(); close() }
+            old.authObserver?.apply { cancel(); close() }
             old.backgroundSubscriptions.values.forEach { it.cancel(); it.close() }
             old.backgroundSubscriptions.clear()
             old.deletionWatches.values.forEach { it.close() }
@@ -4206,6 +4296,9 @@ class MatrixRepository internal constructor(
         val notifiedEvents = linkedSetOf<String>()
         val groupCallOrigins = linkedMapOf<String, GroupCallOrigin>()
         var syncedRoomIds: Set<String>? = null
+        @Volatile var syncState = SyncServiceState.IDLE
+        @Volatile var authRejected = false
+        var authObserver: TaskHandle? = null
         var syncObserver: TaskHandle? = null
         var historyRoomObserver: TaskHandle? = null
         val historyRoomsReady = MutableStateFlow(false)

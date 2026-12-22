@@ -5,9 +5,9 @@
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
   let watchdog, deadline, videoSender, mediaRelay, retryTimer, stopGathering;
-  let restartAllowed = false, restarted = false, established = false, localNamesOnly = false;
+  let restartAllowed = false, restarted = false, established = false, localNamesOnly = false, lastRoute;
   let interrupted = false, audioOnly = false, handoffTimer, probe;
-  let requestRecovery, stall, controlReady = false;
+  let requestRecovery, stall, controlReady = false, audioSample;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
@@ -134,6 +134,7 @@
     };
     function checkConnection() {
       if (closed || transport !== pc) return;
+      reportRoute();
       if (playable()) {
         if (!established || interrupted) verifyAudio();
         return;
@@ -164,9 +165,22 @@
     }
     bridge.status('connecting');
   }
-  function audioPath(requireUnmuted) {
+  function transportReady() {
     return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
-      (!pc.connectionState || pc.connectionState === 'connected') &&
+      (!pc.connectionState || pc.connectionState === 'connected');
+  }
+  function reportRoute() {
+    if (closed || established || stage !== 'negotiated') return;
+    // Fixed labels only. No addresses, route names or session descriptions
+    // enter the UI, and no hint can mark a call connected.
+    const route = transportReady() ? 'audio' : !relayOnly && localNamesOnly ? 'local' : 'pairing';
+    if (route !== lastRoute) {
+      lastRoute = route;
+      bridge.routeHint?.(route);
+    }
+  }
+  function audioPath(requireUnmuted) {
+    return transportReady() &&
       remote.srcObject?.getAudioTracks().some(t => t.readyState === 'live' && (!requireUnmuted || !t.muted));
   }
   function playable() {
@@ -178,6 +192,7 @@
     clearTimeout(stall?.timer);
     probe = null;
     stall = null;
+    audioSample = null;
   }
   async function inboundAudio(transport) {
     try {
@@ -283,9 +298,32 @@
   }
   window.callNetworkChanged = () => networkChanged();
   window.addEventListener('online', window.callNetworkChanged);
+  // Android and ICE can both keep reporting a working transport when only
+  // one direction of audio has stopped. Sample on the existing native poll
+  // loop. A missing counter or a single old sample is never a reason to
+  // restart. The normal handoff probe must also confirm the interruption.
+  window.callCheckAudio = async () => {
+    if (closed || !established || interrupted || !pc || stage !== 'negotiated' ||
+        probe || audioSample?.pending) return;
+    if (!playable()) return networkChanged();
+    const transport = pc, previous = audioSample, sample = {pending:true};
+    audioSample = sample;
+    const packets = await inboundAudio(transport);
+    if (closed || audioSample !== sample || transport !== pc) return;
+    if (interrupted || probe || stage !== 'negotiated' || !(packets > 0)) {
+      audioSample = null;
+      return;
+    }
+    const now = performance.now();
+    audioSample = {packets, at:now};
+    if (previous?.packets === packets && now - previous.at >= 3500) networkChanged();
+  };
   function onlyLocalNames(sdp) {
     const candidates = sdp.split(/\r?\n/).filter(line => line.startsWith('a=candidate:'));
-    return candidates.length > 0 && candidates.every(line => /\.local\.?\s/i.test(line));
+    return candidates.length > 0 && candidates.every(line => {
+      const fields = line.split(' ',8);
+      return fields[6] === 'typ' && fields[7] === 'host' && /\.local\.?$/i.test(fields[4]);
+    });
   }
   function routeFailure() {
     return !relayOnly && localNamesOnly ? 'network' : 'route';
@@ -297,6 +335,8 @@
       if ((established && !interrupted) || restarted || !caller || !restartAllowed || stage !== 'negotiated') return;
       restarted = true;
       stage = 'awaitAnswer';
+      lastRoute = undefined;
+      localNamesOnly = false;
       cancelProbe();
       if (!interrupted) bridge.status('reconnecting');
       await sendDescription(await pc.createOffer({iceRestart:true}));
@@ -305,10 +345,18 @@
   async function gather(description) {
     await pc.setLocalDescription(description);
     if (closed) return;
+    // The previous offer can already have candidates and a completed
+    // gathering state. Wait for this bundled negotiation's ICE generation
+    // before publishing anything. Never splice routes into another SDP.
+    const generation = sdp => sdp?.match(/^a=ice-ufrag:([^\s]+)$/m)?.[1];
+    const expected = generation(description.sdp);
+    const current = () => !expected || generation(pc.localDescription?.sdp) === expected;
+    const gathered = () => pc.iceGatheringState === 'complete' && current() &&
+      pc.localDescription?.sdp.includes('a=candidate:');
     // Some WebViews publish "complete" before localDescription contains
     // candidates, particularly during an ICE restart. Watch both events and
     // read back the browser's SDP, never manufacture or de-obfuscate routes.
-    if (pc.iceGatheringState !== 'complete' || !pc.localDescription?.sdp.includes('a=candidate:')) {
+    if (!gathered()) {
       await new Promise(resolve => {
         const timer = setTimeout(done, 5000);
         function done() {
@@ -319,7 +367,7 @@
           resolve();
         }
         function changed() {
-          if (pc.iceGatheringState === 'complete' && pc.localDescription?.sdp.includes('a=candidate:')) done();
+          if (gathered()) done();
         }
         stopGathering = done;
         pc.addEventListener?.('icegatheringstatechange', changed);
@@ -327,6 +375,7 @@
         changed();
       });
     }
+    if (!closed && !current()) throw Error();
   }
   async function sendDescription(description, remoteOffer) {
     await gather(description);
@@ -334,9 +383,9 @@
     // A direct answerer can already have a peer-reflexive path before
     // WebView lists local candidates. Keep that proven ICE transport and its
     // certificate. A relay-only call always needs validated relay candidates.
-    const pairedAnswer = !caller && !relayOnly &&
+    const pairedAnswer = () => !caller && !relayOnly &&
       (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
-    if (!pairedAnswer && !restarted && !pc.localDescription?.sdp.includes('a=candidate:')) {
+    if (!pairedAnswer() && !restarted && !pc.localDescription?.sdp.includes('a=candidate:')) {
       // No address was published. Regather once on the same local capture,
       // preserving the user's original relay policy, mute and camera choices.
       bridge.status('reconnecting');
@@ -361,7 +410,9 @@
     const desc = pc.localDescription;
     if (!desc?.sdp || desc.sdp.length > 65000 || !desc.sdp.includes('a=fingerprint:sha-256 '))
       return fail('negotiation');
-    if (!pairedAnswer && !desc.sdp.includes('a=candidate:')) return fail(relayOnly ? 'route' : 'network');
+    // Regathering on the answerer replaces the transport. Its new ICE pair
+    // can be viable even when the original transport never found a route.
+    if (!pairedAnswer() && !desc.sdp.includes('a=candidate:')) return fail(relayOnly ? 'route' : 'network');
     if (relayOnly && (pc.getConfiguration?.().iceTransportPolicy !== 'relay' ||
         !window.VellivexCallControls?.relayDescription(desc.sdp))) return fail('route');
     localNamesOnly ||= onlyLocalNames(desc.sdp);
@@ -420,11 +471,16 @@
     if (offer && !retry) await makePeer();
     if (closed) return;
     if (retry) restarted = true;
+    if (offer && retry) {
+      lastRoute = undefined;
+      localNamesOnly = false;
+    }
     await applyRemote(event);
     if (closed) return;
     if (offer) await sendDescription(await pc.createAnswer(), event);
     if (closed) return;
     stage = 'negotiated';
+    reportRoute();
     if (answer && !retry && event.allowRestart === true) {
       restartAllowed = true;
       if (!established) retryTimer = setTimeout(restart, 6500);

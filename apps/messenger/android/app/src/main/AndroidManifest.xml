@@ -76,6 +76,7 @@
                 android:value="User-started local VGuard firewall discards traffic from explicitly selected app identities." />
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
         </service>
+        <receiver android:name=".MessengerQuickReplyReceiver" android:exported="false" />
         <receiver android:name=".MessengerAlertsRestartReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

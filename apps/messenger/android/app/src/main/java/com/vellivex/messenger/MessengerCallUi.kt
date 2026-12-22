@@ -76,7 +76,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -235,6 +237,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     onStatus: (String) -> Unit, restricted: Boolean = false) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val calls = (context.applicationContext as MessengerApplication).calls
     val active = calls.current
     LaunchedEffect(calls.result, foreground) {
@@ -243,7 +246,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     }
     val incoming by repository.incomingCall.collectAsStateWithLifecycle()
     val settings = (context.applicationContext as MessengerApplication).alertPreferences
-    val preferencesRevision by settings.revision.collectAsStateWithLifecycle()
+    val preferencesRevision by settings.alertRevision.collectAsStateWithLifecycle(initialValue = settings.revision.value)
     val relayOnly = remember(preferencesRevision) { settings.relayOnly }
     var waitingPermission by remember { mutableStateOf<AcceptedCall?>(null) }
     var accepted by remember { mutableStateOf<AcceptedCall?>(null) }
@@ -258,7 +261,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         if (app.emergency.phase().blocksMessenger || !deviceUnlocked()) return false
         if (!restricted) return true
         return invite.callee == self && repository.incomingCall.value == invite &&
-            settings.enabled.value && !settings.isMuted(self, invite.roomId) &&
+            settings.enabled.value && settings.callsAllowedNow() && !settings.isMuted(self, invite.roomId) &&
             app.emergency.lock.allowCallAnswer && repository.state.value.permitsIncomingAnswer(invite)
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -272,41 +275,54 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             }
         }
     }
+    // A tap with permissions granted must claim the call on this very UI turn.
+    // Waiting for another composition loses the answer if Home or screen-off
+    // disposes this host before the next frame. No capture starts here.
+    fun claim(request: AcceptedCall) {
+        val invite = request.invite
+        if (!foreground || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+            !permitted(invite) || !hasPermission(request)) {
+            onStatus("Couldn't answer. Check call permissions and try again.")
+        } else if (calls.current != null || calls.groupCallActive) {
+            if (invite.callee == self && calls.current?.invite != invite) {
+                scope.launch { repository.declineIncomingCall(invite.callId) }
+            }
+            clearOutgoing()
+            onStatus("Another call is already in progress.")
+        } else if (!invite.isCurrent(invite.roomId, invite.caller, invite.callee) ||
+            (invite.callee == self && !repository.consumeIncomingCall(invite.callId))) {
+            onStatus("This call has ended.")
+        } else {
+            clearOutgoing()
+            calls.start(request, self)
+        }
+    }
     fun begin(invite: MessengerCallInvite, allowStun: Boolean, withoutCamera: Boolean = false) {
-        if (!foreground || !permitted(invite) || calls.groupCallActive || active != null || accepted != null || waitingPermission != null) return
+        if (!foreground || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !permitted(invite) ||
+            calls.groupCallActive || calls.current != null || accepted != null || waitingPermission != null) return
         val request = AcceptedCall(invite, allowStun, withoutCamera)
-        if (hasPermission(request)) accepted = request else {
+        if (hasPermission(request)) claim(request) else {
             waitingPermission = request
             permission.launch(request.permissions())
         }
     }
+    // Android can return a permission result before the activity resumes.
     LaunchedEffect(accepted, foreground) {
         val request = accepted ?: return@LaunchedEffect
         if (!foreground || !deviceUnlocked()) return@LaunchedEffect
-        val invite = request.invite
         withContext(Dispatchers.Main.immediate) {
-            if (!permitted(invite) || !hasPermission(request)) {
-                onStatus("Couldn't answer. Check call permissions and try again.")
-            } else if (calls.current != null || calls.groupCallActive) {
-                if (invite.callee == self) repository.declineIncomingCall(invite.callId)
-                clearOutgoing()
-                onStatus("Another call is already in progress.")
-            } else if (!invite.isCurrent(invite.roomId, invite.caller, invite.callee) ||
-                (invite.callee == self && !repository.consumeIncomingCall(invite.callId))) {
-                onStatus("This call has ended.")
-            } else {
-                clearOutgoing()
-                calls.start(request, self)
-            }
+            claim(request)
             accepted = null
         }
     }
     LaunchedEffect(answerCallId, incoming?.callId, foreground) {
         val id = answerCallId ?: return@LaunchedEffect
         if (!foreground || !deviceUnlocked()) return@LaunchedEffect
-        clearAnswer()
-        val invite = repository.incomingCall.value
-        if (invite?.callId == id && invite.callee == self) begin(invite, settings.discoverNetworks)
+        withContext(Dispatchers.Main.immediate) {
+            clearAnswer()
+            val invite = repository.incomingCall.value
+            if (invite?.callId == id && invite.callee == self) begin(invite, settings.discoverNetworks)
+        }
     }
     LaunchedEffect(calls.groupCallActive, incoming?.callId) {
         val other = incoming ?: return@LaunchedEffect
@@ -315,8 +331,10 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
 
     val ring = incoming?.takeIf { it.callee == self && !calls.groupCallActive && active == null &&
         accepted == null && waitingPermission == null && (!restricted || (settings.enabled.value &&
-        !settings.isMuted(self, it.roomId) && repository.state.value.permitsIncomingAnswer(it))) }
-    val muted = remember(ring?.roomId, preferencesRevision) { ring?.let { settings.isMuted(self, it.roomId) } ?: true }
+        settings.callsAllowedNow() && !settings.isMuted(self, it.roomId) && repository.state.value.permitsIncomingAnswer(it))) }
+    val muted = remember(ring?.roomId, preferencesRevision) {
+        !settings.callsAllowedNow() || ring?.let { settings.isMuted(self, it.roomId) } != false
+    }
     MessengerIncomingRingtone(ring?.callId?.takeIf { foreground && !muted && !restricted })
     if (ring != null && foreground) {
         var discover by remember(ring.callId, relayOnly) { mutableStateOf(settings.discoverNetworks) }
@@ -547,6 +565,10 @@ private fun CallConnection(stage: DirectCallStage, relayOnly: Boolean) {
         }
         stage.detail?.let {
             Text(it, style = MaterialTheme.typography.bodyMedium, color = CallColors.white, textAlign = TextAlign.Center)
+        }
+        if (stage == DirectCallStage.CheckingLocal && !relayOnly) {
+            Text("If this fails, try Help connect across networks on both phones for the next call.",
+                style = MaterialTheme.typography.bodySmall, color = CallColors.muted, textAlign = TextAlign.Center)
         }
     }
 }

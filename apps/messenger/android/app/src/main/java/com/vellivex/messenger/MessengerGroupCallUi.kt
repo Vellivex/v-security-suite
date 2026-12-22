@@ -105,7 +105,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
     val relay = remember(self) { MessengerGroupCallTransport(app, self) }
     val incoming by repository.incomingGroupCall.collectAsStateWithLifecycle()
     val direct by repository.incomingCall.collectAsStateWithLifecycle()
-    val preferencesRevision by app.alertPreferences.revision.collectAsStateWithLifecycle()
+    val preferencesRevision by app.alertPreferences.alertRevision.collectAsStateWithLifecycle(initialValue = app.alertPreferences.revision.value)
     val relayOnly = remember(preferencesRevision) { app.alertPreferences.relayOnly }
     var pending by remember(self) { mutableStateOf<GroupCallConsent?>(null) }
     var confirmed by remember(self) { mutableStateOf<GroupCallConsent?>(null) }
@@ -159,7 +159,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
     val incomingRoom = event?.let { invite -> state.rooms.firstOrNull(invite.call.binding::matches) }
     val request = if (event != null && incomingRoom != null) GroupCallRequest(incomingRoom, event.call.video, event)
         else outgoing?.let { (roomId, video) -> state.selectedRoom?.takeIf { it.id == roomId }?.let { GroupCallRequest(it, video) } }
-    val muted = remember(incomingRoom?.id, preferencesRevision) { incomingRoom?.let { app.alertPreferences.isMuted(self, it.id) } ?: true }
+    val muted = remember(incomingRoom?.id, preferencesRevision) { incomingRoom?.let { !app.alertPreferences.callsAllowedNow() || app.alertPreferences.isMuted(self, it.id) } ?: true }
     MessengerIncomingRingtone(event?.call?.id?.takeIf { foreground && !muted })
     if (request != null && foreground && active == null && confirmed == null && pending == null && !calls.groupCallActive && calls.current == null) {
         val invite = request.invitation

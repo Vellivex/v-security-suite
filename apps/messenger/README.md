@@ -4,6 +4,8 @@ Messenger is an Android source alpha for one-to-one and private group text conve
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
 
+See the [Alpha 35 Android guide](docs/alpha35-android.md) to test answering on Wi-Fi, background recovery, quiet hours and optional notification replies.
+
 Use the [Alpha 34 Android guide](docs/alpha34-android.md) to try the original blue theme, chat selection, swipe replies, session drafts and call setup recovery.
 
 Use the [Alpha 33 Android guide](docs/alpha33-android.md) to check the redesigned inbox, conversation, calls and profile, timed mutes and two-phone calling.
@@ -48,7 +50,7 @@ In a verified group, choose **New poll** to ask a question and add answers. Grou
 
 Open a verified direct chat and tap **Voice call** or **Video call**. The other person sees **Answer** and **Decline** even when they are in their inbox or another conversation. Android asks for microphone access the first time they answer a voice call, and for camera access when answering a video call.
 
-To receive a call while Messenger is in the background, enable **Your profile → Enable background alerts** and allow Android notifications. With App Lock on, tapping **Answer** takes you through your usual unlock before Messenger connects. You can decline from the call notification.
+To receive a call while Messenger is in the background, enable **Your profile → Enable background alerts** and allow Android notifications. With App Lock on, **Answer** requires your usual unlock unless you opt into answering direct calls without the app PIN. Android’s own device lock still applies. You can decline from the call notification.
 
 For a first test, connect both phones to the same Wi-Fi network. On different networks, each person can opt in to **Help connect across networks**. This allows Cloudflare STUN discovery and, when the Messenger homeserver supplies short-lived credentials, a Vellivex TURN relay for encrypted media. Each participant controls their own setting. Networks that block direct connections need a working relay.
 
@@ -104,7 +106,7 @@ To link another Android phone, keep the original phone signed in. Use your email
 
 ## Background alerts
 
-After signing in, open **Your profile → Enable background alerts** and allow Android notifications. A quiet, ongoing notification shows the connection status and has a **Stop** action. Incoming alerts contain only a generic prompt to open Vellivex. They include neither messages nor contact names. Denying notification permission leaves ordinary in-app messaging available.
+After signing in, open **Your profile → Enable background alerts** and allow Android notifications. A quiet, ongoing notification shows the connection status and has a **Stop** action. By default, alerts contain a generic prompt to open Vellivex. Optional unlocked previews can show text. Quick replies can also show a name. Quiet hours silence new alerts on a weekly schedule. Denying notification permission leaves ordinary in-app messaging available.
 
 The user-enabled foreground service uses the same SDK connection as the app and works without Google Play services. When alerts are enabled, Messenger asks Android to restore its connection after a restart or an in-place update. Android sleep and battery policies can delay delivery. If you force-stop Messenger, open it again. Check the connection notification before relying on background alerts. Events that cannot be decrypted when sync receives them may appear in the conversation later without an alert. This sideload alpha declares the specific foreground activity as `specialUse`; store distribution and physical-device delivery require further review.
 

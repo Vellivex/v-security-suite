@@ -99,7 +99,9 @@ internal enum class DirectCallStage(val title: String, val detail: String? = nul
     StartingMedia("Connecting…", "Starting your microphone.", 2),
     Connecting("Connecting…", "Finding a connection between the phones.", 2),
     AwaitingReply("Connecting…", "Waiting for the other phone to respond.", 2),
-    CheckingAudio("Connecting…", "Waiting for audio from the other phone.", 3),
+    CheckingPair("Connecting…", "Testing a network route between the phones.", 2),
+    CheckingLocal("Connecting…", "One phone offered only local network names. Guest Wi-Fi can block this route.", 2),
+    CheckingAudio("Connecting…", "Network connected. Waiting for audio from the other phone.", 3),
     Retrying("Reconnecting…", "Trying the audio connection again.", 2),
     RetryingSetup("Retrying call setup…", "Check that both phones are online.", 2),
     Reconnecting("Reconnecting…", "Give audio up to 25 seconds to return."),
@@ -107,8 +109,19 @@ internal enum class DirectCallStage(val title: String, val detail: String? = nul
     Connected("Connected"),
 }
 
-internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean): String = when {
+internal fun callRouteStage(value: String, relayOnly: Boolean): DirectCallStage? = when (value) {
+    "audio" -> DirectCallStage.CheckingAudio
+    "local" -> if (relayOnly) DirectCallStage.CheckingPair else DirectCallStage.CheckingLocal
+    "pairing" -> DirectCallStage.CheckingPair
+    else -> null
+}
+
+internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean, route: DirectCallStage? = null): String = when {
+    route == DirectCallStage.CheckingAudio ->
+        "The network connected but audio didn’t arrive. Check microphone access on both phones."
     relayOnly -> "Relay unavailable. Check the relay in Calls and try again. Direct calling stayed off."
+    route == DirectCallStage.CheckingLocal ->
+        "Local names only on one phone. Try the same non-guest Wi-Fi or Help connect across networks on both phones."
     allowStun -> "Audio didn’t connect. Check Help connect across networks on both phones or change Wi-Fi."
     else -> "No direct audio. Try the same non-guest Wi-Fi or Help connect across networks on both phones."
 }
@@ -124,6 +137,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private val relay = MessengerCallRelay(app, self)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var progress by mutableStateOf(if (caller) DirectCallStage.Opening else DirectCallStage.Answering)
+    private var route: DirectCallStage? = null
     private var retryingService by mutableStateOf(false)
     val stage get() = when {
         !retryingService -> progress
@@ -164,9 +178,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         if (connected && connectedAt == null) {
             connectedAt = now
             app.calls.recents.connected(self, invite.roomId)
-            observeNetwork()
             onMuted?.invoke(muted)
         }
+        if (value == "reconnecting") route = null
         progress = when {
             connected -> DirectCallStage.Connected
             continuity.established -> DirectCallStage.Reconnecting
@@ -180,7 +194,12 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             reason == "negotiation" -> "The phones couldn’t agree on a call connection. Check both have the latest update."
             else -> captureFailure()
         })
-    }, audioOnly = withoutCamera, onCameraUnavailable = {
+    }, audioOnly = withoutCamera, onRouteHint = { hint ->
+        if (!completed && !continuity.established) {
+            route = hint
+            progress = hint
+        }
+    }, onCameraUnavailable = {
         camera = false
         cameraMessage = "Camera unavailable. Tap Camera on to try again."
     })
@@ -219,12 +238,13 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         progress == DirectCallStage.StartingMedia -> captureFailure()
         progress == DirectCallStage.AwaitingOffer || progress == DirectCallStage.AwaitingReply ->
             "The other phone didn’t respond. Open Messenger on both phones and try again."
-        else -> directCallRouteHelp(relayOnly, allowStun)
+        else -> directCallRouteHelp(relayOnly, allowStun, route)
     }
 
     private fun accepted() {
         continuity.accepted(SystemClock.elapsedRealtime())
         watchMediaDeadline()
+        observeNetwork()
     }
 
     // A blocked poll, missing offer or sleeping WebView must not keep setup
@@ -332,7 +352,18 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             delay(window.duration)
             expired()
         }
+        suspend fun awaitSync() {
+            if (repository.state.value.connection == MessengerConnection.Synced) return
+            // Only wait for connection state. The independent local account,
+            // room, trust and erasure observers can still end the call now.
+            withTimeout(continuity.syncWaitMs(SystemClock.elapsedRealtime())) {
+                repository.state.first {
+                    it.connection == MessengerConnection.Synced || it.connection == MessengerConnection.SignedOut
+                }
+            }
+        }
         try {
+            awaitSync()
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
                 repository.checkCallPeer(invite.roomId, peer, refreshSavedCode = true))
             step = CallStep.StartMedia
@@ -376,6 +407,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             var after = 0
             val started = SystemClock.elapsedRealtime()
             var nextTrustCheck = started + 12_000
+            var nextAudioCheck = started
             var answered = !caller
             var waitingForDescription = false
             var queuedDescription: String? = null
@@ -391,26 +423,27 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 }
                 if (now >= nextTrustCheck) {
                     step = CallStep.VerifyPeer
-                    // An interrupted call may briefly lose sync during handoff.
+                    // Sync can drop before the renderer notices a handoff.
                     // No further signal leaves before the normal full peer check.
-                    // Local trust changes still end the session immediately.
-                    val left = continuity.mediaTimeLeft(now)
-                    if (continuity.established && left != null && left > 0 && repository.state.value.connection != MessengerConnection.Synced) {
-                        withTimeout(left) {
-                            repository.state.first { it.connection == MessengerConnection.Synced ||
-                                it.connection == MessengerConnection.SignedOut }
-                        }
-                    }
+                    awaitSync()
                     check(repository.checkCallPeer(invite.roomId, peer))
                     nextTrustCheck = now + 12_000
                 }
+                if (connected && now >= nextAudioCheck) {
+                    // Piggyback on the existing call loop, including when the
+                    // display is off. No new network request or periodic wakeup.
+                    browser.checkAudio()
+                    nextAudioCheck = SystemClock.elapsedRealtime() + 4_000
+                }
                 while (true) {
                     // An accept or offer needs a local SDP reply before the other
-                    // phone can advance. Give it a short head start instead of
-                    // blocking the ready reply behind a second long poll.
+                    // phone can advance. Permit one 5s candidate gathering pass
+                    // plus a little startup time, so slower descriptions can go
+                    // straight out rather than queuing behind another long poll.
                     val outgoing = queuedDescription?.also { queuedDescription = null } ?: if (waitingForDescription) {
                         waitingForDescription = false
-                        awaitCallDescription(browser.outgoing)
+                        val untilTrustCheck = (nextTrustCheck - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                        awaitCallDescription(browser.outgoing, minOf(5_500L, untilTrustCheck))
                     } else browser.outgoing.tryReceive().getOrNull()
                     if (outgoing == null || completed) break
                     step = CallStep.SealSignal
@@ -418,7 +451,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     step = CallStep.SendSignal
                     withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
                     if (!continuity.established) {
-                        progress = if (caller) DirectCallStage.AwaitingReply else DirectCallStage.CheckingAudio
+                        progress = if (caller) DirectCallStage.AwaitingReply else route ?: DirectCallStage.CheckingPair
                     }
                 }
                 step = CallStep.ReadSignals
@@ -458,8 +491,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                         accepted()
                     }
                     if (!continuity.established) {
+                        route = null
                         progress = when {
-                            type == "answer" -> DirectCallStage.CheckingAudio
+                            type == "answer" -> DirectCallStage.CheckingPair
                             type == "accept" || progress == DirectCallStage.AwaitingOffer -> DirectCallStage.StartingMedia
                             else -> DirectCallStage.Retrying
                         }

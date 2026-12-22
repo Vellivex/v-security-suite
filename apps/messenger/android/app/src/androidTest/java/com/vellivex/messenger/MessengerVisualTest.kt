@@ -44,7 +44,7 @@ class MessengerVisualTest {
     @get:Rule val compose = createComposeRule()
 
     private enum class Screen(val file: String) {
-        SignIn("sign-in"), Inbox("inbox"), Select("select"), Chat("chat"), Calls("calls"), Requests("requests"), Empty("empty")
+        SignIn("sign-in"), Inbox("inbox"), Select("select"), Chat("chat"), Calls("calls"), Quiet("quiet"), Requests("requests"), Empty("empty")
     }
 
     private val owner = "@rowan:example.test"
@@ -138,6 +138,7 @@ class MessengerVisualTest {
                                             verify = {}, join = {}, callControls = { MessengerCallControls(thread) {} },
                                             media = ChatMediaActions(attach = {}, preview = {}, save = {}),
                                             actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> }))
+                                        Screen.Quiet -> QuietHoursEditor(QuietHours(), close = {}, save = {})
                                         Screen.Calls -> VxCallsContent(rooms = calls, online = true, shortcuts = shortcuts,
                                             services = CallServices.Three)
                                     }
@@ -170,6 +171,7 @@ class MessengerVisualTest {
                     }
                     Screen.Requests -> compose.onNodeWithText("Review request").assertIsDisplayed()
                     Screen.Empty -> compose.onNodeWithContentDescription("Search chats").assertIsDisplayed()
+                    Screen.Quiet -> compose.onNodeWithText("Quiet hours").assertIsDisplayed()
                     Screen.Calls -> compose.onNodeWithText("New call group").assertIsDisplayed()
                     Screen.SignIn -> Unit
                 }

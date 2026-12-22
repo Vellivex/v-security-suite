@@ -239,7 +239,7 @@ for(const transition of ['native grant lost','pause delivered','combined permiss
 // contacting a resolver, a discovery provider or the authenticated service.
 function routeEndpoint({empty=0, relay=false, channel}={}) {
   const peers=[], sent=[], failures=[], captures=[], statuses=[], listeners={};
-  const activities=[];
+  const activities=[],routes=[];
   let now=0;
   const timers=new Map();
   const incoming={kind:'audio',readyState:'live',muted:false};
@@ -281,6 +281,7 @@ function routeEndpoint({empty=0, relay=false, channel}={}) {
   const window={RTCPeerConnection:Peer,addEventListener(key,fn){listeners[key]=fn;},MessengerCall:{
     ready(){},status:v=>statuses.push(v),failure:r=>failures.push(r),send:s=>sent.push(JSON.parse(s)),
     callActivity:(seat,value)=>activities.push([seat,value]),
+    routeHint:value=>routes.push(value),
   }};
   const navigator={mediaDevices:{async getUserMedia(options){captures.push(options);return stream;}}};
   const setTimer=(fn,ms)=>{timers.set(fn,ms);return fn;};
@@ -298,7 +299,7 @@ function routeEndpoint({empty=0, relay=false, channel}={}) {
     assert.ok(callback,'expected active timer for '+ms+' ms');
     timers.delete(callback);callback();await settle();
   }
-  return {window,start,tick,sent,captures,peers,failures,statuses,timers,audio,sdp:sdp+host,
+  return {window,start,tick,sent,captures,peers,failures,statuses,timers,audio,routes,sdp:sdp+host,
     incoming,navigator,listeners,activities,elapse:ms=>{now+=ms;}};
 }
 
@@ -432,6 +433,82 @@ async function establishedRoute(caller=true, allowRestart=true, channel) {
   assert.equal(p.timers.size,0);
   return {...p,peer};
 }
+
+test('the new answering transport can establish a pair before its own candidate appears',async()=>{
+  for(const relay of [false,true]){
+    const p=routeEndpoint({empty:2,relay});
+    await p.start(false);
+    await p.tick(5000);
+    assert.equal(p.peers.length,2);
+    assert.equal(p.peers[0].closed,true);
+    p.peers[1].iceConnectionState='connected';
+    p.peers[1].oniceconnectionstatechange();
+    await p.tick(5000);
+    assert.equal(p.captures.length,1);
+    assert.deepEqual(p.sent.map(s=>s.type),relay?['accept']:['accept','answer']);
+    assert.deepEqual(p.failures,relay?['route']:[]);
+    assert.ok(!p.statuses.includes('connected'));
+    p.window.callStop();
+    assert.equal(p.timers.size,0);
+  }
+});
+
+test('a completed old ICE generation cannot supply the replacement offer',async()=>{
+  for(const late of [true,false]){
+    const p=routeEndpoint();
+    await p.start(true);
+    p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart:true});
+    await settle();
+    const peer=p.peers[0];
+    const fresh={type:'offer',sdp:p.sdp+'a=ice-ufrag:fresh\r\n'};
+    peer.createOffer=async()=>fresh;
+    peer.setLocalDescription=async()=>{
+      peer.localDescription={type:'offer',sdp:p.sdp+'a=ice-ufrag:previous\r\n'};
+    };
+    await p.tick(6500);
+    assert.equal(p.sent.length,1);
+    if(late){
+      peer.localDescription=fresh;
+      peer.events.get('icegatheringstatechange')();await settle();
+      assert.equal(p.sent.length,2);
+      assert.equal(p.sent[1].sdp,fresh.sdp);
+      assert.equal(p.sent[1].restart,true);
+      assert.deepEqual(p.failures,[]);
+    }else{
+      await p.tick(5000);
+      assert.equal(p.sent.length,1);
+      assert.deepEqual(p.failures,['negotiation']);
+    }
+    p.window.callStop();
+    assert.equal(p.timers.size,0);
+  }
+});
+
+test('local-only setup and an audio wait are distinct, private and never claim media success',async()=>{
+  for(const caller of [true,false]){
+    const p=routeEndpoint();
+    await p.start(caller);
+    if(caller){
+      assert.deepEqual(p.routes,[]);
+      p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart:true});
+      await settle();
+    }
+    assert.deepEqual(p.routes,['local']);
+    const peer=p.peers[0];
+    peer.connectionState='connecting';
+    peer.iceConnectionState='completed';
+    peer.oniceconnectionstatechange();
+    assert.deepEqual(p.routes,['local']);
+    peer.receive(0);await settle();
+    assert.deepEqual(p.routes,['local','audio']);
+    assert.ok(!p.statuses.includes('connected'));
+    peer.packets++;
+    await p.tick(300);
+    assert.equal(p.statuses.at(-1),'connected');
+    p.window.callStop();
+    assert.equal(p.timers.size,0);
+  }
+});
 
 test('a network callback with flowing audio preserves the restart and the current call',async()=>{
   const p=await establishedRoute();
@@ -715,6 +792,87 @@ async function recipientStalls(p){
   assert.deepEqual(p.wire,[]);
   await p.tick(1800);
 }
+
+test('a silent one-way break without any Android or ICE callback still reaches the confirmed restart',async()=>{
+  const a=await linkedRoute(true),b=await linkedRoute(false);
+  await b.window.callCheckAudio();
+  assert.equal(b.timers.size,0);
+  b.elapse(5000);
+  await b.window.callCheckAudio();
+  assert.equal(b.statuses.at(-1),'connected');
+  await b.tick(1500);
+  await b.tick(1800);
+  assert.deepEqual(b.wire,['stall']);
+  a.receive(b.wire[0]);
+  b.receive(a.wire[0]);await settle();
+  a.receive(b.wire[1]);await settle();
+  assert.equal(a.sent.length,2);
+  assert.equal(a.sent[1].restart,true);
+  b.window.callReceive(a.sent[1]);await settle();
+  a.window.callReceive(b.sent[2]);await settle();
+  for(const endpoint of [a,b]){
+    endpoint.peer.packets++;
+    await endpoint.tick(300);
+    assert.equal(endpoint.statuses.at(-1),'connected');
+    assert.equal(endpoint.captures.length,1);
+    assert.equal(endpoint.timers.size,0);
+    assert.equal(endpoint.peer.config.iceServers.length,0);
+    endpoint.window.callStop();
+  }
+});
+
+test('repeated samples require a stable positive counter and the handoff check before recovery',async()=>{
+  const p=await establishedRoute();
+  const check=p.window.callCheckAudio;
+  await check();
+  await check();
+  p.elapse(5000);
+  p.peer.packets++;
+  await check();
+  const getStats=p.peer.getStats;
+  for(const unavailable of [undefined,async()=>new Map(),async()=>{throw Error('unavailable');}]){
+    p.peer.getStats=unavailable;
+    p.elapse(5000);
+    await check();
+    p.peer.getStats=getStats;
+    p.elapse(5000);
+    await check();
+    assert.equal(p.timers.size,0);
+  }
+  p.elapse(5000);await check();await settle();
+  p.peer.packets++;
+  await p.tick(300);
+  assert.deepEqual(p.statuses,['connecting','connected']);
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sent.length,1);
+  p.window.callStop();
+});
+
+test('a delayed sample cannot override a new route or reopen a closed call',async()=>{
+  for(const closing of [false,true]){
+    const p=await establishedRoute();
+    await p.window.callCheckAudio();p.elapse(5000);
+    let resolve,count=0;
+    const getStats=p.peer.getStats;
+    p.peer.getStats=()=>new Promise(done=>{resolve=done;count++;});
+    const pending=p.window.callCheckAudio();
+    await p.window.callCheckAudio();
+    assert.equal(count,1);
+    p.peer.getStats=getStats;
+    if(closing)p.window.callStop();
+    else{
+      p.window.callNetworkChanged();await settle();
+      p.peer.packets++;
+      await p.tick(300);
+    }
+    resolve(new Map([['audio',{type:'inbound-rtp',kind:'audio',packetsReceived:12}]]));
+    await pending;
+    assert.deepEqual(p.statuses,['connecting','connected']);
+    assert.equal(p.timers.size,0);
+    assert.equal(p.sent.length,1);
+    p.window.callStop();
+  }
+});
 
 test('only the recipient sees one-way loss, confirms it and the caller uses the shared restart once',async()=>{
   const a=await linkedRoute(true),b=await linkedRoute(false);

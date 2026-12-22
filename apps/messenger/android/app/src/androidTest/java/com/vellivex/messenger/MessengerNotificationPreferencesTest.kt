@@ -318,6 +318,62 @@ class MessengerNotificationPreferencesTest {
         }
     }
 
+    @Test fun quickRepliesRequireSeparatePreviewConsentAndClearAtSignOut() {
+        val prefs = reopenPrefs()
+        assertFalse(prefs.quickReplies)
+        assertFalse(prefs.setQuickReplies(true))
+        assertTrue(prefs.setPreviews(true))
+        assertFalse(prefs.quickReplies)
+        assertTrue(prefs.setQuickReplies(true))
+        assertTrue(reopenPrefs().quickReplies)
+        assertTrue(prefs.setPreviews(false))
+        assertFalse(reopenPrefs().quickReplies)
+        assertTrue(prefs.setPreviews(true))
+        assertFalse(reopenPrefs().quickReplies)
+        assertTrue(prefs.setQuickReplies(true))
+        assertTrue(prefs.clearForSignOut())
+        assertFalse(reopenPrefs().quickReplies)
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 31)
+    fun androidQuickReplyIsAOneOffLocalActionOnThePrivatePreviewOnly() {
+        val peer = "@bob:example.test"
+        val contact = MessengerRoom(room, "Bob", peer, MessengerMembership.Joined, true, true,
+            contactKeyRevision = ContactKeyRevision("identity"))
+        val target = requireNotNull(QuickReplyTarget.from(account, contact, peer, "\$event", System.currentTimeMillis()))
+        val text = "Synthetic message"
+        fun card() = MessengerBackgroundSyncService.incomingNotification(context, text, reply = target)
+        try {
+            val preview = card()
+            assertEquals(Notification.VISIBILITY_SECRET, preview.visibility)
+            assertTrue(preview.flags and Notification.FLAG_LOCAL_ONLY != 0)
+            assertEquals("Bob", preview.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+            val action = requireNotNull(preview.actions.single())
+            val result = action.remoteInputs.single()
+            assertTrue(action.isAuthenticationRequired)
+            assertFalse(action.allowGeneratedReplies)
+            assertTrue(action.actionIntent.isBroadcast)
+            assertFalse(action.actionIntent.isImmutable)
+            assertEquals(context.packageName, action.actionIntent.creatorPackage)
+            assertTrue(result.allowFreeFormInput)
+            assertFalse(result.resultKey.contains(room) || result.resultKey.contains(peer))
+            val next = card().actions.single()
+            assertNotEquals(action.actionIntent, next.actionIntent)
+            assertNotEquals(result.resultKey, next.remoteInputs.single().resultKey)
+            for (safe in listOf(preview.publicVersion,
+                MessengerBackgroundSyncService.incomingNotification(context, null, reply = target),
+                MessengerBackgroundSyncService.incomingNotification(context, null, quietUpdate = true))) {
+                assertTrue(safe.actions.isNullOrEmpty())
+                assertFalse(safe.extras.toString().contains(text))
+                assertFalse(safe.extras.toString().contains("Bob"))
+            }
+            assertFalse(context.packageManager.getReceiverInfo(ComponentName(context,
+                MessengerQuickReplyReceiver::class.java), 0).exported)
+        } finally {
+            MessengerQuickReply.invalidate()
+        }
+    }
+
     @Test fun androidReceivesOnlyGenericLockScreenContentForOptedInAndDefaultAlerts() {
         val snippet = "Fictional preview"
         val optedIn = MessengerBackgroundSyncService.incomingNotification(context, snippet)

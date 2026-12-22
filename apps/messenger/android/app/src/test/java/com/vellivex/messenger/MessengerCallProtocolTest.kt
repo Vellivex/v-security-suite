@@ -128,6 +128,40 @@ class MessengerCallProtocolTest {
         assertNull(call.retryPollAfter(EOFException(), 30_000L))
     }
 
+    @Test fun handoffAfterAnswerCanRetryTwoMoreReadsWithinTheOriginalSetupWindow() {
+        val call = MessengerCallContinuity()
+        call.accepted(100L)
+        call.networkChanged(1_000L)
+        assertEquals(400L, call.retryPollAfter(SocketException(), 1_000L))
+        assertEquals(1_000L, call.retryPollAfter(SocketTimeoutException(), 1_400L))
+        assertEquals(1_500L, call.retryPollAfter(UnknownHostException(), 2_400L))
+        assertNull(call.retryPollAfter(MessengerCallRelay.RelayError(403), 3_900L))
+        assertEquals(1_500L, call.retryPollAfter(EOFException(), 3_900L))
+        assertNull(call.retryPollAfter(EOFException(), 5_400L))
+        call.pollSucceeded()
+        assertEquals(400L, call.retryPollAfter(SocketException(), 6_000L))
+        assertEquals(1_000L, call.retryPollAfter(SocketException(), 6_400L))
+        assertNull(call.retryPollAfter(SocketException(), 7_400L))
+        call.networkChanged(38_600L)
+        assertNull(call.retryPollAfter(SocketException(), 38_600L))
+        assertEquals(1_500L, call.mediaTimeLeft(38_600L))
+        assertTrue(call.timedOut(100L, true, 40_100L))
+    }
+
+    @Test fun waitingForSyncNeverExtendsSetupOrRecovery() {
+        val call = MessengerCallContinuity()
+        assertEquals(6_000L, call.syncWaitMs(1_000L))
+        call.accepted(2_000L)
+        assertEquals(6_000L, call.syncWaitMs(2_000L))
+        assertEquals(100L, call.syncWaitMs(41_900L))
+        call.mediaChanged(true, 41_950L)
+        assertEquals(6_000L, call.syncWaitMs(60_000L))
+        call.mediaChanged(false, 61_000L)
+        assertEquals(24_000L, call.syncWaitMs(62_000L))
+        assertEquals(1L, call.syncWaitMs(85_999L))
+        assertEquals(0L, call.syncWaitMs(86_000L))
+    }
+
     @Test fun unestablishedMediaKeepsItsOriginalSetupLimit() {
         val call = MessengerCallContinuity()
         val start = 15_000L
@@ -182,6 +216,19 @@ class MessengerCallProtocolTest {
         assertEquals("Connecting…", DirectCallStage.CheckingAudio.title)
         assertEquals("Connected", DirectCallStage.Connected.title)
         assertTrue(DirectCallStage.CheckingAudio.step > DirectCallStage.AwaitingOffer.step)
+    }
+
+    @Test fun routeHintsCannotDeclareSuccessOrOfferDirectRoutesForARelayOnlyCall() {
+        assertNull(callRouteStage("connected", false))
+        assertNull(callRouteStage("other", true))
+        assertEquals(DirectCallStage.CheckingPair, callRouteStage("pairing", true))
+        assertEquals(DirectCallStage.CheckingPair, callRouteStage("local", true))
+        assertEquals(DirectCallStage.CheckingLocal, callRouteStage("local", false))
+        assertEquals(DirectCallStage.CheckingAudio, callRouteStage("audio", false))
+        assertTrue(directCallRouteHelp(true, false, DirectCallStage.CheckingLocal).contains("Direct calling stayed off"))
+        assertTrue(directCallRouteHelp(false, false, DirectCallStage.CheckingLocal).contains("non-guest Wi-Fi"))
+        assertTrue(directCallRouteHelp(false, true, DirectCallStage.CheckingAudio).contains("microphone access"))
+        assertFalse(directCallRouteHelp(true, false, DirectCallStage.CheckingAudio).contains("Help connect"))
     }
 
     @Test fun aTransientSetupReadCanRecoverWithoutExtendingTheInvitation() {

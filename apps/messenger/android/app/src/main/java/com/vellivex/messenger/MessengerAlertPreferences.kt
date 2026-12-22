@@ -5,6 +5,9 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.KeyStore
@@ -80,18 +83,85 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         return !discoverySaveFailed
     }
 
-    val previews: Boolean get() = store.getBoolean("preview_unlocked", false)
+    @Volatile private var previewFailed = false
+    @Volatile private var replyFailed = false
+    @Volatile private var scheduleFailed = false
+    val previews: Boolean get() = !previewFailed && try {
+        store.getBoolean("preview_unlocked", false)
+    } catch (_: Exception) { false }
+
+    val quickReplies: Boolean get() = !replyFailed && previews && try {
+        store.getBoolean("quick_replies", false)
+    } catch (_: Exception) { false }
+
+    @Synchronized fun setQuickReplies(value: Boolean): Boolean {
+        if (value && !previews) return false
+        replyFailed = true
+        replyFailed = try { !store.edit().putBoolean("quick_replies", value).commit() }
+            catch (_: Exception) { true }
+        if (!value || replyFailed) hideShownPreviewForAppLock()
+        changes.value++
+        return !replyFailed
+    }
+
+    // No calendar access or wake-up alarms. Check local time at delivery and keep an
+    // existing ring or visible settings view in sync while the process is awake.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val alertRevision: Flow<Long> = revision.transformLatest { version ->
+        emit(version)
+        if (quietHours() != null) {
+            while (true) {
+                delay(60_000L - Math.floorMod(clock(), 60_000L))
+                emit(clock())
+            }
+        }
+    }
+
+    val scheduleUnreadable: Boolean get() = scheduleFailed || (store.contains("quiet_hours") && quietHours() == null)
+
+    fun quietHours(): QuietHours? = try {
+        store.getString("quiet_hours", null)?.let { QuietHours.decode(it) }
+    } catch (_: Exception) { null }
+
+    @Synchronized private fun permitsAlert(call: Boolean): Boolean {
+        if (scheduleFailed) return false
+        if (!store.contains("quiet_hours")) return true
+        val window = quietHours() ?: return false
+        return !window.active(clock()) || (call && window.allowCalls)
+    }
+
+    fun messagesAllowedNow(): Boolean = permitsAlert(false)
+    fun callsAllowedNow(): Boolean = permitsAlert(true)
+
+    @Synchronized fun setQuietHours(value: QuietHours?): Boolean {
+        if (value != null && value.start == value.end) return false
+        scheduleFailed = try {
+            val editor = store.edit()
+            if (value == null) editor.remove("quiet_hours") else editor.putString("quiet_hours", value.encode())
+            !editor.commit()
+        } catch (_: Exception) { true }
+        if (!messagesAllowedNow()) clearPosted()
+        changes.value++
+        return !scheduleFailed
+    }
+
     private val muted: Set<String> get() = store.getStringSet("muted", emptySet()).orEmpty()
 
     @Synchronized fun setEnabled(value: Boolean) {
+        if (!value) clearPosted()
         if (requested.value != value && store.edit().putBoolean("enabled", value).commit()) requested.value = value
     }
 
     @Synchronized fun setPreviews(value: Boolean): Boolean {
-        if (!store.edit().putBoolean("preview_unlocked", value).commit()) return false
-        if (!value) hideShownPreviewForAppLock()
+        previewFailed = true
+        previewFailed = try {
+            !store.edit().putBoolean("preview_unlocked", value).apply {
+                if (!value) remove("quick_replies")
+            }.commit()
+        } catch (_: Exception) { true }
+        if (!value || previewFailed) hideShownPreviewForAppLock()
         changes.value++
-        return true
+        return !previewFailed
     }
 
     fun previewForVerifiedText(text: String, appLocked: Boolean): String? {
@@ -257,6 +327,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
 
     fun hideShownPreviewForAppLock() {
         if (!primary) return
+        MessengerQuickReply.invalidate()
         val manager = app.getSystemService(NotificationManager::class.java) ?: return
         val id = MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID
         if (manager.activeNotifications.any { it.id == id && it.notification.visibility == android.app.Notification.VISIBILITY_SECRET }) {
@@ -265,6 +336,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     }
 
     private fun clearPosted() {
+        if (primary) MessengerQuickReply.invalidate()
         if (primary) app.getSystemService(NotificationManager::class.java)?.cancel(
             MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID)
     }
@@ -278,6 +350,9 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         requested.value = false
         changes.value++
         if (!store.edit().clear().commit()) return false
+        scheduleFailed = false
+        previewFailed = false
+        replyFailed = false
         return try {
             KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
             true

@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -29,6 +30,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -375,7 +377,12 @@ class MessengerIncomingCallTest {
             } else {
                 val incoming = pair.ring(true)
                 awaitText("Incoming video call")
-                compose.onNodeWithTag(if (withoutCamera) "incoming_call_audio_answer" else "incoming_call_answer").performClick()
+                compose.onNodeWithTag(if (withoutCamera) "incoming_call_audio_answer" else "incoming_call_answer")
+                    .performSemanticsAction(SemanticsActions.OnClick) { click ->
+                        assertTrue(click())
+                        assertEquals("Answer must claim this call before a later screen-off can dispose the dialog",
+                            incoming, app.calls.current?.invite)
+                    }
                 awaitText("End call")
                 incoming
             }

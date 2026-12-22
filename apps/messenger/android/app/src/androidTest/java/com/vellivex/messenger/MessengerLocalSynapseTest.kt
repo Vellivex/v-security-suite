@@ -422,6 +422,44 @@ class MessengerLocalSynapseTest {
             assertPrivateNotification(status, privateValues)
             assertPrivateNotification(alert, privateValues)
             assertPrivateNotification(redacted, privateValues)
+            assertTrue(alert.actions.isNullOrEmpty())
+            assertNull(event.reply)
+
+            // Check the repository half with two isolated real SDK accounts. The
+            // physical phone's keyguard and active System UI action are separate
+            // checks in the non-exported receiver, not exercised by this fixture.
+            receiver.cancelVerification()
+            assertTrue(prefs.setPreviews(true))
+            assertTrue(prefs.setQuickReplies(true))
+            val incomingText = "$runId fictional new question"
+            val request = coroutineScope {
+                val next = async(start = CoroutineStart.UNDISPATCHED) {
+                    checkNotNull(withTimeoutOrNull(60_000L) {
+                        receiver.backgroundMessageEvents.first { it.roomId == roomId && it.id != event.id }
+                    })
+                }
+                assertTrue(sender.sendMessage(incomingText))
+                next.await()
+            }
+            val target = checkNotNull(request.reply) { "Missing verified untimed reply target" }
+            assertEquals(incomingText, request.preview)
+            assertEquals(roomId, target.room)
+            assertEquals(request.id, target.event)
+            awaitState(receiver, "verified reply target and current session") { target.matches(it) }
+            val replyText = "$runId fictional quick reply"
+            assertFalse(receiver.sendQuickReply(target, replyText) { false })
+            assertTrue(prefs.setMuted(receiverId, roomId, true))
+            assertFalse(receiver.sendQuickReply(target, replyText) { true })
+            assertTrue(prefs.setMuted(receiverId, roomId, false))
+            assertTrue(receiver.sendQuickReply(target, replyText) { true })
+            awaitState(sender, "decrypted answer in the correct first conversation") { state ->
+                state.messages.any { it.text == replyText && it.replyToId == request.id &&
+                    it.sender == receiverId && it.delivery == MessengerDelivery.Received }
+            }
+            assertEquals(otherRoomId, receiver.state.value.selectedRoomId)
+            assertTrue(prefs.setQuickReplies(false))
+            assertFalse(receiver.sendQuickReply(target, replyText) { true })
+            assertTrue(prefs.setPreviews(false))
             assertTrue("The background recipient could not reopen the room", receiver.openRoom(roomId))
             awaitState(receiver, "the same background event decrypted in its conversation") { state ->
                 state.messages.any { it.id == event.id && it.text == backgroundSample && it.delivery == MessengerDelivery.Received }

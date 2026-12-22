@@ -9,63 +9,124 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.matrix.rustcomponents.sdk.SyncServiceState
 
 class MessengerAlertRestoreTest {
-    @Test fun outageLongerThanInitialRetriesRecoversOnTheSameNetwork() = runBlocking {
-        val waits = mutableListOf<Long>()
-        var attempts = 0
-        val result = restoreAlertSession({ AlertRestoreState.Try }, { ++attempts == 8 }) {
+    private class Monitor(var status: AlertRestoreState) {
+        var now = 0L
+        var restores = 0
+        var restarts = 0
+        val waits = mutableListOf<Long?>()
+
+        suspend fun run(
+            restore: () -> Boolean = { error("unexpected session restore") },
+            restart: () -> Unit = { error("unexpected sync restart") },
+            wake: suspend (Long?) -> Boolean,
+        ) = maintainAlertSession({ status }, { restores++; restore() }, { restarts++; restart() }, { now }) {
+            check(waits.size < 30)
             waits.add(it)
+            wake(it)
+        }
+    }
+
+    @Test fun outageLongerThanInitialRetriesRecoversOnTheSameNetwork() = runBlocking {
+        val monitor = Monitor(AlertRestoreState.Try)
+        monitor.run(restore = {
+            (monitor.restores == 8).also { if (it) monitor.status = AlertRestoreState.Ready }
+        }) {
+            if (it == null) monitor.status = AlertRestoreState.Stop else monitor.now += it
             false
         }
-        assertTrue(result)
-        assertEquals(8, attempts)
-        assertEquals(listOf(5000L, 20000L, 60000L, 120000L, 300000L, 300000L, 300000L), waits)
+        assertEquals(8, monitor.restores)
+        assertEquals(listOf(5000L, 20000L, 60000L, 120000L, 300000L, 300000L, 300000L, null), monitor.waits)
     }
 
     @Test fun networkReturnWakesLongWaitAndRestartsShortRetries() = runBlocking {
-        var status = AlertRestoreState.Offline
-        val waits = mutableListOf<Long>()
-        var attempts = 0
-        assertTrue(restoreAlertSession({ status }, { ++attempts == 2 }) {
-            waits.add(it)
-            status = AlertRestoreState.Try
-            waits.size == 1
-        })
-        assertEquals(listOf(300000L, 5000L), waits)
-        assertEquals(2, attempts)
+        val monitor = Monitor(AlertRestoreState.Offline)
+        monitor.run(restore = { false }) {
+            monitor.status = AlertRestoreState.Try
+            when (monitor.waits.size) {
+                1 -> true // Initial network availability wakes a five-minute offline wait.
+                2 -> true // The registration callback cannot start a second restore immediately.
+                3 -> { monitor.now += requireNotNull(it); false }
+                4 -> { monitor.now += 6_000; true } // A new network arrives during the 20-second delay.
+                else -> { monitor.status = AlertRestoreState.Stop; false }
+            }
+        }
+        assertEquals(listOf(300000L, 5000L, 5000L, 20000L, 5000L), monitor.waits)
+        assertEquals(3, monitor.restores)
+        assertEquals(11_000L, monitor.now)
     }
 
     @Test fun wakingAfterOptOutDoesNotReopenSession() = runBlocking {
-        var status = AlertRestoreState.Try
-        var attempts = 0
-        assertFalse(restoreAlertSession({ status }, { attempts++; false }) {
-            status = AlertRestoreState.Stop
+        val monitor = Monitor(AlertRestoreState.Try)
+        monitor.run(restore = { false }) {
+            monitor.status = AlertRestoreState.Stop
             true
-        })
-        assertEquals(1, attempts)
+        }
+        assertEquals(1, monitor.restores)
     }
 
     @Test fun foregroundRestoreWinsWithoutSecondLogin() = runBlocking {
-        var status = AlertRestoreState.Busy
-        assertTrue(restoreAlertSession({ status }, { error("duplicate restore") }) {
-            status = AlertRestoreState.Ready
+        val monitor = Monitor(AlertRestoreState.Busy)
+        monitor.run {
+            monitor.status = if (it == null) AlertRestoreState.Stop else AlertRestoreState.Ready
             false
-        })
+        }
+        assertEquals(listOf(5000L, null), monitor.waits)
     }
 
     @Test fun stoppingServiceCancelsPendingRetry() = runBlocking {
         val waiting = CompletableDeferred<Unit>()
-        var attempts = 0
+        val monitor = Monitor(AlertRestoreState.Try)
         val job = launch {
-            restoreAlertSession({ AlertRestoreState.Try }, { attempts++; false }) {
+            monitor.run(restore = { false }) {
                 waiting.complete(Unit)
                 awaitCancellation()
             }
         }
         waiting.await()
         job.cancelAndJoin()
-        assertEquals(1, attempts)
+        assertEquals(1, monitor.restores)
+    }
+
+    @Test fun openSessionDoesNotPollAndCanRecoverAfterAnotherLoss() = runBlocking {
+        val monitor = Monitor(AlertRestoreState.Ready)
+        monitor.run(restore = { monitor.status = AlertRestoreState.Ready; true }) {
+            monitor.status = if (monitor.restores == 2) AlertRestoreState.Stop else AlertRestoreState.Try
+            false
+        }
+        assertEquals(listOf(null, null, null), monitor.waits)
+        assertEquals(2, monitor.restores)
+    }
+
+    @Test fun transientRunningAndRepeatedNetworkSignalsCannotCauseARestartLoop() = runBlocking {
+        val monitor = Monitor(AlertRestoreState.Restart)
+        monitor.run(restart = { monitor.status = AlertRestoreState.Ready }) {
+            if (it != null) monitor.now += it
+            monitor.status = if (monitor.restarts == 6) AlertRestoreState.Stop else AlertRestoreState.Restart
+            true
+        }
+        assertEquals(6, monitor.restarts)
+        assertEquals(listOf(5000L, 20000L, 60000L, 120000L, 300000L, 300000L), monitor.waits.filterNotNull())
+    }
+
+    @Test fun authenticationFailureDuringGracePeriodCancelsRestart() = runBlocking {
+        val monitor = Monitor(AlertRestoreState.Restart)
+        monitor.run {
+            monitor.status = AlertRestoreState.Stop
+            true
+        }
+        assertEquals(listOf(5000L), monitor.waits)
+    }
+
+    @Test fun sdkOwnsOfflineRetriesAndIdleNeverRestarts() {
+        for (state in SyncServiceState.entries) {
+            assertEquals(AlertSyncHealth.AuthRejected, state.alertHealth(authRejected = true))
+            val stopped = state == SyncServiceState.ERROR || state == SyncServiceState.TERMINATED
+            assertEquals(if (stopped) AlertSyncHealth.Stopped else AlertSyncHealth.Managed,
+                state.alertHealth(authRejected = false))
+        }
     }
 
     @Test fun directRingingFollowsTrustAccountAndDeadline() {

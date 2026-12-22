@@ -20,6 +20,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -44,29 +45,46 @@ class MessengerBackgroundSyncService : Service() {
     private val messenger get() = application as MessengerApplication
     private val repository get() = messenger.repository
     private val notifications get() = requireNotNull(getSystemService(NotificationManager::class.java))
-    private var foreground = false
+    @Volatile private var foreground = false
     private var lastAccount: String? = null
     private var lastRoom: String? = null
     private var postedCall: String? = null
-    private var listensForScreenOff = false
+    private var listensForDevice = false
     private var listensForNetwork = false
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
-    private val reconnect = Channel<Unit>(Channel.CONFLATED)
+    private enum class Wake { Check, NetworkReturned }
+    private val reconnect = Channel<Wake>(Channel.CONFLATED)
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         private var lastUsable: Network? = null
+        @Volatile var blocked: Network? = null
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             if (capabilities.permitsInternet()) {
-                if (network != lastUsable) reconnect.trySend(Unit)
+                if (network != lastUsable) reconnect.trySend(Wake.NetworkReturned)
                 lastUsable = network
             } else if (network == lastUsable) lastUsable = null
         }
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            // Android can restore this app's access without changing networks.
+            if (blocked) this.blocked = network
+            else if (this.blocked == network) {
+                this.blocked = null
+                reconnect.trySend(Wake.NetworkReturned)
+            }
+        }
         override fun onLost(network: Network) {
+            if (blocked == network) blocked = null
             if (lastUsable == network) lastUsable = null
         }
     }
-    private val screenOff = object : BroadcastReceiver() {
+    private val deviceState = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_OFF) redactPostedPreview()
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> redactPostedPreview()
+                Intent.ACTION_SCREEN_ON -> reconnect.trySend(Wake.Check)
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED ->
+                    if (getSystemService(PowerManager::class.java)?.isDeviceIdleMode == false)
+                        reconnect.trySend(Wake.NetworkReturned)
+            }
         }
     }
 
@@ -104,6 +122,7 @@ class MessengerBackgroundSyncService : Service() {
         }
         val state = repository.state.value
         if ((intent != null && intent.action != ACTION_START) || !messenger.alertPreferences.enabled.value ||
+            repository.alertSync.value == AlertSyncHealth.AuthRejected ||
             (!state.hasSavedSession && state.userId == null) || !canShowNotifications(this)
         ) {
             stopSelf()
@@ -125,8 +144,12 @@ class MessengerBackgroundSyncService : Service() {
         foreground = true
         // An earlier process may have stopped before replacing its unlocked preview.
         redactPostedPreview()
-        ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
-        listensForScreenOff = true
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        ContextCompat.registerReceiver(this, deviceState, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        listensForDevice = true
 
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             repository.backgroundMessageEvents.collect { event ->
@@ -137,20 +160,22 @@ class MessengerBackgroundSyncService : Service() {
                 if (!readingThisChat && account != null && event.account == account &&
                     repository.safetyAllows(account, event.roomId, event.sender, event.id, event.timestamp) &&
                     repository.state.value.rooms.any { it.id == event.roomId && it.peerVerified } &&
+                    messenger.alertPreferences.enabled.value && messenger.alertPreferences.messagesAllowedNow() &&
                     !messenger.alertPreferences.isMuted(account, event.roomId)) {
-                    publishIncomingMessage(account, event.roomId, event.preview)
+                    publishIncomingMessage(event)
                 }
             }
         }
         scope.launch {
-            combine(repository.incomingCall, appVisible, messenger.alertPreferences.revision,
+            combine(repository.incomingCall, appVisible, messenger.alertPreferences.alertRevision,
                 repository.state, MessengerCallNotifications.actionRevision) { call, visible, _, current, _ ->
                 if (call != null && current.allowsRinging(call, System.currentTimeMillis()) &&
                     current.permitsIncomingAnswer(call) && canRing(call.callee, call.roomId))
                     call to (visible || MessengerCallNotifications.handled(call)) else null
             }.distinctUntilChanged().collect { pending ->
                 if (pending == null || pending.second) {
-                    if (postedCall != null) notifications.cancel(MessengerCallNotifications.ID)
+                    // The previous process may have left an expired card with no live ticket.
+                    notifications.cancel(MessengerCallNotifications.ID)
                     postedCall = null
                     // Opening the foreground activity must not invalidate a just-tapped Answer.
                     if (pending == null) MessengerCallNotifications.invalidate()
@@ -166,7 +191,7 @@ class MessengerBackgroundSyncService : Service() {
             }
         }
         scope.launch {
-            combine(repository.incomingGroupCall, repository.incomingCall, appVisible, messenger.alertPreferences.revision,
+            combine(repository.incomingGroupCall, repository.incomingCall, appVisible, messenger.alertPreferences.alertRevision,
                 repository.state) { event, direct, visible, _, current ->
                 val self = current.userId
                 if (self != null && direct == null && event != null &&
@@ -185,10 +210,26 @@ class MessengerBackgroundSyncService : Service() {
             }
         }
         scope.launch {
-            messenger.alertPreferences.revision.collect {
+            combine(repository.state, appVisible) { state, visible -> state to visible }.collect { (state, visible) ->
+                val room = lastRoom ?: return@collect
+                val target = MessengerQuickReply.target()
+                if (lastAccount != state.userId || state.recovery != MessengerRecovery.Ready ||
+                    state.rooms.none { it.id == room && it.peerVerified && it.encrypted } ||
+                    (visible && state.selectedRoomId == room && MessengerQuickReply.unlocked(this@MessengerBackgroundSyncService))) {
+                    notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
+                    clearLastMessage()
+                } else if (target != null && (!target.matches(state) ||
+                        !repository.safetyAllows(target.account, target.room, target.sender, target.event, target.sentAt))) {
+                    redactPostedPreview()
+                }
+            }
+        }
+        scope.launch {
+            messenger.alertPreferences.alertRevision.collect {
                 val account = lastAccount
                 val room = lastRoom
-                if (account != null && room != null && messenger.alertPreferences.isMuted(account, room)) {
+                if (!messenger.alertPreferences.messagesAllowedNow() ||
+                    (account != null && room != null && messenger.alertPreferences.isMuted(account, room))) {
                     notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
                     clearLastMessage()
                 } else if (account != null && (!messenger.alertPreferences.previews || messenger.emergency.lock.enabled)) {
@@ -203,18 +244,20 @@ class MessengerBackgroundSyncService : Service() {
                         stopSelf()
                     } else {
                         postNotification(SYNC_STATUS_NOTIFICATION_ID, statusNotification(phase, needsRestore))
+                        reconnect.trySend(Wake.Check)
                     }
                 }
         }
         active.value = true
-        if (state.userId == null) restoreWhenConnected()
+        maintainConnection()
         return START_STICKY
     }
 
     private fun canRing(account: String, room: String): Boolean =
         messenger.calls.current == null && !messenger.calls.groupCallActive &&
             messenger.alertPreferences.enabled.value && !messenger.emergency.phase().blocksMessenger &&
-            !messenger.alertPreferences.isMuted(account, room) &&
+            repository.alertSync.value != AlertSyncHealth.AuthRejected &&
+            messenger.alertPreferences.callsAllowedNow() && !messenger.alertPreferences.isMuted(account, room) &&
             channelEnabled(notifications, MessengerCallNotifications.CHANNEL)
 
     private fun NetworkCapabilities.permitsInternet(): Boolean =
@@ -223,19 +266,24 @@ class MessengerBackgroundSyncService : Service() {
 
     private fun restoreState(): AlertRestoreState {
         val state = repository.state.value
-        if (!foreground || !state.hasSavedSession || !messenger.alertPreferences.enabled.value ||
-            messenger.emergency.phase().blocksMessenger || !notificationsAllowed(this)) return AlertRestoreState.Stop
-        if (state.userId != null) return AlertRestoreState.Ready
+        val health = repository.alertSync.value
+        if (!foreground || health == AlertSyncHealth.AuthRejected || !state.hasSavedSession ||
+            !messenger.alertPreferences.enabled.value || messenger.emergency.phase().blocksMessenger ||
+            !notificationsAllowed(this)) return AlertRestoreState.Stop
+        if (state.userId != null && health == AlertSyncHealth.Managed) return AlertRestoreState.Ready
         if (state.busy) return AlertRestoreState.Busy
         // Do not depend on Android's connectivity probe. It can be disabled by the user.
         val online = try {
             val manager = connectivity
-            manager == null || manager.activeNetwork?.let { manager.getNetworkCapabilities(it)?.permitsInternet() } == true
+            manager == null || manager.activeNetwork?.let {
+                it != networkCallback.blocked && manager.getNetworkCapabilities(it)?.permitsInternet() == true
+            } == true
         } catch (_: SecurityException) { true }
-        return if (online) AlertRestoreState.Try else AlertRestoreState.Offline
+        if (!online) return AlertRestoreState.Offline
+        return if (state.userId == null) AlertRestoreState.Try else AlertRestoreState.Restart
     }
 
-    private fun restoreWhenConnected() {
+    private fun maintainConnection() {
         try {
             connectivity?.registerDefaultNetworkCallback(networkCallback)
             listensForNetwork = connectivity != null
@@ -243,15 +291,24 @@ class MessengerBackgroundSyncService : Service() {
             // A bounded timer still handles recovery when callbacks are unavailable.
         }
         scope.launch {
-            try {
-                val restored = restoreAlertSession(::restoreState, repository::restore) { timeout ->
-                    withTimeoutOrNull(timeout) { reconnect.receiveCatching().getOrNull() } != null
+            combine(repository.alertSync, messenger.alertPreferences.enabled) { health, enabled -> health to enabled }
+                .collect { (health, enabled) ->
+                    if (!enabled || health == AlertSyncHealth.AuthRejected) stopSelf()
+                    reconnect.trySend(Wake.Check)
                 }
-                if (!restored) stopSelf()
-            } finally {
-                // Once a session is open, the Matrix SDK owns subsequent connectivity changes.
-                releaseNetworkListener()
+        }
+        scope.launch {
+            maintainAlertSession(
+                state = ::restoreState,
+                restore = repository::restore,
+                restart = { repository.restartAlertSync { restoreState() == AlertRestoreState.Restart } },
+                elapsed = SystemClock::elapsedRealtime,
+            ) { timeout ->
+                val wake = if (timeout == null) reconnect.receive()
+                    else withTimeoutOrNull(timeout) { reconnect.receive() }
+                wake == Wake.NetworkReturned
             }
+            stopSelf()
         }
     }
 
@@ -266,12 +323,13 @@ class MessengerBackgroundSyncService : Service() {
     }
 
     override fun onDestroy() {
-        if (listensForScreenOff) unregisterReceiver(screenOff)
+        if (listensForDevice) unregisterReceiver(deviceState)
         releaseNetworkListener()
-        reconnect.close()
         scope.cancel()
+        reconnect.close()
         clearLastMessage()
         if (foreground) {
+            foreground = false
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
             notifications.cancel(MessengerCallNotifications.ID)
@@ -311,23 +369,38 @@ class MessengerBackgroundSyncService : Service() {
             .build()
     }
 
+    private var replyExpiry: kotlinx.coroutines.Job? = null
+
     private fun clearLastMessage() {
+        replyExpiry?.cancel()
+        MessengerQuickReply.invalidate()
         lastAccount = null
         lastRoom = null
     }
 
-    private fun publishIncomingMessage(account: String, room: String, candidate: String?) {
-        val keyguard = getSystemService(KeyguardManager::class.java)
-        val canPreview = keyguard?.isDeviceSecure == true && !keyguard.isKeyguardLocked &&
-            getSystemService(PowerManager::class.java)?.isInteractive == true
-        val preview = if (canPreview && candidate != null)
-            messenger.alertPreferences.previewForVerifiedText(candidate, messenger.emergency.lock.enabled) else null
-        lastAccount = account
-        lastRoom = room
-        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, preview))
+    private fun publishIncomingMessage(event: VerifiedMessageEvent) {
+        replyExpiry?.cancel()
+        MessengerQuickReply.invalidate()
+        val preview = if (MessengerQuickReply.unlocked(this) && event.preview != null)
+            messenger.alertPreferences.previewForVerifiedText(event.preview, messenger.emergency.lock.enabled) else null
+        val reply = event.reply?.takeIf { target ->
+            preview != null && messenger.alertPreferences.quickReplies && target.account == event.account &&
+                target.room == event.roomId && target.sender == event.sender && target.event == event.id &&
+                target.sentAt == event.timestamp && target.fresh(System.currentTimeMillis()) &&
+                target.matches(repository.state.value)
+        }
+        lastAccount = event.account
+        lastRoom = event.roomId
+        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, preview, reply = reply))
+        if (reply != null) replyExpiry = scope.launch {
+            val remaining = reply.sentAt + QUICK_REPLY_LIFETIME - System.currentTimeMillis()
+            kotlinx.coroutines.delay(remaining.coerceIn(1L, QUICK_REPLY_LIFETIME))
+            if (MessengerQuickReply.target() === reply) redactPostedPreview()
+        }
     }
 
     private fun redactPostedPreview() {
+        MessengerQuickReply.invalidate()
         val previous = notifications.activeNotifications.firstOrNull { it.id == INCOMING_MESSAGE_NOTIFICATION_ID }
         if (previous?.notification?.visibility != Notification.VISIBILITY_SECRET) return
         postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, null, quietUpdate = true))
@@ -403,7 +476,8 @@ class MessengerBackgroundSyncService : Service() {
             context.stopService(Intent(context, MessengerBackgroundSyncService::class.java))
         }
 
-        internal fun incomingNotification(context: Context, preview: String?, quietUpdate: Boolean = false): Notification {
+        internal fun incomingNotification(context: Context, preview: String?, quietUpdate: Boolean = false,
+            reply: QuickReplyTarget? = null): Notification {
             fun builder(text: String) = NotificationCompat.Builder(context, INCOMING_MESSAGES_CHANNEL)
                 .setSmallIcon(R.drawable.ic_messenger_notification)
                 .setContentTitle("New Vellivex message")
@@ -419,6 +493,13 @@ class MessengerBackgroundSyncService : Service() {
             return builder(preview ?: generic)
                 .setVisibility(if (preview == null) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_SECRET)
                 .setLocalOnly(preview != null)
+                .setAllowSystemGeneratedContextualActions(false)
+                .apply {
+                    if (preview != null && reply != null && !quietUpdate) {
+                        setContentTitle(reply.label)
+                        addAction(MessengerQuickReply.action(context, reply))
+                    }
+                }
                 .setPublicVersion(publicVersion).build()
         }
 
