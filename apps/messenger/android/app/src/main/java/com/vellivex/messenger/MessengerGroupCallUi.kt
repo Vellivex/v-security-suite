@@ -276,7 +276,7 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
                     browser.command("mute", JSONObject().put("value", muted))
                 }
                 if (consent.publishCamera) CallAction(if (camera) "Camera off" else "Camera on",
-                    CallSymbol.Video, Modifier.weight(1f), tint = CallColors.violet, stacked = true, solid = !camera) {
+                    CallSymbol.Video, Modifier.weight(1f), tint = CallColors.sky, stacked = true, solid = !camera) {
                     camera = !camera
                     browser.command("camera", JSONObject().put("value", camera))
                 }

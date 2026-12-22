@@ -138,6 +138,52 @@ class MessengerCallProtocolTest {
         assertFalse(call.established)
     }
 
+    @Test fun answeringStartsOneSetupDeadlineEvenWhenNoOfferOrMediaCallbackArrives() {
+        val call = MessengerCallContinuity()
+        val start = 1_000L
+        val answer = 9_000L
+        assertNull(call.mediaTimeLeft(answer - 1))
+        call.accepted(answer)
+        assertEquals(40_000L, call.mediaTimeLeft(answer))
+        call.mediaChanged(false, answer + 5_000L)
+        call.accepted(answer + 10_000L)
+        call.networkChanged(answer + 15_000L)
+        call.pollSucceeded()
+        assertEquals(1L, call.mediaTimeLeft(answer + 39_999L))
+        assertFalse(call.timedOut(start, true, answer + 39_999L))
+        assertTrue(call.timedOut(start, true, answer + 40_000L))
+        assertEquals(0L, call.mediaTimeLeft(answer + 100_000L))
+        assertFalse(call.established)
+    }
+
+    @Test fun firstAudioCancelsSetupAndOnlyANewInterruptionStartsRecovery() {
+        val call = MessengerCallContinuity()
+        call.accepted(1_000L)
+        call.mediaChanged(true, 40_999L)
+        assertNull(call.mediaTimeLeft(41_000L))
+        call.accepted(42_000L)
+        assertFalse(call.timedOut(0L, true, 600_000L))
+        call.mediaChanged(false, 601_000L)
+        assertEquals(25_000L, call.mediaTimeLeft(601_000L))
+        call.mediaChanged(false, 605_000L)
+        assertEquals(1L, call.mediaTimeLeft(625_999L))
+        assertTrue(call.timedOut(0L, true, 626_000L))
+    }
+
+    @Test fun connectionHelpHonoursRelayOnlyAndSeparatesAnAnswerFromWorkingAudio() {
+        for (allowStun in listOf(false, true)) {
+            val relay = directCallRouteHelp(relayOnly = true, allowStun = allowStun)
+            assertTrue(relay.contains("Direct calling stayed off"))
+            assertFalse(relay.contains("Help connect across networks"))
+        }
+        assertTrue(directCallRouteHelp(false, false).contains("non-guest Wi-Fi"))
+        assertTrue(directCallRouteHelp(false, true).contains("both phones"))
+        assertEquals("Answering…", DirectCallStage.AwaitingOffer.title)
+        assertEquals("Connecting…", DirectCallStage.CheckingAudio.title)
+        assertEquals("Connected", DirectCallStage.Connected.title)
+        assertTrue(DirectCallStage.CheckingAudio.step > DirectCallStage.AwaitingOffer.step)
+    }
+
     @Test fun aTransientSetupReadCanRecoverWithoutExtendingTheInvitation() {
         val call = MessengerCallContinuity()
         val window = MessengerAnswerWindow(1_400L, 100L, 0L)

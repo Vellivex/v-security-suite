@@ -46,18 +46,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 // Draw once per size change. A chosen wallpaper always replaces this pattern.
 internal fun Modifier.conversationBackdrop() = drawWithCache {
-    val wash = Brush.linearGradient(listOf(Color(0x1464E6CD), Color.Transparent, Color(0x12A9AEFF)))
+    val wash = Brush.linearGradient(listOf(VxBlue.copy(alpha = .08f), Color.Transparent, VxSky.copy(alpha = .07f)))
     val gap = 56.dp.toPx()
     val glint = 3.dp.toPx()
-    val faint = Color(0x20A9AEFF)
-    val light = Color(0x2464E6CD)
+    val faint = VxSky.copy(alpha = .125f)
+    val light = VxBlue.copy(alpha = .14f)
     val hairline = Stroke(0.85.dp.toPx())
     onDrawBehind {
         drawRect(wash)
@@ -99,29 +101,31 @@ internal fun replySummary(message: MessengerMessage?): String {
 }
 
 @Composable
-internal fun MessageActionsMenu(message: MessengerMessage, reply: () -> Unit, react: (String, Boolean) -> Unit,
+internal fun MessageActionsMenu(message: MessengerMessage, reply: (() -> Unit)?, react: (String, Boolean) -> Unit,
     edit: (() -> Unit)? = null, forward: (() -> Unit)? = null,
     safety: (() -> Unit)? = null, active: Boolean = true, pin: ((Long) -> Unit)? = null) {
     var pinning by remember(message.id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { menu = true }, modifier = Modifier.size(32.dp)) {
+        IconButton(onClick = { menu = true }, modifier = Modifier.size(32.dp).semantics {
+            if (active && reply != null) customActions = listOf(CustomAccessibilityAction("Reply") { reply(); true })
+        }) {
             Icon(Icons.Outlined.MoreVert, "Message actions", Modifier.size(19.dp), tint = Color(0xFFD0E4EB))
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(20.dp),
-            containerColor = Color(0xFF1B2A40)) {
-            if (active) DropdownMenuItem(text = { Text("Reply") },
-                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; reply() })
+            containerColor = VxRaised) {
+            if (active && reply != null) DropdownMenuItem(text = { Text("Reply") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, tint = VxBlue) }, onClick = { menu = false; reply() })
             if (active && edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") },
-                leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; edit() })
+                leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = VxBlue) }, onClick = { menu = false; edit() })
             if (active && forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") },
-                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; forward() })
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null, tint = VxBlue) }, onClick = { menu = false; forward() })
             if (active) DropdownMenuItem(text = { Text("React") },
-                leadingIcon = { Icon(Icons.Outlined.Face, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; picking = true })
+                leadingIcon = { Icon(Icons.Outlined.Face, null, tint = VxBlue) }, onClick = { menu = false; picking = true })
             if (active && pin != null && message.canPinMessage()) DropdownMenuItem(
                 text = { Text(if (message.messagePinned) "Unpin message" else "Pin message for everyone") },
-                leadingIcon = { Icon(Icons.Outlined.Star, null, tint = Color(0xFFA9AEFF)) },
+                leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) },
                 onClick = { menu = false; if (message.messagePinned) pin(0L) else pinning = true })
             if (safety != null) {
                 if (active) HorizontalDivider(color = Color(0x247F96B8))
@@ -166,8 +170,8 @@ internal fun ReactionCounts(message: MessengerMessage, enabled: Boolean, react: 
         for (reaction in message.reactions) {
             TextButton(onClick = { react(reaction.emoji, !reaction.mine) }, enabled = enabled,
                 colors = ButtonDefaults.textButtonColors(
-                    containerColor = if (reaction.mine) Color(0xFF64E6CD) else Color(0x800B1220),
-                    contentColor = if (reaction.mine) Color(0xFF0B1220) else Color(0xFFF3F7FF)),
+                    containerColor = if (reaction.mine) VxBlue else Color(0x800C151B),
+                    contentColor = if (reaction.mine) VxInk else VxWhite),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = Modifier.padding(end = 5.dp).semantics {
                     contentDescription = "${reaction.emoji}, ${reaction.count} reactions" + if (reaction.mine) ", including yours" else ""

@@ -403,6 +403,35 @@ class MatrixRepository internal constructor(
         return id
     }
 
+    internal suspend fun updateSelectedChats(owner: String, batch: InboxBatch): Int? =
+        operation<Int?>(null, "Could not confirm the changes. Refresh your chats.") {
+            val c = requireConnection()
+            val initial = state.value
+            check(c.client.userId() == owner && initial.canManageChats(owner) && batch.availableIn(initial.rooms))
+            var failed = 0
+            for (id in batch.ids) {
+                check(state.value.canManageChats(owner))
+                try {
+                    requireRoom(c, id).use { room ->
+                        val fresh = checkNotNull(roomSnapshot(c, room))
+                        check(fresh.id == id && fresh.membership == MessengerMembership.Joined)
+                        if (batch.action.needed(fresh)) when (batch.action) {
+                            InboxAction.Archive, InboxAction.Restore ->
+                                room.setIsLowPriority(batch.action == InboxAction.Archive, null)
+                            InboxAction.Read -> {
+                                room.markAsRead(org.matrix.rustcomponents.sdk.ReceiptType.READ_PRIVATE)
+                                room.setUnreadFlag(false)
+                            }
+                            InboxAction.Unread -> room.setUnreadFlag(true)
+                        }
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { failed++ }
+            }
+            refresh(c)
+            failed
+        }
+
     internal suspend fun changeInboxStatus(roomId: String, archived: Boolean? = null, unread: Boolean? = null): Boolean =
         operation(false, "Could not update this conversation. Check your connection.") {
             val c = requireConnection()

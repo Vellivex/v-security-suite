@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,7 +61,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -90,14 +93,14 @@ internal fun MessengerCallControls(state: MessengerState, start: (MessengerCallI
 }
 
 internal object CallColors {
-    val night = Color(0xFF0B1220)
-    val panel = Color(0xFF131F31)
-    val raised = Color(0xFF1B2A40)
-    val white = Color(0xFFF3F7FF)
-    val muted = Color(0xFFACBED4)
-    val mint = Color(0xFF64E6CD)
-    val violet = Color(0xFFA9AEFF)
-    val coral = Color(0xFFFF868D)
+    val night = VxInk
+    val panel = VxPanel
+    val raised = VxRaised
+    val white = VxWhite
+    val muted = VxMuted
+    val blue = VxBlue
+    val sky = VxSky
+    val coral = VxCoral
 }
 
 internal enum class CallSymbol { Phone, HangUp, Video, Mic, Flip, Group, Link, Lock }
@@ -164,7 +167,7 @@ internal fun CallIcon(symbol: CallSymbol, tint: Color, size: Dp = 21.dp) {
 @Composable
 internal fun CallAction(
     label: String, symbol: CallSymbol, modifier: Modifier = Modifier,
-    tint: Color = CallColors.mint, enabled: Boolean = true, solid: Boolean = false,
+    tint: Color = CallColors.blue, enabled: Boolean = true, solid: Boolean = false,
     stacked: Boolean = false, onClick: () -> Unit,
 ) {
     val foreground = when {
@@ -203,7 +206,7 @@ internal fun CallModes(group: Boolean, start: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CallAction(if (group) "Group voice call" else "Voice call", CallSymbol.Phone, Modifier.weight(1f)) { start(false) }
         CallAction(if (group) "Group video call" else "Video call", CallSymbol.Video, Modifier.weight(1f),
-            tint = CallColors.violet) { start(true) }
+            tint = CallColors.sky) { start(true) }
     }
 }
 
@@ -422,7 +425,7 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
         video = invite.video, onDismiss = decline, modifier = Modifier.testTag("incoming_call"),
         controls = {
             if (invite.video) CallAction("Answer without camera", CallSymbol.Phone,
-                Modifier.fillMaxWidth().testTag("incoming_call_audio_answer"), tint = CallColors.violet,
+                Modifier.fillMaxWidth().testTag("incoming_call_audio_answer"), tint = CallColors.sky,
                 enabled = canAnswer, onClick = answerWithoutCamera)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 CallAction("Decline", CallSymbol.HangUp, Modifier.weight(1f).heightIn(min = 56.dp)
@@ -463,12 +466,12 @@ private fun CallPortrait(name: String?, seed: String?) {
     val height = LocalConfiguration.current.screenHeightDp
     if (height < 510) return
     val compact = height < 670
-    Box(Modifier.size(if (compact) 84.dp else 132.dp).background(CallColors.mint.copy(alpha = .04f), CircleShape)
-        .border(1.dp, CallColors.mint.copy(alpha = .13f), CircleShape)
-        .padding(if (compact) 7.dp else 12.dp).background(CallColors.mint.copy(alpha = .07f), CircleShape)
-        .border(1.dp, CallColors.mint.copy(alpha = .26f), CircleShape), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(if (compact) 84.dp else 132.dp).background(CallColors.blue.copy(alpha = .04f), CircleShape)
+        .border(1.dp, CallColors.blue.copy(alpha = .13f), CircleShape)
+        .padding(if (compact) 7.dp else 12.dp).background(CallColors.blue.copy(alpha = .07f), CircleShape)
+        .border(1.dp, CallColors.blue.copy(alpha = .26f), CircleShape), contentAlignment = Alignment.Center) {
         if (name != null && seed != null) VxAvatar(name, seed, if (compact) 56.dp else 86.dp)
-        else CallIcon(CallSymbol.Lock, CallColors.mint, if (compact) 30.dp else 46.dp)
+        else CallIcon(CallSymbol.Lock, CallColors.blue, if (compact) 30.dp else 46.dp)
     }
 }
 
@@ -479,7 +482,7 @@ internal fun CallStage(
     modifier: Modifier = Modifier, connectedAt: Long? = null,
     controls: @Composable ColumnScope.() -> Unit, content: @Composable ColumnScope.() -> Unit,
 ) {
-    val accent = if (video) CallColors.violet else CallColors.mint
+    val accent = if (video) CallColors.sky else CallColors.blue
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(
         dismissOnClickOutside = false, usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
         Surface(modifier.fillMaxSize(), color = CallColors.night, contentColor = CallColors.white) {
@@ -512,6 +515,43 @@ internal fun EndCallAction(onClick: () -> Unit) {
 }
 
 @Composable
+private fun CallConnection(stage: DirectCallStage, relayOnly: Boolean) {
+    val connected = stage == DirectCallStage.Connected
+    val accent = when (stage) {
+        DirectCallStage.Connected -> CallColors.blue
+        DirectCallStage.Reconnecting, DirectCallStage.Retrying, DirectCallStage.RetryingSetup,
+        DirectCallStage.ServiceInterrupted -> Color(0xFFFFCD89)
+        else -> CallColors.sky
+    }
+    val shape = RoundedCornerShape(20.dp)
+    val width = if (connected) Modifier else Modifier.widthIn(max = 380.dp).fillMaxWidth()
+    Column(width.testTag("call_connection").semantics { liveRegion = LiveRegionMode.Polite }
+        .background(accent.copy(alpha = .09f), shape).border(1.dp, accent.copy(alpha = .18f), shape)
+        .padding(horizontal = 16.dp, vertical = if (connected) 7.dp else 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            if (connected) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(18.dp), accent)
+            else CallIcon(if (relayOnly) CallSymbol.Lock else CallSymbol.Phone, accent, 18.dp)
+            Text(if (relayOnly) "${stage.title} · Relay only" else stage.title, color = accent,
+                fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+        }
+        if (stage.step > 0) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            repeat(3) { step ->
+                val color = when {
+                    step + 1 < stage.step -> CallColors.blue
+                    step + 1 == stage.step -> accent
+                    else -> CallColors.raised
+                }
+                Box(Modifier.weight(1f).height(3.dp).background(color, CircleShape))
+            }
+        }
+        stage.detail?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = CallColors.white, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+@Composable
 private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) {
     CallStage(
         title = if (call.invite.video) "Video call" else "Voice call",
@@ -523,7 +563,7 @@ private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) 
                     enabled = call.connected || !call.muted, solid = call.muted, stacked = true, onClick = call::toggleMute)
                 if (call.invite.video && !call.withoutCamera) CallAction(
                     if (call.camera) "Camera off" else "Camera on", CallSymbol.Video, Modifier.weight(1f),
-                    tint = CallColors.violet, enabled = call.connected || call.camera, solid = !call.camera,
+                    tint = CallColors.sky, enabled = call.connected || call.camera, solid = !call.camera,
                     stacked = true, onClick = call::toggleCamera)
                 if (call.connected && call.invite.video && call.camera) CallAction("Flip", CallSymbol.Flip,
                     Modifier.weight(1f), tint = CallColors.white, stacked = true, onClick = call::switchCamera)
@@ -536,8 +576,7 @@ private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) 
         }
         Text(if (restricted) "Chats stay locked" else call.peer, style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
-        Text(if (call.relayOnly) "${call.stage} · Relay only" else call.stage,
-            color = if (call.connected) CallColors.mint else CallColors.muted, textAlign = TextAlign.Center)
+        CallConnection(call.stage, call.relayOnly)
         if (call.withoutCamera) Text("Your camera stays off for this call.", style = MaterialTheme.typography.bodySmall)
         call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },

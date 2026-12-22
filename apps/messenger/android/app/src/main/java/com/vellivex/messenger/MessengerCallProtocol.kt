@@ -38,6 +38,7 @@ internal class MessengerAnswerWindow(
         wallNow < expiresAt && elapsedNow - elapsedStart in 0L until duration
 }
 
+internal const val CALL_SETUP_MS = 40_000L
 internal const val CALL_RECONNECT_MS = 25_000L
 
 /** Remember only the current Android network handle for the lifetime of the call.
@@ -66,9 +67,16 @@ internal class CallNetworkChanges<T : Any> {
 internal class MessengerCallContinuity {
     var established = false
         private set
+    private var answeredAt: Long? = null
     private var interruptedAt: Long? = null
     private var handoffAt: Long? = null
     private var failedReads = 0
+
+    // The renderer's own timer only starts after capture succeeds. Bound the
+    // wait for the first offer, permission callback and first audio as well.
+    fun accepted(now: Long) {
+        if (!established && answeredAt == null) answeredAt = now
+    }
 
     fun mediaChanged(connected: Boolean, now: Long) {
         if (connected) {
@@ -85,12 +93,14 @@ internal class MessengerCallContinuity {
         if (established && handoffAt == null) handoffAt = now
     }
 
-    fun mediaTimeLeft(now: Long): Long? = interruptedAt?.let {
-        (CALL_RECONNECT_MS - (now - it)).coerceIn(0L, CALL_RECONNECT_MS)
+    fun mediaTimeLeft(now: Long): Long? {
+        val since = (if (established) interruptedAt else answeredAt) ?: return null
+        val limit = if (established) CALL_RECONNECT_MS else CALL_SETUP_MS
+        return (limit - (now - since)).coerceIn(0L, limit)
     }
 
     fun timedOut(started: Long, answered: Boolean, now: Long): Boolean {
-        if (!established) return answered && now - started >= CALL_INVITE_LIFETIME + 40_000L
+        if (!established && answered && now - started >= CALL_INVITE_LIFETIME + CALL_SETUP_MS) return true
         // Mirror the WebRTC watchdog even if its WebView timer is suspended in the background.
         return mediaTimeLeft(now) == 0L
     }

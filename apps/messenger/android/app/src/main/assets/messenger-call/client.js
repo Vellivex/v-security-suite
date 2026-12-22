@@ -7,7 +7,7 @@
   let watchdog, deadline, videoSender, mediaRelay, retryTimer, stopGathering;
   let restartAllowed = false, restarted = false, established = false, localNamesOnly = false;
   let interrupted = false, audioOnly = false, handoffTimer, probe;
-  let requestRecovery, stall;
+  let requestRecovery, stall, controlReady = false;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
@@ -97,8 +97,16 @@
     pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
     const transport = pc;
-    requestRecovery = window.VellivexCallControls?.attach(pc, caller, 0,
-      (seat,token) => bridge.callActivity(seat,token), {
+    controlReady = false;
+    requestRecovery = window.VellivexCallControls?.attach(pc, caller, 0, (seat,token) => {
+        if (closed || transport !== pc) return;
+        bridge.callActivity(seat,token);
+        // A slow signal delivery can put the greeting well after the answer.
+        if (token === 'ready') {
+          controlReady = true;
+          if (!caller && !established) reportStall();
+        } else if (token === 'left') controlReady = false;
+      }, {
         canRetry: () => !closed && transport === pc && caller && established && !interrupted &&
           restartAllowed && !restarted && stage === 'negotiated' && navigator.onLine !== false && playable(),
         retry() {
@@ -156,10 +164,13 @@
     }
     bridge.status('connecting');
   }
-  function playable() {
+  function audioPath(requireUnmuted) {
     return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
       (!pc.connectionState || pc.connectionState === 'connected') &&
-      remote.srcObject?.getAudioTracks().some(t => !t.muted && t.readyState === 'live');
+      remote.srcObject?.getAudioTracks().some(t => t.readyState === 'live' && (!requireUnmuted || !t.muted));
+  }
+  function playable() {
+    return audioPath(true);
   }
   function cancelProbe() {
     clearTimeout(handoffTimer);
@@ -171,31 +182,34 @@
   async function inboundAudio(transport) {
     try {
       const stats = await transport.getStats();
+      if (stats.size === 0) return null;
       let packets = 0;
       stats.forEach(row => {
-        if (row.type === 'inbound-rtp' && (row.kind || row.mediaType) === 'audio' &&
-            Number.isFinite(row.packetsReceived)) packets += row.packetsReceived;
+        if (row.type !== 'inbound-rtp' || (row.kind || row.mediaType) !== 'audio') return;
+        if (!Number.isFinite(row.packetsReceived) || row.packetsReceived < 0) packets = NaN;
+        else packets += row.packetsReceived;
       });
-      return packets;
+      return Number.isFinite(packets) ? packets : null;
     } catch { return null; }
   }
   async function reportStall() {
     if (caller || !requestRecovery || restarted || stage !== 'negotiated') return;
-    const transport = pc, check = {};
+    const transport = pc, check = {}, starting = !established;
+    if (starting && (!controlReady || stall)) return;
     stall = check;
-    const current = () => !closed && stall === check && pc === transport && interrupted &&
-      !restarted && stage === 'negotiated' && navigator.onLine !== false;
+    const current = () => !closed && stall === check && pc === transport && !restarted &&
+      (starting ? controlReady && !established : interrupted) && stage === 'negotiated' && navigator.onLine !== false;
     const initial = await inboundAudio(transport);
-    if (!current() || !(initial > 0)) return;
+    if (!current() || (starting ? initial !== 0 : !(initial > 0))) return;
     // Recheck even if the track is now muted. Only the other endpoint may
     // restart ICE. No packet counts or network details leave this renderer.
     const stillStalled = async () => {
       const packets = await inboundAudio(transport);
-      return current() && packets === initial;
+      return current() && packets === initial && (!starting || audioPath(false));
     };
     check.timer = setTimeout(async () => {
       if (await stillStalled()) requestRecovery(stillStalled);
-    }, 1800);
+    }, starting ? 6500 : 1800);
   }
   function verifyAudio(confirmRestart = false) {
     if (closed || probe || stage !== 'negotiated' || !playable()) return;
@@ -415,6 +429,10 @@
       restartAllowed = true;
       if (!established) retryTimer = setTimeout(restart, 6500);
     }
+    // If only the caller hears audio it cancels its setup timer. A live
+    // receiver with no first packet can use the same confirmed stall report
+    // over the existing channel. The original setup deadline still applies.
+    if (offer && !retry) reportStall();
     if (!established || interrupted) verifyAudio();
     // The answering phone may have kept receiving audio throughout the
     // restart. Confirm new packets to release its temporary setup lease

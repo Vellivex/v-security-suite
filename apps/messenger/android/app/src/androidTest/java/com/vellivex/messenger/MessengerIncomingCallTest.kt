@@ -395,6 +395,7 @@ class MessengerIncomingCallTest {
                 }
                 val held = withTimeout(20_000) { peer.outgoing.receive() }
                 assertEquals(if (outgoing) "accept" else "offer", JSONObject(held).getString("type"))
+                awaitText(if (outgoing) "Waiting for an answer…" else "Answer sent. Waiting for the caller’s phone.")
                 assertTrue("The call must still be negotiating", call.connectedAt == null && app.calls.current === call)
                 sleepDisplay()
                 withTimeout(10_000) {

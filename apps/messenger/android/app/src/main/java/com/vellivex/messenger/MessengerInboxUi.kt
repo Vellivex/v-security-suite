@@ -89,7 +89,7 @@ internal class InboxController(
 
 internal data class ChatPalette(val label: String, val backdrop: Color, val bubble: Color)
 internal val palettes = listOf(
-    ChatPalette("Midnight", Color(0xFF0B1220), Color(0xFF114B4E)),
+    ChatPalette("Midnight", VxInk, Color(0xFF254B55)),
     ChatPalette("Forest", Color(0xFF0B1C17), Color(0xFF185140)),
     ChatPalette("Ocean", Color(0xFF06142C), Color(0xFF1E4684)),
     ChatPalette("Orchid", Color(0xFF21162B), Color(0xFF603C74)),
@@ -106,7 +106,7 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
         val chips = FilterChipDefaults.filterChipColors(
-            containerColor = VxRaised, labelColor = VxMuted, selectedContainerColor = VxMint,
+            containerColor = VxRaised, labelColor = VxMuted, selectedContainerColor = VxBlue,
             selectedLabelColor = VxInk,
         )
         for (mode in InboxView.entries.filter { it != InboxView.Custom }) {

@@ -29,28 +29,29 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import java.util.Locale
 
-internal val VxInk = Color(0xFF0B1220)
-internal val VxPanel = Color(0xFF131F31)
-internal val VxRaised = Color(0xFF1B2A40)
-internal val VxMint = Color(0xFF64E6CD)
-internal val VxViolet = Color(0xFFA9AEFF)
-internal val VxWhite = Color(0xFFF3F7FF)
-internal val VxMuted = Color(0xFFACBED4)
+internal val VxInk = Color(0xFF0C151B)
+internal val VxPanel = Color(0xFF14212B)
+internal val VxRaised = Color(0xFF20323F)
+// Same blue as the launch icon and web/brand/vellivex-mark.svg.
+internal val VxBlue = Color(0xFFA5E5ED)
+internal val VxSky = Color(0xFF91C8FF)
+internal val VxWhite = Color(0xFFF0F6F9)
+internal val VxMuted = Color(0xFFAABCC7)
 internal val VxCoral = Color(0xFFFF868D)
 
 @Composable
 internal fun VxTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = VxMint, onPrimary = VxInk, primaryContainer = Color(0xFF154B4B),
-            onPrimaryContainer = Color(0xFFBFFFF3), secondary = VxViolet, onSecondary = VxInk,
+            primary = VxBlue, onPrimary = VxInk, primaryContainer = Color(0xFF254B55),
+            onPrimaryContainer = Color(0xFFD1F5FA), secondary = VxSky, onSecondary = VxInk,
             secondaryContainer = VxRaised, onSecondaryContainer = VxWhite,
             background = VxInk, onBackground = VxWhite, surface = VxPanel, onSurface = VxWhite,
             surfaceVariant = VxRaised, onSurfaceVariant = VxMuted, surfaceDim = VxInk,
-            surfaceContainerLowest = VxInk, surfaceContainerLow = Color(0xFF101A2C),
+            surfaceContainerLowest = VxInk, surfaceContainerLow = Color(0xFF101E28),
             surfaceContainer = VxPanel, surfaceContainerHigh = VxRaised,
-            surfaceContainerHighest = Color(0xFF253951), surfaceTint = VxMint,
-            outline = Color(0xFF697F9D), outlineVariant = Color(0xFF2A3A51),
+            surfaceContainerHighest = Color(0xFF28434E), surfaceTint = VxBlue,
+            outline = Color(0xFF6F8B9C), outlineVariant = Color(0xFF344956),
             error = Color(0xFFFFA0A5), onError = VxInk,
         ),
         shapes = Shapes(small = RoundedCornerShape(14.dp), medium = RoundedCornerShape(18.dp),
@@ -61,7 +62,7 @@ internal fun VxTheme(content: @Composable () -> Unit) {
 
 // Colour is decoration only. Trust, unread and call state always come from the room.
 private val avatarSwatches = listOf(
-    0xFF96F1D9 to 0xFF4EBFB8, 0xFFD7C8FF to 0xFFA091F3,
+    0xFFC1F4FA to 0xFF77C8D8, 0xFFD7C8FF to 0xFFA091F3,
     0xFFFFD7AD to 0xFFFF997C, 0xFFBCE5FF to 0xFF74AEFF,
     0xFFFFC9DC to 0xFFE48CBA, 0xFFE2F6B0 to 0xFF90CD8B,
 )
@@ -112,15 +113,15 @@ internal fun Modifier.vxContours() = clip(RoundedCornerShape(24.dp)).drawBehind 
             moveTo(.05f*w, h * (1.36f - t*.31f))
             cubicTo(w*(.82f-t*.1f), h*(1.18f-t*.75f), w*.56f, h*(-.56f+t*1.2f), w*1.1f, h*(.24f+t*.39f))
         }
-        drawPath(curve, Brush.horizontalGradient(listOf(Color.Transparent, VxViolet.copy(alpha=.11f),
-            VxMint.copy(alpha=.48f))), style = stroke)
+        drawPath(curve, Brush.horizontalGradient(listOf(Color.Transparent, VxSky.copy(alpha=.11f),
+            VxBlue.copy(alpha=.48f))), style = stroke)
     }
 }
 
 @Composable
 internal fun VxGreeting(title: String, compact: Boolean = false) {
     Box(Modifier.fillMaxWidth().vxContours().background(Brush.horizontalGradient(
-        listOf(Color(0xFF162439), Color(0xFF234958).copy(alpha=.44f))))
+        listOf(Color(0xFF1B2D3B), Color(0xFF234958).copy(alpha=.44f))))
         .padding(horizontal = 21.dp, vertical = if (compact) 15.dp else 24.dp)) {
         Text(title, fontSize = if (compact) 28.sp else 36.sp, lineHeight = if (compact) 32.sp else 40.sp,
             fontWeight = FontWeight.SemiBold, letterSpacing = (-1.1).sp, color = VxWhite)
@@ -147,9 +148,9 @@ internal fun VxDockButton(label: String, action: () -> Unit, selected: Boolean =
         .clickable(role = Role.Button, onClick = action).padding(5.dp, 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         androidx.compose.runtime.CompositionLocalProvider(
-            LocalContentColor provides if (selected) VxMint else VxMuted) {
+            LocalContentColor provides if (selected) VxBlue else VxMuted) {
             Box(Modifier.size(46.dp,28.dp).clip(CircleShape)
-                .background(if (selected) VxMint.copy(alpha=.12f) else Color.Transparent),
+                .background(if (selected) VxBlue.copy(alpha=.12f) else Color.Transparent),
                 contentAlignment = Alignment.Center) { icon() }
             Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
         }
@@ -160,10 +161,10 @@ internal fun VxDockButton(label: String, action: () -> Unit, selected: Boolean =
 internal fun VxEmptyArt() {
     Canvas(Modifier.size(160.dp, 110.dp)) {
         val u = size.width / 160
-        drawCircle(Brush.radialGradient(listOf(VxMint.copy(alpha=.16f), Color.Transparent)), 70*u)
-        drawCircle(VxViolet.copy(alpha=.38f), 52*u, style = Stroke(.9f*u))
-        drawCircle(VxMint, 3.5f*u, Offset(31*u,37*u))
-        drawCircle(VxViolet, 2.6f*u, Offset(120*u,20*u))
+        drawCircle(Brush.radialGradient(listOf(VxBlue.copy(alpha=.16f), Color.Transparent)), 70*u)
+        drawCircle(VxSky.copy(alpha=.38f), 52*u, style = Stroke(.9f*u))
+        drawCircle(VxBlue, 3.5f*u, Offset(31*u,37*u))
+        drawCircle(VxSky, 2.6f*u, Offset(120*u,20*u))
         fun bubble(x: Float, y: Float, side: Float, colour: Color) {
             drawRoundRect(colour, Offset(x*u,y*u), Size(64*u,43*u), CornerRadius(15*u))
             val corner = x + if (side > 0) 55 else 9
@@ -175,7 +176,7 @@ internal fun VxEmptyArt() {
             }, colour)
             repeat(3) { drawCircle(VxInk, 3.2f*u, Offset((x+20+it*12)*u,(y+21)*u)) }
         }
-        bubble(38f, 22f, -1f, VxViolet)
-        bubble(68f, 46f, 1f, VxMint)
+        bubble(38f, 22f, -1f, VxSky)
+        bubble(68f, 46f, 1f, VxBlue)
     }
 }

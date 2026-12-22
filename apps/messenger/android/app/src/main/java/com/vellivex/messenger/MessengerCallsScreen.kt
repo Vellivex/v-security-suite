@@ -263,14 +263,14 @@ internal fun VxCallsContent(
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Calls", Modifier.weight(1f), fontSize = 31.sp, lineHeight = 38.sp,
                     fontWeight = FontWeight.Bold, letterSpacing = (-.8).sp)
-                TextButton(onClick = close) { Text("Messages", color = CallColors.mint) }
+                TextButton(onClick = close) { Text("Messages", color = CallColors.blue) }
             }
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        DirectoryAction("New call group", CallSymbol.Group, CallColors.mint, Modifier.weight(1f), newGroup)
-                        DirectoryAction("Open call link", CallSymbol.Link, CallColors.violet, Modifier.weight(1f), toggleLink)
+                        DirectoryAction("New call group", CallSymbol.Group, CallColors.blue, Modifier.weight(1f), newGroup)
+                        DirectoryAction("Open call link", CallSymbol.Link, CallColors.sky, Modifier.weight(1f), toggleLink)
                     }
                 }
                 if (pasting) item {
@@ -322,7 +322,7 @@ internal fun VxCallsContent(
                 if (rooms.isEmpty()) item {
                     Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(22.dp)).padding(22.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        CallIcon(CallSymbol.Lock, CallColors.mint, 32.dp)
+                        CallIcon(CallSymbol.Lock, CallColors.blue, 32.dp)
                         Text("Verify a contact in Messages to make your first call.", color = CallColors.muted)
                         Button(onClick = close) { Text("Go to Messages") }
                     }
@@ -340,7 +340,7 @@ internal fun VxCallsContent(
                                     style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                                 if (room.hasConferenceCall || room.id in shortcuts)
                                     Text(if (room.hasConferenceCall) "Call in progress" else "Recent",
-                                        style = MaterialTheme.typography.labelMedium, color = CallColors.mint)
+                                        style = MaterialTheme.typography.labelMedium, color = CallColors.blue)
                             }
                         }
                         if (option != CallOption.Private) Text(option.description, style = MaterialTheme.typography.bodySmall,
@@ -354,7 +354,7 @@ internal fun VxCallsContent(
                                 CallAction("Voice", CallSymbol.Phone, Modifier.weight(1f), enabled = option.mayShare) {
                                     call(room, peer, false)
                                 }
-                                CallAction("Video", CallSymbol.Video, Modifier.weight(1f), tint = CallColors.violet,
+                                CallAction("Video", CallSymbol.Video, Modifier.weight(1f), tint = CallColors.sky,
                                     enabled = option.mayShare) { call(room, peer, true) }
                             }
                             Surface(onClick = { share(room) }, enabled = option.mayShare,

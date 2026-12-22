@@ -22,6 +22,9 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.longClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -41,7 +44,7 @@ class MessengerVisualTest {
     @get:Rule val compose = createComposeRule()
 
     private enum class Screen(val file: String) {
-        SignIn("sign-in"), Inbox("inbox"), Chat("chat"), Calls("calls"), Requests("requests"), Empty("empty")
+        SignIn("sign-in"), Inbox("inbox"), Select("select"), Chat("chat"), Calls("calls"), Requests("requests"), Empty("empty")
     }
 
     private val owner = "@rowan:example.test"
@@ -106,6 +109,10 @@ class MessengerVisualTest {
             newSdkClientBuilder = { error("Visual tests must stay offline") })
         try {
             val inbox = InboxController(owner, repository, initial = local) { error("Unexpected account operation") }
+            val drafts = MessengerTextDrafts(owner)
+            drafts.sync(requireNotNull(kit.textDraftAudience(owner)),
+                MessengerTextDraftEditor().apply { text = "Only in the composer" }, drafts.generation,
+                ChatTimerChoice(null), false, false, false)
             val thread = conversation()
             val shortcuts = listOf(ivy.id, walkers.id, kit.id)
             val calls = state.rooms.filter { it.permitsCallLink() }
@@ -119,11 +126,12 @@ class MessengerVisualTest {
                         Surface(Modifier.fillMaxSize().clipToBounds().testTag("visual-fixture"),
                             color = MaterialTheme.colorScheme.background,
                             contentColor = MaterialTheme.colorScheme.onBackground) {
-                            CompositionLocalProvider(LocalInbox provides if (screen == Screen.SignIn) null else inbox) {
+                            CompositionLocalProvider(LocalInbox provides if (screen == Screen.SignIn) null else inbox,
+                                LocalTextDrafts provides drafts) {
                                 key(screen) {
                                     when (screen) {
                                         Screen.SignIn -> SignInContent(state = MessengerState(), reset = {}, nearby = {})
-                                        Screen.Inbox, Screen.Requests, Screen.Empty -> Inbox(
+                                        Screen.Inbox, Screen.Select, Screen.Requests, Screen.Empty -> Inbox(
                                             if (screen == Screen.Empty) state.copy(rooms = emptyList()) else state,
                                             profile = {}, newChat = {}, nearby = {}, open = {}, refresh = {})
                                         Screen.Chat -> Chat(thread, back = {}, send = { _, _ -> }, retry = {},
@@ -146,7 +154,16 @@ class MessengerVisualTest {
                 }
                 compose.waitForIdle()
                 when (next) {
-                    Screen.Inbox -> compose.onNodeWithText(walkers.title).assertIsDisplayed()
+                    Screen.Inbox -> {
+                        compose.onNodeWithText(walkers.title).assertIsDisplayed()
+                        compose.onNodeWithText("Only in the composer").assertDoesNotExist()
+                    }
+                    Screen.Select -> {
+                        compose.onNodeWithText(ivy.title).performTouchInput { longClick() }
+                        compose.onNodeWithText(walkers.title).performClick()
+                        compose.onNodeWithText("2 selected").assertIsDisplayed()
+                        compose.onNodeWithText("Read").assertIsDisplayed()
+                    }
                     Screen.Chat -> {
                         compose.onNodeWithContentDescription("Send message").assertIsDisplayed()
                         compose.onNodeWithText(thread.messages.last().text).assertIsDisplayed()

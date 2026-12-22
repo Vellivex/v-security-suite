@@ -223,8 +223,8 @@ class MessengerOnboardingFlowTest {
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
             }
-            if (seedVersion == 31L || seedVersion == 32L) {
-                seedLocalUpgradeData(device, deviceId, roomId, withRules = seedVersion == 32L)
+            if (seedVersion == 31L || seedVersion == 32L || seedVersion == 33L) {
+                seedLocalUpgradeData(device, deviceId, roomId, withRules = seedVersion != 31L)
             }
             if (checksUpgradeFingerprint(seedVersion)) {
                 val fingerprintFile = upgradeStateFile()
@@ -274,7 +274,8 @@ class MessengerOnboardingRestartTest {
                 "31" -> 31L
                 "32" -> 32L
                 "33" -> 33L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 33")
+                "34" -> 34L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 34")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -308,8 +309,8 @@ class MessengerOnboardingRestartTest {
             compose.waitForText(UI_MESSAGE)
             compose.onNodeWithText(UI_MESSAGE).assertIsDisplayed()
             compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertDoesNotExist()
-            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L) {
-                runBlocking { verifyLocalUpgradeData(device, withRules = upgradeFromVersion == 32L) }
+            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L || upgradeFromVersion == 33L) {
+                runBlocking { verifyLocalUpgradeData(device, withRules = upgradeFromVersion != 31L) }
             }
         } else {
             compose.waitForText(RECOVERED_HISTORY_NOTE)
@@ -326,7 +327,7 @@ class MessengerOnboardingRestartTest {
 }
 
 private fun checksUpgradeFingerprint(version: Long?) =
-    version == 5L || version == 20L || (version != null && version in 22L..32L)
+    version == 5L || version == 20L || (version != null && version in 22L..33L)
 
 private const val LEGACY_FOLDER = "Saved before update"
 private const val RULE_FOLDER = "Filtered before update"
@@ -773,7 +774,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "30" -> 30L
         "31" -> 31L
         "32" -> 32L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 32")
+        "33" -> 33L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 33")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))

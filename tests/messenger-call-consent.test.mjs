@@ -607,11 +607,18 @@ test('a failed or delayed audio sample cannot revive a closed call',async()=>{
 
 // Two direct endpoints, with the actual v1 control protocol and a manually
 // delivered wire so that we can inject delays, old messages and concurrency.
-async function linkedRoute(caller, {ready=true,allowRestart=true}={}) {
+async function linkedRoute(caller, {ready=true,allowRestart=true,awaitingAudio=false}={}) {
   const wire=[];
   const channel={label:'vellivex-call-events-v1',readyState:'connecting',bufferedAmount:0,
     send:value=>wire.push(value),close(){this.readyState='closed';this.onclose();}};
-  const p=await establishedRoute(caller,allowRestart,channel);
+  const p=awaitingAudio ? routeEndpoint({channel}) : await establishedRoute(caller,allowRestart,channel);
+  if(awaitingAudio){
+    await p.start(false);
+    p.peer=p.peers[0];
+    p.incoming.muted=true;
+    p.peer.receive(0);
+    await settle();
+  }
   if(!caller) p.peer.ondatachannel({channel});
   const receive=data=>channel.onmessage({data});
   if(ready){
@@ -619,10 +626,87 @@ async function linkedRoute(caller, {ready=true,allowRestart=true}={}) {
     receive('hello');
     assert.deepEqual(wire.splice(0),['hello']);
     assert.deepEqual(p.activities,[[0,'ready']]);
-    assert.equal(p.timers.size,0);
+    if(awaitingAudio)await settle();
+    if(!awaitingAudio)assert.equal(p.timers.size,0);
   }
   return {...p,wire,channel,receive};
 }
+
+test('a recipient with working controls but no first audio packet can request the shared setup restart',async()=>{
+  const a=await linkedRoute(true),b=await linkedRoute(false,{awaitingAudio:true});
+  b.window.callMute(true);
+  const deadline=[...b.timers].find(([,ms])=>ms===35000)[0];
+  await b.tick(6500);
+  assert.deepEqual(b.wire,['stall']);
+  assert.deepEqual(b.statuses,['connecting']);
+  a.receive(b.wire[0]);
+  assert.deepEqual(a.wire,['check']);
+  b.receive(a.wire[0]);await settle();
+  assert.deepEqual(b.wire,['stall','still']);
+  a.receive(b.wire[1]);await settle();
+  assert.equal(a.sent[1].restart,true);
+  b.window.callReceive(a.sent[1]);await settle();
+  assert.equal(b.sent[2].restart,true);
+  assert.equal(b.timers.get(deadline),35000,'the original setup deadline stays in force');
+  assert.ok(!b.statuses.includes('connected'));
+  a.window.callReceive(b.sent[2]);await settle();
+  b.peer.packets=1;
+  b.incoming.muted=false;
+  b.incoming.onunmute();await settle();
+  a.peer.packets++;
+  await a.tick(300);
+  for(const p of [a,b]){
+    assert.equal(p.statuses.at(-1),'connected');
+    assert.equal(p.timers.size,0);
+    assert.equal(p.captures.length,1);
+    assert.equal(p.audio.enabled,p===a);
+    assert.equal(p.peer.config.iceServers.length,0);
+    p.peer.fail();
+    assert.deepEqual([...p.timers.values()],[25000]);
+    p.window.callStop();
+  }
+  assert.deepEqual(a.sent.map(x=>x.type),['offer','offer']);
+  assert.deepEqual(b.sent.map(x=>x.type),['accept','answer','answer']);
+});
+
+test('a late control greeting starts the first-audio check without renewing the setup deadline',async()=>{
+  const b=await linkedRoute(false,{awaitingAudio:true,ready:false});
+  const deadline=[...b.timers].find(([,ms])=>ms===35000)[0];
+  assert.deepEqual([...b.timers.values()],[35000]);
+  b.elapse(8000);
+  b.channel.readyState='open';
+  b.receive('hello');b.receive('hello');await settle();
+  await b.tick(6500);
+  assert.deepEqual(b.wire,['hello','stall']);
+  assert.equal(b.timers.get(deadline),35000);
+  await b.tick(35000);
+  b.receive('check');await settle();
+  assert.deepEqual(b.wire,['hello','stall']);
+  assert.equal(b.timers.size,0);
+  assert.equal(b.sent.length,2);
+  assert.deepEqual(b.failures,['network']);
+});
+
+test('late first audio, unavailable evidence or a closed call cannot confirm a startup stall',async()=>{
+  for(const state of ['arrived','late','offline','no stats','empty stats','invalid stats','closed','ended track']){
+    const b=await linkedRoute(false,{awaitingAudio:true});
+    if(state==='arrived')b.peer.packets++;
+    if(state==='offline')b.navigator.onLine=false;
+    if(state==='no stats')b.peer.getStats=async()=>{throw Error('unsupported');};
+    if(state==='empty stats')b.peer.getStats=async()=>new Map();
+    if(state==='invalid stats')b.peer.packets=undefined;
+    if(state==='ended track')b.incoming.readyState='ended';
+    await b.tick(6500);
+    if(state==='closed')b.window.callStop();
+    if(state==='late')b.peer.packets++;
+    b.receive('check');await settle();
+    assert.deepEqual(b.wire,['late','closed'].includes(state)?['stall']:[],state);
+    assert.equal(b.sent.length,2);
+    assert.ok(!b.statuses.includes('connected'));
+    b.window.callStop();
+    assert.equal(b.timers.size,0);
+  }
+});
 async function recipientStalls(p){
   p.window.callNetworkChanged();
   await settle();

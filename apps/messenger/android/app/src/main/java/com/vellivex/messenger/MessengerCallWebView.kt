@@ -34,7 +34,6 @@ import java.io.ByteArrayInputStream
 
 private const val CALL_ORIGIN = "https://appassets.androidplatform.net"
 private const val CALL_DOCUMENT = "$CALL_ORIGIN/call.html"
-private const val SETUP_LIMIT_MS = 40_000L
 
 // Only a .local UDP host candidate needs multicast DNS. Do not resolve or
 // retain names, IP addresses or candidate lists outside WebRTC.
@@ -111,7 +110,7 @@ private class CallSetupResources(private val context: Context, private val handl
             "accept" -> {
                 if (accepted) return
                 accepted = true
-                start(SETUP_LIMIT_MS)
+                start(CALL_SETUP_MS)
             }
             "offer", "answer" -> {
                 if (!accepted || multicast != null || !needsCallMulticast(signal.optString("sdp"), relayOnly)) return
