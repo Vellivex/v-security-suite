@@ -50,6 +50,8 @@ try {
     ['voice',[false,[true,true]]],['video',[true,[true,true]]],
     ['caller',[true,[true,true],[null,'audioOnly'],false,-1,'caller']],
     ['recipient',[true,[true,true],[null,'audioOnly'],false,-1,'recipient']],
+    ['caller-outage',[true,[true,true],[null,'audioOnly'],false,-1,'caller']],
+    ['recipient-outage',[true,[true,true],[null,'audioOnly'],false,-1,'recipient']],
     ['pair',[false,[true,true],[null,null],true]],
     ['both-silent',[false,[true,true]]],['caller-silent',[false,[true,true]]],['recipient-silent',[false,[true,true]]],
   ]);
@@ -306,7 +308,20 @@ try {
         });
         // Drain packets in flight before sending the network hint.
         await pages[0].waitForTimeout(650);
+        const outage = turnCase && turnCase.endsWith('-outage');
+        if (outage) {
+          await contexts[receiver].setOffline(true);
+          await pages[receiver].waitForFunction(()=>navigator.onLine===false,undefined,{timeout:3000});
+        }
         await pages[receiver].evaluate(()=>{window.callNetworkChanged(); window.callNetworkChanged();});
+        if (outage) {
+          await pages[receiver].waitForTimeout(4500);
+          assert.equal(signals[0].includes('offer-restart'),false);
+          assert.equal(await pages[receiver].evaluate(()=>window.testStatus),'reconnecting');
+          await contexts[receiver].setOffline(false);
+          await pages[receiver].waitForFunction(()=>navigator.onLine===true,undefined,{timeout:3000});
+          await pages[receiver].evaluate(()=>window.callNetworkChanged());
+        }
         const until = Date.now()+20000;
         while (!signals[1].includes('answer-restart')) {
           assert.deepEqual(failures,[]);

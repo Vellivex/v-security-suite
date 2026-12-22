@@ -18,7 +18,7 @@ if(mixed && (group || probeMode)) throw Error('Transport checks require direct c
 // each independent case a clean bounded server. A call, its two peers and
 // the entire ICE restart always share one server and one set of quotas.
 const cases=group || probeMode ? [''] : ['voice','video','caller','recipient'];
-if(mixed && !tcpFallback) cases.push('pair','both-silent','caller-silent','recipient-silent');
+if(mixed && !tcpFallback) cases.push('pair','both-silent','caller-silent','recipient-silent','caller-outage','recipient-outage');
 for(const scenario of cases) await runFixture(scenario);
 
 async function runFixture(scenario) {

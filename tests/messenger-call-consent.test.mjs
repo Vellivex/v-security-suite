@@ -1343,6 +1343,54 @@ test('late first audio, unavailable evidence or a closed call cannot confirm a s
     assert.equal(b.timers.size,0);
   }
 });
+test('after an outage the answering phone can request recovery with a new baseline and the same watchdog',async()=>{
+  const b=await linkedRoute(false);
+  b.navigator.onLine=false;
+  b.listeners.offline();
+  b.window.callNetworkChanged();
+  await settle();
+  await b.tick(1500);
+  const alarm=[...b.timers].find(([,ms])=>ms===25000)[0];
+  assert.ok(![...b.timers.values()].includes(1800));
+  assert.deepEqual(b.wire,[]);
+  b.navigator.onLine=true;
+  b.listeners.online();b.listeners.online();b.window.callNetworkChanged();await settle();
+  assert.equal([...b.timers.values()].filter(ms=>ms===1800).length,1);
+  assert.equal(b.timers.get(alarm),25000);
+  await b.tick(1800);
+  assert.deepEqual(b.wire,['stall']);
+  b.receive('check');await settle();
+  assert.deepEqual(b.wire,['stall','still']);
+  b.listeners.offline();b.listeners.online();await settle();
+  await b.tick(1800);
+  assert.deepEqual(b.wire,['stall','still']);
+  assert.equal(b.timers.get(alarm),25000);
+  b.window.callStop();
+  b.listeners.online();await settle();
+  assert.equal(b.timers.size,0);
+});
+
+test('a network loss before first audio retires the old check and permits only fresh proof on return',async()=>{
+  for(const live of [true,false]){
+    const b=await linkedRoute(false,{awaitingAudio:true});
+    const alarm=[...b.timers].find(([,ms])=>ms===35000)[0];
+    b.navigator.onLine=false;
+    b.listeners.offline();
+    await b.window.callCheckAudio();await settle();
+    assert.ok(![...b.timers.values()].includes(6500));
+    b.navigator.onLine=true;
+    b.listeners.online();b.window.callNetworkChanged();await settle();
+    assert.equal([...b.timers.values()].filter(ms=>ms===6500).length,1);
+    if(live)b.peer.packets++;
+    await b.tick(6500);
+    b.receive('check');await settle();
+    assert.deepEqual(b.wire,live?[]:['stall','still']);
+    assert.equal(b.timers.get(alarm),35000);
+    b.window.callStop();
+    assert.equal(b.timers.size,0);
+  }
+});
+
 async function recipientStalls(p){
   p.window.callNetworkChanged();
   await settle();

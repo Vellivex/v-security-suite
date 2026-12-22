@@ -273,9 +273,8 @@
   function cancelProbe() {
     clearTimeout(handoffTimer);
     clearTimeout(probe?.timer);
-    clearTimeout(stall?.timer);
+    forgetStall();
     probe = null;
-    stall = null;
     audioSample = null;
   }
   function audioPackets(stats) {
@@ -310,13 +309,25 @@
       return packets === undefined ? missing : packets;
     } catch { return !closed && player === output && transport === pc ? missing : null; }
   }
+  function forgetStall() {
+    clearTimeout(stall?.timer);
+    stall = null;
+  }
   async function reportStall() {
-    if (caller || !requestRecovery || restarted || stage !== 'negotiated') return;
+    if (closed || caller || !requestRecovery || restarted || stage !== 'negotiated' ||
+        navigator.onLine === false) return;
     const transport = pc, check = {}, starting = !established;
     if (starting && (!controlReady || stall)) return;
     stall = check;
-    const current = () => !closed && stall === check && pc === transport && !restarted &&
-      (starting ? controlReady && !established : interrupted) && stage === 'negotiated' && navigator.onLine !== false;
+    const current = () => {
+      if (stall !== check) return false;
+      if (navigator.onLine === false) {
+        forgetStall();
+        return false;
+      }
+      return !closed && pc === transport && !restarted &&
+        (starting ? controlReady && !established : interrupted) && stage === 'negotiated';
+    };
     const initial = await inboundAudio(transport);
     // An empty first read during startup is inconclusive. Let the next
     // native check obtain a baseline without inventing a zero or a stall.
@@ -403,7 +414,17 @@
     handoffTimer = setTimeout(interrupt, 1500);
     verifyAudio(confirmRestart);
   }
-  window.callNetworkChanged = () => networkChanged();
+  function resumeRecipientCheck() {
+    // A network outage can invalidate a sample while the control channel
+    // survives. Require a fresh baseline on return. Keep the original
+    // watchdog, consent, request budget and caller-led restart.
+    if (!caller && controlReady && !stall && (!established || interrupted)) reportStall();
+  }
+  window.callNetworkChanged = () => {
+    networkChanged();
+    resumeRecipientCheck();
+  };
+  window.addEventListener('offline', forgetStall);
   window.addEventListener('online', window.callNetworkChanged);
   // Android and ICE can both keep reporting a working transport when only
   // one direction of audio has stopped. Sample on the existing native poll
@@ -413,7 +434,7 @@
     if (closed || !pc || stage !== 'negotiated' || audioSample?.pending) return;
     // A first unmute may precede readable stats. The pending playback probe
     // must not prevent a fresh baseline for a confirmed one-way setup stall.
-    if (!established && !caller && controlReady && !stall) reportStall();
+    resumeRecipientCheck();
     if (probe) return;
     if (!established || interrupted) {
       // Do not depend on a delayed track, unmute or connection event after
