@@ -1,0 +1,172 @@
+package com.vellivex.messenger
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.util.Calendar
+import java.util.UUID
+import kotlin.math.roundToInt
+import kotlinx.coroutines.runBlocking
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Opt-in screenshots of fictional content in the Compose test activity. No application window is captured. */
+@RunWith(AndroidJUnit4::class)
+@OptIn(ExperimentalTestApi::class)
+class MessengerVisualTest {
+    @get:Rule val compose = createComposeRule()
+
+    private enum class Screen(val file: String) {
+        SignIn("sign-in"), Inbox("inbox"), Chat("chat"), Calls("calls"), Requests("requests"), Empty("empty")
+    }
+
+    private val owner = "@rowan:example.test"
+    private val joined = MessengerMembership.Joined
+    private fun direct(id: String, name: String) = MessengerRoom(
+        "!$id:example.test", name, "@$id:example.test", joined, encrypted = true, peerVerified = true,
+        contactKeyRevision = ContactKeyRevision("fixture-$id"),
+    )
+
+    private val ivy = direct("ivy", "Ivy Bennett").copy(pinned = true)
+    private val kit = direct("kit", "Kit Morgan").copy(unread = true)
+    private val bea = direct("bea", "Beatrice Lane")
+    private val walkers = MessengerRoom(
+        "!walks:example.test", "Sunday walkers", null, joined, encrypted = true, peerVerified = true,
+        isGroup = true, canReadHistory = true, unread = true,
+        members = listOf(
+            MessengerGroupMember(owner, joined, true, "\$joined-rowan", "Rowan Hill"),
+            MessengerGroupMember(requireNotNull(ivy.peerId), joined, true, "\$joined-ivy", ivy.title),
+            MessengerGroupMember(requireNotNull(kit.peerId), joined, true, "\$joined-kit", kit.title),
+        ),
+    )
+    private val state = MessengerState(
+        userId = owner, connection = MessengerConnection.Synced, recovery = MessengerRecovery.Ready,
+        rooms = listOf(ivy, walkers, kit, bea, direct("leila", "Leila Shaw"), direct("milo", "Milo Hart"),
+            direct("nia", "Nia Ellis").copy(membership = MessengerMembership.Invited, peerVerified = false,
+                contactKeyRevision = null)),
+    )
+    private val local = PersonalInbox(
+        name = "Rowan Hill", folders = mapOf("Weekends" to setOf(ivy.id, walkers.id, kit.id)),
+        separateRequests = true, privateContacts = mapOf(requireNotNull(bea.peerId) to
+            PrivateContact(requireNotNull(bea.contactKeyRevision).localReference(), "Auntie Bea", "")),
+    )
+
+    private fun conversation(): MessengerState {
+        val start = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 9)
+            set(Calendar.MINUTE, 12)
+        }.timeInMillis
+        fun line(minute: Int, own: Boolean, text: String) = MessengerMessage(
+            id = "\$line-$minute", sender = if (own) owner else requireNotNull(ivy.peerId), text = text,
+            timestampMillis = start + minute * 60_000L, own = own, deviceDelivered = own,
+            delivery = if (own) MessengerDelivery.Sent else MessengerDelivery.Received,
+        )
+        return state.copy(selectedRoomId = ivy.id, messages = listOf(
+            line(0, false, "Still up for a walk on Sunday?"),
+            line(1, true, "Definitely! Shall we take the path by the river?"),
+            line(3, false, "Perfect. Meet by the old bridge at ten?"),
+            line(4, true, "See you there. I’ll bring coffee.").copy(reactions = listOf(MessengerReaction("❤️", 1, false))),
+            line(6, false, "I’ll bring the cinnamon buns!"),
+        ))
+    }
+
+    @Test fun syntheticPhoneScreens() {
+        val width = InstrumentationRegistry.getArguments().getString("visualWidth").orEmpty()
+        assumeTrue(width.isNotEmpty())
+        require(width == "320" || width == "390")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val pixels = (width.toInt() * context.resources.displayMetrics.density).roundToInt()
+        val output = File(context.noBackupFilesDir, "visual-fixtures")
+        check(output.isDirectory || output.mkdirs())
+        val repository = MatrixRepository(context, "visual-${UUID.randomUUID()}",
+            newSdkClientBuilder = { error("Visual tests must stay offline") })
+        try {
+            val inbox = InboxController(owner, repository, initial = local) { error("Unexpected account operation") }
+            val thread = conversation()
+            val shortcuts = listOf(ivy.id, walkers.id, kit.id)
+            val calls = state.rooms.filter { it.permitsCallLink() }
+                .sortedWith(compareBy<MessengerRoom> { shortcuts.indexOf(it.id).takeIf { n -> n >= 0 } ?: 99 }
+                    .thenBy { it.title })
+            check(walkers in calls)
+            var screen by mutableStateOf(Screen.SignIn)
+            compose.setContent {
+                VxTheme {
+                    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                        Surface(Modifier.fillMaxSize().clipToBounds().testTag("visual-fixture"),
+                            color = MaterialTheme.colorScheme.background,
+                            contentColor = MaterialTheme.colorScheme.onBackground) {
+                            CompositionLocalProvider(LocalInbox provides if (screen == Screen.SignIn) null else inbox) {
+                                key(screen) {
+                                    when (screen) {
+                                        Screen.SignIn -> SignInContent(state = MessengerState(), reset = {}, nearby = {})
+                                        Screen.Inbox, Screen.Requests, Screen.Empty -> Inbox(
+                                            if (screen == Screen.Empty) state.copy(rooms = emptyList()) else state,
+                                            profile = {}, newChat = {}, nearby = {}, open = {}, refresh = {})
+                                        Screen.Chat -> Chat(thread, back = {}, send = { _, _ -> }, retry = {},
+                                            verify = {}, join = {}, callControls = { MessengerCallControls(thread) {} },
+                                            media = ChatMediaActions(attach = {}, preview = {}, save = {}),
+                                            actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> }))
+                                        Screen.Calls -> VxCallsContent(rooms = calls, online = true, shortcuts = shortcuts,
+                                            services = CallServices.Three)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (next in Screen.entries) {
+                compose.runOnIdle {
+                    inbox.choose(if (next == Screen.Requests) InboxView.Requests else InboxView.All)
+                    screen = next
+                }
+                compose.waitForIdle()
+                when (next) {
+                    Screen.Inbox -> compose.onNodeWithText(walkers.title).assertIsDisplayed()
+                    Screen.Chat -> {
+                        compose.onNodeWithContentDescription("Send message").assertIsDisplayed()
+                        compose.onNodeWithText(thread.messages.last().text).assertIsDisplayed()
+                    }
+                    Screen.Requests -> compose.onNodeWithText("Review request").assertIsDisplayed()
+                    Screen.Empty -> compose.onNodeWithContentDescription("Search chats").assertIsDisplayed()
+                    Screen.Calls -> compose.onNodeWithText("New call group").assertIsDisplayed()
+                    Screen.SignIn -> Unit
+                }
+                val bitmap = compose.onNodeWithTag("visual-fixture", useUnmergedTree = true)
+                    .captureToImage().asAndroidBitmap()
+                check(bitmap.width == pixels && bitmap.height > bitmap.width) {
+                    "Expected a ${width}dp portrait viewport, got ${bitmap.width} × ${bitmap.height} px"
+                }
+                File(output, "${next.file}-$width.png").outputStream().use {
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            }
+        } finally {
+            runBlocking { repository.close() }
+        }
+    }
+}

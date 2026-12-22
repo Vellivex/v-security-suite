@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -43,10 +45,11 @@ internal val LocalInbox = staticCompositionLocalOf<InboxController?> { null }
 
 internal class InboxController(
     val owner: String, val repository: MatrixRepository,
+    initial: PersonalInbox? = null,
     private val launch: (suspend () -> Unit) -> Unit,
 ) {
     var wallpaperPicker by mutableStateOf<(() -> Unit)?>(null)
-    var value by mutableStateOf<PersonalInbox?>(null)
+    var value by mutableStateOf<PersonalInbox?>(initial)
         private set
     var view by mutableStateOf(InboxView.All)
         private set
@@ -86,7 +89,7 @@ internal class InboxController(
 
 internal data class ChatPalette(val label: String, val backdrop: Color, val bubble: Color)
 internal val palettes = listOf(
-    ChatPalette("Midnight", Color(0xFF0C151B), Color(0xFF254B55)),
+    ChatPalette("Midnight", Color(0xFF0B1220), Color(0xFF114B4E)),
     ChatPalette("Forest", Color(0xFF0B1C17), Color(0xFF185140)),
     ChatPalette("Ocean", Color(0xFF06142C), Color(0xFF1E4684)),
     ChatPalette("Orchid", Color(0xFF21162B), Color(0xFF603C74)),
@@ -102,12 +105,16 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
     val requests = state.rooms.count { it.membership == MessengerMembership.Invited }
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+        val chips = FilterChipDefaults.filterChipColors(
+            containerColor = VxRaised, labelColor = VxMuted, selectedContainerColor = VxMint,
+            selectedLabelColor = VxInk,
+        )
         for (mode in InboxView.entries.filter { it != InboxView.Custom }) {
-            FilterChip(selected = mode == inbox.view, onClick = { inbox.choose(mode) },
+            FilterChip(selected = mode == inbox.view, shape = CircleShape, colors = chips, border = null, onClick = { inbox.choose(mode) },
                 label = { Text(if (mode == InboxView.Requests && requests > 0) "Requests · $requests" else mode.title) })
         }
         local?.folderOrder?.forEach { name ->
-            FilterChip(selected = inbox.selectedFolder == name, label = {
+            FilterChip(selected = inbox.selectedFolder == name, shape = CircleShape, colors = chips, border = null, label = {
                 Text(if (name.equals(InboxView.Requests.title, ignoreCase = true)) "Folder · $name" else name)
             },
                 onClick = { inbox.choose(InboxView.Custom, name) })
@@ -319,7 +326,9 @@ internal fun RoomInboxMenu(room: MessengerRoom, inbox: InboxController) {
     }
     val scope = rememberCoroutineScope()
     Box {
-        IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp)) { Text("•••") }
+        IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp).semantics {
+            contentDescription = "Conversation options for ${room.title}"
+        }) { Text("•••", color = VxMuted) }
         DropdownMenu(expanded = show, onDismissRequest = { show = false }) {
             if (canEdit) DropdownMenuItem(text = { Text("Nickname and note") }, enabled = !inbox.writing, onClick = {
                 show = false

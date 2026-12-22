@@ -4,6 +4,8 @@ Messenger is an Android source alpha for one-to-one and private group text conve
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
 
+Use the [Alpha 33 Android guide](docs/alpha33-android.md) to check the redesigned inbox, conversation, calls and profile, timed mutes and two-phone calling.
+
 Use the [Alpha 32 Android guide](docs/alpha32-android.md) to test one-way audio recovery, custom folder rules, rescheduling pending texts and gallery previews.
 
 See the [Alpha 31 Android checks](docs/alpha31-android.md) for call recovery and camera-free answers, invitations, private contact notes, checking backups and editing photos.

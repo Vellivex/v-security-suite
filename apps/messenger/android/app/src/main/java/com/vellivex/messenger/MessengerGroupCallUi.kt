@@ -2,54 +2,59 @@ package com.vellivex.messenger
 
 import android.Manifest
 import android.app.KeyguardManager
-import android.os.PowerManager
 import android.content.pm.PackageManager
+import android.os.PowerManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.withResumed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -66,10 +71,10 @@ private data class GroupCallConsent(
 @Composable
 private fun GroupCallChoice(label: String, selected: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        Modifier.fillMaxWidth().toggleable(selected, role = Role.Checkbox, onValueChange = onChange),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(selected, role = Role.Checkbox, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(checked = selected, onCheckedChange = null)
+        Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.padding(end = 10.dp))
         Text(label)
     }
 }
@@ -86,10 +91,7 @@ internal fun MessengerGroupCallControls(state: MessengerState, start: (Boolean) 
     var available by remember(room.id, self, retry) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(room.id, relay, retry) { available = withContext(Dispatchers.IO) { relay.available() } }
     if (available == false) TextButton(onClick = { retry++ }) { Text("Group calls unavailable · Retry") }
-    if (available == true) Row {
-        TextButton(onClick = { start(false) }) { Text("Group voice call") }
-        TextButton(onClick = { start(true) }) { Text("Group video call") }
-    }
+    if (available == true) CallModes(group = true, start = start)
 }
 
 @Composable
@@ -174,7 +176,11 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         AlertDialog(onDismissRequest = ::dismiss, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(if (invite != null) "Incoming group $mode call" else "Start group $mode call?") },
             text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(request.room.title, style = MaterialTheme.typography.titleLarge)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    VxAvatar(request.room.title, request.room.id, 44.dp, group = true)
+                    Text(request.room.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                }
                 if (invite != null) Text("Calling from ${invite.sender}")
                 Text(request.room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
                 Text("The call starts once all three people accept. The screen stays on. Locking your phone or leaving Messenger ends the call.")
@@ -255,30 +261,48 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
             finish("The group call ended or a verified member is unavailable.")
         }
     }
-    AlertDialog(onDismissRequest = { browser.close(); finish("Group call ended.") },
-        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text(if (video) "Group video call" else "Group voice call") },
-        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    fun hangUp() {
+        browser.close()
+        finish("Group call ended.")
+    }
+    CallStage(
+        title = if (video) "Group video call" else "Group voice call", video = video,
+        connectedAt = connectedAt, onDismiss = ::hangUp,
+        controls = {
+            if (started) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CallAction(if (muted) "Unmute" else "Mute", CallSymbol.Mic, Modifier.weight(1f),
+                    stacked = true, solid = muted) {
+                    muted = !muted
+                    browser.command("mute", JSONObject().put("value", muted))
+                }
+                if (consent.publishCamera) CallAction(if (camera) "Camera off" else "Camera on",
+                    CallSymbol.Video, Modifier.weight(1f), tint = CallColors.violet, stacked = true, solid = !camera) {
+                    camera = !camera
+                    browser.command("camera", JSONObject().put("value", camera))
+                }
+                if (camera) CallAction("Flip", CallSymbol.Flip, Modifier.weight(1f),
+                    tint = CallColors.white, stacked = true) { browser.command("switchCamera") }
+            }
+            EndCallAction(::hangUp)
+        },
+    ) {
+        Text(room.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center)
+        Text(if (consent.relayOnly) "$stage · Relay only" else stage,
+            color = CallColors.muted, textAlign = TextAlign.Center)
+        AndroidView(factory = browser::create,
+            modifier = Modifier.fillMaxWidth().height(if (video) 230.dp else 2.dp).clip(RoundedCornerShape(22.dp)))
+        if (started && video && !consent.publishCamera) Text("Your camera is off for this call.",
+            style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(22.dp)).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
             GroupCallPeople(peers, browser, video && started)
-            Text(if (consent.relayOnly) "$stage · Relay only" else stage)
-            AndroidView(factory = browser::create, modifier = Modifier.fillMaxWidth().height(if (video) 205.dp else 2.dp))
-            if (started && video && !consent.publishCamera) Text("Your camera is off for this call.",
-                style = MaterialTheme.typography.bodySmall)
-            if (started) Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(onClick = { muted = !muted; browser.command("mute", JSONObject().put("value", muted)) }) {
-                    Text(if (muted) "Unmute" else "Mute")
-                }
-                if (consent.publishCamera) TextButton(onClick = { camera = !camera; browser.command("camera", JSONObject().put("value", camera)) }) {
-                    Text(if (camera) "Camera off" else "Camera on")
-                }
-                if (camera) TextButton(onClick = { browser.command("switchCamera") }) { Text("Flip") }
-            }
-            connectedAt?.let { CallTimer(it) }
-            if (started && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput { !completed }
-            if (started) CallGestures(browser.events, peers) {
-                browser.command("gesture", JSONObject().put("value", it))
-            }
-        } }, confirmButton = { TextButton(onClick = { browser.close(); finish("Group call ended.") }) { Text("End call") } })
+        }
+        if (started && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput { !completed }
+        if (started) CallGestures(browser.events, peers) {
+            browser.command("gesture", JSONObject().put("value", it))
+        }
+    }
 }
 
 /** Seat indices follow the verified roster, regardless of the order in which streams arrive. */
@@ -292,7 +316,9 @@ private fun GroupCallPeople(peers: List<String>, browser: MessengerGroupCallWebV
         if (video) browser.command("focus", JSONObject().put("value", focused))
     }
     for ((index, user) in peers.withIndex()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            VxAvatar(user, user, 40.dp)
             Column(Modifier.weight(1f)) {
                 Text(user, style = MaterialTheme.typography.bodyMedium)
                 // Reserve the line so a change of speaker cannot move the call controls under a tap.

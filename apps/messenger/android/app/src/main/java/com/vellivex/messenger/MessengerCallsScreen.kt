@@ -2,29 +2,37 @@ package com.vellivex.messenger
 
 import android.content.Intent
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.height
-import androidx.compose.material3.FilterChip
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -41,17 +49,26 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Optional, bounded shortcuts in RAM. No times, participants, media details or call log on disk. */
@@ -79,10 +96,10 @@ internal fun MessengerCallsButton(state: MessengerState, open: (String) -> Unit,
     direct: (MessengerCallInvite) -> Unit) {
     val owner = state.userId ?: return
     if (state.recovery != MessengerRecovery.Ready) return
-    val activity = LocalActivity.current as? MainActivity ?: return
+    val activity = LocalActivity.current as? MainActivity
     var visible by remember(owner) { mutableStateOf(false) }
-    IconButton(onClick = { visible = true }) { Icon(Icons.Outlined.Call, "Calls") }
-    if (visible) MessengerCallsScreen(owner, state, open = { visible = false; open(it) },
+    VxDockButton("Calls", { visible = true }) { Icon(Icons.Outlined.Call, null) }
+    if (visible && activity != null) MessengerCallsScreen(owner, state, open = { visible = false; open(it) },
         newGroup = { visible = false; newGroup() }, direct = { visible = false; direct(it) },
         follow = { visible = false; activity.callGesture.link = it }, close = { visible = false })
 }
@@ -127,111 +144,74 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
     }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = SecureFlagPolicy.SecureOn)) {
-        Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 18.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Calls", Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium)
-                    TextButton(onClick = close) { Text("Messages") }
+        VxCallsContent(
+            rooms = rooms, online = online, shortcuts = shortcuts, relayOnly = relayOnly,
+            discover = discover, services = services, web = web, relay = relay,
+            pasting = pasting, warning = warning, open = open, newGroup = newGroup, close = close,
+            toggleLink = { pasting = !pasting; paste = ""; warning = null },
+            call = { room, peer, video -> direct(newMessengerCallInvite(room.id, owner, peer, video)) },
+            share = { sharing = it }, invite = { inviteTo = it },
+            preferences = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Always relay private calls", Modifier.weight(1f))
+                    Switch(checked = relayOnly, onCheckedChange = { next ->
+                        val saved = settings.setRelayOnly(next)
+                        relayOnly = settings.relayOnly
+                        discover = settings.discoverNetworks
+                        warning = if (saved) null else "Could not save this preference. Relay only is active for this session. Check it again after restarting."
+                    }, modifier = Modifier.semantics { contentDescription = "Always relay private calls" })
                 }
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Always relay private calls", Modifier.weight(1f))
-                            Switch(checked = relayOnly, onCheckedChange = { next ->
-                                val saved = settings.setRelayOnly(next)
-                                relayOnly = settings.relayOnly
-                                discover = settings.discoverNetworks
-                                warning = if (saved) null else "Could not save this preference. Relay only is active for this session. Check it again after restarting."
-                            }, modifier = Modifier.semantics { contentDescription = "Always relay private calls" })
-                        }
-                        Text("Hide your IP address from the other phones on future direct and three-person calls. The relay sees it. Calls stop if the relay is unavailable. Larger conferences already use a conference server.",
-                            style = MaterialTheme.typography.bodySmall)
-                        if (!relayOnly) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Help connect across networks", Modifier.weight(1f))
-                                Switch(checked = discover, onCheckedChange = { next ->
-                                    val saved = settings.setDiscoverNetworks(next)
-                                    discover = settings.discoverNetworks
-                                    warning = if (saved) null else "Could not save network help. Check this setting again after restarting."
-                                }, modifier = Modifier.semantics { contentDescription = "Help connect across networks" })
-                            }
-                            Text("Use on Wi-Fi or mobile data, including when answering from notifications. Cloudflare sees your IP address for discovery. The other phones and any available relay can see it too. Turning on Always relay clears this choice.",
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(when {
-                                !online -> "Offline"
-                                services == null -> "Checking group calls…"
-                                services == CallServices.Both && web -> "Group service offers up to $CONFERENCE_LIMIT callers."
-                                services == CallServices.Both -> CallOption.Unsupported.description
-                                services == CallServices.Three -> "Three-person calls only for groups."
-                                else -> "Could not check group calling."
-                            }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                            TextButton(enabled = online && services != null && (!checkingRelay || relay != null),
-                                onClick = { refresh++ }) { Text("Check call services") }
-                        }
-                        if (checkingRelay) Text(relayCheckText(relay), style = MaterialTheme.typography.bodySmall)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Remember calls while open", Modifier.weight(1f))
-                            Switch(checked = recents.enabled(owner), onCheckedChange = { recents.setEnabled(owner, it) },
-                                modifier = Modifier.semantics { contentDescription = "Remember calls while open" })
-                        }
-                        Text("Keep up to eight conversation shortcuts in memory until Messenger closes, locks or goes into the background. Switch this off to clear them.",
-                            style = MaterialTheme.typography.bodySmall)
-                        Row {
-                            TextButton(onClick = newGroup) { Text("New call group") }
-                            TextButton(onClick = { pasting = !pasting; paste = ""; warning = null }) { Text("Open call link") }
-                        }
-                        if (pasting) {
-                            OutlinedTextField(value = paste, onValueChange = { paste = it.take(180) }, singleLine = true,
-                                label = { Text("Paste a Vellivex call link") }, modifier = Modifier.fillMaxWidth())
-                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                Button(enabled = !reading, onClick = {
-                                    val link = MessengerCallLink.parse(paste.trim())
-                                    if (link == null) warning = "Check the call link." else follow(link)
-                                }) { Text("Review link") }
-                                TextButton(enabled = !reading, onClick = { paste = ""; warning = null; scanning = true }) {
-                                    Text(if (reading) "Reading…" else "Scan call QR code")
-                                }
-                            }
-                        }
-                        warning?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        HorizontalDivider()
-                        Text("Verified conversations", style = MaterialTheme.typography.titleMedium)
-                        Text("Choose a link expiry of 15 minutes to 24 hours. Only existing verified members can use a link. Opening it keeps your microphone and camera off.",
-                            style = MaterialTheme.typography.bodySmall)
-                        if (rooms.isEmpty()) Text("Verify a contact in Messages to make your first call.")
+                Text("Hide your IP address from the other phones on future direct and three-person calls. The relay sees it. Calls stop if the relay is unavailable. Larger conferences already use a conference server.",
+                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                HorizontalDivider(color = CallColors.raised)
+                if (!relayOnly) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Help connect across networks", Modifier.weight(1f))
+                        Switch(checked = discover, onCheckedChange = { next ->
+                            val saved = settings.setDiscoverNetworks(next)
+                            discover = settings.discoverNetworks
+                            warning = if (saved) null else "Could not save network help. Check this setting again after restarting."
+                        }, modifier = Modifier.semantics { contentDescription = "Help connect across networks" })
                     }
-                    items(rooms, key = { it.id }) { room ->
-                        Column {
-                            Text(room.title, style = MaterialTheme.typography.titleMedium)
-                            if (room.hasConferenceCall) Text("Call in progress", color = MaterialTheme.colorScheme.primary)
-                            else if (room.id in shortcuts) Text("Recent", color = MaterialTheme.colorScheme.primary)
-                            val option = callOption(room, online, services, web, relayOnly, relay)
-                            Text(if (room.isGroup) "${room.members.size} people" else room.peerId.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall)
-                            if (option != CallOption.Private) Text(option.description, style = MaterialTheme.typography.bodySmall)
-                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                val peer = room.peerId
-                                if (room.isGroup || peer == null) {
-                                    TextButton(onClick = { open(room.id) }) { Text(if (option.mayShare) "Call options" else "Open chat") }
-                                } else {
-                                    for (video in listOf(false, true)) TextButton(
-                                        enabled = option.mayShare,
-                                        onClick = { direct(newMessengerCallInvite(room.id, owner, peer, video)) }
-                                    ) { Text(if (video) "Video" else "Voice") }
-                                }
-                                TextButton(onClick = { sharing = room }, enabled = option.mayShare) { Text("Share call link") }
-                            }
-                            if (room.isGroup && room.canInvite) TextButton(onClick = { inviteTo = room.id }) {
-                                Text("Invite members first")
-                            }
-                            HorizontalDivider()
-                        }
+                    Text("Use on Wi-Fi or mobile data, including when answering from notifications. Cloudflare sees your IP address for discovery. The other phones and any available relay can see it too. Turning on Always relay clears this choice.",
+                        style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                }
+                Column {
+                    Text(when {
+                        !online -> "Offline"
+                        services == null -> "Checking group calls…"
+                        services == CallServices.Both && web -> "Group service offers up to $CONFERENCE_LIMIT callers."
+                        services == CallServices.Both -> CallOption.Unsupported.description
+                        services == CallServices.Three -> "Three-person calls only for groups."
+                        else -> "Could not check group calling."
+                    }, style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                    TextButton(enabled = online && services != null && (!checkingRelay || relay != null),
+                        onClick = { refresh++ }) { Text("Check call services") }
+                }
+                if (checkingRelay) Text(relayCheckText(relay), style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                HorizontalDivider(color = CallColors.raised)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Remember calls while open", Modifier.weight(1f))
+                    Switch(checked = recents.enabled(owner), onCheckedChange = { recents.setEnabled(owner, it) },
+                        modifier = Modifier.semantics { contentDescription = "Remember calls while open" })
+                }
+                Text("Keep up to eight conversation shortcuts in memory until Messenger closes, locks or goes into the background. Switch this off to clear them.",
+                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+            },
+            linkTools = {
+                OutlinedTextField(value = paste, onValueChange = { paste = it.take(180) }, singleLine = true,
+                    label = { Text("Paste a Vellivex call link") }, modifier = Modifier.fillMaxWidth())
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Button(enabled = !reading, onClick = {
+                        val link = MessengerCallLink.parse(paste.trim())
+                        if (link == null) warning = "Check the call link." else follow(link)
+                    }) { Text("Review link") }
+                    TextButton(enabled = !reading, onClick = { paste = ""; warning = null; scanning = true }) {
+                        Text(if (reading) "Reading…" else "Scan call QR code")
                     }
                 }
-            }
-        }
+            },
+        )
     }
     if (scanning) Dialog(onDismissRequest = { scanning = false },
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)) {
@@ -268,6 +248,159 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
 }
 
 @Composable
+internal fun VxCallsContent(
+    rooms: List<MessengerRoom>, online: Boolean, shortcuts: List<String> = emptyList(),
+    relayOnly: Boolean = false, discover: Boolean = false, services: CallServices? = null,
+    web: Boolean = false, relay: Boolean? = null, pasting: Boolean = false, warning: String? = null,
+    open: (String) -> Unit = {}, newGroup: () -> Unit = {}, close: () -> Unit = {},
+    toggleLink: () -> Unit = {}, call: (MessengerRoom, String, Boolean) -> Unit = { _, _, _ -> },
+    share: (MessengerRoom) -> Unit = {}, invite: (String) -> Unit = {},
+    preferences: @Composable ColumnScope.() -> Unit = {}, linkTools: @Composable ColumnScope.() -> Unit = {},
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Surface(Modifier.fillMaxSize(), color = CallColors.night, contentColor = CallColors.white) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Calls", Modifier.weight(1f), fontSize = 31.sp, lineHeight = 38.sp,
+                    fontWeight = FontWeight.Bold, letterSpacing = (-.8).sp)
+                TextButton(onClick = close) { Text("Messages", color = CallColors.mint) }
+            }
+            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DirectoryAction("New call group", CallSymbol.Group, CallColors.mint, Modifier.weight(1f), newGroup)
+                        DirectoryAction("Open call link", CallSymbol.Link, CallColors.violet, Modifier.weight(1f), toggleLink)
+                    }
+                }
+                if (pasting) item {
+                    Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(20.dp)).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Only existing verified members can use a link. Opening it keeps your microphone and camera off.",
+                            style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                        linkTools()
+                    }
+                }
+                item {
+                    Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(20.dp))) {
+                        Surface(onClick = { expanded = !expanded }, color = Color.Transparent, shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier.fillMaxWidth().semantics {
+                                stateDescription = if (expanded) "Expanded" else "Collapsed"
+                            }) {
+                            Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Outlined.Settings, null, tint = CallColors.muted)
+                                Column(Modifier.weight(1f)) {
+                                    Text("Call settings", color = CallColors.white, fontWeight = FontWeight.SemiBold)
+                                    Text(when {
+                                        !online -> "Offline"
+                                        relayOnly && relay == false -> "Relay unavailable"
+                                        relayOnly -> "Relay only"
+                                        discover -> "Network help on"
+                                        else -> "Direct calls · Network help off"
+                                    }, style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                                }
+                                Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.rotate(if (expanded) 180f else 0f),
+                                    tint = CallColors.muted)
+                            }
+                        }
+                        if (expanded) Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp), content = preferences)
+                    }
+                    warning?.let { Text(it, Modifier.padding(top = 8.dp), color = CallColors.coral) }
+                }
+                item {
+                    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Verified conversations", Modifier.weight(1f), fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleMedium)
+                        Text(rooms.size.toString(), Modifier.background(CallColors.raised, CircleShape)
+                            .padding(horizontal = 10.dp, vertical = 3.dp), style = MaterialTheme.typography.labelMedium,
+                            color = CallColors.muted)
+                    }
+                }
+                if (rooms.isEmpty()) item {
+                    Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(22.dp)).padding(22.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        CallIcon(CallSymbol.Lock, CallColors.mint, 32.dp)
+                        Text("Verify a contact in Messages to make your first call.", color = CallColors.muted)
+                        Button(onClick = close) { Text("Go to Messages") }
+                    }
+                }
+                items(rooms, key = { it.id }) { room ->
+                    val option = callOption(room, online, services, web, relayOnly, relay)
+                    Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(22.dp)).padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            VxAvatar(room.title, room.id, 46.dp, group = room.isGroup)
+                            Column(Modifier.weight(1f)) {
+                                Text(room.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                Text(if (room.isGroup) "${room.members.size} people" else room.peerId.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                                if (room.hasConferenceCall || room.id in shortcuts)
+                                    Text(if (room.hasConferenceCall) "Call in progress" else "Recent",
+                                        style = MaterialTheme.typography.labelMedium, color = CallColors.mint)
+                            }
+                        }
+                        if (option != CallOption.Private) Text(option.description, style = MaterialTheme.typography.bodySmall,
+                            color = if (option.mayShare) CallColors.muted else CallColors.coral)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val peer = room.peerId
+                            if (room.isGroup || peer == null) {
+                                CallAction(if (option.mayShare) "Call options" else "Open chat", CallSymbol.Phone,
+                                    Modifier.weight(1f)) { open(room.id) }
+                            } else {
+                                CallAction("Voice", CallSymbol.Phone, Modifier.weight(1f), enabled = option.mayShare) {
+                                    call(room, peer, false)
+                                }
+                                CallAction("Video", CallSymbol.Video, Modifier.weight(1f), tint = CallColors.violet,
+                                    enabled = option.mayShare) { call(room, peer, true) }
+                            }
+                            Surface(onClick = { share(room) }, enabled = option.mayShare,
+                                color = CallColors.raised, shape = CircleShape,
+                                modifier = Modifier.size(48.dp).semantics { contentDescription = "Share call link" }) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    CallIcon(CallSymbol.Link, if (option.mayShare) CallColors.white else CallColors.muted.copy(alpha = .6f))
+                                }
+                            }
+                        }
+                        if (room.isGroup && room.canInvite) TextButton(onClick = { invite(room.id) }) {
+                            Text("Invite members first")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectoryAction(label: String, symbol: CallSymbol, color: Color, modifier: Modifier, onClick: () -> Unit) {
+    Surface(onClick = onClick, modifier = modifier, shape = RoundedCornerShape(22.dp), color = CallColors.panel) {
+        Column(Modifier.background(Brush.linearGradient(listOf(color.copy(alpha = .20f), color.copy(alpha = .03f))))
+            .padding(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Box(Modifier.size(40.dp).background(color, CircleShape), contentAlignment = Alignment.Center) {
+                    CallIcon(symbol, CallColors.night, 24.dp)
+                }
+                Canvas(Modifier.size(54.dp, 26.dp)) {
+                    val levels = listOf(.18f, .38f, .64f, .32f, .78f, 1f, .52f, .74f, .38f, .56f, .28f, .12f)
+                    levels.forEachIndexed { i, level ->
+                        val x = size.width * (i + .5f) / levels.size
+                        val h = size.height * level * .45f
+                        drawLine(color.copy(alpha = .55f), Offset(x, center.y - h), Offset(x, center.y + h),
+                            2.4.dp.toPx(), cap = StrokeCap.Round)
+                    }
+                }
+            }
+            Text(label, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge, color = CallColors.white)
+        }
+    }
+}
+
+@Composable
 private fun ShareCallLink(selected: MessengerRoom, current: MessengerRoom, owner: String, close: () -> Unit) {
     val context = LocalContext.current
     val app = context.applicationContext as MessengerApplication
@@ -287,7 +420,7 @@ private fun ShareCallLink(selected: MessengerRoom, current: MessengerRoom, owner
         title = { Text("Private call link") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(current.title, style = MaterialTheme.typography.titleMedium)
-            Text("Only verified members can use this link. Its lifetime starts now. Changing the duration creates a fresh link and leaves earlier links valid until they expire.")
+            Text("Only verified members can use this link. Choose a link expiry of 15 minutes to 24 hours. Its lifetime starts now. Changing the duration creates a fresh link and leaves earlier links valid until they expire.")
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (choice in CallLinkDuration.entries) FilterChip(selected = duration == choice,
                     onClick = { duration = choice }, label = { Text(choice.caption) })

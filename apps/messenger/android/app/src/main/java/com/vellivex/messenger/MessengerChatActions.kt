@@ -1,6 +1,22 @@
 package com.vellivex.messenger
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Face
+import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -35,6 +51,34 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
+// Draw once per size change. A chosen wallpaper always replaces this pattern.
+internal fun Modifier.conversationBackdrop() = drawWithCache {
+    val wash = Brush.linearGradient(listOf(Color(0x1464E6CD), Color.Transparent, Color(0x12A9AEFF)))
+    val gap = 56.dp.toPx()
+    val glint = 3.dp.toPx()
+    val faint = Color(0x20A9AEFF)
+    val light = Color(0x2464E6CD)
+    val hairline = Stroke(0.85.dp.toPx())
+    onDrawBehind {
+        drawRect(wash)
+        // Offset every other row to keep the pattern independent of message alignment.
+        for (row in 0..(size.height / gap).toInt()) {
+            for (col in 0..(size.width / gap).toInt()) {
+                val x = gap * (col + if (row % 2 == 0) 0.35f else 0.85f)
+                val y = gap * (row + 0.4f)
+                when ((col * 5 + row * 3) % 11) {
+                    1 -> drawCircle(faint, glint, Offset(x, y), style = hairline)
+                    6 -> {
+                        drawLine(light, Offset(x - glint, y), Offset(x + glint, y), hairline.width)
+                        drawLine(light, Offset(x, y - glint), Offset(x, y + glint), hairline.width)
+                    }
+                    else -> drawCircle(faint, glint / 3, Offset(x, y))
+                }
+            }
+        }
+    }
+}
+
 internal class MessengerChatActions(
     val reply: (String, String, () -> Unit) -> Unit,
     val react: (String, String, Boolean) -> Unit,
@@ -62,17 +106,29 @@ internal fun MessageActionsMenu(message: MessengerMessage, reply: () -> Unit, re
     var menu by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Message actions") }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            if (active) DropdownMenuItem(text = { Text("Reply") }, onClick = { menu = false; reply() })
-            if (active && edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; edit() })
-            if (active && forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") }, onClick = { menu = false; forward() })
-            if (active) DropdownMenuItem(text = { Text("React") }, onClick = { menu = false; picking = true })
-            if (safety != null) DropdownMenuItem(text = { Text(if (message.own) "Delete message" else "Delete, block or report") },
-                onClick = { menu = false; safety() })
+        IconButton(onClick = { menu = true }, modifier = Modifier.size(32.dp)) {
+            Icon(Icons.Outlined.MoreVert, "Message actions", Modifier.size(19.dp), tint = Color(0xFFD0E4EB))
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(20.dp),
+            containerColor = Color(0xFF1B2A40)) {
+            if (active) DropdownMenuItem(text = { Text("Reply") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; reply() })
+            if (active && edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") },
+                leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; edit() })
+            if (active && forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; forward() })
+            if (active) DropdownMenuItem(text = { Text("React") },
+                leadingIcon = { Icon(Icons.Outlined.Face, null, tint = Color(0xFF64E6CD)) }, onClick = { menu = false; picking = true })
             if (active && pin != null && message.canPinMessage()) DropdownMenuItem(
                 text = { Text(if (message.messagePinned) "Unpin message" else "Pin message for everyone") },
+                leadingIcon = { Icon(Icons.Outlined.Star, null, tint = Color(0xFFA9AEFF)) },
                 onClick = { menu = false; if (message.messagePinned) pin(0L) else pinning = true })
+            if (safety != null) {
+                if (active) HorizontalDivider(color = Color(0x247F96B8))
+                DropdownMenuItem(text = { Text(if (message.own) "Delete message" else "Delete, block or report",
+                    color = Color(0xFFFF929B)) }, leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = Color(0xFFFF929B)) },
+                    onClick = { menu = false; safety() })
+            }
         }
     }
     if (pinning && pin != null) AlertDialog(onDismissRequest = { pinning = false }, title = { Text("Pin for everyone") },
@@ -109,7 +165,11 @@ internal fun ReactionCounts(message: MessengerMessage, enabled: Boolean, react: 
     Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         for (reaction in message.reactions) {
             TextButton(onClick = { react(reaction.emoji, !reaction.mine) }, enabled = enabled,
-                modifier = Modifier.padding(end = 2.dp).semantics {
+                colors = ButtonDefaults.textButtonColors(
+                    containerColor = if (reaction.mine) Color(0xFF64E6CD) else Color(0x800B1220),
+                    contentColor = if (reaction.mine) Color(0xFF0B1220) else Color(0xFFF3F7FF)),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.padding(end = 5.dp).semantics {
                     contentDescription = "${reaction.emoji}, ${reaction.count} reactions" + if (reaction.mine) ", including yours" else ""
                 }) { Text("${reaction.emoji} ${reaction.count}") }
         }
