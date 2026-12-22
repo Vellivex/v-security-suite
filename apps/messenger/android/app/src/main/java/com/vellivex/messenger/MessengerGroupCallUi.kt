@@ -105,7 +105,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
     val relay = remember(self) { MessengerGroupCallTransport(app, self) }
     val incoming by repository.incomingGroupCall.collectAsStateWithLifecycle()
     val direct by repository.incomingCall.collectAsStateWithLifecycle()
-    val preferencesRevision by app.alertPreferences.alertRevision.collectAsStateWithLifecycle(initialValue = app.alertPreferences.revision.value)
+    val preferencesRevision by app.alertPreferences.alertRevision.collectAsStateWithLifecycle(initialValue = -1L)
     val relayOnly = remember(preferencesRevision) { app.alertPreferences.relayOnly }
     var pending by remember(self) { mutableStateOf<GroupCallConsent?>(null) }
     var confirmed by remember(self) { mutableStateOf<GroupCallConsent?>(null) }

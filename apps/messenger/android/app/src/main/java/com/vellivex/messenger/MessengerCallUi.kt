@@ -246,7 +246,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     }
     val incoming by repository.incomingCall.collectAsStateWithLifecycle()
     val settings = (context.applicationContext as MessengerApplication).alertPreferences
-    val preferencesRevision by settings.alertRevision.collectAsStateWithLifecycle(initialValue = settings.revision.value)
+    val preferencesRevision by settings.alertRevision.collectAsStateWithLifecycle(initialValue = -1L)
     val relayOnly = remember(preferencesRevision) { settings.relayOnly }
     var waitingPermission by remember { mutableStateOf<AcceptedCall?>(null) }
     var accepted by remember { mutableStateOf<AcceptedCall?>(null) }

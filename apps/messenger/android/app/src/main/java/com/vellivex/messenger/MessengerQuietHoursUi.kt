@@ -25,7 +25,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun QuietHoursControl(prefs: MessengerAlertPreferences) {
-    val revision by prefs.alertRevision.collectAsStateWithLifecycle(initialValue = prefs.revision.value)
+    val revision by prefs.alertRevision.collectAsStateWithLifecycle(initialValue = -1L)
     val saved = remember(revision) { prefs.quietHours() }
     val bad = remember(revision) { prefs.scheduleUnreadable }
     var edit by remember { mutableStateOf(false) }
