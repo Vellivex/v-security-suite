@@ -1,375 +1,312 @@
-name: Vellivex Messenger alpha checks
-
+name: Messenger Alpha39 conference load check
 on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
   push:
-    branches: [main, feat/vellivex-messenger-alpha]
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
-
-permissions: {}
-
-concurrency:
-  group: messenger-alpha-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  # A new source push replaces obsolete checks; a delayed PR event must not cancel that push.
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
+    branches: [qa/messenger-alpha39-capacity]
+permissions:
+  actions: read
+  contents: read
 env:
-  CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-  MATRIX_RUST_VERSION: '1.96.0'
-  MATRIX_CARGO_NDK_VERSION: '4.1.2'
-  MATRIX_ANDROID_NDK_VERSION: '29.0.14206865'
+  PRODUCT_COMMIT: "90b0db4f03552e79aec59d96d0fea940f863a54a"
+  SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
 
 jobs:
-  matrix-native:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-linux-android, x86_64-linux-android]
-    env:
-      NATIVE_TARGET: ${{ matrix.target }}
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Restore matching Matrix native output
-        id: native-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: messenger-matrix-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('apps/messenger/sdk/build.sh', 'apps/messenger/sdk/sources.json', 'apps/messenger/sdk/peer-device-verification.patch') }}
-      - name: Compile the pinned Matrix SDK for ${{ matrix.target }}
-        id: native
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          rustup toolchain install "$MATRIX_RUST_VERSION" --profile minimal --no-self-update
-          rustup target add --toolchain "$MATRIX_RUST_VERSION" "$NATIVE_TARGET"
-          cargo "+$MATRIX_RUST_VERSION" install --locked --version "$MATRIX_CARGO_NDK_VERSION" cargo-ndk
-          export RUSTUP_TOOLCHAIN="$MATRIX_RUST_VERSION"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          rm -rf -- "$RUNNER_TEMP/messenger-native"
-          mkdir -p "$RUNNER_TEMP/messenger-native" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --native-only --target "$NATIVE_TARGET" \
-            --output-dir "$RUNNER_TEMP/messenger-native" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/$NATIVE_TARGET.log"
-      - name: Share the native SDK build output with packaging
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-${{ matrix.target }}-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
-      - name: Cache the successful Matrix native output
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Retain the native SDK build log
-        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-log-${{ matrix.target }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/${{ matrix.target }}.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  matrix-sdk:
-    needs: matrix-native
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      aar_id: ${{ steps.upload-sdk.outputs.artifact-id }}
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the arm64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-aarch64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/aarch64-linux-android
-          digest-mismatch: error
-      - name: Download the x86-64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-x86_64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/x86_64-linux-android
-          digest-mismatch: error
-      - name: Generate SDK bindings and package both native libraries
-        id: package
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platforms;android-34' "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          bundle="$RUNNER_TEMP/messenger-sdk"
-          mkdir -p "$bundle" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --assemble-from "$RUNNER_TEMP/messenger-native" \
-            --output "$bundle/vellivex-matrix-sdk.aar" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/assemble.log"
-          cd -- "$bundle"
-          unzip -tq vellivex-matrix-sdk.aar
-          sha256sum --check --strict vellivex-matrix-sdk.aar.sha256
-          test -s vellivex-matrix-sdk.aar.provenance.json
-          printf '%s\n' "$CHECK_SHA" > source-commit.txt
-      - name: Upload the complete Matrix SDK AAR for reuse
-        id: upload-sdk
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - name: Require the SDK artifact ID
-        shell: bash
-        env:
-          SDK_ARTIFACT_ID: ${{ steps.upload-sdk.outputs.artifact-id }}
-        run: '[[ "$SDK_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - name: Retain the SDK packaging log
-        if: ${{ !cancelled() && steps.package.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-assembly-log-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/assemble.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  android-build:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Install Android platform and build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          javac -version
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
-          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-      - name: Check debug and release builds and assemble the universal Messenger APK
-        working-directory: apps/messenger/android
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            -PmessengerUniversalApk=true -PmessengerProductionServerUrl=https://messenger.vellivex.com \
-            testReleaseUnitTest lintRelease assembleRelease
-      - name: Retain unsigned universal APK for offline release signing
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vellivex-messenger-unsigned-universal-${{ env.CHECK_SHA }}
-          path: apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
-          if-no-files-found: error
-          retention-days: 3
-
-  backend-test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install pinned Synapse dependency and run backend unit tests
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          python3.12 -m venv .venv
-          . .venv/bin/activate
-          python -m pip install -r requirements.txt
-          python -m unittest discover -s tests -p 'test_*.py'
-      - name: Exercise email login through loopback Synapse
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          state_dir=$(mktemp -d)
-          .venv/bin/python dev_server.py \
-            --state-dir "$state_dir" --port 8008 --mailbox-port 8025 &
-          server_pid=$!
-          cleanup() {
-            kill "$server_pid" 2>/dev/null || true
-            wait "$server_pid" || true
-            rm -rf -- "$state_dir"
-          }
-          trap cleanup EXIT
-          curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
-            --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null
-          .venv/bin/python tests/smoke.py --port 8008 --mailbox-port 8025 \
-            --mailbox-key-file "$state_dir/mailbox-key"
-
-  deployment-smoke:
+  capacity:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-alpha39-capacity'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    name: Encrypted chat and conference capacity
     steps:
-      - name: Fetch public source without repository credentials
+      - name: Fetch the exact Vellivex source commit
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
           git init .
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
+          git fetch --depth=2 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Install encrypted backup tools
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/messenger-android.yml'
+          git checkout --detach "$PRODUCT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          echo "CHECK_SHA=$PRODUCT_COMMIT" >> "$GITHUB_ENV"
+      - name: Prepare the pinned synthetic homeserver and conference service
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y age
-      - name: Exercise private deployment and encrypted restore with disposable Docker volumes
+          # Never start the packaged service on the runner network. The isolated test starts its own process.
+          sudo systemctl mask --runtime coturn.service
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends coturn
+          test -x /usr/bin/turnserver
+          ! systemctl is-active --quiet coturn.service
+          python3.12 -m venv "$RUNNER_TEMP/capacity-python"
+          python="$RUNNER_TEMP/capacity-python/bin/python"
+          echo '0866788df1556e0b0dc1c35e6b7826113ac8471d326fda4eca69b84b19ff3458  apps/messenger/server/requirements.txt' | sha256sum -c -
+          echo '92f506e770ca61e3e454ffab20dc5300d53172d61dad1f62d83195e8f6fbbfc8  apps/messenger/pilots/conference/requirements.txt' | sha256sum -c -
+          echo 'bac1a18cc86e7d255eaf45a651192d1316292079ef9b2fbff139f069a5c4bddd  apps/messenger/pilots/conference/requirements-media.txt' | sha256sum -c -
+          "$python" -m pip install -r apps/messenger/server/requirements.txt -r apps/messenger/pilots/conference/requirements-media.txt
+          mkdir "$RUNNER_TEMP/capacity-wheel"
+          "$python" -m pip download --only-binary=:all: --no-deps -d "$RUNNER_TEMP/capacity-wheel" python-olm==3.2.16
+          wheel=$(find "$RUNNER_TEMP/capacity-wheel" -name '*.whl' -type f)
+          echo "45e76b3f5060a5cf8451140d6c7e3b438f972ff432b6f39d0ca2c7f2296509bb  $wheel" | sha256sum -c -
+          "$python" -m pip install "$wheel"
+          archive="$RUNNER_TEMP/conference-sfu.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz
+          echo "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/capacity-sfu"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/capacity-sfu"
+          test -x "$RUNNER_TEMP/capacity-sfu/livekit-server"
+      - name: Exercise 100-member encrypted chat, conference admission and 20 encrypted audio and video senders
         shell: bash
-        run: python3 apps/messenger/server/tests/deploy_smoke.py
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -eu -c '
+            ip link set lo up
+            exec sudo -u "$1" env LIVEKIT_SERVER="$2" PYTHONPATH="$3" bash -eu -s -- "$4"
+          ' isolated "$(id -un)" "$RUNNER_TEMP/capacity-sfu/livekit-server" "$PWD/apps/messenger/server:$PWD/apps/messenger/server/tests" "$RUNNER_TEMP/capacity-python/bin/python" <<'ISOLATED'
+          "$1" -m unittest discover -s apps/messenger/server/tests -p test_group_capacity.py -v
+          "$1" scripts/test-messenger-large-group.py
+          "$1" apps/messenger/pilots/conference/test_admission.py ConferenceMatrixIntegration -v
+          ISOLATED
+      - name: Measure 20 encrypted publishers with one SFU CPU and 512 MiB
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v nft >/dev/null; then
+            sudo systemctl mask --runtime nftables.service
+            sudo apt-get -qq install -y --no-install-recommends nftables
+          fi
+          test -f /sys/fs/cgroup/cgroup.controllers
+          python="$RUNNER_TEMP/capacity-python/bin/python"
+          "$python" -I - <<'VERSIONS'
+          from importlib.metadata import version
+          required = {"livekit": "1.4.0", "livekit-api": "1.2.3", "numpy": "2.5.5", "matrix-synapse": "1.165.0"}
+          if any(version(name) != expected for name, expected in required.items()):
+              raise SystemExit("Unexpected media dependency")
+          VERSIONS
+          sudo unshare --net -- /usr/bin/python3 -I - "$(id -u)" "$(id -g)" "$python" "$RUNNER_TEMP/capacity-sfu/livekit-server" <<'PROFILE'
+          # SPDX-License-Identifier: GPL-3.0-or-later
+          """Disposable GitHub Linux runner only. Invoke inside a fresh, empty network namespace."""
+          from contextlib import contextmanager
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import selectors
+          import subprocess
+          import sys
+          import tempfile
+          import time
 
-  android-integration:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Enable hardware acceleration on the hosted runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -c /dev/kvm ]]; then
-            echo '::error::This runner has no KVM device for the Android integration test.'
-            exit 1
-          fi
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            sudo chown "$(id -u):$(id -g)" /dev/kvm
-            sudo chmod u+rw /dev/kvm
-          fi
-      - name: Install the local virtual audio backend
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg pulseaudio pulseaudio-utils
-      - name: Run native production HTTPS and local Synapse instrumentation
-        id: instrumentation
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          export ORG_GRADLE_PROJECT_matrixSdkAar="$sdk_bundle/vellivex-matrix-sdk.aar"
-          bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
-      - name: Upload Android test reports and the empty-onboarding screenshot
-        if: ${{ !cancelled() && steps.instrumentation.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-android-test-evidence-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/messenger-evidence/MessengerProductionHttpsTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerChatLayoutTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingSmokeTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerSavedSessionTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockSettingsFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNotificationPreferencesTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCallWebViewTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerMediaUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAttachmentGalleryTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNearbyTextTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLockedMediaOpenTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerErasureTransportTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyDeviceTest*.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUninstall.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLocalSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingRestartTest.log
-            ${{ runner.temp }}/messenger-evidence/vellivex-alpha-onboarding.png
-          if-no-files-found: warn
-          retention-days: 7
+          LIMIT = 1 << 30
+          SIGNALS = ("media_rx", "media_tx", "control_rx", "control_tx")
+          BINARY = "85a58024d9b36542712514e0e926c0adb74f6182bcb19a664b9d9eb98ad01b52"
+          SOURCE = "b583b8665e7acdcb23dec35d2a444903a66f120681005ae5a6a30536f55b8b78"
+          LOOPBACK = "00f249eca7e6cec70363e4e13082c224dddd09106efe4c39339fdb8e164219bf"
+
+
+          def require(ok, stage):
+              if not ok:
+                  raise RuntimeError("Conference measurement refused at " + stage)
+
+
+          def checked(path, digest):
+              require(path.is_file() and not path.is_symlink(), "regular fixture file")
+              with path.open("rb") as stream:
+                  require(hashlib.file_digest(stream, "sha256").hexdigest() == digest, "fixture digest")
+
+
+          def run(*args, **kw):
+              return subprocess.run(args, check=True, capture_output=True, text=True, timeout=5, **kw).stdout
+
+
+          def isolated():
+              require(os.stat("/proc/self/ns/net").st_ino != os.stat("/proc/1/ns/net").st_ino, "fresh namespace")
+              links = json.loads(run("ip", "-j", "link", "show"))
+              require(len(links) == 1 and links[0]["ifname"] == "lo" and "UP" not in links[0]["flags"], "no uplink")
+              run("ip", "link", "set", "lo", "up")
+              run("ip", "link", "add", "vxrtc0", "type", "dummy")
+              run("ip", "address", "add", "192.0.2.1/32", "dev", "vxrtc0")
+              run("ip", "link", "set", "vxrtc0", "up")
+              for family in ("-4", "-6"):
+                  require(not run("ip", family, "route", "show", "default"), "no gateway")
+              # All destinations are local. Count each IP packet only at OUTPUT, once per direction.
+              run("nft", "-f", "-", input="""create table inet vx_meter
+          add chain inet vx_meter out_count { type filter hook output priority filter; policy accept; }
+          add rule inet vx_meter out_count ip daddr 192.0.2.1 udp dport 7882 counter
+          add rule inet vx_meter out_count ip saddr 192.0.2.1 udp sport 7882 counter
+          add rule inet vx_meter out_count ip daddr 127.0.0.1 tcp dport 7880 counter
+          add rule inet vx_meter out_count ip saddr 127.0.0.1 tcp sport 7880 counter
+          """)
+
+
+          def counters():
+              data = json.loads(run("nft", "-j", "list", "chain", "inet", "vx_meter", "out_count"))
+              rows = [expr["counter"] for row in data["nftables"]
+                      for expr in row.get("rule", {}).get("expr", ()) if "counter" in expr]
+              require(len(rows) == len(SIGNALS), "four counters")
+              return {name + "_" + unit: row[unit] for name, row in zip(SIGNALS, rows) for unit in ("bytes", "packets")}
+
+
+          @contextmanager
+          def constrained(uid, gid):
+              # The observer stays outside this subtree. Only its two children are delegated.
+              base = Path("/sys/fs/cgroup") / ("vx-rtc-" + os.urandom(8).hex())
+              peer, sfu = base / "driver", base / "sfu"
+              base.mkdir()
+              try:
+                  (base / "cgroup.subtree_control").write_text("+cpu +memory")
+                  peer.mkdir()
+                  sfu.mkdir()
+                  for item, value in (("cpu.max", "100000 100000"), ("memory.max", "536870912"), ("memory.swap.max", "0")):
+                      (sfu / item).write_text(value)
+                      require((sfu / item).read_text().strip() == value, "enforced " + item)
+                  for folder in (base, peer, sfu):
+                      os.chown(folder / "cgroup.procs", uid, gid)
+                  yield peer, sfu
+              finally:
+                  (base / "cgroup.kill").write_text("1")
+                  for folder in (peer, sfu, base):
+                      for attempt in range(50):
+                          try:
+                              folder.rmdir()
+                              break
+                          except FileNotFoundError:
+                              break
+                          except OSError:
+                              if attempt == 49:
+                                  raise
+                              time.sleep(.1)
+
+
+          def instrument(text):
+              # Only add constraints and a 30 s hold to a disposable copy. Keep all media, GCM,
+              # capacity, membership and seat reuse assertions from the exact reviewed source.
+              edits = [
+                  ("signal_port=port(socket.SOCK_STREAM), udp_port=port(socket.SOCK_DGRAM)", "signal_port=7880, udp_port=7882"),
+                  ("node_ip=MEDIA_IP, enable_loopback_candidate=False,", "node_ip=MEDIA_IP, use_ice_lite=True, enable_loopback_candidate=False,"),
+                  ("with service(command) as process:", """command = ["/bin/sh", "-ec", 'echo $$ > "$VX_SFU/cgroup.procs" && exec taskset -c "$VX_CPU" "$@"', "sfu", *command]
+                      with service(command) as process:"""),
+                  ('        await barrier("confirmed", "confirm")', '''        require(await wait_roster(media, room, ids[:20]) == roster)
+                  print("PROFILE BEGIN", flush=True)
+                  for tick in range(6):
+                      await asyncio.sleep(5)
+                      require(await wait_roster(media, room, ids[:20]) == roster)
+                  print("PROFILE END", flush=True)
+                  await barrier("confirmed", "confirm")'''),
+                  ("asyncio.timeout(145)", "asyncio.timeout(185)"),
+              ]
+              for old, new in edits:
+                  require(text.count(old) == 1, "fixture edit")
+                  text = text.replace(old, new)
+              compile(text, "<isolated media exercise>", "exec")
+              return text
+
+
+          def stats(path):
+              return {key: int(value) for key, value in (line.split() for line in path.read_text().splitlines())}
+
+
+          def observe(proc, sfu):
+              started = last = time.monotonic()
+              previous = peak_cpu = rss = 0
+              begin = end = None
+              passed = False
+              pending = b""
+              with selectors.DefaultSelector() as sel:
+                  sel.register(proc.stdout, selectors.EVENT_READ)
+                  while True:
+                      require(time.monotonic() - started < 215, "test duration")
+                      ready = sel.select(.2)
+                      if ready:
+                          data = os.read(proc.stdout.fileno(), 65536)
+                          if not data:
+                              break
+                          lines = (pending + data).split(b"\n")
+                          pending = lines.pop()
+                          for line in lines:
+                              if line in (b"PROFILE BEGIN", b"PROFILE END"):
+                                  sample = (time.monotonic(), stats(sfu / "cpu.stat")["usage_usec"], counters())
+                                  if line == b"PROFILE BEGIN":
+                                      begin = sample
+                                  else:
+                                      end = sample
+                              elif line.startswith((b"Media checkpoint ", b"PASS:", b"FAIL:")):
+                                  print(line.decode("ascii"), flush=True)
+                                  passed |= line.startswith(b"PASS:")
+                      now = time.monotonic()
+                      if now - last >= 1:
+                          consumed = stats(sfu / "cpu.stat")["usage_usec"]
+                          peak_cpu = max(peak_cpu, (consumed - previous) / (now - last) / 10000)
+                          previous, last = consumed, now
+                      pids = (sfu / "cgroup.procs").read_text().split()
+                      require(len(pids) <= 1, "SFU-only process group")
+                      if pids:
+                          try:
+                              status = Path("/proc", pids[0], "status").read_text().splitlines()
+                              rss = max([rss] + [int(row.split()[1]) for row in status if row.startswith("VmHWM:")])
+                          except FileNotFoundError:
+                              pass
+              events = stats(sfu / "memory.events")
+              peak = int((sfu / "memory.peak").read_text())
+              print("SFU resource observations", json.dumps(dict(peak_rss_kib=rss, memory_peak_bytes=peak,
+                    cpu_peak_pct_one_second_samples=round(peak_cpu, 2), cpu=stats(sfu / "cpu.stat"), memory=events)), flush=True)
+              require(proc.wait(timeout=8) == 0 and passed and begin and end, "completed encrypted workload")
+              require(0 < peak <= 536870912 and rss > 0 and peak_cpu > 0 and events["oom"] == events["max"] == 0,
+                      "resource headroom")
+              seconds = end[0] - begin[0]
+              delta = {key: value - begin[2][key] for key, value in end[2].items()}
+              require(seconds >= 30 and all(value > 0 for value in delta.values()), "sustained packets")
+              combined = sum(delta[name + "_bytes"] for name in SIGNALS)
+              warmup = sum(begin[2][name + "_bytes"] for name in SIGNALS)
+              print("SFU measured 20-seat window", json.dumps(dict(
+                  duration_s=round(seconds, 3), mean_cpu_pct=round((end[1] - begin[1]) / seconds / 10000, 2),
+                  combined_ip_bytes=combined, warmup_ip_bytes=warmup, totals_with_setup_and_teardown=counters(),
+                  estimated_seconds_from_full_1GiB=int(seconds * LIMIT / combined),
+                  estimated_seconds_after_warmup=int(seconds * max(LIMIT - warmup, 0) / combined), **delta)), flush=True)
+              print("Synthetic 160x96 video and tones. Duration is extrapolated. No TLS, tunnel, Matrix or Internet traffic.")
+
+
+          def main():
+              require(os.geteuid() == 0 and len(sys.argv) == 5, "runner context")
+              uid, gid = int(sys.argv[1]), int(sys.argv[2])
+              require(uid > 0 and gid > 0, "unprivileged runner")
+              python, binary = map(Path, sys.argv[3:5])
+              app = Path.cwd() / "apps/messenger"
+              fixture = app / "pilots/conference"
+              checked(binary, BINARY)
+              checked(fixture / "test_media.py", SOURCE)
+              checked(fixture / "loopback.py", LOOPBACK)
+              original = (fixture / "test_media.py").read_text()
+              isolated()
+              with tempfile.TemporaryDirectory() as scratch, constrained(uid, gid) as (peer, sfu):
+                  directory = Path(scratch)
+                  runner = directory / "profile_media.py"
+                  runner.write_text(instrument(original))
+                  runner.chmod(0o444)
+                  directory.chmod(0o711)
+                  home = directory / "temp"
+                  home.mkdir(mode=0o700)
+                  os.chown(home, uid, gid)
+                  env = dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8", HOME=str(home), TMPDIR=str(home),
+                             OPENBLAS_NUM_THREADS="1", LIVEKIT_SERVER=str(binary), VX_SFU=str(sfu),
+                             VX_CPU=str(min(os.sched_getaffinity(0))), PYTHONPATH=str(fixture) + ":" + str(app / "server"))
+                  # Drop all privilege before running any product code or downloaded executable.
+                  proc = subprocess.Popen(["setpriv", "--reuid", str(uid), "--regid", str(gid), "--clear-groups",
+                                           "--no-new-privs", python, "-B", runner], stdout=subprocess.PIPE,
+                                          stdin=subprocess.DEVNULL, env=env,
+                                          preexec_fn=lambda: (peer / "cgroup.procs").write_text(str(os.getpid())))
+                  try:
+                      observe(proc, sfu)
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+                          proc.wait(timeout=5)
+
+
+          if __name__ == "__main__":
+              main()
+          PROFILE
