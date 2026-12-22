@@ -6,15 +6,21 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 40 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha40/Vellivex-Messenger-0.1.0-alpha40-universal.apk)**
+**[Download Vellivex Messenger Alpha 41 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha41/Vellivex-Messenger-0.1.0-alpha41-universal.apk)**
 
 Use a test account on a supported 64-bit phone running Android 8 or later. Back up your chats, keep the recovery key separately and choose **Update** on both phones. Stop if Android asks you to uninstall Messenger or clear its storage.
 
 **Try a voice call.** In **Calls → Call settings**, switch on **Always relay private calls** on both phones. Place a voice call to a verified contact and check speech in each direction. Try turning off one screen for a minute and call back the other way. Physical phone tests, including GrapheneOS, are pending.
 
-**If the call stays on Connecting**, check the line underneath on both phones. Alpha 40 can recover from a stalled audio check or a replaced audio track. A successful **Test relay audio** checks generated sound on one phone. It cannot confirm that both people can hear each other.
+**If the call stays on Connecting**, check the line underneath on both phones. Alpha 41 can recover from a stalled audio check or a replaced audio track. A successful **Test relay audio** checks generated sound on one phone. It cannot confirm that both people can hear each other.
 
-**Settings and groups.** Settings and pop-ups now use lighter labels. Before creating a group, review the selected contact IDs. The server can see invitations and group membership.
+**Settings and groups.** Settings, pop-ups and inbox menus use light labels on dark panels. Before creating a group, review the selected contact IDs. The server can see invitations and group membership.
+
+**Search older messages.** From **Search → Messages**, check up to 1,000 available messages per verified chat on this phone. In a single verified conversation, request up to 500 earlier messages at a time. The search words stay on your phone.
+
+**Check a transfer.** Review the backup totals and omissions before sharing a fresh encrypted history file. Keep its 64-character code separate. Compare the totals and check a few attachments on the new phone. Restored history remains read-only.
+
+**Timed documents.** Try a small unprotected PDF on Android 11 or later. The preview should close when the timer expires. Attachment deadlines still run from receipt by the server.
 
 **After reading.** In a verified direct chat, open **Timer for incoming texts → After reading**. A new text starts a countdown when it comes into view. Earlier deadlines still apply. This setting is local to this phone. Signing out clears local timers and copies may remain on other devices.
 
@@ -26,11 +32,11 @@ The temporary Stockholm relay sees your IP address and forwards encrypted traffi
 
 **Stockholm conference trial.** In Calls, check call services first. A separate test room can hold up to 20 verified group members. The server sees IP addresses and group membership. Testers share 512 MiB of media and local control traffic in both directions. A full room may use this in a few minutes. The trial closes near that limit or by 23:49 UK time on 31 December 2026. A 20-person test passed in isolation. Conference calling on physical phones is still unverified.
 
-Use **Check background delivery** in your profile to review Android restrictions. Choose **Hide notification details** in one chat to keep previews and quick replies off its alerts. [Read the Alpha 40 guide](https://github.com/Vellivex/v-security-suite/blob/b70b8211278ee868878e190fd170bbb6820a7602/apps/messenger/docs/alpha40-android.md).
+Use **Check background delivery** in your profile to review Android restrictions. Choose **Hide notification details** in one chat to keep previews and quick replies off its alerts. [Read the Alpha 41 guide](https://github.com/Vellivex/v-security-suite/blob/d145ffd096d1ad3f72b00cfb52dcf3e0d4f508ce/apps/messenger/docs/alpha41-android.md).
 
-**SHA-256** `0fa276cf6d6046e1001498ff7c3f5583302f113f790ac9f371e41af221dbcc22`
+**SHA-256** `e1b517edc77754adcaeb6df94019cc3c4875f05c3b2b23e9cfe662d2de9a5544`
 
-Previous release · [Download Vellivex Messenger Alpha 39 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha39/Vellivex-Messenger-0.1.0-alpha39-universal.apk) · [Alpha 39 release notes](https://www.vellivex.com/blog/messenger-alpha39-android-download)
+Previous release · [Download Vellivex Messenger Alpha 40 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha40/Vellivex-Messenger-0.1.0-alpha40-universal.apk) · [Alpha 40 release notes](https://www.vellivex.com/blog/messenger-alpha40-android-download)
 
 ## Other tools
 
