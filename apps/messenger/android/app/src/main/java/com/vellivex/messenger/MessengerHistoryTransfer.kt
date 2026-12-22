@@ -46,6 +46,7 @@ internal class HistorySelection(
     val owner: String, val action: HistoryAction, val uri: Uri? = null,
     val room: String? = null, val event: String? = null, val at: Long = SystemClock.elapsedRealtime(),
     val store: String? = null, val copies: List<Uri> = emptyList(),
+    val toPhone: Boolean = false,
 ) {
     fun valid() = SystemClock.elapsedRealtime() - at in 0L..900_000L
 }
@@ -83,13 +84,15 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
         if (reply.resultCode != Activity.RESULT_OK || !request.valid()) return@registerForActivityResult
         if (request.action == HistoryAction.Import) {
             val copies = historyPickerCopies(reply.data)
-            state.result = HistorySelection(request.owner, request.action, store = request.store, copies = copies)
+            state.result = HistorySelection(request.owner, request.action, store = request.store, copies = copies,
+                toPhone = request.toPhone)
         } else if (uri?.scheme == ContentResolver.SCHEME_CONTENT && uri.authority?.isNotEmpty() == true) {
             state.result = HistorySelection(request.owner, request.action, uri, request.room, request.event, store = request.store)
         }
     }
 
-    fun launch(owner: String, action: HistoryAction, store: String, line: HistoryLine? = null) {
+    fun launch(owner: String, action: HistoryAction, store: String, line: HistoryLine? = null, toPhone: Boolean = false) {
+        require(!toPhone || action == HistoryAction.Import)
         val intent = when (action) {
             HistoryAction.Schedule -> Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
@@ -108,7 +111,7 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
         }
         val state = documents
         check(state.pending == null)
-        state.pending = HistorySelection(owner, action, room = line?.room, event = line?.id, store = store)
+        state.pending = HistorySelection(owner, action, room = line?.room, event = line?.id, store = store, toPhone = toPhone)
         state.result = null
         if (action != HistoryAction.Schedule) intent.addCategory(Intent.CATEGORY_OPENABLE)
         try { launcher.launch(intent) }
@@ -119,6 +122,7 @@ internal class HistoryPicker(private val activity: ComponentActivity) {
 internal class HistoryOutcome(
     val summary: HistoryCount, val history: HistoryIndex? = null, val written: ByteArray? = null, val readBack: ByteArray? = null,
     val restoredAdded: Int = 0, val restoredExcluded: Int = 0,
+    val phoneFile: HistoryPhoneFile? = null,
 )
 
 internal class HistoryOutput(val checkActive: () -> Unit, val create: () -> Uri,
@@ -174,6 +178,10 @@ internal suspend fun MatrixRepository.transferHistory(
     localCode: String? = null, choice: HistoryChoice? = null,
     confirmMissingMedia: suspend (HistoryCount) -> Boolean = { false }, progress: (String) -> Unit,
 ): HistoryOutcome {
+    if (request.toPhone) {
+        require(background == null && request.uri == null && request.store != null &&
+            request.action in setOf(HistoryAction.Export, HistoryAction.ExportWithRestored, HistoryAction.Import))
+    }
     if (request.action == HistoryAction.Import) {
         require(choice != null && choice.check != null && choice.request === request)
         require(request.store != null && choice.source in request.copies && background == null)
@@ -202,6 +210,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
     val context = currentCoroutineContext()
     // Pin this consent and safety snapshot until the provider's final readback completes.
     val erasureRevision = MessengerErasure.revision.value
+    val phonePolicy = if (request.toPhone) checkNotNull(safetyPolicy(owner)) else null
     val combining = request.action == HistoryAction.Combine
     val includeRestored = request.action == HistoryAction.ExportWithRestored
     val exporting = request.action == HistoryAction.Export || includeRestored
@@ -213,6 +222,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
         val current = state.value
         check(current.userId == owner && current.recovery == MessengerRecovery.Ready && historyStoreId(owner) == store)
         check(MessengerErasure.revision.value == erasureRevision)
+        if (phonePolicy != null) check(request.valid() && safetyPolicy(owner) === phonePolicy)
         export?.checkActive(safetyPolicy(owner), blockSync.value.current, current.connection)
     }
     suspend fun checkSession() {
@@ -244,7 +254,9 @@ private suspend fun MatrixRepository.transferCheckedHistory(
 
     var restoredAdded = 0
     var restoredExcluded = 0
-    val stage = File.createTempFile("history-", ".partial", checkNotNull(saved.parentFile))
+    // Phone transfers, like picker checks, leave no resumable work after process death.
+    val stage = File.createTempFile(if (request.toPhone) "history-check-" else "history-",
+        ".partial", checkNotNull(saved.parentFile))
     try {
         if (exporting) {
             val restored = if (includeRestored) {
@@ -320,6 +332,13 @@ private suspend fun MatrixRepository.transferCheckedHistory(
                 }
             }
             active()
+            if (request.toPhone) {
+                // A manual transfer keeps the verified ciphertext private until
+                // Android receives an explicit read-only share request.
+                return@withContext HistoryOutcome(index.counts, restoredAdded = restoredAdded,
+                    restoredExcluded = restoredExcluded,
+                    phoneFile = HistoryPhoneFile.verified(this@transferCheckedHistory, stage, index, ::publishing))
+            }
             val uri = background?.create?.invoke() ?: checkNotNull(request.uri)
             active()
             // A provider may hand back an old document even after a new-file request.
@@ -332,6 +351,10 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             checkSession()
             HistoryOutcome(index.counts, written = sent, readBack = received,
                 restoredAdded = restoredAdded, restoredExcluded = restoredExcluded)
+        } else if (request.toPhone) {
+            // Re-share only the exact checked copy. Never restore or overwrite local history.
+            check(request.action == HistoryAction.Import && choice != null)
+            HistoryOutcome(index.counts, phoneFile = HistoryPhoneFile.verified(this@transferCheckedHistory, stage, index, ::active))
         } else {
             // Same directory and filesystem. Keep the previous local copy if authentication fails.
             historyArchiveChanges.withLock {

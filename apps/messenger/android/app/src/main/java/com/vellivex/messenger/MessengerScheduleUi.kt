@@ -39,7 +39,7 @@ private class SendTime(start: LocalDateTime) {
 @Composable
 internal fun ScheduledMessagesDialog(
     repository: MatrixRepository, owner: String, currentRoom: MessengerRoom, state: MessengerState,
-    draft: String, timer: ChatTimerChoice?, replying: Boolean, close: () -> Unit, onSaved: () -> Unit,
+    draft: String, timer: TextTimerReview?, replying: Boolean, close: () -> Unit, onSaved: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
@@ -81,7 +81,7 @@ internal fun ScheduledMessagesDialog(
             } else if (edit != null || canSchedule) {
                 Text("Send to ${destination?.title ?: captured.title}", fontWeight = FontWeight.SemiBold)
                 Text(parseChatDisplay(edit?.body ?: draft).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                val expiry = if (edit == null) timer?.duration else edit.expiry
+                val expiry = if (edit == null) timer?.selected?.duration else edit.expiry
                 expiry?.let { Text("Disappears after ${it.label} once sent.") }
                 if (edit != null) Text("Currently scheduled for ${dayTime.format(Instant.ofEpochMilli(edit.whenMillis).atZone(zone))}. The original time stays active until you save.")
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -146,8 +146,8 @@ internal fun ScheduledMessagesDialog(
                         editing = null
                         entries = null
                         reload++
-                    } else if (repository.scheduleText(owner, captured, draft, instant.toEpochMilli(), timer?.duration)) onSaved()
-                    else note = "Check the time, connection and recipients before trying again."
+                    } else if (timer != null && repository.scheduleReviewedText(owner, captured, draft, instant.toEpochMilli(), timer)) onSaved()
+                    else note = "Check the time, timer, connection and recipients before trying again."
                     processing = false
                 }
             }

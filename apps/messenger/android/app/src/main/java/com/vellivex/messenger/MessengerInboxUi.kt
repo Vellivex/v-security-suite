@@ -60,6 +60,44 @@ internal class InboxController(
     var writing by mutableStateOf(false)
         private set
 
+    // A failed write must not reveal text after a request to hide it.
+    var previewWritePending by mutableStateOf(false)
+        private set
+    val previewsHidden get() = previewWritePending || value?.hideInboxPreviews != false
+
+    fun togglePreviews() {
+        val local = value ?: return
+        if (writing) return
+        val hide = !previewsHidden
+        if (hide) previewWritePending = true
+        save(local.copy(hideInboxPreviews = hide)) { previewWritePending = false }
+    }
+
+    var searchJump by mutableStateOf<InboxJump?>(null)
+        private set
+
+    fun openMessage(hit: InboxMessageHit) {
+        val state = repository.state.value
+        val target = hit.target
+        val room = state.rooms.singleOrNull { it.id == target.room } ?: return
+        val policy = repository.safetyPolicy(owner) ?: return
+        if (searchJump != null || state.busy || state.userId != owner || state.selectedRoomId != null ||
+            !hit.current(owner, room, policy, state.verification?.userId)) return
+        searchJump = target
+        launch {
+            try {
+                if (searchJump === target && repository.state.value.selectedRoomId == null)
+                    repository.openRoom(target.room)
+            } finally {
+                if (repository.state.value.selectedRoomId != target.room) consumeJump(target)
+            }
+        }
+    }
+
+    fun consumeJump(target: InboxJump) {
+        if (searchJump === target) searchJump = null
+    }
+
     suspend fun load() { value = repository.readPersonalInbox(owner) }
     fun choose(next: InboxView, key: String? = null) { selectedFolder = key; view = next }
     // A successful block removes this row immediately. Finish the repository

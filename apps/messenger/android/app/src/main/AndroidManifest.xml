@@ -83,6 +83,9 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <provider android:name=".MessengerHistoryProvider"
+            android:authorities="${applicationId}.history-transfer"
+            android:exported="false" android:grantUriPermissions="true" />
         <service android:name=".MessengerPdfService" android:exported="false"
             android:isolatedProcess="true" android:process=":pdf" />
         <service android:name=".MessengerActiveCallService" android:exported="false"

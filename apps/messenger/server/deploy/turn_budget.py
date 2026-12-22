@@ -32,19 +32,21 @@ def ceiling_end(now):
 
 
 def initial_rules():
+    # Charge before destination NAT and after source NAT so each packet
+    # crossing the namespace edge uses the same time-limited allowance.
     denied = ", ".join(PRIVATE_DESTINATIONS)
     return f"""add table inet {TABLE}
 add set inet {TABLE} enabled {{ type ipv4_addr; flags timeout; }}
 add set inet {TABLE} blocked {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {denied} }}; }}
 add chain inet {TABLE} grant
-add chain inet {TABLE} input {{ type filter hook input priority filter; policy drop; }}
+add chain inet {TABLE} input {{ type filter hook prerouting priority -150; policy drop; }}
 add rule inet {TABLE} input iifname "lo" accept
 add rule inet {TABLE} input limit rate over 1200/second burst 200 packets drop
 add rule inet {TABLE} input ip daddr @enabled ct state established,related jump grant
 add rule inet {TABLE} input ip daddr @enabled udp dport {{ 3478, 49160-49191 }} jump grant
 add rule inet {TABLE} input ip daddr @enabled tcp dport {{ 3478, 5349 }} jump grant
 add chain inet {TABLE} forward {{ type filter hook forward priority filter; policy drop; }}
-add chain inet {TABLE} output {{ type filter hook output priority filter; policy drop; }}
+add chain inet {TABLE} output {{ type filter hook postrouting priority 110; policy drop; }}
 add rule inet {TABLE} output oifname "lo" accept
 add rule inet {TABLE} output ip daddr @blocked drop
 add rule inet {TABLE} output ip saddr @enabled jump grant

@@ -1,6 +1,7 @@
 package com.vellivex.messenger
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,7 +39,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +93,7 @@ internal class MessengerChatActions(
     val earlier: ((Boolean) -> Unit) -> Unit = { it(false) },
     val setPinned: (Boolean) -> Unit = {},
     val pinMessage: ((String, Boolean, Long) -> Unit)? = null,
+    val reviewed: ((String, String?, SitePreview?, TextTimerReview, () -> Unit) -> Unit)? = null,
 )
 
 internal fun replySummary(message: MessengerMessage?): String {
@@ -218,17 +222,61 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
 }
 
 @Composable
+internal fun AccountTextTimerDialog(repository: MatrixRepository, account: String, close: () -> Unit) {
+    val drafts = LocalTextDrafts.current?.takeIf { it.owner == account }
+    val scope = rememberCoroutineScope()
+    var current by remember(account) { mutableStateOf<ChatTimerChoice?>(null) }
+    var loading by remember(account) { mutableStateOf(true) }
+    var saving by remember(account) { mutableStateOf(false) }
+    var error by remember(account) { mutableStateOf<String?>(null) }
+    LaunchedEffect(account, loading) {
+        if (loading) {
+            current = repository.personalTextTimers(account)?.accountDefault
+            loading = false
+        }
+    }
+    val choice = current
+    if (choice == null) {
+        AlertDialog(onDismissRequest = close, title = { Text("Default disappearing timer") },
+            text = { Text(if (loading) "Checking this phone’s settings…" else "Couldn’t check your text timer.") },
+            confirmButton = { if (!loading) TextButton(onClick = { loading = true }) { Text("Retry") } },
+            dismissButton = { TextButton(onClick = close) { Text("Close") } })
+        return
+    }
+    ChatExpiryDialog(choice.duration, true, saving, error, select = { next ->
+        if (!saving) {
+            saving = true
+            scope.launch {
+                try {
+                    if (repository.setDefaultTextTimer(account, next)) {
+                        if (next.duration != null) drafts?.discardInherited()
+                        close()
+                    } else error = "Couldn’t save your timer. Reopen settings to check it."
+                } finally { saving = false }
+            }
+        }
+    }, inherit = null, close = close, forAccount = true, personalStatus = "On this phone · " + (choice.duration?.label ?: "Off"))
+}
+
+@Composable
 internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
     select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false, shared: Boolean = false, editable: Boolean = true,
-    sharedStatus: String? = null) {
+    sharedStatus: String? = null, forAccount: Boolean = false, personalStatus: String? = null) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
         title = { Text(when {
             shared -> "Shared text timer"
             incoming -> "Timer for incoming texts"
+            forAccount -> "Default disappearing timer"
             forConversation -> "Default timer for my texts"
             else -> "Timer for next text"
         }) },
-        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            personalStatus?.let {
+                Surface(Modifier.fillMaxWidth(), color = VxBlue.copy(alpha = .14f), shape = RoundedCornerShape(14.dp)) {
+                    Text(it, color = VxSky, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.titleSmall)
+                }
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (shared) {
                 sharedStatus?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
                 Text("The conversation creator sets a limit for new texts and replies on updated phones. The shorter personal or shared timer also preselects a timer for new attachments during review. Senders can change it. Existing messages and V Cipher packages stay unchanged.")
@@ -238,18 +286,40 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 Text("Hide new texts and replies from this contact on this phone. Time starts when the server receives a text. The earlier timer wins. Changing this setting keeps previous deadlines.")
                 Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
             } else {
-                if (forConversation) Text("Applies to new texts and replies you write in this conversation on this device. New attachments start with the shorter personal or shared timer and can be adjusted during review.")
-                Text("The timer starts when the server receives your message. Updated Messenger apps hide it at expiry. Encrypted history, backups and copies the recipient saves can remain.")
+                if (forAccount) {
+                    Text("Applies to new texts and replies in all existing and new chats on this phone. A chat’s own setting, including Off, takes priority.")
+                    Text("Turning this on clears drafts in chats using this default. A timer change can put scheduled texts on hold. Signing out clears the setting.",
+                        style = MaterialTheme.typography.bodySmall)
+                } else if (forConversation) {
+                    Text("Applies to new texts and replies in this chat on this phone. Choose Off to opt out of your account default.")
+                }
+                Text("A shorter shared timer still applies.", style = MaterialTheme.typography.bodySmall)
             }
             if (selected != null && selected !in ChatExpiry.entries) Text("Current timer · ${selected.label}")
-            if (editable) for (duration in listOf(null) + ChatExpiry.entries) TextButton(enabled = !saving,
-                onClick = { select(ChatTimerChoice(duration)) }) {
-                Text((if (selected == duration) "✓ " else "") + (duration?.label ?: "Off"))
+            if (inherit != null) TextButton(enabled = !saving, onClick = inherit) {
+                Text(if (forConversation) "Use account default" else "Use conversation default")
             }
-            if (inherit != null) TextButton(onClick = inherit) { Text("Use conversation default") }
-            if (!incoming && !shared) Text("Use an updated Messenger app on each phone for the new timer lengths.")
+            if (editable) for (choices in (listOf(null) + ChatExpiry.entries.sortedBy { it.millis }).chunked(2)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (duration in choices) {
+                        val active = selected == duration
+                        TextButton(enabled = !saving, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            colors = ButtonDefaults.textButtonColors(
+                                containerColor = VxBlue.copy(alpha = if (active) .24f else .07f),
+                                contentColor = if (active) VxSky else MaterialTheme.colorScheme.onSurface),
+                            shape = RoundedCornerShape(14.dp), onClick = { select(ChatTimerChoice(duration)) }) {
+                            Text((if (active) "✓ " else "") + (duration?.label ?: "Off"))
+                        }
+                    }
+                }
+            }
             if (editable) CustomChatTimer(saving, select)
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (!incoming && !shared) {
+                if (forConversation) Text("New attachments start with the shorter personal or shared timer. You can change it during review. V Cipher packages are unaffected.",
+                    style = MaterialTheme.typography.bodySmall)
+                Text("Timing starts when the server receives the message. Updated Messenger apps hide it at expiry. Older apps, encrypted history, backups and saved copies can keep it.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
         } }, confirmButton = { TextButton(enabled = !saving, onClick = close) { Text("Close") } })
 }
 

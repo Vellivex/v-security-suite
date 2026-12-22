@@ -40,7 +40,7 @@ print(n,flush=True)"""
             assert p.stdout.readline().strip()=="ready"
             sender_code = """import errno, socket, sys
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-    s.bind((sys.argv[1], 0))
+    s.bind((sys.argv[1], int(sys.argv[5])))
     for _ in range(int(sys.argv[4])):
         try:
             s.sendto(b'x' * 128, (sys.argv[2], int(sys.argv[3])))
@@ -50,7 +50,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 raise
 """
             run("ip", "netns", "exec", sender, sys.executable, "-c", sender_code,
-                source, destination, str(port), str(count))
+                source, ADDRESS if destination=="11.22.33.45" else destination, str(port), str(count),
+                "49164" if source=="11.22.33.45" else "0")
             result=int(p.stdout.readline()); assert p.wait(timeout=3)==0
             return result
         finally:
@@ -84,16 +85,28 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 try:bgt.grant(1,30)
                 except ValueError:pass
                 else:raise AssertionError("Exhausted journal allowed a further grant")
-            # Two relay allocations on this same EC2 public address must observe the
-            # public source that the peer authorized, including the reverse packet.
+            # Both edges use the namespace transit address, even for a relay
+            # socket on the advertised public IP. No packets leave this pair.
             public = "11.22.33.45"
             run("ip", "-n", relay, "route", "add", "local", public + "/32", "dev", "lo")
             apply(self_relay_rules(public))
+            with tempfile.TemporaryDirectory() as root:
+                bgt=Budget(Path(root)/"journal",apply=apply)
+                bgt.approve(now.strftime("%Y-%m"),4096,16384,8192,now+timedelta(minutes=5))
+                assert burst(peer,relay,other,public,49163,2)==0
+                bgt.grant(4096,30)
+                assert burst(peer,relay,other,public,49163,2)==2
+                assert burst(relay,peer,public,other,9901,2)==2
+                apply(closed_rules())
+                assert burst(peer,relay,other,public,49163,2)==0
+                assert burst(relay,peer,public,other,9901,2)==0
+            # Two relay allocations on this same EC2 public address must observe the
+            # public source that the peer authorized, including the reverse packet.
             observe = """import socket,sys
 addr, public = sys.argv[1:]
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b:
-    a.bind((addr, 49160))
-    b.bind((addr, 49161))
+    a.bind((public, 49160))
+    b.bind((public, 49161))
     a.settimeout(2)
     b.settimeout(2)
     a.sendto(b'first', (public, 49161))

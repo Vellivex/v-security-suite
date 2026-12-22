@@ -3,6 +3,7 @@ package com.vellivex.messenger
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -95,6 +96,43 @@ class MessengerHistoryScheduleTest {
         }
     }
 
+    @Test fun phoneGuideSeparatesOfflineTransfersLiveExportsAndReceiving() {
+        var connected by mutableStateOf(false)
+        var local by mutableStateOf(false)
+        var route = ""
+        compose.setContent {
+            VxTheme {
+                Column {
+                    HistoryBackupSections(phone = { openFiles ->
+                        HistoryPhoneGuide(connected, local, fresh = { route = if (it) "both" else "live" },
+                            saved = { route = "saved" }, receive = { route = "receive" })
+                        androidx.compose.material3.Button(onClick = openFiles) { androidx.compose.material3.Text("Cloud") }
+                    }, files = { androidx.compose.material3.Text("File panel") },
+                        daily = { androidx.compose.material3.Text("Daily panel") })
+                }
+            }
+        }
+        compose.onNodeWithText("Create and send backup").assertIsNotEnabled()
+        compose.onNodeWithText("Send a saved backup").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("saved", route) }
+        compose.onNodeWithText("New phone").performScrollTo().performClick()
+        compose.onNodeWithText("Send a saved backup").assertDoesNotExist()
+        compose.onNodeWithText("Check received backup").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("receive", route); connected = true; local = true }
+        compose.onNodeWithText("Old phone").performScrollTo().performClick()
+        compose.onNodeWithText("Send live chats").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("live", route) }
+        compose.onNodeWithText("Send live and restored chats").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals("both", route) }
+        compose.onNodeWithText("Cloud").performScrollTo().performClick()
+        compose.onNodeWithText("File panel").assertExists()
+        compose.onNodeWithText("Send live chats").assertDoesNotExist()
+        compose.onNodeWithText("Daily").performClick()
+        compose.onNodeWithText("Daily panel").assertExists()
+        compose.onNodeWithText("Move").performClick()
+        compose.onNodeWithText("Send live chats").assertExists()
+    }
+
     @Test fun onlyVerifiedBackupsOfferRestoreAndChoosingOneRequiresConfirmation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val owner = "@archive:chat.example"
@@ -113,8 +151,9 @@ class MessengerHistoryScheduleTest {
         val broken = HistoryChoice(request, files[0], "unreadable.vxh", null)
         val good = HistoryChoice(request, files[1], "second.vxh", check)
         var restored: HistoryChoice? = null
+        var sending by mutableStateOf(false)
         compose.setContent {
-            MaterialTheme { HistoryRecoveryResults(listOf(broken, good), {}, {}) { restored = it } }
+            MaterialTheme { HistoryRecoveryResults(listOf(broken, good), {}, {}, toPhone = sending) { restored = it } }
         }
         compose.onNodeWithText("Verified 1 of 2 backups").assertExists()
         compose.onNodeWithText("Sensitive verified body").assertDoesNotExist()
@@ -124,6 +163,14 @@ class MessengerHistoryScheduleTest {
         compose.runOnIdle { assertNull(restored) }
         compose.onNodeWithText("Restore copy 2").performScrollTo().performClick()
         compose.onNodeWithText("Restore now").performClick()
+        compose.runOnIdle { assertSame(good, restored); restored = null; sending = true }
+        compose.onNodeWithText("Restore copy 2").assertDoesNotExist()
+        compose.onNodeWithText("Send copy 1").assertDoesNotExist()
+        compose.onNodeWithText("Send copy 2").performScrollTo().performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertNull(restored) }
+        compose.onNodeWithText("Send copy 2").performScrollTo().performClick()
+        compose.onNodeWithText("Choose transfer app").performClick()
         compose.runOnIdle { assertSame(good, restored) }
     }
 

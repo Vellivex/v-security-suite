@@ -56,6 +56,7 @@ internal data class PersonalInbox(
     // JSONObject key order is unspecified. A separate list also makes reorder-only changes visible to Compose.
     val folderOrder: List<String> = folders.keys.toList(),
     val folderRules: Map<String, FolderRules> = emptyMap(),
+    val hideInboxPreviews: Boolean = false,
 ) {
     init {
         require(folders.size <= 30 && folderOrder.size == folders.size && folderOrder.toSet() == folders.keys)
@@ -113,7 +114,10 @@ internal data class PersonalInbox(
                     privateContacts.forEach { (peer, card) -> put(peer, card.json()) }
                 })
             }
-            .apply { if (separateRequests) put("separateRequests", true) }
+            .apply {
+                if (separateRequests) put("separateRequests", true)
+                if (hideInboxPreviews) put("hideInboxPreviews", true)
+            }
             .put("wallpapers", JSONObject(wallpapers)).toString().encodeToByteArray()
             .also { require(it.size <= 1024 * 1024) }
     }
@@ -135,7 +139,9 @@ internal data class PersonalInbox(
                 if (data.has("separateRequests")) data.opt("separateRequests") as? Boolean
                     ?: error("Invalid invitation preference") else false,
                 if (data.has("contacts")) PrivateContact.read(data.getJSONObject("contacts")) else emptyMap(),
-                order, rules.keys().asSequence().associateWith { key -> FolderRules.parse(rules.getJSONObject(key)) })
+                order, rules.keys().asSequence().associateWith { key -> FolderRules.parse(rules.getJSONObject(key)) },
+                if (data.has("hideInboxPreviews")) data.opt("hideInboxPreviews") as? Boolean
+                    ?: error("Invalid inbox preview preference") else false)
         }
     }
 }

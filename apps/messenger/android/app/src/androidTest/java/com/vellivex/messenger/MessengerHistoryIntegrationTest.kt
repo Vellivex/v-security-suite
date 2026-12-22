@@ -1,6 +1,8 @@
 package com.vellivex.messenger
 
+import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.SystemClock
 import java.io.File
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -83,6 +85,7 @@ class MessengerHistoryIntegrationTest {
             }
             val local = target.historyFile(owner)
             verifyRecoveryChoices(target, owner, room, saved, local, historyCode)
+            verifyPhoneTransfer(source, target, owner, saved, local, historyCode)
             val reopened = target.transferHistory(context.contentResolver, HistorySelection(owner, HistoryAction.Reopen), historyCode) {}
             val localIndex = requireNotNull(reopened.history)
             val rows = localIndex.rows
@@ -134,6 +137,64 @@ class MessengerHistoryIntegrationTest {
             clients.forEach { it.close() }
             names.forEach { MessengerSessionStore(context, it).clear() }
         }
+    }
+
+    /** Exercise the real read-only provider from a second recovered store.
+     * No selector is launched and no external app sees this private test file. */
+    private suspend fun verifyPhoneTransfer(
+        source: MatrixRepository, target: MatrixRepository, owner: String, saved: File, local: File, code: String,
+    ) {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val resolver = context.contentResolver
+        val original = saved.readBytes()
+        val request = HistorySelection(owner, HistoryAction.Import, store = source.historyStoreId(owner),
+            copies = listOf(Uri.fromFile(saved)), toPhone = true)
+        val choice = source.checkHistoryCopies(resolver, request, code) {}.single()
+        assertNotNull(choice.check)
+        assertTrue(runCatching { source.transferHistory(resolver, request, code) {} }.isFailure)
+        val copy = requireNotNull(source.transferHistory(resolver, request, code, choice = choice) {}.phoneFile)
+        val uri = copy.uri
+        fun unreadable(handle: Uri, mode: String = "r") =
+            runCatching { resolver.openFileDescriptor(handle, mode)?.use { true } }.getOrNull() != true
+        try {
+            assertTrue(unreadable(uri))
+            val sharing = copy.shareIntent(context)
+            assertEquals(Intent.ACTION_SEND, sharing.action)
+            assertEquals("application/octet-stream", sharing.type)
+            assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, sharing.flags)
+            assertEquals(setOf(Intent.EXTRA_STREAM), sharing.extras?.keySet())
+            assertEquals(1, sharing.clipData?.itemCount)
+            assertEquals(uri, sharing.clipData?.getItemAt(0)?.uri)
+            assertNull(sharing.clipData?.getItemAt(0)?.text)
+            assertEquals("content", uri.scheme)
+            assertEquals(context.packageName + ".history-transfer", uri.authority)
+            assertFalse(uri.toString().contains(owner))
+            assertFalse(uri.toString().contains(code))
+            assertTrue(unreadable(uri, "w"))
+            assertTrue(unreadable(uri, "rw"))
+            assertTrue(unreadable(uri.buildUpon().appendPath("other.vxh").build()))
+            assertTrue(unreadable(uri.buildUpon().appendQueryParameter("other", "1").build()))
+            requireNotNull(resolver.query(uri, null, null, null, null)).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("Vellivex-Chat-Backup.vxh", cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)))
+                assertEquals(saved.length(), cursor.getLong(cursor.getColumnIndexOrThrow(OpenableColumns.SIZE)))
+                assertFalse(cursor.moveToNext())
+            }
+            assertArrayEquals(original, requireNotNull(resolver.openInputStream(uri)).use { it.readBytes() })
+            val receive = HistorySelection(owner, HistoryAction.Import, store = target.historyStoreId(owner), copies = listOf(uri))
+            assertNull(target.checkHistoryCopies(resolver, receive, newHistoryCode()) {}.single().check)
+            val selected = target.checkHistoryCopies(resolver, receive, code) {}.single()
+            assertEquals(1, requireNotNull(selected.check).counts.attachments)
+            val restored = target.transferHistory(resolver, receive, code, choice = selected) {}
+            assertEquals(receive.store, requireNotNull(restored.history).storeId)
+            assertArrayEquals(original, local.readBytes())
+        } finally { copy.stop() }
+        assertTrue(unreadable(uri))
+        assertNull(HistoryPhoneFile.size(uri))
+        assertTrue(runCatching { copy.shareIntent(context) }.isFailure)
+        assertArrayEquals(original, saved.readBytes())
+        assertNull(source.state.value.selectedRoomId)
+        assertNull(target.state.value.selectedRoomId)
     }
 
     private suspend fun verifyRecoveryChoices(
@@ -254,6 +315,24 @@ class MessengerHistoryIntegrationTest {
                 }.isFailure)
                 assertArrayEquals(priorBytes, ordinary.readBytes())
             } finally { ordinary.delete() }
+            val direct = HistorySelection(owner, HistoryAction.ExportWithRestored, store = request.store, toPhone = true)
+            val directCode = newHistoryCode()
+            val shared = source.transferHistory(resolver, direct, directCode, localCode = restoreCode) {}
+            val offered = requireNotNull(shared.phoneFile)
+            try {
+                assertEquals(1, shared.restoredAdded)
+                offered.shareIntent(context)
+                val sent = File.createTempFile("received-", ".vxh", context.cacheDir)
+                try {
+                    requireNotNull(resolver.openInputStream(offered.uri)).use { input ->
+                        sent.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    val rows = readHistoryIndex(sent, owner, directCode).rows
+                    assertTrue(rows.any { it.id == current.id })
+                    assertTrue(rows.any { it.id == "\$archive-file" })
+                    assertTrue(rows.none { it.id == timed.id || it.id == timedFile.id })
+                } finally { sent.delete() }
+            } finally { offered.stop() }
             verifyScheduledArchive(source, request, local, restoreCode, current, timed, timedFile, oldFile)
             assertArrayEquals(sourceBytes, local.readBytes())
             assertNull(source.state.value.selectedRoomId)

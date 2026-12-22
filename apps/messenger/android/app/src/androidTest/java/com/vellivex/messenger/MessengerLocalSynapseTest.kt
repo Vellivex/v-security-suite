@@ -167,6 +167,23 @@ class MessengerLocalSynapseTest {
 
             bob.closeRoom()
             bob.refreshRooms()
+            val cachedChat = awaitState(bob, "eligible inbox for local search") { current ->
+                current.selectedRoomId == null && current.rooms.any { it.id == roomId && it.inboxReadable(bobUserId) }
+            }.rooms.single { it.id == roomId }
+            assertNull(bob.localInboxMessages(aliceUserId, cachedChat))
+            val matches = withTimeoutOrNull(15_000L) {
+                var page = InboxMessagePage()
+                while (page.hits.none { it.target.event == received.id }) {
+                    searchInboxMessages(bobUserId, listOf(cachedChat), requireNotNull(bob.safetyPolicy(bobUserId)),
+                        null, "fictional encrypted", ChatSearchFilter.Received,
+                        read = { bob.localInboxMessages(bobUserId, it) }, progress = { page = it })
+                    if (page.hits.none { it.target.event == received.id }) delay(250L)
+                }
+                page.hits
+            }
+            assertEquals("Local search must find only the confirmed encrypted message",
+                listOf(received.id), matches?.map { it.target.event })
+            assertNull("Searching must not select a chat", bob.state.value.selectedRoomId)
             assertTrue("The restored room could not be reopened", bob.openRoom(roomId))
             val reopened = awaitState(bob, "Bob's repopulated timeline") {
                 it.messages.any { message -> message.id == received.id }

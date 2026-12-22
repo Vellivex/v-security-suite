@@ -134,6 +134,48 @@ class MessengerGroupUiTest {
     }
 
     @Test
+    fun filtersFindPeopleBeyondTheFirstPageAndDropAnInvitationThatHasBeenAccepted() {
+        val joined = (1..98).map {
+            MessengerGroupMember("@member$it:example.test", MessengerMembership.Joined, true, label = "Seat $it")
+        }
+        var last by mutableStateOf(MessengerGroupMember(cara, MessengerMembership.Invited, false))
+        compose.setContent { VxTheme {
+            val roster = listOf(MessengerGroupMember(self, MessengerMembership.Joined, true)) + joined + last
+            GroupMembersDialog(group.copy(members = roster, canReadHistory = true), MessengerState(userId = self),
+                close = {}, direct = {}, leave = {}, invite = { _, _ -> })
+        } }
+        val search = compose.onNode(hasSetTextAction() and hasText("Find by ID or label"))
+        search.performScrollTo().performTextReplacement("seat 98")
+        compose.onNodeWithText("@member98:example.test").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(self).assertDoesNotExist()
+        search.performScrollTo().performTextReplacement("")
+        compose.onNodeWithText("Invited · 1").performScrollTo().performClick()
+        compose.onNodeWithText(cara).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { last = last.copy(membership = MessengerMembership.Joined, verified = true) }
+        compose.onNodeWithText(cara).assertDoesNotExist()
+        compose.onNodeWithText("Show all members").performScrollTo().performClick()
+        compose.onNodeWithText(self).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun adminDirectoryReviewsPendingInvitesAndHonoursBusyState() {
+        var chosen: GroupChange? = null
+        var busy by mutableStateOf(true)
+        val permissions = GroupPermissions(org.json.JSONObject().put("kick", 50), setOf(self))
+        val details = GroupDetails(group.id, self, permissions, "test", "", group.members)
+        compose.setContent { VxTheme {
+            GroupRolesDialog(details, GroupRosterFilter.Invited, paused = false, busy = busy, select = { chosen = it }, close = {})
+        } }
+        compose.onNodeWithText(alice).assertDoesNotExist()
+        compose.onNodeWithText(bob).performScrollTo().assertIsDisplayed()
+        val revoke = compose.onNodeWithText("Withdraw invitation")
+        revoke.performScrollTo().assertIsNotEnabled()
+        compose.runOnIdle { busy = false }
+        revoke.performClick()
+        compose.runOnIdle { assertEquals(GroupChange(GroupEdit.Remove, bob), chosen) }
+    }
+
+    @Test
     fun lastPendingInvitationFillsTheHundredthPlaceAndDecliningFreesIt() {
         val joined = (1..98).map { MessengerGroupMember("@joined$it:example.test", MessengerMembership.Joined, true) }
         val roster = listOf(MessengerGroupMember(self, MessengerMembership.Joined, true)) + joined

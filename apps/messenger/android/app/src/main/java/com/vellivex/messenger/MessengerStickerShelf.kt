@@ -1,31 +1,40 @@
 package com.vellivex.messenger
 
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Typeface
+import android.graphics.drawable.AnimationDrawable
+import android.graphics.drawable.BitmapDrawable
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.verticalScroll
@@ -36,13 +45,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 internal data class Sticker(val pack: String, val label: String, val design: Int) {
     override fun toString() = "Sticker()"
@@ -53,7 +66,7 @@ internal val chatStickers = listOf(
     "Cheers" to listOf("Well done!", "You got this", "Amazing", "Good luck", "Happy birthday", "Proud of you", "Let's go!", "We did it")
 ).flatMapIndexed { i, (name, labels) -> labels.mapIndexed { j, label -> Sticker(name, label, 8 * i + j) } }
 
-private val palette = intArrayOf(0xff71eecc.toInt(), 0xffffb358.toInt(), 0xff99c6ff.toInt(),
+private val palette = intArrayOf(0xffa5e5ed.toInt(), 0xffffb358.toInt(), 0xff99c6ff.toInt(),
     0xffff95b5.toInt(), 0xffc7affe.toInt(), 0xffffdf61.toInt())
 
 private fun drawBadge(sticker: Sticker, bitmap: Bitmap, turn: Double = 0.0) {
@@ -129,12 +142,36 @@ internal fun stickerDraft(sticker: Sticker, animated: Boolean): MessengerMediaDr
     } finally { bitmap.recycle() }
 }
 
+private val stickerFrames = Dispatchers.Default.limitedParallelism(2)
+
 @Composable
-private fun BadgePreview(sticker: Sticker, modifier: Modifier) {
+private fun BadgePreview(sticker: Sticker, modifier: Modifier, animated: Boolean = false, speak: Boolean = true) {
+    val bounds = modifier.aspectRatio(1f)
+    val play = animated && ValueAnimator.areAnimatorsEnabled()
+    val resources = LocalContext.current.resources
+    // Paint the same ten positions as the exported GIF. Only visible tiles can
+    // own a frame set. No private sticker text is written to an animation file.
+    val motion by produceState<AnimationDrawable?>(null, sticker, play) {
+        value = if (!play) null else withContext(stickerFrames) {
+            val frames = AnimationDrawable()
+            repeat(10) { index ->
+                ensureActive()
+                val bitmap = Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)
+                drawBadge(sticker, bitmap, index * Math.PI / 5)
+                frames.addFrame(BitmapDrawable(resources, bitmap), 100)
+            }
+            frames
+        }
+    }
+    val frames = motion
+    if (play && frames != null) {
+        ReactionArtwork(frames, true, bounds)
+        return
+    }
     val preview = remember(sticker) {
         Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888).also { drawBadge(sticker, it) }.asImageBitmap()
     }
-    Image(preview, sticker.label, modifier = modifier)
+    Image(preview, if (speak) sticker.label else null, modifier = bounds)
 }
 
 @Composable
@@ -198,45 +235,57 @@ internal fun MessengerStickerShelf(repo: MatrixRepository, owner: String, select
             } finally { busy = false }
         }
     }
-    val choices = current.choices(pack, query)
+    val choices = remember(current, pack, query) { current.choices(pack, query) }
+    val feature = if (query.isBlank() && pack == "All") {
+        current.favourites.firstOrNull() ?: choices.firstOrNull()
+    } else null
+    val grid = rememberLazyGridState()
+    LaunchedEffect(pack, query) { grid.scrollToItem(0) }
     BackHandler(onBack = close)
     if (editing) EditSticker(current, previous, busy, failed, ::update) { editing = false; previous = null }
-    Column(Modifier.fillMaxSize().padding(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp).testTag("sticker_gallery"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             TextButton(onClick = close) { Text("Back") }
-            Text("Animate as GIF", Modifier.weight(1f))
-            Switch(checked = animated, onCheckedChange = { animated = it })
-        }
-        OutlinedTextField(query, { query = it.take(80) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            label = { Text("Search offline stickers") })
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            TextButton(enabled = book != null && !busy && current.mine.size < MAX_USER_STICKERS,
+            Row(Modifier.weight(1f).toggleable(animated, role = Role.Switch, onValueChange = { animated = it }),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Animate as GIF", Modifier.weight(1f))
+                Switch(checked = animated, onCheckedChange = null)
+            }
+            FilledTonalButton(enabled = book != null && !busy && current.mine.size < MAX_USER_STICKERS,
                 onClick = { previous = null; editing = true }) { Text("+ Create") }
-            for (category in listOf("All", SAVED_STICKERS, MY_STICKERS) + chatStickers.map { it.pack }.distinct()) {
-                TextButton(onClick = { pack = category }) { Text(if (category == pack) "✓ $category" else category) }
+        }
+        ReactionSearch("Search offline stickers", query) { query = it }
+        ReactionPacks(listOf("All", SAVED_STICKERS, MY_STICKERS) + chatStickers.map { it.pack }.distinct(), pack) { pack = it }
+        if (failed) Text("Couldn’t access saved stickers. Reopen Stickers to try again.")
+        if (choices.isEmpty()) {
+            Text(when {
+                pack == SAVED_STICKERS && query.isBlank() -> "Choose a star to add a favourite."
+                pack == MY_STICKERS && query.isBlank() -> "Create a sticker with your own words. It stays on this phone until you send it."
+                else -> "No stickers found. Try another word or pack."
+            })
+            TextButton(onClick = { query = ""; pack = "All" }) { Text("Show all stickers") }
+        }
+        @Composable fun tile(sticker: Sticker, highlight: String?) {
+            ReactionTile(sticker.label, highlight, !busy, book != null, sticker in current.favourites,
+                select = { selected(sticker, animated) }, toggle = { update(current.toggle(sticker)) },
+                edit = if (sticker.pack != MY_STICKERS) null else ({ previous = sticker; editing = true })) { modifier ->
+                BadgePreview(sticker, modifier, animated, speak = false)
             }
         }
-        if (failed) Text("Couldn’t access saved stickers. Reopen Stickers to try again.")
-        if (choices.isEmpty()) Text(if (pack == SAVED_STICKERS) "Choose a star to add a favourite."
-            else "No stickers found. Try another word or pack.")
-        LazyVerticalGrid(columns = GridCells.Adaptive(110.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(choices, key = { if (it.pack == MY_STICKERS) chatStickers.size + current.mine.indexOf(it) else it.design }) { sticker ->
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    BadgePreview(sticker, Modifier.fillMaxWidth().clickable(enabled = !busy) { selected(sticker, animated) })
-                    Row(Modifier.horizontalScroll(rememberScrollState())) {
-                        val starred = sticker in current.favourites
-                        TextButton(enabled = !busy && book != null, onClick = { update(current.toggle(sticker)) },
-                            modifier = Modifier.semantics { contentDescription = if (starred) "Unstar ${sticker.label}" else "Star ${sticker.label}" }) {
-                            Text(if (starred) "★" else "☆")
-                        }
-                        if (sticker.pack == MY_STICKERS) TextButton(enabled = !busy, onClick = {
-                            previous = sticker
-                            editing = true
-                        }) { Text("Edit") }
-                    }
-                }
+        LazyVerticalGrid(columns = GridCells.Adaptive(115.dp), state = grid, modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(9.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            if (feature != null) item(key = "featured", span = { GridItemSpan(maxLineSpan) }) {
+                key(feature) { tile(feature, when {
+                    feature in current.favourites -> "FAVOURITE"
+                    feature.pack == MY_STICKERS -> "YOUR STICKER"
+                    else -> "FEATURED"
+                }) }
             }
+            items(choices.filter { it != feature }, key = {
+                if (it.pack == MY_STICKERS) chatStickers.size + current.mine.indexOf(it) else it.design
+            }) { sticker -> key(sticker) { tile(sticker, null) } }
         }
     }
 }

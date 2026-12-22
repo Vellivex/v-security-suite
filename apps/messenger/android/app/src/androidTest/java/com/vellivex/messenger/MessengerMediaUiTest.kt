@@ -5,6 +5,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
@@ -26,6 +28,28 @@ class MessengerMediaUiTest {
         MessengerDelivery.Received, MessengerAttachment(MessengerAttachmentKind.File, "notes.txt", "text/plain", 512))
     private val state = MessengerState(userId = "@alice:test.invalid", connection = MessengerConnection.Synced,
         recovery = MessengerRecovery.Ready, rooms = listOf(room), selectedRoomId = room.id, messages = listOf(sample))
+
+    @Test fun filteringAndStarringAGifNeverSelectsItForSending() {
+        val book = androidx.compose.runtime.mutableStateOf(StickerBook())
+        var reviewed: ChatGif? = null
+        compose.setContent { VxTheme {
+            GifGallery(book.value, false, false, toggle = { book.value = book.value.toggleGif(it) },
+                selected = { reviewed = it }, close = {})
+        } }
+        compose.onNodeWithTag("gif_gallery").assertIsDisplayed()
+        compose.onNodeWithText("Search built-in GIFs").performTextReplacement("moon sleep")
+        compose.onNodeWithContentDescription("Star Good night").performClick()
+        compose.runOnIdle {
+            assertNull(reviewed)
+            assertEquals(setOf("goodnight"), book.value.savedGifs)
+        }
+        compose.onNodeWithContentDescription("Clear search").performClick()
+        compose.onNodeWithText("Favourites").performClick()
+        compose.onNodeWithText("Hello").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Unstar Good night").assertIsDisplayed()
+        compose.onNodeWithText("Good night").performClick()
+        compose.runOnIdle { assertEquals("goodnight", reviewed?.file) }
+    }
 
     @Test fun renderingDoesNotOpenOrSaveUntilTapped() {
         val events = mutableListOf<String>()

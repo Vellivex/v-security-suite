@@ -10,6 +10,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
 from turn_budget import Budget, closed_rules, initial_rules
 from turn_stage import discovery, stage, SYSTEM_NAME
+import hashlib
+from unittest.mock import patch
 
 
 class TurnBudgetTest(unittest.TestCase):
@@ -101,8 +103,35 @@ class TurnBudgetTest(unittest.TestCase):
         self.assertEqual(rules.count("policy drop"),3)
         self.assertIn("ip saddr @enabled jump grant",rules)
         self.assertIn("ip daddr @enabled udp dport",rules)
+        self.assertIn("hook prerouting priority -150",rules)
+        self.assertIn("hook postrouting priority 110",rules)
         self.assertNotIn("quota until",rules)
         self.assertIn("169.254.0.0/16",rules)
+
+    def test_temporary_discovery_requires_pinned_address_and_can_be_removed_after_expiry(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        src = self.root / "pinned"
+        state = self.root / "stack"
+        (state / "synapse").mkdir(parents=True)
+        target = state / "synapse/homeserver.yaml"
+        target.write_text('{"original":true}')
+        address = "1.2.3.4"
+        expected = "ec2-1-2-3-4.eu-north-1.compute.amazonaws.com"
+        pin = hashlib.sha256(expected.encode("ascii")).hexdigest()
+        with patch("turn_stage.STOCKHOLM_HOST_DIGEST", pin):
+            with patch("turn_stage.time.time",return_value=1798000000):
+                with self.assertRaises(ValueError): stage(src, "8.8.8.8", stockholm=True)
+                with self.assertRaises(ValueError): stage(src, address, "/cert", "/key", stockholm=True)
+                stage(src, address, stockholm=True)
+                with self.assertRaises(ValueError): discovery(src, state, True)
+                discovery(src, state, True, stockholm_ip=address)
+                info = json.loads(target.read_text())
+                self.assertEqual(info["turn_uris"], ["turn:"+expected+":3478?transport="+t for t in ("udp","tcp")])
+                self.assertFalse(info["turn_allow_guests"])
+            with patch("turn_stage.time.time",return_value=1798761600):
+                with self.assertRaises(ValueError): discovery(src, state, True, stockholm_ip=address)
+                discovery(src, state, False, stockholm_ip=address)
+                self.assertEqual(json.loads(target.read_text()), {"original":True})
 
     def test_stage_and_discovery_preserve_other_homeserver_settings(self):
         src=self.root/"stage"
@@ -110,6 +139,8 @@ class TurnBudgetTest(unittest.TestCase):
         self.addCleanup(os.umask,old)
         stage(src,"1.2.3.4")
         config=(src/"turn.conf").read_text()
+        self.assertIn("relay-ip=1.2.3.4",config)
+        self.assertNotIn("external-ip=",config)
         for choice in ("total-quota=8","no-tcp-relay","log-file=/dev/null","no-stdout-log","denied-peer-ip=169.254.0.0"):
             self.assertIn(choice,config)
         unit=(src/SYSTEM_NAME).read_text()

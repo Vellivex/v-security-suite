@@ -2,6 +2,11 @@ package com.vellivex.messenger
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
@@ -44,7 +49,8 @@ class MessengerVisualTest {
     @get:Rule val compose = createComposeRule()
 
     private enum class Screen(val file: String) {
-        SignIn("sign-in"), Inbox("inbox"), Select("select"), Chat("chat"), Calls("calls"), Quiet("quiet"), Requests("requests"), Empty("empty")
+        SignIn("sign-in"), Inbox("inbox"), Select("select"), Chat("chat"), Calls("calls"), Quiet("quiet"), Requests("requests"), Empty("empty"),
+        Gif("gif"), Move("move")
     }
 
     private val owner = "@rowan:example.test"
@@ -114,6 +120,22 @@ class MessengerVisualTest {
                 MessengerTextDraftEditor().apply { text = "Only in the composer" }, drafts.generation,
                 ChatTimerChoice(null), false, false, false)
             val thread = conversation()
+            val now = System.currentTimeMillis()
+            fun recent(room: MessengerRoom, minutes: Int, text: String, sender: String = requireNotNull(room.peerId)):
+                Pair<String, InboxRecent> {
+                val message = MessengerMessage("\$recent-$minutes", sender, text, now - minutes * 60_000L,
+                    sender == owner, if (sender == owner) MessengerDelivery.Sent else MessengerDelivery.Received)
+                return room.id to requireNotNull(InboxRecent.from(owner, room, message,
+                    MessengerSafetyPolicy(), showText = true, now = now))
+            }
+            val summaries = mapOf(
+                recent(ivy, 2, thread.messages.last().text),
+                recent(walkers, 8, "All set for Sunday!", requireNotNull(kit.peerId)),
+                recent(kit, 25, "Do you still need a lift?"),
+                recent(bea, 84, "See you at six", owner),
+                recent(state.rooms.first { it.title == "Leila Shaw" }, 190, "I’ll send the route"),
+                recent(state.rooms.first { it.title == "Milo Hart" }, 1500, "Great photo!"),
+            )
             val shortcuts = listOf(ivy.id, walkers.id, kit.id)
             val calls = state.rooms.filter { it.permitsCallLink() }
                 .sortedWith(compareBy<MessengerRoom> { shortcuts.indexOf(it.id).takeIf { n -> n >= 0 } ?: 99 }
@@ -133,11 +155,15 @@ class MessengerVisualTest {
                                         Screen.SignIn -> SignInContent(state = MessengerState(), reset = {}, nearby = {})
                                         Screen.Inbox, Screen.Select, Screen.Requests, Screen.Empty -> Inbox(
                                             if (screen == Screen.Empty) state.copy(rooms = emptyList()) else state,
-                                            profile = {}, newChat = {}, nearby = {}, open = {}, refresh = {})
+                                            profile = {}, newChat = {}, nearby = {}, open = {}, refresh = {}, recent = summaries)
                                         Screen.Chat -> Chat(thread, back = {}, send = { _, _ -> }, retry = {},
                                             verify = {}, join = {}, callControls = { MessengerCallControls(thread) {} },
                                             media = ChatMediaActions(attach = {}, preview = {}, save = {}),
                                             actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> }))
+                                        Screen.Gif -> GifGallery(StickerBook(), false, false, {}, {}, {})
+                                        Screen.Move -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
+                                            HistoryPhoneGuide(true, true, {}, {}, {})
+                                        }
                                         Screen.Quiet -> QuietHoursEditor(QuietHours(), close = {}, save = {})
                                         Screen.Calls -> VxCallsContent(rooms = calls, online = true, shortcuts = shortcuts,
                                             services = CallServices.Three)
@@ -157,6 +183,7 @@ class MessengerVisualTest {
                 when (next) {
                     Screen.Inbox -> {
                         compose.onNodeWithText(walkers.title).assertIsDisplayed()
+                        compose.onNodeWithText(thread.messages.last().text).assertIsDisplayed()
                         compose.onNodeWithText("Only in the composer").assertDoesNotExist()
                     }
                     Screen.Select -> {
@@ -173,6 +200,8 @@ class MessengerVisualTest {
                     Screen.Empty -> compose.onNodeWithContentDescription("Search chats").assertIsDisplayed()
                     Screen.Quiet -> compose.onNodeWithText("Quiet hours").assertIsDisplayed()
                     Screen.Calls -> compose.onNodeWithText("New call group").assertIsDisplayed()
+                    Screen.Gif -> compose.onNodeWithText("Back to attachments").assertIsDisplayed()
+                    Screen.Move -> compose.onNodeWithText("Move to another phone").assertIsDisplayed()
                     Screen.SignIn -> Unit
                 }
                 val bitmap = compose.onNodeWithTag("visual-fixture", useUnmergedTree = true)

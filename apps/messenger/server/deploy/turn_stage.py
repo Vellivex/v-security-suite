@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stage a separate, unreleased coturn pilot; publish discovery only on explicit request."""
 import argparse
+import hashlib
+import time
 import ipaddress
 import json
 import os
@@ -31,17 +33,35 @@ def safe_unit_path(text):
     return str(path)
 
 
-def stage(path, public, certificate=None, private_key=None):
+STOCKHOLM_HOST_DIGEST = "df0c6f26b374260a62b70623e35e23ba636fa5b17928d90c28db211e812c11c3"
+TRIAL_END = 1798761600  # 1 January 2027 at 00:00 UTC
+
+
+def trial_host(public, *, withdraw=False):
+    if not ipaddress.IPv4Address(public).is_global:
+        raise ValueError("Use the existing instance public IPv4.")
+    hostname = "ec2-" + public.replace(".", "-") + ".eu-north-1.compute.amazonaws.com"
+    if hashlib.sha256(hostname.encode("ascii")).hexdigest() != STOCKHOLM_HOST_DIGEST:
+        raise ValueError("This address does not belong to the approved relay stage.")
+    if not withdraw and not 1797897600 <= time.time() < TRIAL_END:
+        raise ValueError("The approval for this stage is outside its test period.")
+    return hostname
+
+
+def stage(path, public, certificate=None, private_key=None, *, stockholm=False):
     if not ipaddress.IPv4Address(public).is_global:
         raise ValueError("Use the existing instance public IPv4.")
     if bool(certificate) != bool(private_key):
         raise ValueError("TLS needs an existing certificate and matching key.")
+    host = trial_host(public) if stockholm else DOMAIN
+    if stockholm and certificate:
+        raise ValueError("The Stockholm trial only permits port 3478.")
     # A previous or incomplete stage cannot be overwritten or reused accidentally.
     path.mkdir(mode=0o700)
     key = secrets.token_hex(32)
     file_new(path/"turn-secret", key+"\n")
     settings = [
-        "listening-ip="+ADDRESS,"relay-ip="+ADDRESS,"external-ip="+public+"/"+ADDRESS,
+        "listening-ip="+ADDRESS,"relay-ip="+public,
         "listening-port=3478","min-port=49160","max-port=49191","realm="+DOMAIN,
         "use-auth-secret","static-auth-secret="+key,"fingerprint","no-cli","no-dtls","no-tcp-relay",
         "no-multicast-peers","no-auth-pings","stale-nonce=600","relay-threads=1","user-quota=4",
@@ -52,7 +72,7 @@ def stage(path, public, certificate=None, private_key=None):
         net=ipaddress.IPv4Network(block)
         settings.append(f"denied-peer-ip={net.network_address}-{net.broadcast_address}")
     tls_credentials=[]
-    urls=[f"turn:{DOMAIN}:3478?transport=udp",f"turn:{DOMAIN}:3478?transport=tcp"]
+    urls=[f"turn:{host}:3478?transport=udp",f"turn:{host}:3478?transport=tcp"]
     if certificate:
         settings += ["tls-listening-port=5349","no-tlsv1","no-tlsv1_1",
                      f"cert=/run/credentials/{SYSTEM_NAME}/cert",f"pkey=/run/credentials/{SYSTEM_NAME}/key"]
@@ -75,17 +95,19 @@ def stage(path, public, certificate=None, private_key=None):
     ]))
 
 
-def discovery(path, state, enable, reload_synapse=None):
+def discovery(path, state, enable, reload_synapse=None, *, stockholm_ip=None):
     with locked(state):
         target = state/"synapse/homeserver.yaml"
         original = private_read(target, strip=False)
         current = json.loads(original)
         update = json.loads(private_read(path/"synapse-turn.json"))
-        plain = [f"turn:{DOMAIN}:3478?transport=udp", f"turn:{DOMAIN}:3478?transport=tcp"]
+        host = trial_host(stockholm_ip, withdraw=not enable) if stockholm_ip else DOMAIN
+        plain = [f"turn:{host}:3478?transport=udp", f"turn:{host}:3478?transport=tcp"]
         with_tls = [*plain, f"turns:{DOMAIN}:5349?transport=tcp"]
         if (set(update) != TURN_KEYS or update["turn_shared_secret_path"] != KEY_PATH
                 or update["turn_allow_guests"] is not False or update["turn_user_lifetime"] != "1h"
-                or update["turn_uris"] not in (plain, with_tls)):
+                or update["turn_uris"] not in (plain, with_tls)
+                or (stockholm_ip and update["turn_uris"] != plain)):
             raise ValueError("Unrecognized TURN staging bundle.")
         existing = {k:v for k,v in current.items() if k.startswith("turn_")}
         secret_file = target.parent / KEY_PATH.split("/")[-1]
@@ -124,19 +146,21 @@ def main():
     modes=p.add_subparsers(dest="cmd",required=True)
     make=modes.add_parser("stage")
     make.add_argument("--public-ip",required=True); make.add_argument("--tls-cert"); make.add_argument("--tls-key")
+    make.add_argument("--stockholm-trial", action="store_true")
     for mode in (make,modes.add_parser("publish-discovery"),modes.add_parser("withdraw-discovery")):
         mode.add_argument("--stage-dir",type=Path,required=True)
         if mode is not make:
+            mode.add_argument("--stockholm-ip", help="Use the pinned temporary hostname for this existing instance IPv4.")
             mode.add_argument("--state-dir", type=Path, required=True)
             mode.add_argument("--reload-synapse", action="store_true",
                               help="Reload and health-check the existing Synapse project. Roll back on failure.")
     args=p.parse_args()
     os.umask(0o077)
     if args.cmd=="stage":
-        stage(args.stage_dir,args.public_ip,args.tls_cert,args.tls_key)
+        stage(args.stage_dir,args.public_ip,args.tls_cert,args.tls_key,stockholm=args.stockholm_trial)
     else:
         reload_synapse = Stack(args.state_dir.absolute()).reload_synapse if args.reload_synapse else None
-        discovery(args.stage_dir, args.state_dir, args.cmd == "publish-discovery", reload_synapse)
+        discovery(args.stage_dir, args.state_dir, args.cmd == "publish-discovery", reload_synapse, stockholm_ip=args.stockholm_ip)
     print("The requested TURN configuration operation completed.")
 
 

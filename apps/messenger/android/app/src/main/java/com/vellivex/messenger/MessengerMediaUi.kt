@@ -101,6 +101,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var gifCatalog by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
+    var clipSelection by remember { mutableStateOf<ClipSelection?>(null) }
+    var keptSound by remember { mutableStateOf(false) }
     var photosTarget by remember { mutableStateOf<PhotoSelection?>(null) }
     var photos by remember { mutableStateOf<PhotoBatch?>(null) }
     var reviewingShare by remember { mutableStateOf<RoutedShare?>(null) }
@@ -122,6 +124,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         if (reviewingShare != null && routing.shares.routed === reviewingShare) routing.shares.routed = null
         editing = false
         reviewingShare = null
+        clipSelection = null
+        keptSound = false
         draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false; mediaChoice = null; timerUnavailable = false
     }
     fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null; onceViewer = null }
@@ -136,10 +140,16 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     DisposableEffect(Unit) { onDispose { clearUi() } }
     val timedPreview = openedId?.let { id -> state.messages.firstOrNull { it.id == id }?.expiresAt }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
-        if (onceViewer != null || photosTarget != null || timedPreview != null) clearUi()
+        if (onceViewer != null || photosTarget != null || timedPreview != null || clipSelection != null) clearUi()
     }
     LaunchedEffect(photosTarget, state.userId, state.selectedRoom, state.canSend) {
         if (photosTarget?.matches(state) == false) clearUi()
+    }
+    LaunchedEffect(clipSelection, state.userId, state.selectedRoom, state.canSend, routing.shares.routed) {
+        val clip = clipSelection ?: return@LaunchedEffect
+        val left = 300_000L - (android.os.SystemClock.elapsedRealtime() - clip.target.at)
+        if (clip.valid(repo.state.value, routing.shares.routed)) kotlinx.coroutines.delay(left.coerceAtLeast(0L))
+        if (clipSelection === clip) clearUi()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { clearUi() }
     BackHandler(enabled = openedId != null) { clearUi() }
@@ -226,13 +236,20 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     }
     fun selectFile(uri: Uri, pick: MessengerPick) {
         if (!state.canSend || uri.scheme != "content") return
+        val audience = PhotoSelection(owner, state.selectedRoom ?: return)
         browsing = null
         task("Reading attachment…") {
             // A cancelled handoff from the IO dispatcher must release its plaintext too.
             var imported: MessengerMediaDraft? = null
             try {
-                withContext(Dispatchers.IO) { imported = readPickedMedia(context, uri, pick) }
+                val large = withContext(Dispatchers.IO) {
+                    val clip = largeClip(context, uri, pick)
+                    if (clip == null) imported = readPickedMedia(context, uri, pick)
+                    clip
+                }
+                if (!audience.matches(repo.state.value) || lifecycle.currentState != Lifecycle.State.RESUMED) return@task
                 clearDraft()
+                if (large != null) clipSelection = ClipSelection(uri, large, audience, null)
                 draft = imported
                 imported = null
             } finally {
@@ -311,23 +328,27 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         }
     }
     val shared = routing.shares.routed
-    LaunchedEffect(shared, lifecycleState, state.canSend, draft, runningJob, openedId) {
-        if (shared == null || shared.content.streams.isEmpty() || !state.canSend || draft != null ||
+    LaunchedEffect(shared, lifecycleState, state.canSend, draft, runningJob, openedId, clipSelection) {
+        if (shared == null || shared.content.streams.isEmpty() || !state.canSend || draft != null || clipSelection != null ||
             runningJob != null || openedId != null || lifecycleState != Lifecycle.State.RESUMED ||
             !shared.matches(owner, room, android.os.SystemClock.elapsedRealtime())) return@LaunchedEffect
         val uri = shared.content.streams[shared.index]
+        val audience = PhotoSelection(owner, state.selectedRoom ?: return@LaunchedEffect)
         clearUi()
         task("Reviewing shared file…") {
             var imported: MessengerMediaDraft? = null
             try {
-                withContext(Dispatchers.IO) {
+                val large = withContext(Dispatchers.IO) {
                     if (!canReadSharedUri(context, uri)) throw MessengerFailure("Share the file again and allow read access.")
-                    imported = readPickedMedia(context, uri, MessengerPick.File)
+                    val clip = largeClip(context, uri, MessengerPick.File)
+                    if (clip == null) imported = readPickedMedia(context, uri, MessengerPick.File)
+                    clip
                 }
                 if (routing.shares.routed !== shared || !shared.matches(repo.state.value.userId,
                         repo.state.value.selectedRoomId, android.os.SystemClock.elapsedRealtime()) ||
-                        !repo.state.value.canSend || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
+                        !audience.matches(repo.state.value) || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
                 reviewingShare = shared
+                if (large != null) clipSelection = ClipSelection(uri, large, audience, shared)
                 draft = imported
                 if (shared.index == 0) caption = shared.content.text
                 imported = null
@@ -338,6 +359,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         }
     }
     val batch = photos
+    val clip = clipSelection
     val selectedSource = browsing
     val pending = draft
     val operation = progress
@@ -433,7 +455,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             Column(Modifier.fillMaxSize().testTag("attachment_choices").verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Attach", style = MaterialTheme.typography.titleLarge)
-                Text("Up to 12 MiB per attachment. Videos can be up to 5 minutes.", style = MaterialTheme.typography.bodySmall)
+                Text("Up to 12 MiB per attachment. Compress supported videos up to 5 minutes and 256 MiB on this phone.",
+                    style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(modifier = Modifier.weight(1f), onClick = { choosing = false; camera = true }) { Text("Camera") }
                     OutlinedButton(modifier = Modifier.weight(1f), onClick = { choosing = false; stickers = true }) { Text("Stickers") }
@@ -463,7 +486,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             }
         } }
         gifCatalog -> { {
-            MessengerGifPicker(selected = { gif ->
+            MessengerGifPicker(repo, owner, selected = { gif ->
                 val bytes = context.assets.open("reaction-gifs/${gif.file}.gif").use(::readBoundedMedia)
                 clearDraft()
                 draft = MessengerMediaDraft("${gif.file}.gif", "image/gif", bytes)
@@ -492,6 +515,32 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     close = { browsing = null; notice = null }, startInFolders = showFoldersAfterGrant)
             }
         } }
+        clip != null && pending == null -> { {
+            VideoCompressionReview(clip, preparing = operation != null, compress = { sound ->
+                if (clipSelection === clip && clip.valid(repo.state.value, routing.shares.routed) &&
+                    lifecycle.currentState == Lifecycle.State.RESUMED) task("Compressing video…") {
+                    var result: MessengerMediaDraft? = null
+                    clip.percent.value = 0
+                    try {
+                        withContext(Dispatchers.IO) {
+                            if (clip.share != null && !canReadSharedUri(context, clip.uri))
+                                throw MessengerFailure("Share the video again and allow read access.")
+                            result = prepareClip(context.applicationContext, clip.uri, clip.info, sound) {
+                                clip.percent.value = it
+                            }
+                        }
+                        if (clipSelection !== clip || !clip.valid(repo.state.value, routing.shares.routed) ||
+                            lifecycle.currentState != Lifecycle.State.RESUMED) return@task
+                        keptSound = sound
+                        draft = result
+                        result = null
+                    } finally { result?.bytes?.fill(0) }
+                }
+            }, skip = if (clip.share?.next() == null) null else ({
+                if (reviewingShare === routing.shares.routed) routing.shares.routed = reviewingShare?.next()
+                clearDraft()
+            }), close = ::clearUi)
+        } }
         pending != null -> { {
             val info = attachmentMetadata(pending.name, pending.mime, pending.bytes.size.toLong(), pending.voice, pending.durationMillis)
             val candidates = additionalRecipients(state, room)
@@ -505,6 +554,11 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 Text("To ${state.selectedRoom?.title.orEmpty()} · ${state.selectedRoom?.peerId ?: "group"}")
                 reviewingShare?.let { Text("Shared file ${it.index + 1} of ${it.content.streams.size}") }
                 Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
+                if (clip != null) {
+                    val sound = if (keptSound) "Original sound" else "No sound"
+                    Text("Compressed from ${clipSize(clip.info.size)} · $sound", color = VxBlue)
+                    Text("Play the copy to check it before sending.", style = MaterialTheme.typography.bodySmall)
+                }
                 if (timerUnavailable) Text("Choose a timer before sending. The conversation timer could not be checked.")
                 if (mediaExpiry != null && !info.supportsMediaTimer()) Text("This file cannot disappear. Remove the timer only if you want to send a permanent copy.",
                     style = MaterialTheme.typography.bodySmall)
@@ -550,6 +604,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     if (!selectionValid) Text("One of the conversations changed. Review the recipients again.")
                 }
                 TextButton(enabled = state.canSend && progress == null && !state.busy && selectionValid &&
+                    (clip == null || (clip.valid(state, routing.shares.routed) && lifecycleState == Lifecycle.State.RESUMED)) &&
                     mediaChoice != null && (mediaExpiry == null || (info.supportsMediaTimer() &&
                         (info.kind != MessengerAttachmentKind.File || documentReady))), onClick = {
                     val targets = copies
@@ -557,9 +612,12 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     val lifetime = mediaExpiry
                     val text = if (viewOnce) "" else caption.trim()
                     task("Sending attachment…") {
+                        if (clip != null && (clipSelection !== clip || !clip.valid(repo.state.value, routing.shares.routed) ||
+                            lifecycle.currentState != Lifecycle.State.RESUMED)) return@task
                         val payload = pending.bytes.copyOf()
                         try {
                             if (!repo.sendAttachment(room, pending.name, pending.mime, payload, pending.voice, pending.durationMillis, text, viewOnce,
+                                    expectedOwner = clip?.target?.owner, expectedAudience = clip?.target?.room,
                                     mediaExpiry = lifetime)) {
                                 notice = "Couldn’t send this attachment. Check the conversation and your connection, then retry."
                                 return@task

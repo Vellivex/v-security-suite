@@ -1,8 +1,23 @@
 package com.vellivex.messenger
 
 import java.net.URI
+import java.security.MessageDigest
 import org.json.JSONArray
 import org.json.JSONObject
+
+// Exact authorised Stockholm host. Never include it in unauthenticated requests.
+// The trial is separately metered and time limited by the relay firewall.
+private const val TRIAL_HOST_SHA256 = "df0c6f26b374260a62b70623e35e23ba636fa5b17928d90c28db211e812c11c3"
+private const val TRIAL_END = 1_798_761_600L
+
+internal fun authorisedTrialTurn(url: String, homeserver: URI, now: Long, pin: String = TRIAL_HOST_SHA256): Boolean {
+    if (now !in 1_797_897_600L until TRIAL_END || homeserver != URI("https://messenger.vellivex.com")) return false
+    val host = Regex("""turn:(ec2-[0-9-]{7,15}\.eu-north-1\.compute\.amazonaws\.com):3478\?transport=(udp|tcp)""")
+        .matchEntire(url)?.groupValues?.get(1) ?: return false
+    val hash = MessageDigest.getInstance("SHA-256").digest(host.encodeToByteArray())
+        .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+    return hash == pin
+}
 
 // Only the authenticated homeserver supplies these credentials. They stay in the local call.
 internal fun callTurnServer(response: JSONObject, homeserver: URI, localFixture: Boolean,
@@ -28,7 +43,7 @@ internal fun callTurnServer(response: JSONObject, homeserver: URI, localFixture:
     for (i in 0 until urls.length()) {
         val url = urls.opt(i) as? String ?: return null
         val fields = turnAddress.matchEntire(url) ?: return null
-        if (fields.groupValues[2] !in allowedHosts) return null
+        if (fields.groupValues[2] !in allowedHosts && !authorisedTrialTurn(url, homeserver, nowSeconds)) return null
         val port = fields.groupValues[3]
         if (port.isNotEmpty() && (port.toIntOrNull() ?: 0) !in 1..65535) return null
         valid += url

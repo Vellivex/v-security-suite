@@ -53,6 +53,23 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     private val changes = MutableStateFlow(0L)
     val enabled = requested.asStateFlow()
     val revision = changes.asStateFlow()
+    // A daily check is a separate opt-in, reset with all other preferences on sign-out.
+    val checkUpdates: Boolean get() = try { store.getBoolean("daily_updates", false) } catch (_: Exception) { false }
+    @Synchronized fun setCheckUpdates(value: Boolean): Boolean {
+        val saved = try {
+            store.edit().putBoolean("daily_updates", value).apply {
+                if (!value) remove("update_attempt")
+            }.commit()
+        } catch (_: Exception) { false }
+        changes.value++
+        return saved
+    }
+
+    @Synchronized fun reserveUpdateCheck(now: Long): Boolean = try {
+        checkUpdates && updateCheckDue(now, store.getLong("update_attempt", 0L)) &&
+            store.edit().putLong("update_attempt", now).commit()
+    } catch (_: Exception) { false }
+
     // Device preference only. No caller, room, address or call history is stored.
     @Volatile private var relaySaveFailed = false
     val relayOnly: Boolean get() = relaySaveFailed || try {
@@ -213,37 +230,68 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         } catch (_: Exception) { false }
     }
 
-    @Synchronized fun textTimer(account: String, room: String): ChatTimerChoice? {
-        if (account.isBlank() || room.isBlank()) return null
+    private var timerWriteFailed = false
+
+    private fun timerKey(name: String) = name.startsWith("duration_") || name.startsWith("default_duration_")
+
+    private fun readDuration(key: String): ChatTimerChoice {
+        val millis = store.getLong(key, -1L)
+        return ChatTimerChoice(if (millis == 0L && key.startsWith("duration_")) null
+            else requireNotNull(ChatExpiry.fromMillis(millis)))
+    }
+
+    fun textTimer(account: String, room: String): ChatTimerChoice? = textTimers(account, room)?.effective
+
+    @Synchronized fun textTimers(account: String, room: String? = null): PersonalTextTimers? {
+        if (account.isBlank() || room?.isBlank() == true || timerWriteFailed) return null
         return try {
-            if (!store.contains("timer_key")) return ChatTimerChoice(null)
-            // A lost or replaced Keystore key must never silently turn a saved timer off.
+            val off = ChatTimerChoice(null)
+            val hasValues = store.all.keys.any(::timerKey)
+            if (!store.contains("timer_key")) return if (hasValues) null else PersonalTextTimers(off, null)
+            // Existing per-room keys remain overrides. Loss of the Keystore alias, proof or
+            // malformed data must never silently turn a saved default into a permanent text.
             val proof = token("", "text timer preferences", false) ?: return null
-            if (store.getString("timer_key", null) != proof) return null
-            val id = token(account, room, false) ?: return null
-            val millis = store.getLong("duration_$id", 0)
-            if (millis == 0L) ChatTimerChoice(null)
-            else ChatExpiry.fromMillis(millis)?.let(::ChatTimerChoice)
+            if (!hasValues || store.getString("timer_key", null) != proof) return null
+            val owner = token(account, "outgoing text default", false) ?: return null
+            val fallback = if (store.contains("default_duration_$owner")) readDuration("default_duration_$owner") else off
+            val override = room?.let {
+                val id = token(account, it, false) ?: return null
+                if (store.contains("duration_$id")) readDuration("duration_$id") else null
+            }
+            PersonalTextTimers(fallback, override)
         } catch (_: Exception) { null }
     }
 
-    @Synchronized fun setTextTimer(account: String, room: String, choice: ChatTimerChoice): Boolean {
-        if (textTimer(account, room) == null) return false
+    fun setTextTimer(account: String, room: String, choice: ChatTimerChoice?): Boolean =
+        updateTimer(account, room, choice)
+
+    fun setDefaultTextTimer(account: String, choice: ChatTimerChoice): Boolean =
+        updateTimer(account, null, choice.takeIf { it.duration != null })
+
+    @Synchronized private fun updateTimer(account: String, room: String?, choice: ChatTimerChoice?): Boolean {
+        if (textTimers(account, room) == null) return false
         return try {
-            val duration = choice.duration
-            val setup = duration != null && muted.isEmpty() && store.all.keys.none {
+            if (choice == null && !store.contains("timer_key")) return true
+            val setup = choice != null && muted.isEmpty() && store.all.keys.none {
                 it == "timer_key" || it.startsWith("read_") || it.startsWith("typing_") || it.startsWith("delivery_")
             }
-            val id = token(account, room, setup) ?: return duration == null
+            val id = token(account, room ?: "outgoing text default", setup) ?: return false
+            val name = if (room == null) "default_duration_$id" else "duration_$id"
             val edit = store.edit()
-            if (duration == null) {
-                edit.remove("duration_$id")
-                if (store.all.keys.none { it.startsWith("duration_") && it != "duration_$id" }) edit.remove("timer_key")
+            if (choice == null) {
+                edit.remove(name)
+                if (store.all.keys.none { timerKey(it) && it != name }) edit.remove("timer_key")
             } else {
                 val proof = token("", "text timer preferences", false) ?: return false
-                edit.putString("timer_key", proof).putLong("duration_$id", duration.millis)
+                // Zero is explicit Off for this room, distinct from inheriting the account timer.
+                edit.putString("timer_key", proof).putLong(name, choice.duration?.millis ?: 0L)
             }
-            edit.commit()
+            // SharedPreferences can change the process copy even when commit fails.
+            timerWriteFailed = true
+            clearPosted()
+            timerWriteFailed = !edit.commit()
+            changes.value++
+            !timerWriteFailed
         } catch (_: Exception) { false }
     }
 
@@ -349,12 +397,14 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         }
         requested.value = false
         changes.value++
+        timerWriteFailed = true
         if (!store.edit().clear().commit()) return false
         scheduleFailed = false
         previewFailed = false
         replyFailed = false
         return try {
             KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
+            timerWriteFailed = false
             true
         } catch (_: Exception) { false }
     }

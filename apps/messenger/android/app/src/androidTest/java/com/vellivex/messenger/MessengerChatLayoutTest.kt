@@ -57,7 +57,8 @@ class MessengerChatLayoutTest {
         val connection = mutableStateOf(MessengerConnection.Synced)
         val delivered = mutableListOf<ChatExpiry?>()
         try {
-            assertTrue(prefs.setTextTimer(account, room, ChatTimerChoice(ChatExpiry.Day)))
+            assertTrue(prefs.setDefaultTextTimer(account, ChatTimerChoice(ChatExpiry.Day)))
+            assertEquals(ChatTimerChoice(ChatExpiry.Day), prefs.textTimer(account, room))
             val actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> },
                 timed = { _, duration, _, done -> delivered += duration; done() })
             compose.setContent {
@@ -79,6 +80,46 @@ class MessengerChatLayoutTest {
             compose.runOnIdle { connection.value = MessengerConnection.Synced }
             compose.onNodeWithContentDescription("Send message").performClick()
             compose.runOnIdle { assertEquals(listOf(ChatExpiry.Day, null, ChatExpiry.Day), delivered) }
+        } finally {
+            runBlocking { repository.close() }
+            prefs.clearForEmergency()
+        }
+    }
+
+    @Test fun explicitChatOptOutIsVisibleAndAnUnavailableSharedTimerStillBlocksSending() {
+        val fixture = conversation(emptyList())
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val namespace = "timer-${UUID.randomUUID()}"
+        val prefs = MessengerAlertPreferences(context, namespace)
+        val repository = MatrixRepository(context, namespace)
+        val account = requireNotNull(fixture.userId)
+        val room = requireNotNull(fixture.selectedRoom)
+        val current = mutableStateOf(room)
+        val sent = mutableListOf<TextTimerReview>()
+        val off = ChatTimerChoice(null)
+        try {
+            assertTrue(prefs.setDefaultTextTimer(account, ChatTimerChoice(ChatExpiry.Hour)))
+            assertTrue(prefs.setTextTimer(account, room.id, off))
+            val actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> },
+                reviewed = { _, _, _, review, done -> sent += review; done() })
+            compose.setContent {
+                Chat(state = fixture.copy(rooms = listOf(current.value)), back = {}, send = { _, _ -> error("Missing review") },
+                    retry = {}, verify = {}, join = {}, activityRepository = repository, actions = actions)
+            }
+            compose.onNodeWithContentDescription("Conversation options").performClick()
+            compose.onNodeWithText("Default timer for my texts").performScrollTo().performClick()
+            val status = "This chat · Off\nAccount default · 1 hour"
+            compose.waitUntil(10_000) { compose.onAllNodesWithText(status).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Use account default").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("Close").performClick()
+            compose.onNode(hasSetTextAction()).performTextReplacement("Explicit opt out")
+            compose.onNodeWithContentDescription("Send message").performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(TextTimerReview(off, off)), sent)
+                current.value = room.copy(sharedTimerUnavailable = true)
+            }
+            compose.onNode(hasSetTextAction()).performTextReplacement("Waiting")
+            compose.onNodeWithContentDescription("Send message").assertIsNotEnabled()
         } finally {
             runBlocking { repository.close() }
             prefs.clearForEmergency()

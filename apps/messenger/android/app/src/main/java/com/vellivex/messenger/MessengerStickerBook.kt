@@ -15,14 +15,20 @@ internal fun validStickerText(text: String) = text.length in 1..24 && text == te
 
 internal data class StickerBook(
     val mine: List<Sticker> = emptyList(),
-    val favourites: Set<Sticker> = emptySet()
+    val favourites: Set<Sticker> = emptySet(),
+    val savedGifs: Set<String> = emptySet(),
 ) {
     init {
         require(mine.size <= MAX_USER_STICKERS && mine.distinct().size == mine.size)
         require(mine.all { it.pack == MY_STICKERS && validStickerText(it.label) && it.design in chatStickers.indices })
         require((chatStickers + mine).containsAll(favourites))
+        require(savedGifs.size <= reactionGifs.size && savedGifs.all { file -> reactionGifs.any { it.file == file } })
     }
     override fun toString() = "StickerBook()"
+    fun toggleGif(gif: ChatGif): StickerBook {
+        require(gif in reactionGifs)
+        return copy(savedGifs = if (gif.file in savedGifs) savedGifs - gif.file else savedGifs + gif.file)
+    }
     fun toggle(sticker: Sticker) = copy(favourites =
         if (sticker in favourites) favourites - sticker else favourites + sticker)
     fun remove(sticker: Sticker): StickerBook {
@@ -42,19 +48,42 @@ internal data class StickerBook(
             MY_STICKERS -> mine
             else -> chatStickers.filter { it.pack == category }
         }
-        return source.filter { it.label.contains(search.trim(), ignoreCase = true) }
+        return source.filter {
+            val tags = if (it.pack == MY_STICKERS) "" else stickerSearchTags[it.label].orEmpty()
+            reactionMatches("${it.label} ${it.pack} $tags", search)
+        }
     }
     fun encode(): ByteArray {
         val all = chatStickers + mine
         val custom = JSONArray()
         mine.forEach { custom.put(JSONObject().put("label", it.label).put("design", it.design)) }
-        return JSONObject().put("version", 1).put("custom", custom)
-            .put("stars", JSONArray(favourites.map { all.indexOf(it) })).toString().encodeToByteArray()
+        // Keep v1 for sticker-only books. The encrypted account record stores
+        // only the fixed asset keys, never the GIF data or search queries.
+        return JSONObject().put("version", if (savedGifs.isEmpty()) 1 else 2).put("custom", custom)
+            .put("stars", JSONArray(favourites.map { all.indexOf(it) })).apply {
+                if (savedGifs.isNotEmpty()) put("gifs", JSONArray(savedGifs.toList()))
+            }.toString().encodeToByteArray()
     }
     companion object {
         fun decode(bytes: ByteArray): StickerBook {
             val item = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
-            require(item.opt("version") == 1 && item.length() == 3)
+            val gifs: Set<String> = when (item.opt("version")) {
+                1 -> {
+                    require(item.length() == 3)
+                    emptySet()
+                }
+                2 -> {
+                    require(item.length() == 4)
+                    val rows = item.getJSONArray("gifs")
+                    require(rows.length() in 1..reactionGifs.size)
+                    List(rows.length()) { index ->
+                        val file = rows.opt(index)
+                        require(file is String)
+                        file
+                    }.toSet().also { require(it.size == rows.length()) }
+                }
+                else -> throw IllegalArgumentException("Unsupported sticker book.")
+            }
             val custom = item.getJSONArray("custom")
             val stars = item.getJSONArray("stars")
             require(custom.length() <= MAX_USER_STICKERS && stars.length() <= chatStickers.size + custom.length())
@@ -72,7 +101,7 @@ internal data class StickerBook(
                 all[index]
             }.toSet()
             require(favourites.size == stars.length())
-            return StickerBook(mine, favourites)
+            return StickerBook(mine, favourites, gifs)
         }
     }
 }

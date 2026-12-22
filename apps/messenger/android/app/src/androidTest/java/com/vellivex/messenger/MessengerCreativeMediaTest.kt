@@ -14,6 +14,17 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class MessengerCreativeMediaTest {
+    @Test fun allBuiltInGifThumbnailsAreAnimatedOnSupportedAndroidVersions() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        for (gif in reactionGifs) {
+            val artwork = gifArtwork(context, gif)
+            assertTrue(artwork.intrinsicWidth > 0 && artwork.intrinsicHeight > 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                assertTrue(gif.file, artwork is android.graphics.drawable.AnimatedImageDrawable)
+            }
+        }
+    }
+
     @Test fun coverAndCropAreFlattenedBeforeEncryption() {
         val original = Bitmap.createBitmap(96, 64, Bitmap.Config.ARGB_8888)
         original.eraseColor(Color.WHITE)

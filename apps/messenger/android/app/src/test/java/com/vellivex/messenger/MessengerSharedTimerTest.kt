@@ -40,6 +40,47 @@ class MessengerSharedTimerTest {
             assertTrue(runCatching { parse(bad) }.isFailure)
     }
 
+    @Test fun personalTimerInheritanceOptOutAndOneOffChoicesAlwaysRespectTheSharedLimit() {
+        val off = ChatTimerChoice(null)
+        val hour = ChatTimerChoice(ChatExpiry.Hour)
+        val day = ChatTimerChoice(ChatExpiry.Day)
+        val inherited = PersonalTextTimers(day, null)
+        val optedOut = PersonalTextTimers(day, off)
+        val custom = PersonalTextTimers(day, hour)
+        assertEquals(day, inherited.effective)
+        assertEquals(off, optedOut.effective)
+        assertEquals(hour, custom.effective)
+        assertEquals(day, inherited.review(null, null).selected)
+        assertEquals(hour, custom.review(null, ChatExpiry.Day).selected)
+        assertEquals(off, inherited.review(off, null).selected)
+        assertEquals(hour, optedOut.review(hour, null).selected)
+        assertEquals(day, inherited.review(null, null).selected)
+        for (timer in listOf(inherited, optedOut, custom)) {
+            assertEquals(short, timer.review(null, short).selected.duration)
+            assertEquals(short, timer.review(off, short).selected.duration)
+            assertEquals(short, timer.review(day, short).selected.duration)
+        }
+    }
+
+    @Test fun reviewedTimerCannotSilentlyBecomePermanentWhenAccountOrSharedSettingsChange() {
+        val day = ChatTimerChoice(ChatExpiry.Day)
+        val off = ChatTimerChoice(null)
+        val personal = PersonalTextTimers(day, null)
+        val once = personal.review(off, null)
+        assertEquals(off, once.checked(day, null))
+        assertEquals(ChatTimerChoice(short), once.checked(day, short))
+        assertNull(once.checked(null, null))
+        assertNull(once.checked(off, null))
+        assertNull(once.checked(ChatTimerChoice(ChatExpiry.Hour), null))
+        assertEquals(ChatTimerChoice(short), personal.review(null, short).checked(day, null))
+        val queued = ScheduledText(UUID.randomUUID(), room, 1000L, "fixture", "members", once.selected.duration,
+            requireNotNull(once.expected.duration).millis)
+        assertEquals(ScheduleAction.Send, queued.action(1000L, true, ChatExpiry.Day.millis))
+        assertEquals(ScheduleAction.Hold, queued.action(1000L, true, null))
+        assertEquals(ScheduleAction.Hold, queued.action(1000L, true, 0L))
+        assertEquals(ScheduleAction.Hold, queued.action(1000L, true, ChatExpiry.Week.millis))
+    }
+
     @Test fun absentOrOlderSettingsNeverDisableAnActiveTimer() {
         assertNull(checkedTimerUpdate(null, null))
         assertEquals(original, checkedTimerUpdate(null, original))

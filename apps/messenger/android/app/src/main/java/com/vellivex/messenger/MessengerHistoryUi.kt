@@ -62,6 +62,13 @@ internal fun MessengerHistoryEntry(
         key(owner, selection, access) {
             EncryptedHistoryPanel(owner, state, repository, picker, selection,
                 openLocal = { selection = HistorySelection(owner, HistoryAction.Reopen) },
+                sendToPhone = { include ->
+                    repository.historyStoreId(owner)?.let { store ->
+                        val action = if (include) HistoryAction.ExportWithRestored else HistoryAction.Export
+                        selection = HistorySelection(owner, action, store = store, toPhone = true)
+                    }
+                },
+                finishedShare = { selection = null },
                 close = { selection = null; onClose() })
         }
     }
@@ -70,10 +77,13 @@ internal fun MessengerHistoryEntry(
 @Composable
 private fun EncryptedHistoryPanel(
     owner: String, state: MessengerState, repository: MatrixRepository, picker: HistoryPicker,
-    selection: HistorySelection?, openLocal: () -> Unit, close: () -> Unit,
+    selection: HistorySelection?, openLocal: () -> Unit, sendToPhone: (Boolean) -> Unit,
+    finishedShare: () -> Unit, close: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val shared by HistoryPhoneFile.active.collectAsState()
     var local by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf("") }
@@ -82,9 +92,10 @@ private fun EncryptedHistoryPanel(
     var copies by remember { mutableStateOf<List<HistoryChoice>?>(null) }
     var transferJob by remember { mutableStateOf<Job?>(null) }
     var missingMedia by remember { mutableStateOf<Pair<HistoryCount, CompletableDeferred<Boolean>>?>(null) }
-    var remove by remember { mutableStateOf(false) }
+    val toPhone = selection?.toPhone == true
     val includeRestored = selection?.action == HistoryAction.ExportWithRestored
     val exporting = selection?.action == HistoryAction.Export || includeRestored
+    val confirmFullCode = includeRestored || (toPhone && exporting)
     val generated = remember { if (exporting) newHistoryCode() else "" }
     val combining = selection?.action == HistoryAction.Combine
     var savedCode by remember { mutableStateOf(false) }
@@ -96,6 +107,7 @@ private fun EncryptedHistoryPanel(
     fun complete(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
     val valid = when {
         includeRestored -> savedCode && confirmedHistoryCode(generated, input) && complete(archiveKey) && archiveKey != key
+        confirmFullCode -> savedCode && confirmedHistoryCode(generated, input)
         exporting -> normalizeHistoryCode(input) == generated.takeLast(8)
         else -> complete(key) && (!combining || complete(archiveKey))
     }
@@ -103,6 +115,11 @@ private fun EncryptedHistoryPanel(
     val history = result?.history
     val access = LocalChatArchive.current
     val checkedCopies = copies
+    if (toPhone && exporting) androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+        transferJob?.cancel()
+        // Discard the generated code and offer. A sent file has a separate stop control.
+        finishedShare()
+    }
     if (selection?.action == HistoryAction.Import) androidx.lifecycle.compose.LifecycleResumeEffect(selection) {
         // Picker URIs can survive rotation. Verified results and the source code cannot.
         onPauseOrDispose {
@@ -116,8 +133,8 @@ private fun EncryptedHistoryPanel(
     } else if (history != null) androidx.lifecycle.compose.LifecycleResumeEffect(history) {
         onPauseOrDispose { completed = null; input = ""; localInput = ""; visible = false }
     }
-    fun select(action: HistoryAction, item: HistoryLine? = null) {
-        try { picker.launch(owner, action, checkNotNull(repository.historyStoreId(owner)), item) }
+    fun select(action: HistoryAction, item: HistoryLine? = null, sendFile: Boolean = false) {
+        try { picker.launch(owner, action, checkNotNull(repository.historyStoreId(owner)), item, toPhone = sendFile) }
         catch (_: Exception) { error = "Unable to open Android’s file picker." }
     }
     LaunchedEffect(owner) {
@@ -145,12 +162,24 @@ private fun EncryptedHistoryPanel(
                     }
                     return@launch
                 }
-                if (chosen != null || combining) access?.unlocked = null
-                completed = repository.transferHistory(context.contentResolver, request, key,
+                if ((chosen != null && !request.toPhone) || combining) access?.unlocked = null
+                val outcome = repository.transferHistory(context.contentResolver, request, key,
                     localCode = if (combining || includeRestored) archiveKey else null, choice = chosen,
                     confirmMissingMedia = ::confirmOmissions) { message ->
                     scope.launch { progress = message }
                 }
+                if (request.toPhone) {
+                    val file = checkNotNull(outcome.phoneFile)
+                    if (lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) {
+                        file.stop()
+                        return@launch
+                    }
+                    openPhoneShare(context, file)
+                    // Return to the access control even if the user dismisses the chooser.
+                    finishedShare()
+                    return@launch
+                }
+                completed = outcome
                 copies = null
                 if (combining) { input = ""; visible = false }
                 if (includeRestored) { input = ""; localInput = ""; visible = false }
@@ -163,7 +192,8 @@ private fun EncryptedHistoryPanel(
                 error = "This file adds no new messages. Your saved history is unchanged."
             } catch (_: Exception) {
                 if (chosen != null) copies = null
-                error = when (request.action) {
+                error = if (request.toPhone) "Could not share this file. Check the code, available storage, chat access and sharing apps. No local archive was replaced."
+                    else when (request.action) {
                     HistoryAction.Import -> if (chosen == null)
                         "Could not check these backups. Reopen the picker and check the account and available storage."
                     else "Restore stopped. The file may have changed or become unavailable. Check it again before restoring."
@@ -196,12 +226,17 @@ private fun EncryptedHistoryPanel(
                         Text(progress)
                         Text("Keep Messenger open. Closing it or locking the app can interrupt the transfer.")
                     }
-                    selection == null -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    selection == null -> HistoryBackupSections(phone = { openFiles ->
+                        shared?.takeIf { it.forAccount(repository, owner) }?.let { HistoryShareStatus(it) }
+                        HistoryPhoneGuide(state.connection == MessengerConnection.Synced, local, fresh = sendToPhone,
+                            saved = { select(HistoryAction.Import, sendFile = true) }, receive = { select(HistoryAction.Import) })
+                        TextButton(onClick = openFiles) { Text("Use a local or cloud file") }
+                    }, daily = {
                         HistoryScheduleSettings(repository, owner) { select(HistoryAction.Schedule) }
-                        HorizontalDivider()
-                        Text("Move your chat history", style = MaterialTheme.typography.titleMedium)
-                        Text("Create an encrypted file on this phone. Move the file and its separate code securely. On the new phone, recover the same account before restoring.")
+                    }, files = {
+                        var remove by remember { mutableStateOf(false) }
+                        Text("Save a file or use cloud storage", style = MaterialTheme.typography.titleMedium)
+                        Text("In Android’s file picker, choose a folder on this phone or an available cloud provider. Keep the backup code in a separate, private place.")
                         Text("Includes readable texts and available attachments from verified chats. Timed and view-once items, calls, tool packages and hidden messages are excluded.")
                         Text("Media may use mobile data. Allow space for a temporary encrypted copy. A backup holds up to 50,000 entries, 16 MB of text and metadata, and 2 GB in total.")
                         Text("Anyone with the backup and code may read its contents. Later deletions cannot change a file you already saved.")
@@ -245,15 +280,15 @@ private fun EncryptedHistoryPanel(
                                 TextButton(onClick = { remove = false }) { Text("Keep copy") }
                             }
                         }
-                    }
+                    })
                     selection.action == HistoryAction.Schedule -> HistoryScheduleSetup(repository, selection, local, close)
                     selection.action == HistoryAction.Import && selection.copies.isEmpty() -> {
                         Text("Choose one to $HISTORY_KEEP readable backup files in Android’s file picker.")
-                        OutlinedButton(onClick = { select(HistoryAction.Import) }) { Text("Choose files again") }
+                        OutlinedButton(onClick = { select(HistoryAction.Import, sendFile = toPhone) }) { Text("Choose files again") }
                     }
                     checkedCopies != null -> HistoryRecoveryResults(checkedCopies,
                         retry = { input = ""; error = null; copies = null },
-                        chooseFiles = { select(HistoryAction.Import) },
+                        chooseFiles = { select(HistoryAction.Import, sendFile = toPhone) }, toPhone = toPhone,
                         restore = { chosen -> transfer(selection, chosen) })
                     history != null -> {
                         if (combining) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
@@ -283,25 +318,34 @@ private fun EncryptedHistoryPanel(
                     }
                     else -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(12.dp)) entry@{
-                        if (exporting && (!includeRestored || !savedCode)) {
+                        if (toPhone && exporting) {
+                            Text("Send an encrypted backup", style = MaterialTheme.typography.titleMedium)
+                            Text("Only the encrypted file goes to the app you choose. It can keep a copy. Access to open it expires after 10 minutes.")
+                            Text("Timed, view-once and hidden messages are excluded. Preparing attachments can use mobile data.")
+                        }
+                        if (exporting && (!confirmFullCode || !savedCode)) {
                             Text("Save this backup code separately", style = MaterialTheme.typography.titleMedium)
                             Text("This code opens only this backup. If you lose it, we cannot restore this file.")
                             Text(generated.chunked(8).chunked(2).joinToString("\n") { it.joinToString(" ") },
                                 fontFamily = FontFamily.Monospace)
-                            if (includeRestored) {
-                                Text("You’ll need all 64 characters to confirm the new code and your existing code to unlock the restored copy. This applies only to this export.")
+                            if (confirmFullCode) {
+                                Text(if (includeRestored) "You’ll need all 64 characters to confirm the new code and your existing code to unlock the restored copy. This applies only to this export."
+                                    else "Write all 64 characters down. You’ll confirm them before choosing a transfer app.")
                                 Button(onClick = { savedCode = true }) { Text("I saved the new code") }
                                 return@entry
                             }
                         } else if (includeRestored) {
                             Text("Verify the archive on this phone and confirm the new 64-character code. The new file will open with the new code alone.")
                             Text("Only eligible restored messages and files from verified chats are added. If a file no longer downloads, its matching archived copy can be included. Sender details come from your archive. Daily backups stay unchanged.")
+                        } else if (toPhone && exporting) {
+                            Text("Enter the complete new code you just saved. Keep it separate from the file.")
                         } else {
                             if (combining) {
                                 Text("Enter both 64-character codes. The combined copy stays on this phone under the existing local code. For duplicate messages, this phone’s copy wins. Both external files stay unchanged.")
                                 Text("All chats must still be verified and accessible. Combining needs space for the incoming file and the combined copy.")
                             } else Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
                             if (selection.action == HistoryAction.Import) {
+                                if (toPhone) Text("Send a saved backup", style = MaterialTheme.typography.titleMedium)
                                 Text("Files selected · " + selection.copies.size)
                                 Text("This checks each file for this account and code. Your chats and restored copy stay unchanged. Allow room for one encrypted file at a time. A cloud provider may use mobile data.")
                             }
@@ -316,7 +360,7 @@ private fun EncryptedHistoryPanel(
                         }
                         OutlinedTextField(input, { if (it.length <= 96) input = it },
                             label = { Text(when {
-                                includeRestored -> "Confirm new backup code"
+                                confirmFullCode -> "Confirm new backup code"
                                 exporting -> "Last 8 characters"
                                 combining -> "Incoming backup code"
                                 else -> "Backup code"
@@ -324,13 +368,13 @@ private fun EncryptedHistoryPanel(
                             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                             modifier = Modifier.fillMaxWidth())
-                        if (includeRestored && normalizeHistoryCode(input).length >= 64 && !confirmedHistoryCode(generated, input))
+                        if (confirmFullCode && normalizeHistoryCode(input).length >= 64 && !confirmedHistoryCode(generated, input))
                             Text("The new code does not match.", color = MaterialTheme.colorScheme.error)
                         if (includeRestored && archiveKey == key)
                             Text("Enter the previous code for the archive on this phone.", color = MaterialTheme.colorScheme.error)
                         TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide code" else "Show code") }
                         Button(onClick = { transfer(selection) }, enabled = valid) {
-                            Text(when (selection.action) {
+                            Text(if (toPhone && exporting) "Encrypt and choose transfer app" else when (selection.action) {
                                 HistoryAction.Schedule -> "Enable daily backups"
                                 HistoryAction.Export -> "Encrypt and save"
                                 HistoryAction.ExportWithRestored -> "Verify and save both histories"
@@ -340,7 +384,7 @@ private fun EncryptedHistoryPanel(
                                 HistoryAction.Reopen -> "Read history"
                             })
                         }
-                        if (includeRestored) TextButton(onClick = {
+                        if (confirmFullCode) TextButton(onClick = {
                             savedCode = false
                             input = ""
                             localInput = ""
@@ -370,7 +414,8 @@ internal fun HistoryMediaConfirmation(counts: HistoryCount, answer: (Boolean) ->
 
 @Composable
 internal fun HistoryRecoveryResults(
-    choices: List<HistoryChoice>, retry: () -> Unit, chooseFiles: () -> Unit, restore: (HistoryChoice) -> Unit,
+    choices: List<HistoryChoice>, retry: () -> Unit, chooseFiles: () -> Unit, toPhone: Boolean = false,
+    restore: (HistoryChoice) -> Unit,
 ) {
     var selected by remember(choices) { mutableStateOf<HistoryChoice?>(null) }
     val valid = choices.count { it.check != null }
@@ -378,7 +423,8 @@ internal fun HistoryRecoveryResults(
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(if (choices.size == 1) (if (valid == 1) "Backup verified" else "Backup could not be verified")
             else "Verified $valid of ${choices.size} backups", style = MaterialTheme.typography.titleMedium)
-        Text("Nothing has been restored. Close to finish checking or choose one verified file. Only eligible messages in verified chats will appear.")
+        Text(if (toPhone) "Choose one checked file to send. All included chats must still be accessible. This phone’s restored history stays unchanged."
+            else "Nothing has been restored. Close to finish checking or choose one verified file. Only eligible messages in verified chats will appear.")
         choices.forEachIndexed { index, choice ->
             val counts = choice.check?.counts
             Card(Modifier.fillMaxWidth()) {
@@ -393,7 +439,7 @@ internal fun HistoryRecoveryResults(
                     } else {
                         Text("Messages · ${counts.messages}   Attachments · ${counts.attachments}")
                         if (counts.unavailable > 0) Text("Unavailable when backed up · " + counts.unavailable)
-                        Button(onClick = { selected = choice }) { Text("Restore copy ${index + 1}") }
+                        Button(onClick = { selected = choice }) { Text(if (toPhone) "Send copy ${index + 1}" else "Restore copy ${index + 1}") }
                     }
                 }
             }
@@ -404,9 +450,10 @@ internal fun HistoryRecoveryResults(
     selected?.let { chosen ->
         AlertDialog(onDismissRequest = { selected = null },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-            title = { Text("Restore copy ${choices.indexOf(chosen) + 1}?") },
-            text = { Text("Messenger will check the same file again and replace any restored archive on this phone. Live chats and external files stay unchanged. If daily backups include the previous archive, set up that schedule again.") },
-            confirmButton = { Button(onClick = { selected = null; restore(chosen) }) { Text("Restore now") } },
+            title = { Text(if (toPhone) "Send this encrypted backup?" else "Restore copy ${choices.indexOf(chosen) + 1}?") },
+            text = { Text(if (toPhone) "Messenger checks the file again and gives the app you choose up to 10 minutes to open an encrypted copy. That app can keep it. Your backup code stays here."
+                else "Messenger will check the same file again and replace any restored archive on this phone. Live chats and external files stay unchanged. If daily backups include the previous archive, set up that schedule again.") },
+            confirmButton = { Button(onClick = { selected = null; restore(chosen) }) { Text(if (toPhone) "Choose transfer app" else "Restore now") } },
             dismissButton = { TextButton(onClick = { selected = null }) { Text("Cancel") } })
     }
 }

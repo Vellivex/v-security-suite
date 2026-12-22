@@ -24,8 +24,22 @@ internal data class ChatExpiry(val label: String, val millis: Long) {
     }
 }
 
-// A choice holding null means explicitly Off. A missing choice inherits the conversation default.
+// A choice holding null means explicitly Off. A missing override inherits the next available setting.
 internal data class ChatTimerChoice(val duration: ChatExpiry?)
+
+internal data class PersonalTextTimers(val accountDefault: ChatTimerChoice, val roomOverride: ChatTimerChoice?) {
+    val effective: ChatTimerChoice get() = roomOverride ?: accountDefault
+
+    fun review(next: ChatTimerChoice?, shared: ChatExpiry?): TextTimerReview =
+        TextTimerReview(effective, ChatTimerChoice(earlierTextTimer((next ?: effective).duration, shared)))
+}
+
+// Remember both settings. Only a deliberate composer choice may relax the personal timer.
+// A newly shortened shared timer can restrict a send, but never extend the displayed deadline.
+internal data class TextTimerReview(val expected: ChatTimerChoice, val selected: ChatTimerChoice) {
+    fun checked(current: ChatTimerChoice?, shared: ChatExpiry?): ChatTimerChoice? =
+        if (current != expected) null else ChatTimerChoice(earlierTextTimer(selected.duration, shared))
+}
 
 internal const val EXPIRY_FIELD = "com.vellivex.timed_text"
 internal const val FORWARDED_FIELD = "com.vellivex.forwarded"

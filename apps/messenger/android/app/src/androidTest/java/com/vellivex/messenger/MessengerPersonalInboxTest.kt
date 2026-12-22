@@ -33,7 +33,8 @@ class MessengerPersonalInboxTest {
             val owner = requireNotNull(state.userId)
             val inbox = requireNotNull(client.readPersonalInbox(owner))
             assertFalse(inbox.separateRequests)
-            val separate = inbox.copy(separateRequests = true).editFolder(null, "Private", setOf(room))
+            assertFalse(inbox.hideInboxPreviews)
+            val separate = inbox.copy(separateRequests = true, hideInboxPreviews = true).editFolder(null, "Private", setOf(room))
             assertTrue(client.savePersonalInbox(owner, separate))
             assertEquals(separate, client.readPersonalInbox(owner))
             assertNull(client.readPersonalInbox("@other:example.test"))
@@ -57,6 +58,27 @@ class MessengerPersonalInboxTest {
             assertTrue(client.sendMessage("Personal note $id"))
             withTimeout(60_000) { client.state.first { s -> s.messages.any { it.text == "Personal note $id" } } }
             client.closeRoom()
+            // Only the latest authenticated remote event can become the inbox
+            // subtitle. Reading it must leave the current activity in Messages.
+            withTimeout(30_000L) {
+                while (true) {
+                    val current = client.state.value.rooms.single { it.id == room }
+                    val latest = client.localInboxMessages(owner, current, preview = true)?.singleOrNull()
+                    if (latest?.text == "Personal note $id") {
+                        val policy = checkNotNull(client.safetyPolicy(owner))
+                        val shown = checkNotNull(InboxRecent.from(owner, current, latest, policy, showText = true))
+                        assertEquals("Personal note $id", shown.line)
+                        val hidden = checkNotNull(InboxRecent.from(owner, current, latest, policy, showText = false))
+                        assertNull(hidden.line)
+                        assertEquals(shown.time, hidden.time)
+                        assertNull(client.localInboxMessages("@other:example.test", current, preview = true))
+                        break
+                    }
+                    kotlinx.coroutines.delay(250)
+                }
+            }
+            assertNull(client.state.value.selectedRoomId)
+            assertTrue(client.state.value.messages.isEmpty())
             assertTrue(client.changeInboxStatus(room, archived = true))
             withTimeout(30_000) { client.state.first { s -> s.rooms.any { it.id == room && it.archived } } }
             assertEquals(room, client.personalNotesRoom())

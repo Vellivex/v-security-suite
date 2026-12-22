@@ -105,9 +105,40 @@ class MessengerSharedTimerSynapseTest {
             assertTrue(owner.state.value.messages.none { it.id == file.id })
             assertNull(owner.readAttachment(room, file.id))
             assertNull(owner.readAttachment(room, timed.id))
+
+            val hour = ChatTimerChoice(ChatExpiry.Hour)
+            val off = ChatTimerChoice(null)
+            assertFalse(writer.setDefaultTextTimer(member, hour)) // Settings require leaving this conversation.
+            writer.closeRoom()
+            assertFalse(writer.setDefaultTextTimer(creator, hour))
+            assertTrue(writer.setDefaultTextTimer(member, hour))
+            assertTrue(writer.openRoom(room))
+            val audience = requireNotNull(writer.state.value.selectedRoom)
+            val stale = PersonalTextTimers(off, null).review(null, null)
+            assertFalse(writer.sendReviewedText(member, audience, "Unconfirmed text", null, null, stale))
+            assertTrue(writer.sendMessage("Inherit personal timer"))
+            suspend fun delivered(text: String) = withTimeout(20_000) {
+                owner.state.first { it.messages.any { m -> m.text == text } }.messages.single { it.text == text }
+            }
+            val inherited = delivered("Inherit personal timer")
+            assertEquals(inherited.timestampMillis + ChatExpiry.Hour.millis, inherited.expiresAt)
+            assertFalse(inherited.eligibleForHistory())
+            val once = requireNotNull(writer.personalTextTimers(member, room)).review(off, null)
+            assertTrue(writer.sendReviewedText(member, audience, "Only this text", null, null, once))
+            assertNull(delivered("Only this text").expiresAt)
+            assertTrue(writer.setTextTimer(member, room, off))
+            assertTrue(writer.sendMessage("Chat opt out"))
+            val permanent = delivered("Chat opt out")
+            assertNull(permanent.expiresAt)
+            assertTrue(writer.setTextTimer(member, room, null))
+            assertTrue(writer.sendReply(room, permanent.id, "Inherit on replies"))
+            val inheritedReply = delivered("Inherit on replies")
+            assertEquals(inheritedReply.timestampMillis + ChatExpiry.Hour.millis, inheritedReply.expiresAt)
+            assertTrue(owner.state.value.messages.none { it.text == "Unconfirmed text" })
         } finally {
             owner.close()
             writer.close()
+            MessengerAlertPreferences(context, writerKey).clearForSignOut()
             MessengerSessionStore(context, ownerKey).clear()
             MessengerSessionStore(context, writerKey).clear()
         }

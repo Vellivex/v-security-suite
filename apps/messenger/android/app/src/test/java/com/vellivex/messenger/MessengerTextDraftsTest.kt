@@ -74,6 +74,21 @@ class MessengerTextDraftsTest {
         assertFalse(drafts.has(direct))
     }
 
+    @Test fun accountTimerPurgesInheritedDraftsAndPreservesExplicitChatOptOut() {
+        val inherited = write("inherited")
+        val separate = write("chat override", notes)
+        drafts.sync(requireNotNull(notes.textDraftAudience(me)), separate, drafts.generation, ChatTimerChoice(null),
+            reply = false, timerOverride = false, imported = false, inheritsAccountTimer = false)
+        drafts.discardInherited()
+        assertEquals("", inherited.text)
+        assertFalse(drafts.has(direct))
+        assertTrue(drafts.has(notes))
+        assertEquals("chat override", separate.text)
+        val timed = PersonalTextTimers(ChatTimerChoice(ChatExpiry.Day), null)
+        open(editor = write("timed"), timer = timed.effective)
+        assertFalse(drafts.has(direct))
+    }
+
     @Test fun repliesEditedSharesExplicitOffAndNonOrdinaryTextAreNotRetained() {
         val editor = write("plain")
         open(editor = editor, reply = true)

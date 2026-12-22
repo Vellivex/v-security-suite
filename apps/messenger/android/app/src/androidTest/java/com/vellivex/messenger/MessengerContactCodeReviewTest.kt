@@ -1,0 +1,61 @@
+package com.vellivex.messenger
+
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import java.util.Base64
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class MessengerContactCodeReviewTest {
+    @get:Rule val compose = createComposeRule()
+    private val owner = "@own:example.test"
+    private val peer = "@peer:example.test"
+    private val room = MessengerRoom("!direct:example.test", "Contact", peer, MessengerMembership.Joined, true, true)
+    private fun sample(seed: Int) = Base64.getEncoder().withoutPadding().encodeToString(ByteArray(32) { (seed + it).toByte() })
+    private val code = MessengerContactCode.from(owner, sample(1), peer, sample(2))
+
+    @Test fun changingViewsNeverSavesAndAMismatchCannotBeConfirmedManually() {
+        var status by mutableStateOf<ContactCodeResult?>(null)
+        var confirming by mutableStateOf(false)
+        var saved = 0
+        compose.setContent { VxTheme {
+            Column(Modifier.width(240.dp).verticalScroll(rememberScrollState())) {
+                ContactCodeReview(room, code, status, confirming, scan = { status = ContactCodeResult.Match },
+                    retry = { status = null }, confirm = { confirming = it }, save = { saved++ })
+            }
+        } }
+        compose.onNodeWithContentDescription("Show this contact code in person").assertIsDisplayed()
+        compose.onNodeWithText("Compare lines").performScrollTo().performClick()
+        for (line in 1..4) compose.onNodeWithText("Line $line").performScrollTo().performClick()
+        compose.onNodeWithText("I compared all four lines").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(0, saved) }
+        compose.onNodeWithText("Cancel").performScrollTo().performClick()
+        compose.runOnIdle { status = ContactCodeResult.Mismatch }
+        compose.onNodeWithText("Compare lines").performScrollTo().performClick()
+        compose.onNodeWithText("I compared all four lines").assertDoesNotExist()
+        compose.onNodeWithText("Save this comparison").assertDoesNotExist()
+        compose.onNodeWithText("Check again").performScrollTo().performClick()
+        compose.onNodeWithText("Scan their code").performScrollTo().performClick()
+        compose.onNodeWithText("Save this comparison").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(0, saved) }
+        compose.onNodeWithText("Codes match, remember on this phone").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(1, saved) }
+    }
+}

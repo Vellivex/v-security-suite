@@ -12,6 +12,7 @@ import androidx.compose.ui.test.SemanticsNodeInteractionsProvider
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -193,8 +194,7 @@ class MessengerOnboardingFlowTest {
                 }
 
                 reportUiStage("Checking recovered account access and sending new encrypted messages")
-                compose.waitForText("Verified conversation")
-                compose.onNodeWithText("Verified conversation").performClick()
+                compose.openVerifiedConversation()
                 try {
                     compose.waitForText(RECOVERED_HISTORY_NOTE)
                     compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertIsDisplayed()
@@ -223,7 +223,7 @@ class MessengerOnboardingFlowTest {
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
             }
-            if (seedVersion == 31L || seedVersion == 32L || seedVersion == 33L || seedVersion == 34L) {
+            if (seedVersion == 31L || seedVersion == 32L || seedVersion == 33L || seedVersion == 34L || seedVersion == 35L) {
                 seedLocalUpgradeData(device, deviceId, roomId, withRules = seedVersion != 31L)
             }
             if (checksUpgradeFingerprint(seedVersion)) {
@@ -276,7 +276,8 @@ class MessengerOnboardingRestartTest {
                 "33" -> 33L
                 "34" -> 34L
                 "35" -> 35L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 35")
+                "36" -> 36L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 36")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -302,15 +303,14 @@ class MessengerOnboardingRestartTest {
                 .assertIsDisplayed().assertIsEnabled().assertHasClickAction()
             reportUiStage("Confirmed the original session, device and local key survived the update")
         }
-        compose.waitForText("Verified conversation")
-        compose.onNodeWithText("Verified conversation").performClick()
+        compose.openVerifiedConversation()
         if (upgradeFromVersion != null) {
             compose.waitForText(PEER_REPLY)
             compose.onNodeWithText(PEER_REPLY).assertIsDisplayed()
             compose.waitForText(UI_MESSAGE)
             compose.onNodeWithText(UI_MESSAGE).assertIsDisplayed()
             compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertDoesNotExist()
-            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L || upgradeFromVersion == 33L || upgradeFromVersion == 34L) {
+            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L || upgradeFromVersion == 33L || upgradeFromVersion == 34L || upgradeFromVersion == 35L) {
                 runBlocking { verifyLocalUpgradeData(device, withRules = upgradeFromVersion != 31L) }
             }
         } else {
@@ -777,10 +777,17 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "32" -> 32L
         "33" -> 33L
         "34" -> 34L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 34")
+        "35" -> 35L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 35")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))
+
+// A conversation can now show the most recent text instead of a generic subtitle.
+private fun ComposeTestRule.openVerifiedConversation() {
+    waitUntil(30_000) { onAllNodes(hasContentDescription("Contact verified")).fetchSemanticsNodes().isNotEmpty() }
+    onNodeWithContentDescription("Contact verified").assertIsDisplayed().performClick()
+}
 
 private fun ComposeTestRule.waitForText(value: String, substring: Boolean = false) {
     try {

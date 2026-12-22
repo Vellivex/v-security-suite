@@ -4,12 +4,17 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -18,6 +23,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -75,6 +83,15 @@ internal fun readContactQr(bitmap: Bitmap): String? {
 @Composable
 internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository: MatrixRepository, close: () -> Unit) {
     val peer = room.peerId ?: return
+    // Never carry a scan, highlighted line or confirmation across an identity change.
+    key(repository, account, room.id, peer, room.contactKeyRevision, room.contactKeyChanged) {
+        ContactCodeSession(account, room, peer, repository, close)
+    }
+}
+
+@Composable
+private fun ContactCodeSession(account: String, room: MessengerRoom, peer: String,
+    repository: MatrixRepository, close: () -> Unit) {
     var current by remember { mutableStateOf<MessengerContactCode?>(null) }
     var working by remember { mutableStateOf(true) }
     var confirming by remember { mutableStateOf(false) }
@@ -84,6 +101,7 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
     val scope = rememberCoroutineScope()
     LaunchedEffect(attempt) {
         working = true
+        current = null
         status = null
         confirming = false
         current = repository.contactCode(account, room.id, peer)
@@ -139,81 +157,137 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
                     onContactQr = { compare(it, null) },
                     cancel = { scanning = false },
                 )
-            } else Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text("Contact security code", style = MaterialTheme.typography.titleLarge)
-                Text(peer, style = MaterialTheme.typography.bodySmall)
-                if (working) Text("Checking both keys…")
-                else if (code != null) {
-                    when (room.contactComparison) {
-                        ContactComparison.Changed -> Text("This phone detected a code change. Compare again in person, even if the previous code has returned.",
-                            color = MaterialTheme.colorScheme.error)
-                        ContactComparison.Disagreement -> Text("This phone and the service reported different keys. Compare again in person before saving, even if the previous code has returned.",
-                            color = MaterialTheme.colorScheme.error)
-                        ContactComparison.Same -> if (status == null || status == ContactCodeResult.Match)
-                            Text("Matches the comparison saved on this phone.")
-                        else -> Unit
+            } else key(working, code, status, confirming) {
+                Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Contact security code", style = MaterialTheme.typography.titleLarge)
+                    Row(Modifier.fillMaxWidth().vxContours().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        VxAvatar(peer, peer, 36.dp)
+                        Text(peer, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     }
-                    if (room.automaticContactCheck)
-                        Text("This phone checks the verified keys for changes automatically. Compare the code in person for an additional check.",
-                            style = MaterialTheme.typography.bodySmall)
-                    Text(when (status) {
-                        ContactCodeResult.Match -> "The displayed codes match. This check uses the keys known to each phone."
-                        ContactCodeResult.Own -> "That’s your own code. Scan the other phone."
-                        ContactCodeResult.Mismatch -> "The codes differ. Stop and check that both phones have the right conversation open before trying again."
-                        ContactCodeResult.Invalid -> "No contact code found. Open this same screen on the other phone and try again."
-                        else -> "Scan the code on the other phone in person, or compare all four lines over a trusted channel."
-                    }, fontWeight = FontWeight.SemiBold,
-                        color = if (status == ContactCodeResult.Mismatch) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurface)
-                    if (!confirming) {
-                        Button(onClick = {
-                            // Cancelling a rescan must not erase a mismatch or revive an old match.
-                            if (status == ContactCodeResult.Match) status = null
-                            scanning = true
-                        }) { Text("Scan their code") }
-                    }
-                    val bitmap = remember(code) { renderContactCode(code.qr).asImageBitmap() }
-                    Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
-                    Text(code.display, fontFamily = FontFamily.Monospace, fontSize = 15.sp, lineHeight = 21.sp)
-                    Text("This compares the two account keys. It never changes who you trust. Use Verify contact to approve a new identity.",
-                        style = MaterialTheme.typography.bodySmall)
-                    if (!confirming) {
-                        if (room.contactComparison != ContactComparison.Same &&
-                            (status == null || status == ContactCodeResult.Match)) {
-                            TextButton(onClick = { confirming = true }) {
-                                Text(if (status == ContactCodeResult.Match) "Save this comparison" else "I compared all four lines")
-                            }
-                        }
-                        TextButton(onClick = { attempt++ }) { Text("Check again") }
-                    } else {
-                        Text("Save only if the codes match. This phone will keep the comparison until sign-out and ask the server for both public keys when you open this chat online, start a call or answer one. If the check fails, sending and calls pause. A changed key or conflicting result requires a new comparison even if the old code returns.",
-                            style = MaterialTheme.typography.bodySmall)
-                        Button(onClick = {
-                            working = true
-                            scope.launch {
-                                if (repository.rememberContactComparison(account, room.id, peer, code)) close()
-                                else {
-                                    current = null
-                                    status = ContactCodeResult.Stale
-                                    confirming = false
-                                    working = false
+                    if (working) {
+                        CircularProgressIndicator(Modifier.size(30.dp))
+                        Text("Checking both keys…")
+                    } else if (code != null) {
+                        ContactCodeReview(room, code, status, confirming,
+                            scan = {
+                                // A cancelled rescan cannot erase a mismatch or revive an old match.
+                                if (status == ContactCodeResult.Match) status = null
+                                scanning = true
+                            },
+                            retry = { attempt++ }, confirm = { confirming = it }, save = {
+                                if (!working && current === code && confirming && room.canSaveComparison(status)) {
+                                    working = true
+                                    scope.launch {
+                                        if (repository.rememberContactComparison(account, room.id, peer, code)) close()
+                                        else {
+                                            current = null
+                                            status = ContactCodeResult.Stale
+                                            confirming = false
+                                            working = false
+                                        }
+                                    }
                                 }
-                            }
-                        }) { Text("Codes match, remember on this phone") }
-                        TextButton(onClick = { confirming = false }) { Text("Cancel") }
+                            })
+                    } else {
+                        Text(if (status == ContactCodeResult.Stale) "The keys changed or could not be checked. Compare both phones again."
+                            else if (room.contactComparison == ContactComparison.Disagreement)
+                                "The phone and service reported different keys. Reconnect and check again before comparing in person."
+                            else "Both keys are required. Check the connection and try again.")
+                        Button(onClick = { attempt++ }) { Text("Check again") }
                     }
-                } else {
-                    Text(if (status == ContactCodeResult.Stale) "The keys changed or could not be checked. Compare both phones again."
-                        else if (room.contactComparison == ContactComparison.Disagreement)
-                            "The phone and service reported different keys. Reconnect and check again before comparing in person."
-                        else "Both keys are required. Check the connection and try again.")
-                    Button(onClick = { attempt++ }) { Text("Check again") }
+                    TextButton(onClick = close) { Text("Close") }
                 }
-                TextButton(onClick = close) { Text("Close") }
+            }
+        }
+    }
+}
+
+internal fun MessengerRoom.canSaveComparison(result: ContactCodeResult?): Boolean =
+    contactComparison != ContactComparison.Same && (result == null || result == ContactCodeResult.Match)
+
+@Composable
+internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, status: ContactCodeResult?,
+    confirming: Boolean, scan: () -> Unit, retry: () -> Unit, confirm: (Boolean) -> Unit, save: () -> Unit) {
+    var lines by remember(code, status) { mutableStateOf(false) }
+    val canSave = room.canSaveComparison(status)
+    val warning = when (room.contactComparison) {
+        ContactComparison.Changed -> "This phone detected a code change. Compare again in person, even if the previous code has returned."
+        ContactComparison.Disagreement -> "This phone and the service reported different keys. Compare again in person before saving, even if the previous code has returned."
+        else -> null
+    }
+    if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+    if (room.contactComparison == ContactComparison.Same && (status == null || status == ContactCodeResult.Match))
+        Text("Matches the comparison saved on this phone.", color = VxBlue, style = MaterialTheme.typography.titleSmall)
+    val message = when (status) {
+        ContactCodeResult.Match -> "The displayed codes match. This check uses the keys known to each phone."
+        ContactCodeResult.Own -> "That’s your own code. Scan the other phone."
+        ContactCodeResult.Mismatch -> "The codes differ. Stop and check that both phones have the right conversation open before trying again."
+        ContactCodeResult.Invalid -> "No contact code found. Open this same screen on the other phone and try again."
+        ContactCodeResult.Stale -> "The keys changed or could not be checked. Compare both phones again."
+        null -> null
+    }
+    if (message != null) {
+        val match = status == ContactCodeResult.Match
+        Surface(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+            color = if (match) VxBlue.copy(alpha = .14f) else VxCoral.copy(alpha = .12f),
+            shape = RoundedCornerShape(16.dp)) {
+            Text(message, modifier = Modifier.padding(12.dp), fontWeight = FontWeight.SemiBold,
+                color = if (match) VxBlue else MaterialTheme.colorScheme.error)
+        }
+    }
+    if (confirming && canSave) {
+        Text("Save only if the codes match. This phone will keep the comparison until sign-out and ask the server for both public keys when you open this chat online, start a call or answer one. If the check fails, sending and calls pause. A changed key or conflicting result requires a new comparison even if the old code returns.",
+            style = MaterialTheme.typography.bodyMedium)
+        Button(onClick = save, modifier = Modifier.fillMaxWidth()) { Text("Codes match, remember on this phone") }
+        TextButton(onClick = { confirm(false) }) { Text("Cancel") }
+        return
+    }
+    if (status == ContactCodeResult.Match && canSave)
+        Button(onClick = { confirm(true) }, modifier = Modifier.fillMaxWidth()) { Text("Save this comparison") }
+    if (status == null) Text("Open this conversation on both phones. Show or scan the QR code in person, or compare all four lines" +
+        if (warning == null) " over a trusted channel." else " in person.", style = MaterialTheme.typography.bodyMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = !lines, onClick = { lines = false }, label = { Text("QR code") })
+        FilterChip(selected = lines, onClick = { lines = true }, label = { Text("Compare lines") })
+    }
+    if (lines) {
+        ContactCodeLines(code)
+        if (canSave && status == null) {
+            Button(onClick = { confirm(true) }, modifier = Modifier.fillMaxWidth()) { Text("I compared all four lines") }
+        }
+    } else {
+        val bitmap = remember(code) { renderContactCode(code.qr).asImageBitmap() }
+        Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
+        Button(onClick = scan, modifier = Modifier.fillMaxWidth()) { Text("Scan their code") }
+    }
+    if (room.automaticContactCheck)
+        Text("This phone checks the verified keys for changes automatically. Compare the code in person for an additional check.",
+            style = MaterialTheme.typography.bodySmall)
+    Text("This compares the two account keys. It never changes who you trust. Use Verify contact to approve a new identity.",
+        style = MaterialTheme.typography.bodySmall)
+    TextButton(onClick = retry) { Text("Check again") }
+}
+
+@Composable
+private fun ContactCodeLines(code: MessengerContactCode) {
+    var focus by remember(code) { mutableIntStateOf(-1) }
+    Text("Tap a line to enlarge it. Check every group of four characters.", style = MaterialTheme.typography.bodySmall)
+    for ((index, line) in code.display.lines().withIndex()) {
+        val enlarged = index == focus
+        Surface(onClick = { focus = if (enlarged) -1 else index }, modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp), color = if (enlarged) VxBlue else VxRaised,
+            contentColor = if (enlarged) VxInk else VxWhite) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Line ${index + 1}", style = MaterialTheme.typography.labelSmall,
+                    color = if (enlarged) VxInk else VxSky)
+                // Keep each four-character block together at narrow widths and larger accessibility scales.
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (block in line.split(' ')) Text(block, fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold, fontSize = if (enlarged) 24.sp else 16.sp,
+                        lineHeight = if (enlarged) 32.sp else 22.sp)
+                }
             }
         }
     }

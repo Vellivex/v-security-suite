@@ -47,7 +47,8 @@ internal class MessengerTextDraftEditor {
 
 /** Activity session only. Never use a saved-state handle, preference, database or Matrix draft event. */
 internal class MessengerTextDrafts(val owner: String, private val now: () -> Long = SystemClock::elapsedRealtime) {
-    private class Entry(val audience: TextDraftAudience, val edit: TextDraftRevision, val at: Long)
+    private class Entry(val audience: TextDraftAudience, val edit: TextDraftRevision, val at: Long,
+        var inheritsAccountTimer: Boolean)
     private val entries = mutableStateMapOf<String, Entry>()
     var generation by mutableIntStateOf(0)
         private set
@@ -60,7 +61,8 @@ internal class MessengerTextDrafts(val owner: String, private val now: () -> Lon
     }
 
     fun sync(audience: TextDraftAudience, editor: MessengerTextDraftEditor, session: Int,
-        defaultTimer: ChatTimerChoice?, reply: Boolean, timerOverride: Boolean, imported: Boolean) {
+        defaultTimer: ChatTimerChoice?, reply: Boolean, timerOverride: Boolean, imported: Boolean,
+        inheritsAccountTimer: Boolean = true) {
         if (session != generation || audience.owner != owner) return
         val room = audience.room
         val old = entries[room]
@@ -77,7 +79,10 @@ internal class MessengerTextDrafts(val owner: String, private val now: () -> Lon
             return
         }
         val edit = requireNotNull(editor.revision)
-        if (saved?.edit === edit) return
+        if (saved?.edit === edit) {
+            saved.inheritsAccountTimer = inheritsAccountTimer
+            return
+        }
         val body = edit.text
         if (body.isBlank() || body.length > 4096 || body.encodeToByteArray().size > 4096 ||
             messengerTransferName(body) != null) {
@@ -85,10 +90,14 @@ internal class MessengerTextDrafts(val owner: String, private val now: () -> Lon
             return
         }
         if (saved == null && entries.size >= TEXT_DRAFT_LIMIT) discard(entries.values.minBy { it.at }.audience.room)
-        entries[room] = Entry(audience, edit, now())
+        entries[room] = Entry(audience, edit, now(), inheritsAccountTimer)
     }
 
     private fun discard(room: String) { entries.remove(room)?.edit?.clear() }
+
+    fun discardInherited() {
+        entries.values.filter { it.inheritsAccountTimer }.forEach { discard(it.audience.room) }
+    }
 
     fun clear() {
         generation++

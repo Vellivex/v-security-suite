@@ -130,6 +130,12 @@ class MatrixRepository internal constructor(
     /** In-process routing only. Neither identifier is included in an Android notification. */
     internal val backgroundMessageEvents: SharedFlow<VerifiedMessageEvent> = mutableBackgroundMessageEvents.asSharedFlow()
 
+    // Room-only invalidations for a visible inbox or active search. No events
+    // are replayed, stored in settings, or used to generate notifications.
+    private val mutableInboxChanges = MutableSharedFlow<String>(extraBufferCapacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    internal val inboxChanges: SharedFlow<String> = mutableInboxChanges.asSharedFlow()
+
+
     private val groupInvitations = MessengerIncomingGroupCalls(scope) { event ->
         val self = state.value.userId
         if (self != null && self != event.sender && event.call.members.any { it.userId == self })
@@ -869,7 +875,7 @@ class MatrixRepository internal constructor(
             }
             content.put(PROFILE_SHARE_FIELD, true)
             operation(false, "Review the conversation and your saved profile before sharing again.") {
-                val lifetime = if (copy.photo.isEmpty()) sharedTextTimer(c, audience)?.duration else null
+                val lifetime = if (copy.photo.isEmpty()) outgoingTextTimer(c, audience) else null
                 val outgoing = lifetime?.let { timedTextContent(label, it).put(PROFILE_SHARE_FIELD, true) } ?: content
                 checkProfileRecipient(c, owner, audience, copy)
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -929,21 +935,33 @@ class MatrixRepository internal constructor(
     internal suspend fun sendWithPreview(owner: String, audience: MessengerRoom, text: String, preview: SitePreview) =
         submitText(text, preview, owner, audience)
 
-    private suspend fun submitText(text: String, preview: SitePreview?, owner: String?, audience: MessengerRoom?): Boolean =
+    internal suspend fun sendReviewedText(owner: String, audience: MessengerRoom, text: String,
+        replyTo: String?, preview: SitePreview?, review: TextTimerReview): Boolean =
+        submitText(text, preview, owner, audience, review, replyTo)
+
+    private suspend fun submitText(text: String, preview: SitePreview?, owner: String?, audience: MessengerRoom?,
+        review: TextTimerReview? = null, replyTo: String? = null): Boolean =
         operation(false, "Could not queue that message. Check the conversation and connection.") {
             val c = requireConnection()
             val selected = opened ?: fail("Open a conversation first.")
             if (text.isBlank() || !fitsTextOrCipherPackage(text)) {
                 fail("Enter a message of at most 4,096 UTF-8 bytes.")
             }
-            if (preview != null && (c.client.userId() != owner || audience == null || !selected.matches(audience) ||
-                    !preview.validFor(text) || text.encodeToByteArray().size > MAX_TEXT_BYTES))
-                fail("Check the link and who can see this conversation before sending.")
-            val shared = if (messengerTransferName(text) == null) sharedTextTimer(c, selected.room)?.duration else null
-            if (shared != null) {
+            if ((preview != null || review != null) && (c.client.userId() != owner || audience == null || !selected.matches(audience)))
+                fail("Review who can see this conversation before sending.")
+            if (preview != null && (replyTo != null || !preview.validFor(text) || text.encodeToByteArray().size > MAX_TEXT_BYTES))
+                fail("Check the link before sending.")
+            val duration = if (messengerTransferName(text) == null) outgoingTextTimer(c, selected.room, review) else null
+            if (replyTo != null) {
+                val relation = JSONObject().put("m.in_reply_to", JSONObject().put("event_id", replyTo))
+                val content = duration?.let { timedTextContent(text, it) } ?: JSONObject().put("msgtype", "m.text").put("body", text)
+                sendRelatedContent(selected.room.id, replyTo, content.put("m.relates_to", relation))
+                return@operation true
+            }
+            if (duration != null) {
                 requireMediaSend(c, selected)
                 requireRoom(c, selected.room.id).use { room ->
-                    room.sendRaw("m.room.message", timedTextContent(text, shared).toString(),
+                    room.sendRaw("m.room.message", timedTextContent(text, duration).toString(),
                         RequestConfigOverride(retryLimit = 0uL, timeout = null))
                 }
                 return@operation true
@@ -1003,6 +1021,14 @@ class MatrixRepository internal constructor(
 
     internal suspend fun scheduleText(owner: String, room: MessengerRoom, text: String,
         whenMillis: Long, expiry: ChatExpiry?): Boolean =
+        saveScheduledText(owner, room, text, whenMillis, expiry, null)
+
+    internal suspend fun scheduleReviewedText(owner: String, room: MessengerRoom, text: String,
+        whenMillis: Long, review: TextTimerReview): Boolean =
+        saveScheduledText(owner, room, text, whenMillis, null, review)
+
+    private suspend fun saveScheduledText(owner: String, room: MessengerRoom, text: String,
+        whenMillis: Long, expiry: ChatExpiry?, review: TextTimerReview?): Boolean =
         operation(false, "Could not save this scheduled message.") {
             val c = requireConnection()
             check(primarySession && c.client.userId() == owner && opened?.matches(room) == true)
@@ -1017,8 +1043,10 @@ class MatrixRepository internal constructor(
             val existing = store.read()
             if (existing.size >= SCHEDULE_LIMIT) fail("Clear some scheduled messages before adding another.")
             val shared = sharedTextTimer(c, room)
+            val selected = if (review == null) earlierTextTimer(expiry, earlierTextTimer(default.duration, shared?.duration))
+                else checkedDuration(review, default, shared?.duration)
             val item = ScheduledText(java.util.UUID.randomUUID(), room.id, whenMillis, text, recipients,
-                earlierTextTimer(expiry, shared?.duration), default.duration?.millis ?: 0L, sharedTimerId = shared?.reference)
+                selected, default.duration?.millis ?: 0L, sharedTimerId = shared?.reference)
             // A crash before the write leaves an inert job. No saved message can be orphaned before enqueue.
             enqueueText(appContext, item)
             store.write(existing + item)
@@ -1122,8 +1150,8 @@ class MatrixRepository internal constructor(
             if (text.isBlank() || !fitsTextOrCipherPackage(text)) fail("Choose a short reply or valid V Cipher package.")
             val relation = JSONObject().put("m.in_reply_to", JSONObject().put("event_id", messageId))
             val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
-            val shared = if (messengerTransferName(text) == null) sharedTextTimer(requireConnection(), slot.room)?.duration else null
-            val content = shared?.let { timedTextContent(text, it) } ?: JSONObject().put("msgtype", "m.text").put("body", text)
+            val duration = if (messengerTransferName(text) == null) outgoingTextTimer(requireConnection(), slot.room) else null
+            val content = duration?.let { timedTextContent(text, it) } ?: JSONObject().put("msgtype", "m.text").put("body", text)
             sendRelatedContent(roomId, messageId, content.put("m.relates_to", relation))
             true
         }
@@ -1133,7 +1161,7 @@ class MatrixRepository internal constructor(
             if (text.isBlank() || text.encodeToByteArray().size > MAX_TEXT_BYTES) fail("Enter a message of at most 4,096 UTF-8 bytes.")
             val c = requireConnection()
             val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
-            val duration = earlierTextTimer(expiry, sharedTextTimer(c, slot.room)?.duration)
+            val duration = earlierTextTimer(expiry, outgoingTextTimer(c, slot.room))
             val content = timedTextContent(text, requireNotNull(duration))
             if (replyTo != null) {
                 content.put("m.relates_to", JSONObject().put("m.in_reply_to", JSONObject().put("event_id", replyTo)))
@@ -1217,8 +1245,8 @@ class MatrixRepository internal constructor(
                     if (connection !== c || opened !== slot || state.value.messages.none { it == message && it.canForward() })
                         fail("The original conversation changed.")
                     requireMediaSend(c, slot)
-                    val shared = if (attachment == null) sharedTextTimer(c, destination)?.duration else null
-                    val outgoing = shared?.let { timedTextContent(message.text, it).put(FORWARDED_FIELD, true) } ?: content
+                    val duration = if (attachment == null) outgoingTextTimer(c, destination) else null
+                    val outgoing = duration?.let { timedTextContent(message.text, it).put(FORWARDED_FIELD, true) } ?: content
                     checkCanSendTo(c, destination, requireJoinedPeer = true)
                     requireRoom(c, destination.id).use { room ->
                         val retries = if (attachment == null) 0uL else MEDIA_EVENT_RETRY_LIMIT
@@ -2338,6 +2366,7 @@ class MatrixRepository internal constructor(
         val eligible = rooms.filter(::isNotificationRoom).associateBy { it.id }
         for (roomId in c.backgroundSubscriptions.keys - eligible.keys) {
             c.backgroundSubscriptions.remove(roomId)?.apply { cancel(); close() }
+            c.inboxRedactions.remove(roomId)?.apply { cancel(); close() }
         }
         for (roomId in eligible.keys - c.backgroundSubscriptions.keys) {
             val room = c.client.getRoom(roomId) ?: continue
@@ -2345,8 +2374,15 @@ class MatrixRepository internal constructor(
                 c.backgroundSubscriptions[roomId] = it.subscribeToMessageLikeEvents(MessageLikeEventType.RoomMessage,
                     object : RoomMessageLikeEventsListener {
                         override fun onEvent(event: RoomMessageLikeEvent) {
+                            if (connection === c) mutableInboxChanges.tryEmit(roomId)
                             rememberGroupCallOrigin(c, roomId, event)
                             onBackgroundMessage(c, roomId, event)
+                        }
+                    })
+                c.inboxRedactions[roomId] = it.subscribeToMessageLikeEvents(MessageLikeEventType.RoomRedaction,
+                    object : RoomMessageLikeEventsListener {
+                        override fun onEvent(event: RoomMessageLikeEvent) {
+                            if (connection === c) mutableInboxChanges.tryEmit(roomId)
                         }
                     })
                 // The live subscription starts with the next sync. A cold restore can already
@@ -2850,16 +2886,38 @@ class MatrixRepository internal constructor(
     private class ActiveTyping(val visit: ChatVisit, val room: MessengerRoom)
     private var typingVisit: ActiveTyping? = null
 
-    internal suspend fun textTimer(account: String, room: String) = withContext(Dispatchers.IO) {
-        chatPrivacy.textTimer(account, room)
+    internal suspend fun textTimer(account: String, room: String) = personalTextTimers(account, room)?.effective
+
+    internal suspend fun personalTextTimers(account: String, room: String? = null) = withContext(Dispatchers.IO) {
+        if (closed || !erasure.permitsSessionAccess() || primarySession && state.value.userId != account) null
+        else chatPrivacy.textTimers(account, room)
     }
 
-    internal suspend fun setTextTimer(account: String, room: String, choice: ChatTimerChoice) = withContext(Dispatchers.IO) {
+    internal suspend fun setDefaultTextTimer(account: String, choice: ChatTimerChoice) = withContext(Dispatchers.IO) {
+        gate.withLock {
+            val current = state.value
+            current.userId == account && current.recovery == MessengerRecovery.Ready && current.selectedRoomId == null &&
+                !closed && erasure.permitsSessionAccess() && chatPrivacy.setDefaultTextTimer(account, choice)
+        }
+    }
+
+    internal suspend fun setTextTimer(account: String, room: String, choice: ChatTimerChoice?) = withContext(Dispatchers.IO) {
         gate.withLock {
             val current = state.value
             current.userId == account && current.selectedRoomId == room && !closed && erasure.permitsSessionAccess() &&
                 chatPrivacy.setTextTimer(account, room, choice)
         }
+    }
+
+    private fun checkedDuration(review: TextTimerReview, current: ChatTimerChoice, shared: ChatExpiry?): ChatExpiry? {
+        val confirmed = review.checked(current, shared) ?: fail("Your text timer changed. Reopen the conversation to check it.")
+        return confirmed.duration
+    }
+
+    private suspend fun outgoingTextTimer(c: Connection, room: MessengerRoom, review: TextTimerReview? = null): ChatExpiry? {
+        val current = chatPrivacy.textTimer(c.client.userId(), room.id) ?: fail("Check the disappearing message timer.")
+        val shared = sharedTextTimer(c, room)?.duration
+        return if (review == null) earlierTextTimer(current.duration, shared) else checkedDuration(review, current, shared)
     }
 
     // Keep the timer with this account's encrypted safety policy. Never trust a
@@ -3141,6 +3199,75 @@ class MatrixRepository internal constructor(
             check(dir.isDirectory)
             java.io.File(dir, "personal-history.vxh")
         }
+    }
+
+    /**
+     * Read only the SDK's initial timeline snapshot. This does not select a room,
+     * paginate, subscribe to typing, mark as read, offer a call or retry missing keys.
+     * Query text never enters this function. No result is saved to disk.
+     */
+    internal suspend fun localInboxMessages(owner: String, room: MessengerRoom, preview: Boolean = false):
+        List<MessengerMessage>? = withContext(Dispatchers.IO) {
+        fun current(c: Connection): Boolean {
+            val state = this@MatrixRepository.state.value
+            if (closed || connection !== c || !c.recoveryConfirmed || !c.blocksReady || !erasure.permitsSessionAccess() ||
+                state.selectedRoomId != null || state.userId != owner || state.recovery != MessengerRecovery.Ready ||
+                state.connection == MessengerConnection.SignedOut) return false
+            val latest = state.rooms.firstOrNull { it.id == room.id } ?: return false
+            return latest.contactKeyRevision == room.contactKeyRevision && sameRoomRoster(room, latest) &&
+                room.inboxReadable(owner, state.verification?.userId) &&
+                c.safety.policy.visibleRoom(latest)?.inboxReadable(owner, state.verification?.userId) == true
+        }
+
+        try {
+            val (c, slot) = gate.withLock {
+                val c = connection?.takeIf(::current) ?: return@withContext null
+                val receipts = sessionStore.viewOnceReceipts(c.storeId)
+                val timeline = requireRoom(c, room.id).use { it.timeline() }
+                c to OpenTimeline(room, owner, timeline, c.groupCallOrigins, receipts).apply { historyScan = true }
+            }
+            try {
+                val initial = kotlinx.coroutines.CompletableDeferred<Unit>()
+                slot.listener = slot.timeline.addListener(object : TimelineListener {
+                    override fun onUpdate(diff: List<TimelineDiff>) {
+                        applyTimelineDiffs(c, slot, diff)
+                        initial.complete(Unit)
+                    }
+                })
+                // The SDK callback can run after addListener returns. Never hold
+                // the account mutex while waiting for it or for another chat.
+                withTimeoutOrNull(1_500L) { initial.await() } ?: return@withContext null
+                gate.withLock {
+                    if (!current(c)) return@withContext null
+                    synchronized(slot) {
+                        slot.closed = true
+                        if (slot.historyFailed) return@withContext null
+                        val visible = visibleMessages(slot)
+                        val candidates = if (preview) visible.takeLast(1) else visible.takeLast(MAX_VISIBLE_MESSAGES)
+                        // A local echo may temporarily share a server event ID.
+                        // Suppress ambiguous rows until the remote event replaces it.
+                        val server = HashSet<String>()
+                        val local = HashSet<String>()
+                        for (entry in slot.items) if (entry != null && entry.visible) {
+                            if (entry.fromServer) server.add(entry.message.id) else local.add(entry.message.id)
+                        }
+                        candidates.mapNotNull { message ->
+                            ensureActive()
+                            if (message.id !in server || message.id in local) null
+                            else inboxProjection(owner, room, message, c.safety.policy, preview)
+                        }
+                    }
+                }
+            } finally {
+                synchronized(slot) {
+                    slot.closed = true
+                    slot.items.clear()
+                }
+                try { slot.listener?.apply { cancel(); close() } }
+                finally { slot.timeline.close() }
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null }
     }
 
     internal fun historyAllowed(owner: String, line: HistoryLine): Boolean {
@@ -3852,6 +3979,8 @@ class MatrixRepository internal constructor(
             old.authObserver?.apply { cancel(); close() }
             old.backgroundSubscriptions.values.forEach { it.cancel(); it.close() }
             old.backgroundSubscriptions.clear()
+            old.inboxRedactions.values.forEach { it.cancel(); it.close() }
+            old.inboxRedactions.clear()
             old.deletionWatches.values.forEach { it.close() }
             old.deletionWatches.clear()
             runCatching { old.verification.setDelegate(null) }
@@ -4279,6 +4408,7 @@ class MatrixRepository internal constructor(
     ) {
         var pendingRecoveryKey: SecretStorageKey? = null
         val backgroundSubscriptions = mutableMapOf<String, TaskHandle>()
+        val inboxRedactions = mutableMapOf<String, TaskHandle>()
         val deletionWatches = mutableMapOf<String, LinkedDeletionWatch>()
         var retryDeletionsAt = 0L
         val deliveries = DeviceDeliveryQueue()

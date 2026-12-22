@@ -197,6 +197,50 @@ class MessengerNotificationPreferencesTest {
         assertEquals(off, reopenPrefs().textTimer(account, other))
     }
 
+    @Test fun accountTimerFollowsTheOwnerAndChatOverridesSurviveAccountChanges() {
+        val prefs = reopenPrefs()
+        val off = ChatTimerChoice(null)
+        val hour = ChatTimerChoice(ChatExpiry.Hour)
+        val custom = ChatTimerChoice(requireNotNull(ChatExpiry.fromMillis(93_000L)))
+        val other = "!other:example.test"
+        assertFalse(prefs.setDefaultTextTimer("", hour))
+        assertEquals(PersonalTextTimers(off, null), prefs.textTimers(account, room))
+        assertTrue(prefs.setTextTimer(account, other, custom))
+        assertTrue(prefs.setDefaultTextTimer(account, hour))
+        assertEquals(PersonalTextTimers(hour, custom), reopenPrefs().textTimers(account, other))
+        assertEquals(PersonalTextTimers(hour, null), reopenPrefs().textTimers(account, room))
+        assertEquals(hour, reopenPrefs().textTimer(account, room))
+        assertEquals(off, reopenPrefs().textTimer("@different:example.test", room))
+        assertTrue(prefs.setTextTimer(account, room, off))
+        assertTrue(prefs.setDefaultTextTimer(account, off))
+        assertTrue(prefs.setDefaultTextTimer(account, custom))
+        assertEquals(PersonalTextTimers(custom, off), reopenPrefs().textTimers(account, room))
+        assertEquals(off, reopenPrefs().textTimer(account, room))
+        assertTrue(prefs.setTextTimer(account, room, null))
+        assertEquals(custom, reopenPrefs().textTimer(account, room))
+        assertFalse(raw.all.toString().contains(account) || raw.all.toString().contains(room))
+        assertTrue(prefs.clearForSignOut())
+        assertEquals(PersonalTextTimers(off, null), reopenPrefs().textTimers(account, other))
+        assertEquals(off, reopenPrefs().textTimer(account, room))
+    }
+
+    @Test fun accountTimerDoesNotFallBackToOffOnMalformedDurationOrMissingProof() {
+        val prefs = reopenPrefs()
+        val hour = ChatTimerChoice(ChatExpiry.Hour)
+        assertTrue(prefs.setDefaultTextTimer(account, hour))
+        val key = raw.all.keys.single { it.startsWith("default_duration_") }
+        for (broken in listOf(1001L, 0L, -1L)) {
+            assertTrue(raw.edit().putLong(key, broken).commit())
+            assertNull(prefs.textTimer(account, room))
+            assertFalse(prefs.setTextTimer(account, room, ChatTimerChoice(null)))
+        }
+        assertTrue(raw.edit().putLong(key, ChatExpiry.Hour.millis).remove("timer_key").commit())
+        assertNull(reopenPrefs().textTimer(account, room))
+        assertFalse(prefs.setDefaultTextTimer(account, ChatTimerChoice(null)))
+        assertTrue(prefs.clearForEmergency())
+        assertEquals(ChatTimerChoice(null), reopenPrefs().textTimer(account, room))
+    }
+
     @Test fun lostTimerKeyNeverSilentlySelectsUntimedText() {
         val prefs = reopenPrefs()
         assertTrue(prefs.setTextTimer(account, room, ChatTimerChoice(ChatExpiry.Hour)))

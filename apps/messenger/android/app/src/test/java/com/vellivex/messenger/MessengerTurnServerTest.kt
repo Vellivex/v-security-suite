@@ -13,6 +13,22 @@ class MessengerTurnServerTest {
         .put("username", "${now + 900}:synthetic").put("password", "synthetic-credential").put("ttl", 900)
     private fun parse(input: JSONObject) = callTurnServer(input, origin, false, now)
 
+    @Test fun temporaryHostRequiresPinnedNameSignedInOriginAndAnOpenTrial() {
+        val host = "ec2-192-0-2-42.eu-north-1.compute.amazonaws.com"
+        val pin = java.security.MessageDigest.getInstance("SHA-256").digest(host.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val current = 1_798_000_000L
+        val url = "turn:$host:3478?transport=udp"
+        assertTrue(authorisedTrialTurn(url, origin, current, pin))
+        assertTrue(authorisedTrialTurn(url.replace("udp", "tcp"), origin, current, pin))
+        assertFalse(authorisedTrialTurn(url, origin, current))
+        assertFalse(authorisedTrialTurn(url, origin, 1_798_761_600L, pin))
+        assertFalse(authorisedTrialTurn(url, URI("https://example.test"), current, pin))
+        for (other in listOf(url.replace("3478", "443"), url.replace("42.eu", "43.eu"),
+            url.replace("turn:", "turns:"), url + "&x=y", url.replace(".com", ".com.example")))
+            assertFalse(authorisedTrialTurn(other, origin, current, pin))
+    }
+
     @Test fun acceptsOnlyBoundedFirstPartyTurnCredentials() {
         val urls = arrayOf("turn:turn.vellivex.com:3478?transport=udp", "turns:messenger.vellivex.com:443?transport=tcp")
         val result = requireNotNull(parse(response(*urls)))

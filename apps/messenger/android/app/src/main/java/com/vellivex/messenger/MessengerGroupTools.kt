@@ -6,11 +6,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,10 +38,48 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+// Always check permissions against everyone in the group, even when the viewer filters the list.
+internal fun GroupDetails.managementActions(id: String, paused: Boolean): List<GroupChange> =
+    listOf(GroupEdit.Promote, GroupEdit.Demote, GroupEdit.Remove)
+        .filterNot { paused && it == GroupEdit.Promote }
+        .map { GroupChange(it, id) }
+        .filter { roles.allows(actor, it, members) }
+
+@Composable
+internal fun GroupRolesDialog(current: GroupDetails, filter: GroupRosterFilter, paused: Boolean, busy: Boolean,
+    select: (GroupChange) -> Unit, close: () -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text("Members and roles") }, text = {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (paused) Text("Group updates are paused. Admins can still remove members and revoke admin permissions.")
+            GroupMemberDirectory(current.roomId, current.members, current.actor, joined = true, roles = current.roles,
+                start = filter) { member ->
+                val choices = current.managementActions(member.userId, paused)
+                if (choices.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (candidate in choices) {
+                        TextButton(onClick = { select(candidate) }, enabled = !busy) {
+                            Text(when (candidate.action) {
+                                GroupEdit.Promote -> "Make admin"
+                                GroupEdit.Demote -> "Remove admin role"
+                                else -> if (member.membership == MessengerMembership.Invited) "Withdraw invitation" else "Remove member"
+                            }, color = when {
+                                busy -> VxMuted
+                                candidate.action == GroupEdit.Remove -> VxCoral
+                                else -> VxBlue
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("Back to group settings") } })
+}
+
 @Composable
 internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, repository: MatrixRepository, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     var details by remember(room.id, state.userId) { mutableStateOf<GroupDetails?>(null) }
+    var directory by remember(room.id, state.userId, room.members) { mutableStateOf<GroupRosterFilter?>(null) }
     var pending by remember(room.id, state.userId) { mutableStateOf<GroupChange?>(null) }
     var status by remember(room.id) { mutableStateOf("Checking group permissions…") }
     var labelEdit by remember(room.id) { mutableStateOf(false) }
@@ -69,7 +109,7 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
         GroupLinkDialog(room, state, repository) { showLink = false }
         return
     }
-    val current = details?.takeIf { it.members == room.members }
+    val current = details?.takeIf { it.roomId == room.id && it.actor == state.userId && it.members == room.members }
     val change = pending?.takeIf { !paused || it.action == GroupEdit.Remove || it.action == GroupEdit.Demote }
     if (current != null && change != null) {
         val descriptionOfChange = when (change.action) {
@@ -79,7 +119,9 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
             GroupEdit.Promote -> "Make ${change.member} an admin? Admins can remove ordinary members and have Matrix moderation permissions." +
                 if (current.roles.adminInvites) " They can also invite verified contacts." else " Invitation permissions will stay unchanged."
             GroupEdit.Demote -> "Remove admin permissions from ${change.member}? They will stay in the group."
-            GroupEdit.Remove -> "Remove ${change.member} from ${room.title}? They can keep earlier messages. They will need a new invitation to return."
+            GroupEdit.Remove -> if (current.members.singleOrNull { it.userId == change.member }?.membership == MessengerMembership.Invited)
+                "Withdraw the invitation to ${change.member} for ${room.title}? They will need a new invitation to join."
+                else "Remove ${change.member} from ${room.title}? They can keep earlier messages. They will need a new invitation to return."
             GroupEdit.AdminInvites -> "Allow admins to invite verified contacts and approve requests? Their existing unexpired links may work again."
             GroupEdit.CreatorInvites -> "Require creator-level permission for invitations and link approvals? Existing invitations stay valid."
             GroupEdit.AdminPosting -> "Allow only admins and the creator to post messages and reactions? This also restricts encrypted call invitations."
@@ -93,13 +135,14 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
         }
         AlertDialog(onDismissRequest = { if (!updating) pending = null },
             title = { Text("Confirm group change") },
-            text = { Text(descriptionOfChange) },
+            text = { Text(descriptionOfChange, modifier = Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = { TextButton(enabled = !state.busy && !updating, onClick = {
                 updating = true
                 scope.launch {
                     val ok = repository.editGroup(current, change)
                     updating = false
                     pending = null
+                    directory = null
                     details = null
                     status = if (ok) "Change accepted. Reopen group settings after sync to see the current details."
                         else "Could not apply this change. Check group permissions and reopen the member list."
@@ -108,13 +151,30 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
             dismissButton = { TextButton(onClick = { pending = null }, enabled = !updating) { Text("Cancel") } })
         return
     }
+    val activeFilter = directory
+    if (current != null && activeFilter != null) {
+        GroupRolesDialog(current, activeFilter, paused, state.busy, select = { pending = it }) { directory = null }
+        return
+    }
     AlertDialog(onDismissRequest = close, title = { Text("Group settings") }, text = {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (status.isNotEmpty()) Text(status)
             if (current != null) {
                 val actor = current.actor
                 val roles = current.roles
-                Text(room.title, fontWeight = FontWeight.Bold)
+                Surface(Modifier.fillMaxWidth(), color = VxPanel, contentColor = VxWhite, shape = MaterialTheme.shapes.medium) {
+                    Column(Modifier.fillMaxWidth().vxContours().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(room.title, fontWeight = FontWeight.Bold)
+                        Text("Your role · ${roles.role(actor)}", color = VxBlue, style = MaterialTheme.typography.labelLarge)
+                        OutlinedButton(onClick = { directory = GroupRosterFilter.All }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Members and roles")
+                        }
+                        val waiting = current.members.count { it.membership == MessengerMembership.Invited }
+                        if (waiting > 0) TextButton(onClick = { directory = GroupRosterFilter.Invited }) {
+                            Text("Review invitations · $waiting")
+                        }
+                    }
+                }
                 if (paused) Text("Group updates are paused. Admins can still remove members and revoke admin permissions.")
                 if (!paused && room.canReadHistory && current.description.isNotBlank()) Text(current.description)
                 if (!paused && current.members.all { it.verified }) {
@@ -187,28 +247,6 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                 }
                 if (roles.isAdmin(actor) || current.hasLocalLink) OutlinedButton(onClick = { showLink = true }) {
                     Text(if (paused || !room.canInvite) "Manage existing link" else "Group link and QR code")
-                }
-                HorizontalDivider()
-                for (member in current.members) {
-                    val id = member.userId
-                    val label = if (member.membership == MessengerMembership.Invited) "Invited" else roles.role(id)
-                    Text(id, fontWeight = FontWeight.Medium)
-                    member.label?.let { Text("Member label · $it", style = MaterialTheme.typography.bodySmall) }
-                    Text(if (id == actor) "You · $label" else label, style = MaterialTheme.typography.bodySmall)
-                    for (action in listOf(GroupEdit.Promote, GroupEdit.Demote, GroupEdit.Remove)) {
-                        if (paused && action == GroupEdit.Promote) continue
-                        val candidate = GroupChange(action, id)
-                        if (roles.allows(actor, candidate, current.members)) {
-                            TextButton(onClick = { pending = candidate }, enabled = !state.busy) {
-                                Text(when (action) {
-                                    GroupEdit.Promote -> "Make admin"
-                                    GroupEdit.Demote -> "Remove admin role"
-                                    else -> if (member.membership == MessengerMembership.Invited) "Withdraw invitation" else "Remove member"
-                                })
-                            }
-                        }
-                    }
-                    HorizontalDivider()
                 }
             }
         }

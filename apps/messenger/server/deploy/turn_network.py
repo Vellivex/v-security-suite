@@ -43,13 +43,15 @@ def routes(cfg):
 
 
 def self_relay_rules(public):
-    # Both participants can receive allocations on this one public IPv4. The other
-    # allocation must see its peer's advertised public address in either direction.
+    # Keep the advertised relay address on loopback. Two allocations on
+    # the same relay can use that address directly, without double NAT.
+    # Translate only at the namespace edge, inside both byte gates.
+    public = str(IPv4Address(public))
     return f"""add table ip vx_self
-add chain ip vx_self out {{ type nat hook output priority dstnat; policy accept; }}
-add rule ip vx_self out ip daddr {public} udp dport 49160-49191 dnat to {ADDRESS}
+add chain ip vx_self pre {{ type nat hook prerouting priority dstnat; policy accept; }}
+add rule ip vx_self pre iifname != "lo" ip daddr {ADDRESS} udp dport 49160-49191 dnat to {public}
 add chain ip vx_self post {{ type nat hook postrouting priority srcnat; policy accept; }}
-add rule ip vx_self post oifname "lo" ip saddr {ADDRESS} ip daddr {ADDRESS} udp sport 49160-49191 udp dport 49160-49191 snat to {public}
+add rule ip vx_self post oifname != "lo" ip saddr {public} udp sport 49160-49191 snat to {ADDRESS}
 """
 
 

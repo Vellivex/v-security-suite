@@ -2,6 +2,7 @@ package com.vellivex.messenger
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -11,6 +12,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,6 +21,44 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class MessengerChatSearchUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun inboxMessageResultSelectsExactRoomAndVanishesWhenBlocked() {
+        val owner = "@me:test.invalid"
+        val peer = "@other:test.invalid"
+        val chat = MessengerRoom("!chat:test.invalid", "Weekend plans", peer, MessengerMembership.Joined,
+            true, true, contactKeyRevision = ContactKeyRevision("test"))
+        val policy = mutableStateOf(MessengerSafetyPolicy())
+        val fixture = MessengerState(userId = owner, rooms = listOf(chat),
+            connection = MessengerConnection.Synced, recovery = MessengerRecovery.Ready)
+        val example = MessengerMessage("\$sample", peer, "Next train at noon", 1_620_000_000_000L,
+            false, MessengerDelivery.Received)
+        var results = InboxMessagePage()
+        runBlocking {
+            searchInboxMessages(owner, fixture.rooms, policy.value, null, "train", ChatSearchFilter.All,
+                read = { listOf(example) }, progress = { results = it })
+        }
+        val showMessages = mutableStateOf(false)
+        var selected: InboxJump? = null
+        compose.setContent {
+            VxTheme {
+                Column {
+                    InboxSearchTabs(showMessages.value) { showMessages.value = it }
+                    if (showMessages.value) InboxMessageResults(fixture, fixture.rooms, emptyMap(),
+                        policy.value, "train", ChatSearchFilter.All, {}, false, {}, results, retry = {},
+                        open = { selected = it.target })
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Search in messages").performClick()
+        compose.onNodeWithText("1 matching message").assertIsDisplayed()
+        compose.onNodeWithText(example.text).performClick()
+        compose.runOnIdle {
+            assertEquals(chat.id, selected?.room)
+            assertEquals(example.id, selected?.event)
+            policy.value = policy.value.phoneBlock(peer, group = false, block = true)
+        }
+        compose.onNodeWithText(example.text).assertDoesNotExist()
+    }
 
     @Test fun movesBetweenMatchesAndKeepsTheSelectionWhenLoadingEarlierMessages() {
         val room = MessengerRoom("!search:test.invalid", "Contact", "@contact:test.invalid",

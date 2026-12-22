@@ -84,4 +84,34 @@ class MessengerCreativeToolsTest {
         assertThrows(IllegalArgumentException::class.java) { full.toggle(template) }
         assertThrows(IllegalArgumentException::class.java) { full.save(full.mine[0], full.mine[1]) }
     }
+
+    @Test fun offlineGifFavouritesRoundTripAlongsideAnExistingStickerBook() {
+        val original = StickerBook(listOf(Sticker(MY_STICKERS, "Café soon", 3))).toggle(chatStickers.first())
+        val legacy = StickerBook.decode(original.encode())
+        val gif = matchingChatGifs("MOON night").single()
+        val saved = legacy.toggleGif(gif)
+        assertEquals(saved, StickerBook.decode(saved.encode()))
+        assertEquals(listOf(gif), matchingChatGifs("sleep", SAVED_STICKERS, saved.savedGifs))
+        assertEquals(listOf(gif), matchingChatGifs("sleep", "Greetings"))
+        assertTrue(matchingChatGifs("sleep", "Cheers").isEmpty())
+        assertEquals(legacy, saved.toggleGif(gif))
+        assertEquals(legacy.mine, saved.choices(MY_STICKERS, "soon cafe"))
+        assertEquals("So funny", saved.choices("Feelings", "laugh").single().label)
+        assertTrue(saved.choices(SAVED_STICKERS, "Café").isEmpty())
+        assertFalse(saved.toString().contains("goodnight"))
+    }
+
+    @Test fun favouriteKeysAreLimitedToUniqueShippedAssets() {
+        for (invalid in listOf("""["hello","hello"]""", """["../hello"]""", """[2]""", "[]")) {
+            val record = """{"version":2,"custom":[],"stars":[],"gifs":$invalid}"""
+            assertThrows(IllegalArgumentException::class.java) { StickerBook.decode(record.encodeToByteArray()) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            StickerBook().toggleGif(reactionGifs.first().copy(file = "../other"))
+        }
+        for (query in listOf("wave", "grateful", "heart", "agree great", "negative",
+                "joke", "toast", "amazed", "congratulations", "moon")) {
+            assertEquals(1, matchingChatGifs(query).size)
+        }
+    }
 }
