@@ -37,6 +37,23 @@ class MessengerHistoryIntegrationTest {
             val room = directRoom(source, peer)
             verifyPair(source, peer, room)
             val owner = requireNotNull(source.state.value.userId)
+            // A verified room may be ready to send while the verification result
+            // dialog still owns the screen. Restored content must remain unavailable
+            // until Done dismisses that dialog, exactly as in MainActivity.
+            withTimeout(60_000L) {
+                source.state.first { state ->
+                    val result = state.verification
+                    result?.stage == MessengerVerificationStage.Done &&
+                        result.userId == peer.state.value.userId &&
+                        state.connection == MessengerConnection.Synced && state.canSend && !state.busy
+                }
+                source.blockSync.first { it.current }
+            }
+            val store = requireNotNull(source.historyStoreId(owner))
+            assertFalse(source.restoredAccess(owner, store).containsKey(room))
+            source.cancelVerification()
+            assertNull(source.state.value.verification)
+            assertTrue(source.restoredAccess(owner, store).containsKey(room))
             val regular = "Ordinary $id"
             val timed = "Timed $id"
             val attachment = "Example file $id".encodeToByteArray()
