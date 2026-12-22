@@ -573,10 +573,11 @@ function assertRelayAttempts(p, expected) {
   assert.deepEqual(p.configurations.map(cfg=>{
     assert.equal(cfg.iceTransportPolicy,'relay');
     assert.equal(cfg.iceServers.length,1);
-    assert.equal(cfg.iceServers[0].urls.length,1);
+    const paths = Array.from(cfg.iceServers[0].urls);
+    assert.ok(paths.length===1 || paths.length===2);
     assert.equal(cfg.iceServers[0].username,mixedRelay.username);
     assert.equal(cfg.iceServers[0].credential,mixedRelay.credential);
-    return cfg.iceServers[0].urls[0];
+    return paths.length===1 ? paths[0] : paths;
   }),expected);
   assert.equal(p.captures.length,1);
   assert.ok(p.sent.every(event=>!event.sdp || event.sdp.includes(' typ relay ')));
@@ -616,6 +617,8 @@ test('only actual incoming packets can remember a paired relay, not a connection
 
 test('a remembered TCP route can recover once over the same relay using UDP',async()=>{
   const [a,b]=await relayPair(true);
+  for (const p of [a,b]) p.peer.receive(0);
+  await settle();
   await a.tick(6500);
   b.window.callReceive(a.sent[1]);await settle();
   a.window.callReceive(b.sent[2]);await settle();
@@ -632,7 +635,7 @@ test('a remembered TCP route can recover once over the same relay using UDP',asy
   }
 });
 
-test('allocated UDP without a working pair or first audio retries both ends over TCP exactly once',async()=>{
+test('unpaired UDP retries both relay paths while paired silent UDP retries only TCP',async()=>{
   for (const fault of ['failed pair','zero packets','late route']){
     const [a,b]=await relayPair();
     if(fault==='failed pair'){a.peer.fail();await settle();}
@@ -646,7 +649,7 @@ test('allocated UDP without a working pair or first audio retries both ends over
     assert.equal(b.sent[2].restart,true);
     a.window.callReceive(b.sent[2]);await settle();
     for(const p of [a,b]){
-      assertRelayAttempts(p,[udp,tcp]);
+      assertRelayAttempts(p,[udp,fault==='zero packets'?tcp:[tcp,udp]]);
       assert.equal(p.peers.length,2);
       assert.equal(p.peer.closed,true);
       p.peer=p.peers[1];
@@ -655,11 +658,12 @@ test('allocated UDP without a working pair or first audio retries both ends over
       assert.ok(!p.statuses.includes('connected'));
       p.peer.receive(5);await settle();
       assert.equal(p.statuses.at(-1),'connected');
+      assert.deepEqual(p.heard,fault==='zero packets'?[true]:[]);
       assert.equal(p.players.remote.starts,fault==='zero packets'?2:1);
       assert.equal(p.players.remote.srcObject.getAudioTracks().length,1);
       assert.equal(p.timers.size,0);
       p.peer.fail();await settle();
-      assertRelayAttempts(p,[udp,tcp]);
+      assertRelayAttempts(p,[udp,fault==='zero packets'?tcp:[tcp,udp]]);
       assert.deepEqual([...p.timers.values()],[25000]);
       p.window.callStop();
     }
@@ -1126,7 +1130,7 @@ test('a delayed setup timer can spend only the original caller retry after check
       assert.equal(a.sent.length,2,state);
       assert.equal(a.sent[1].restart,true);
       assert.equal(a.timers.get(a.deadline),35000);
-      assertRelayAttempts(a,[udp,tcp]);
+      assertRelayAttempts(a,[udp,state==='missing pair'?[tcp,udp]:tcp]);
     }
     assert.equal(a.audio.enabled,false);
     a.window.callStop();b.window.callStop();
@@ -1925,6 +1929,41 @@ test('early relay gathering never publishes other addresses or cuts direct disco
       assert.deepEqual(p.failures,['route']);
       assert.equal(p.sent.length,0);
     }else assert.equal(p.sent[0].sdp,p.sdp);
+    p.window.callStop();
+  }
+});
+
+test('a secure transport still pending on a paired relay never counts as a call',async()=>{
+  const [a,b]=await relayPair();
+  for(const p of [a,b]){
+    p.peer.iceConnectionState='completed';
+    p.peer.connectionState='connecting';
+    p.peer.oniceconnectionstatechange();
+    assert.equal(p.routes.at(-1),'secure');
+    assert.ok(!p.statuses.includes('connected'));
+    assert.deepEqual(p.heard,[]);
+  }
+  await a.tick(6500);
+  b.window.callReceive(a.sent[1]);await settle();
+  a.window.callReceive(b.sent[2]);await settle();
+  for(const p of [a,b]){
+    assertRelayAttempts(p,[udp,tcp]);
+    p.window.callStop();
+  }
+});
+
+test('an unpaired first TCP route uses a single mixed relay retry and never guesses which protocol succeeded',async()=>{
+  const [a,b]=await relayPair(true);
+  await a.tick(6500);
+  b.window.callReceive(a.sent[1]);await settle();
+  a.window.callReceive(b.sent[2]);await settle();
+  for(const p of [a,b]){
+    assertRelayAttempts(p,[tcp,[udp,tcp]]);
+    assert.equal(p.routes.at(-1),'mixed');
+    assert.equal(p.timers.get(p.deadline),35000);
+    p.peers[1].receive(3);await settle();
+    assert.equal(p.statuses.at(-1),'connected');
+    assert.deepEqual(p.heard,[]);
     p.window.callStop();
   }
 });

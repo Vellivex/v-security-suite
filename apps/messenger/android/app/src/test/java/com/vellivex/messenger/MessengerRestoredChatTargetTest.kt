@@ -10,7 +10,7 @@ class MessengerRestoredChatTargetTest {
         MessengerMembership.Joined, encrypted = true, peerVerified = true,
         contactKeyRevision = ContactKeyRevision("current"))
     private val other = room.copy(id = "!second:example.test")
-    private val line = HistoryLine(room.id, "Old title", "\$event", peer, 100, "Budget ||spoiler||")
+    private val line = HistoryLine(room.id, "Old title", "\$event", peer, 100, "Budget ||hidden-token||")
     private val file = HistoryLine(room.id, "Old title", "\$file", peer, 200, "Report",
         MessengerAttachment(MessengerAttachmentKind.File, "report.pdf", "application/pdf", 3))
     private val foreign = HistoryLine(other.id, "Old title", line.id, peer, 110, "Budget")
@@ -28,7 +28,7 @@ class MessengerRestoredChatTargetTest {
                 .also { assertEquals(HistoryAvailability(3, 1), it.available) }.matches
         assertEquals(listOf(file, line), find("VERIFIED NAME"))
         assertTrue(find("Old title").isEmpty())
-        assertTrue(find("spoiler").isEmpty())
+        assertTrue(find("hidden-token").isEmpty())
         assertEquals(listOf(file), find("report.PDF", media = true))
         assertEquals(listOf(line), find("budget"))
         assertEquals(listOf(foreign, line), find("budget", id = null))

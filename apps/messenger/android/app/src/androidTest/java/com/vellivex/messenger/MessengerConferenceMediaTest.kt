@@ -137,8 +137,9 @@ class MessengerConferenceMediaTest {
                     assertNull(service.powerEvent)
                     assertFalse(service.mayEnable)
                     assertFalse(caller.enableConference(roomId, service.copy(powerEvent = "\$stale", mayEnable = true)))
+                    val review = reviewedGroup(caller, roomId)
                     val downgraded = try {
-                        caller.openConference(roomId, service.service.copy(volatileMembership = false), video = true)
+                        caller.openConference(roomId, service.service.copy(volatileMembership = false), video = true, review = review)
                     } catch (_: IllegalArgumentException) { null }
                     downgraded?.close()
                     assertNull("A stale Matrix membership choice must not open the widget", downgraded)
@@ -232,6 +233,17 @@ class MessengerConferenceMediaTest {
         available
     }
 
+    private suspend fun reviewedGroup(client: MatrixRepository, room: String): ConferenceReview {
+        val screen = client.state.value
+        val selected = checkNotNull(screen.selectedRoom)
+        assertEquals(room, selected.id)
+        val review = client.reviewConference(checkNotNull(screen.userId), selected)
+        assertTrue(client.conferenceReviewCurrent(review))
+        assertEquals(4, review.joined)
+        assertEquals(0, review.invited)
+        return review
+    }
+
     private suspend fun exerciseWidgets(
         context: Context, members: List<MatrixRepository>, senderNamespace: String, room: String, service: ConferenceService,
         peer: ConferenceDevicePeer?,
@@ -248,7 +260,9 @@ class MessengerConferenceMediaTest {
             try {
                 if (peer?.role == "B") peer.awaitArrival("first-caller")
                 for (client in members) {
-                    val session = client.openConference(room, service, video = true)
+                    val review = reviewedGroup(client, room)
+                    assertTrue(members.none { it !== client && it.conferenceReviewCurrent(review) })
+                    val session = client.openConference(room, service, video = true, review = review)
                     sessions.add(session)
                     if (service.volatileMembership) {
                         assertEquals(listOf("intent=start_call"),

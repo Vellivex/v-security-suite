@@ -14,10 +14,14 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.selects.onTimeout
@@ -41,6 +45,40 @@ internal suspend fun awaitCallDescription(outgoing: ReceiveChannel<String>, time
         outgoing.onReceiveCatching { it.getOrNull() }
         onTimeout(timeoutMs) { null }
     }
+
+// Keep exactly one read for the current cursor. A late local offer or answer
+// can leave while it waits. The parent owns peer checks, cipher state and
+// ordered writes. Only a read error may consume the poll recovery budget.
+internal class CallPollResult<T>(val read: Result<T>, val queued: String?)
+
+internal suspend fun <T> pollWithCallDescriptions(
+    outgoing: ReceiveChannel<String>, poll: suspend () -> T,
+    verify: suspend (String) -> Unit, send: suspend (String) -> Unit,
+): CallPollResult<T> = coroutineScope {
+    val read = async(start = CoroutineStart.UNDISPATCHED) {
+        try { Result.success(poll()) } catch (failure: IOException) { Result.failure<T>(failure) }
+    }
+    var queued: String? = null
+    while (true) {
+        val message = select<String?> {
+            // Process an already available end or rejection first, leaving
+            // a simultaneously queued description in the channel.
+            read.onJoin { null }
+            outgoing.onReceive { it }
+        } ?: break
+        ensureActive()
+        verify(message)
+        ensureActive()
+        if (read.isCompleted) {
+            // The read completed during a peer check. Let the caller inspect
+            // the response before sealing, without losing FIFO order.
+            queued = message
+            break
+        }
+        send(message)
+    }
+    CallPollResult(read.await(), queued)
+}
 
 // Only the user gesture, microphone permission and verified conversation can create a session.
 // The service holds the foreground grant, while this application-scoped owner keeps the same
@@ -124,6 +162,8 @@ internal enum class DirectCallStage(val title: String, val detail: String? = nul
     AwaitingReply("Connecting…", "Waiting for the other phone to respond.", 2),
     CheckingPair("Connecting…", "Testing a network route between the phones.", 2),
     CheckingRelay("Connecting…", "Relay assigned. Testing the connection between the phones.", 2),
+    CheckingMixedRelay("Connecting…", "Trying both relay routes. Direct calls stay off.", 2),
+    CheckingSecureRelay("Connecting…", "Relay connected. Setting up encrypted audio.", 2),
     RelayBusy("Relay busy", "Wait a moment and try calling again."),
     CheckingLocal("Connecting…", "One phone offered only local network names. Guest Wi-Fi can block this route.", 2),
     CheckingAudio("Connecting…", "Network connected. Waiting for audio from the other phone.", 3),
@@ -158,6 +198,8 @@ internal fun callRouteStage(value: String, relayOnly: Boolean): DirectCallStage?
     "arrived" -> DirectCallStage.WaitingForPlayback
     "stats" -> DirectCallStage.CheckingReceiver
     "relay" -> if (relayOnly) DirectCallStage.CheckingRelay else null
+    "mixed" -> if (relayOnly) DirectCallStage.CheckingMixedRelay else null
+    "secure" -> if (relayOnly) DirectCallStage.CheckingSecureRelay else null
     "busy" -> if (relayOnly) DirectCallStage.RelayBusy else null
     "local" -> if (relayOnly) DirectCallStage.CheckingPair else DirectCallStage.CheckingLocal
     "pairing" -> DirectCallStage.CheckingPair
@@ -179,6 +221,10 @@ internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean, route: 
         "The network connected but audio didn’t arrive. Check microphone access on both phones."
     relayOnly && route == DirectCallStage.RelayBusy ->
         "The relay is busy. Wait a moment and try calling again. Direct calling stayed off."
+    relayOnly && route == DirectCallStage.CheckingSecureRelay ->
+        "The network route opened but encrypted audio setup did not finish. Direct calling stayed off."
+    relayOnly && route == DirectCallStage.CheckingMixedRelay ->
+        "The phones couldn’t pair through the relay. Try changing one phone’s network. Direct calling stayed off."
     relayOnly && route == DirectCallStage.CheckingRelay ->
         "The relay was assigned but the phones couldn’t connect. Try another network. Direct calling stayed off."
     relayOnly -> "Relay unavailable. Check the relay in Calls and try again. Direct calling stayed off."
@@ -503,6 +549,38 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             var answered = !caller
             var waitingForDescription = false
             var queuedDescription: String? = null
+            suspend fun verifyPeer(now: Long, force: Boolean = false) {
+                if (now < nextTrustCheck && !force) return
+                step = CallStep.VerifyPeer
+                awaitSync()
+                check(repository.checkCallPeer(invite.roomId, peer))
+                // An early restart check cannot postpone the regular one.
+                if (now >= nextTrustCheck) nextTrustCheck = now + 12_000
+            }
+            suspend fun verifyDescription(value: String) {
+                val now = SystemClock.elapsedRealtime()
+                check(!completed && answered && !continuity.timedOut(started, answered, now))
+                val message = JSONObject(value)
+                require(message.getString("type") == (if (caller) "offer" else "answer"))
+                verifyPeer(now, force = message.opt("restart") == true ||
+                    repository.state.value.connection != MessengerConnection.Synced)
+            }
+            suspend fun sendDescription(value: String) {
+                val state = repository.state.value
+                val now = SystemClock.elapsedRealtime()
+                check(!completed && now - started <= 3_600_000L && !continuity.timedOut(started, answered, now))
+                check(state.userId == self && state.recovery == MessengerRecovery.Ready &&
+                    state.connection == MessengerConnection.Synced && !app.emergency.phase().blocksMessenger &&
+                    state.rooms.any { it.permitsVerifiedDirectCall(invite.roomId, peer) })
+                step = CallStep.SealSignal
+                val sealed = cipher.seal(value)
+                step = CallStep.SendSignal
+                deliver(sealed)
+                if (!continuity.established) {
+                    progress = if (caller) DirectCallStage.AwaitingReply else route ?: DirectCallStage.CheckingPair
+                }
+                step = CallStep.ReadSignals
+            }
             while (!completed) {
                 val now = SystemClock.elapsedRealtime()
                 if (now - started > 3_600_000L || (!answered && !canAnswer())) {
@@ -513,14 +591,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     finish(mediaFailure())
                     break
                 }
-                if (now >= nextTrustCheck) {
-                    step = CallStep.VerifyPeer
-                    // Sync can drop before the renderer notices a handoff.
-                    // No further signal leaves before the normal full peer check.
-                    awaitSync()
-                    check(repository.checkCallPeer(invite.roomId, peer))
-                    nextTrustCheck = now + 12_000
-                }
+                verifyPeer(now)
                 if (connected && now >= nextAudioCheck) {
                     // Once connected use the existing poll loop. The setup
                     // and recovery deadline owns the checks while interrupted.
@@ -538,17 +609,18 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                         awaitCallDescription(browser.outgoing, minOf(5_500L, untilTrustCheck))
                     } else browser.outgoing.tryReceive().getOrNull()
                     if (outgoing == null || completed) break
-                    step = CallStep.SealSignal
-                    val sealed = cipher.seal(outgoing)
-                    step = CallStep.SendSignal
-                    deliver(sealed)
-                    if (!continuity.established) {
-                        progress = if (caller) DirectCallStage.AwaitingReply else route ?: DirectCallStage.CheckingPair
-                    }
+                    verifyDescription(outgoing)
+                    sendDescription(outgoing)
                 }
                 step = CallStep.ReadSignals
+                val cursor = after
+                val poll = pollWithCallDescriptions(browser.outgoing, poll = {
+                    withContext(Dispatchers.IO) { relay.poll(invite.callId, cursor) }
+                }, verify = ::verifyDescription, send = ::sendDescription)
+                queuedDescription = poll.queued
+                step = CallStep.ReadSignals
                 val response = try {
-                    withContext(Dispatchers.IO) { relay.poll(invite.callId, after) }
+                    poll.read.getOrThrow()
                 } catch (error: IOException) {
                     val pause = continuity.retryPollAfter(error, SystemClock.elapsedRealtime()) ?: throw error
                     retryingService = true
@@ -596,7 +668,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 }
                 // Wake immediately for an ICE restart, including when Android
                 // changes its route while the previous connection still looks up.
-                if (!waitingForDescription) {
+                if (!waitingForDescription && queuedDescription == null) {
                     queuedDescription = awaitCallDescription(browser.outgoing, if (connected) 3_000L else 700L)
                 }
             }

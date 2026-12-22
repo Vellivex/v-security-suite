@@ -16,6 +16,66 @@ class MessengerVolatileConferenceTest {
     private val peer = ConferenceDevice("@b:fixture.test", "B")
     private var time = 1_000_000L
     private val adapter = MessengerVolatileConference(widget, room, me, sfu, { time }, { time })
+    @Test fun consentPinsEveryIdentityAndJoinEvenWhenTheGroupExceedsTheCallLimit() {
+        val token = Any()
+        val people = (0 until GROUP_MAX_MEMBERS).map { i ->
+            MessengerGroupMember("@member$i:fixture.test", MessengerMembership.Joined, true, "\$join$i")
+        }
+        val owner = people.first().userId
+        val group = MessengerRoom(room, "Fixture", null, MessengerMembership.Joined, true, true,
+            isGroup = true, members = people, canReadHistory = true)
+        val state = MessengerState(userId = owner, connection = MessengerConnection.Synced, recovery = MessengerRecovery.Ready,
+            rooms = listOf(group), selectedRoomId = room)
+        val revisions = people.associate { it.userId to requireNotNull(it.membershipEvent) }
+        val review = checkNotNull(ConferenceReview.capture(token, owner, group, revisions))
+        assertEquals(100, review.joined)
+        assertEquals(0, review.invited)
+        assertEquals(20, CONFERENCE_LIMIT)
+        assertFalse(review.toString().contains(owner))
+        assertTrue(review.current(token, state))
+        assertFalse(review.current(Any(), state))
+        assertFalse(review.current(token, state.copy(userId = people.last().userId)))
+        assertFalse(review.current(token, state.copy(selectedRoomId = null)))
+        assertFalse(review.current(token, state.copy(recovery = MessengerRecovery.Checking)))
+        assertFalse(review.current(token, state.copy(connection = MessengerConnection.Offline)))
+        val display = group.copy(members = people.reversed().map { it.copy(label = "Updated") })
+        assertTrue(review.confirmed(display, revisions))
+        assertTrue(review.current(token, state.copy(rooms = listOf(display))))
+        val last = people.last()
+        for (replacement in listOf(last.copy(userId = "@different:fixture.test"),
+            last.copy(membership = MessengerMembership.Invited), last.copy(verified = false),
+            last.copy(membershipEvent = "\$rejoined"))) {
+            val next = group.copy(members = people.dropLast(1) + replacement)
+            assertFalse(review.current(token, state.copy(rooms = listOf(next))))
+            assertFalse(review.confirmed(next, revisions))
+        }
+        val blocked = MessengerSafetyPolicy(phoneUsers = setOf(last.userId))
+        assertFalse(review.current(token, state.copy(rooms = listOfNotNull(blocked.visibleRoom(group)))))
+        assertNull(ConferenceReview.capture(token, owner, group, revisions - last.userId))
+        assertNull(ConferenceReview.capture(token, owner, group, revisions + (last.userId to "\$join0")))
+        assertNull(ConferenceReview.capture(token, owner, group.copy(members = people + last), revisions))
+        assertNull(ConferenceReview.capture(token, "@absent:fixture.test", group, revisions))
+    }
+
+    @Test fun pendingMembersRequireCurrentRevisionsButDoNotTakeCallSeats() {
+        val token = Any()
+        val people = listOf(MessengerGroupMember(me.user, MessengerMembership.Joined, true),
+            MessengerGroupMember(peer.user, MessengerMembership.Joined, true),
+            MessengerGroupMember("@c:fixture.test", MessengerMembership.Invited, true),
+            MessengerGroupMember("@d:fixture.test", MessengerMembership.Invited, true))
+        val group = MessengerRoom(room, "Fixture", null, MessengerMembership.Joined, true, true,
+            isGroup = true, members = people, canReadHistory = true)
+        val events = people.mapIndexed { i, member -> member.userId to "\$state$i" }.toMap()
+        val reviewed = checkNotNull(ConferenceReview.capture(token, me.user, group, events))
+        assertEquals(2, reviewed.joined)
+        assertEquals(2, reviewed.invited)
+        assertTrue(reviewed.confirmed(group, events))
+        assertFalse(reviewed.confirmed(group, events + (peer.user to "\$rejoined")))
+        assertFalse(reviewed.confirmed(group, events + (people.last().userId to "\$newInvite")))
+        assertNull(ConferenceReview.capture(token, people.last().userId, group, events))
+        assertNull(ConferenceReview.capture(token, me.user, group, events + (peer.user to "")))
+    }
+
     private fun key(id: ConferenceDevice) = "_${id.user}_${id.device}_m.call"
     private fun member(id: ConferenceDevice) = "${id.user}:${id.device}"
     private fun request(action: String, data: JSONObject) = JSONObject().put("api", "fromWidget")

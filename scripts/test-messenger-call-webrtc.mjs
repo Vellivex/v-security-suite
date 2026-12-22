@@ -53,6 +53,8 @@ try {
     ['caller-outage',[true,[true,true],[null,'audioOnly'],false,-1,'caller']],
     ['recipient-outage',[true,[true,true],[null,'audioOnly'],false,-1,'recipient']],
     ['pair',[false,[true,true],[null,null],true]],
+    ['pair-udp-tcp',[false,[true,true],[null,null],true]],
+    ['pair-tcp-udp',[false,[true,true],[null,null],true]],
     ['both-silent',[false,[true,true]]],['caller-silent',[false,[true,true]]],['recipient-silent',[false,[true,true]]],
   ]);
   if (turnCase) assert.ok(relayCases.has(turnCase),'Unknown TURN fixture case');
@@ -72,7 +74,9 @@ try {
     // sender, preserving a real authenticated ICE pair and data channel.
     const silent=['caller','recipient'].map(side=>turnCase==='both-silent'||turnCase===side+'-silent');
     const noAudio=silent.some(Boolean);
-    const expectTcp=silent.map(stalled=>tcpFallback || Boolean(turnFixture && loseRoutes) || stalled);
+    const retryPair=Boolean(turnFixture && loseRoutes);
+    const available=turnCase==='pair-udp-tcp' ? ['udp','tcp'] : turnCase==='pair-tcp-udp' ? ['tcp','udp'] : null;
+    const expectTcp=silent.map(stalled=>tcpFallback || stalled);
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
     try {
@@ -82,16 +86,20 @@ try {
         await page.exposeFunction('testSend', async message => {
           const event = JSON.parse(message);
           signals[i].push(event.type + (event.restart ? '-restart' : ''));
+          if (turnFixture && event.sdp) {
+            const rows=event.sdp.split(/\r?\n/).filter(line=>line.startsWith('a=candidate:'));
+            assert.ok(rows.length && rows.every(line=>/ typ relay(?: |$)/.test(line)),
+              'a relay call signalled an unexpected candidate');
+          }
           if (loseRoutes && event.sdp && !event.restart) {
             // Simulate a Wi-Fi path that vanishes after answer. The original
             // descriptions have no usable path. The retry uses real ICE.
-            if (turnFixture) assert.match(event.sdp,/ typ relay /);
             event.sdp = event.sdp.replace(/^a=candidate:.*\r?\n/gm,'');
           }
           await pages[1-i].evaluate(data => window.callReceive(data),event);
         });
         await page.exposeFunction('testFailure', reason => failures.push(reason));
-        await page.addInitScript(({stunPort,turn,pause,hide,expectTcp,holdSender}) => {
+        await page.addInitScript(({stunPort,turn,pause,hide,expectTcp,retryPair,available,holdSender}) => {
           window.testTracks = [];
           window.testStates = [];
           window.testForeground = pause !== 'prestart';
@@ -115,15 +123,17 @@ try {
           window.requestedRelays = [];
           function checkRelay(config) {
             const index = window.requestedRelays.length;
-            if (config.iceTransportPolicy !== 'relay' || index > (expectTcp ? 1 : 0))
+            if (config.iceTransportPolicy !== 'relay' || index > (expectTcp || retryPair ? 1 : 0))
               throw Error('Unexpected relay policy or extra allocation attempt');
-            const expected = turn.urls.length === 2 ? {...turn,urls:[turn.urls[index]]} : turn;
+            const urls = index === 1 && retryPair ? [turn.urls[1],turn.urls[0]] : [turn.urls[index]];
+            const expected = {...turn,urls};
             if (JSON.stringify(config.iceServers) !== JSON.stringify([expected]))
               throw Error('Unexpected ICE service');
-            window.requestedRelays.push(index === 0 ? 'udp' : 'tcp');
+            window.requestedRelays.push(urls.map(url=>url.endsWith('=tcp')?'tcp':'udp'));
           }
           window.RTCPeerConnection = class extends Peer {
             setConfiguration(config) {
+              if (retryPair) throw Error('No-pair retry must replace the original transport');
               if (turn) checkRelay(config);
               return super.setConfiguration(config);
             }
@@ -158,6 +168,14 @@ try {
               }
               if (turn && window.testPeer && window.testPeer.signalingState !== 'closed')
                 throw Error('Parallel relay transports');
+              // Only the fixture restricts the allowed allocation, after checking
+              // both original URLs, credentials and policy. The unmasked pair
+              // case also exercises both allocations together. Never fake stats.
+              if (available && window.testPeer) {
+                const urls=config.iceServers[0].urls.filter(url=>url.endsWith('?transport='+available));
+                if (urls.length!==1) throw Error('Missing expected TURN transport');
+                config={...config,iceServers:[{...turn,urls}]};
+              }
               super(config);
               if (!window.firstPeer) window.firstPeer=this;
               window.testPeer = this;
@@ -170,7 +188,7 @@ try {
             playbackPaused:paused=>window.playbackStates.push(paused),
             send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;window.testStates.push(status);}};
         }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i],hide:hideCandidates===i,
-          expectTcp:expectTcp[i],holdSender:silent[1-i]});
+          expectTcp:expectTcp[i],retryPair,available:available?.[i],holdSender:silent[1-i]});
         await page.goto(origin);
       }
       const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause]) => {
@@ -364,17 +382,21 @@ try {
         window.receivedGestures.some(([s,v])=>s===0&&v===token),i===0?'clap':'up',{timeout:6000});
       for (const [i,page] of pages.entries()) {
         if(turnFixture) {
-          assert.deepEqual(await page.evaluate(()=>window.requestedRelays),expectTcp[i] ? ['udp','tcp'] : ['udp']);
-          assert.equal(endpoints[i].protocol,expectTcp[i]?'tcp':'udp','unexpected transport to the TURN server');
-          if(noAudio || loseRoutes)assert.equal(await page.evaluate(()=>window.testPeer!==window.firstPeer),expectTcp[i]);
+          const requested=retryPair ? [['udp'],['tcp','udp']] : expectTcp[i] ? [['udp'],['tcp']] : [['udp']];
+          assert.deepEqual(await page.evaluate(()=>window.requestedRelays),requested);
+          const allowed=available ? [available[i]] : requested.at(-1);
+          assert.ok(allowed.includes(endpoints[i].protocol),'unexpected transport to the TURN server');
+          if(noAudio || loseRoutes)assert.equal(await page.evaluate(()=>window.testPeer!==window.firstPeer),retryPair || expectTcp[i]);
           assert.deepEqual(await page.evaluate(()=>window.testCaptures),[video && pauses[i]!=='audioOnly']);
           const types=await page.evaluate(async()=>{
             const stats=await window.testPeer.getStats();
             const transport=[...stats.values()].find(s=>s.type==='transport' && s.selectedCandidatePairId);
             const pair=stats.get(transport?.selectedCandidatePairId);
-            return [stats.get(pair?.localCandidateId)?.candidateType, stats.get(pair?.remoteCandidateId)?.candidateType];
+            return [stats.get(pair?.localCandidateId)?.candidateType, stats.get(pair?.remoteCandidateId)?.candidateType,
+              pair?.state, pair?.nominated, stats.get(pair?.localCandidateId)?.relayProtocol];
           });
-          assert.deepEqual(types,['relay','relay'],'selected ICE pair must use the media relay at both ends');
+          assert.deepEqual(types,['relay','relay','succeeded',true,endpoints[i].protocol],
+            'the selected relay pair must stay nominated and keep its transport');
         } else {
           assert.deepEqual(await page.evaluate(()=>window.requestedIceServers),consent[i]?[{urls:'stun:stun.cloudflare.com:3478'}]:[]);
         }
@@ -413,6 +435,7 @@ try {
         pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
         (hideCandidates>=0?' Recovered after temporarily hiding local candidates on endpoint '+hideCandidates+'.':'')+
         (loseRoutes?' Recovered from initial route loss with one ICE restart and no new capture.':'')+
+        (retryPair?' Selected TURN transports (caller, recipient) '+endpoints.map(e=>e.protocol).join(', ')+'.':'')+
         (noAudio?' Recovered '+turnCase+' on the existing capture with one ICE restart.':'')+
         (turnFixture?' Both selected ICE candidates were authenticated TURN allocations.':''));
     } finally { await Promise.all(contexts.map(context=>context.close())); }

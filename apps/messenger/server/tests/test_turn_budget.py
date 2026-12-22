@@ -123,6 +123,10 @@ class TurnBudgetTest(unittest.TestCase):
                 with self.assertRaises(ValueError): stage(src, "8.8.8.8", stockholm=True)
                 with self.assertRaises(ValueError): stage(src, address, "/cert", "/key", stockholm=True)
                 stage(src, address, stockholm=True)
+                limits = dict(line.split("=", 1) for line in (src/"turn.conf").read_text().splitlines() if "=" in line)
+                self.assertEqual([int(limits[k]) for k in ("max-bps","bps-capacity","total-quota","user-quota")],
+                                 [96000,1000000,8,4])
+                self.assertLessEqual(int(limits["max-bps"])*int(limits["total-quota"]), int(limits["bps-capacity"]))
                 with self.assertRaises(ValueError): discovery(src, state, True)
                 discovery(src, state, True, stockholm_ip=address)
                 info = json.loads(target.read_text())

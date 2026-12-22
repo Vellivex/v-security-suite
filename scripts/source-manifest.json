@@ -327,6 +327,7 @@
   "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerAlertRestoreTest.kt",
   "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerAttachmentReadTest.kt",
   "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerCallLinksTest.kt",
+  "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerCallPollTest.kt",
   "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerCallProtocolTest.kt",
   "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerChatFeaturesTest.kt",
   "apps/messenger/android/app/src/test/java/com/vellivex/messenger/MessengerChatSearchTest.kt",

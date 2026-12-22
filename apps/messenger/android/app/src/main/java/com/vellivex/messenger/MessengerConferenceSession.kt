@@ -48,6 +48,40 @@ internal fun MessengerRoom.canUseConference() = isGroup && encrypted && peerVeri
 internal fun MessengerState.permitsConference(room: String) = userId != null && recovery == MessengerRecovery.Ready &&
     connection == MessengerConnection.Synced && selectedRoom?.let { it.id == room && it.canUseConference() } == true
 
+// This is the group the user reviewed, not a reservation or a list of live call seats.
+// Keep it only for this prompt. Room labels and display order do not grant access.
+internal class ConferenceReview private constructor(
+    private val session: Any, val owner: String, val roomId: String,
+    val members: List<MessengerGroupMember>, private val revisions: Map<String, String>,
+) {
+    val joined = members.count { it.membership == MessengerMembership.Joined }
+    val invited = members.size - joined
+    override fun toString() = "ConferenceReview(private)"
+
+    fun current(token: Any, state: MessengerState): Boolean =
+        session === token && owner == state.userId && state.permitsConference(roomId) &&
+            sameGroup(state.selectedRoom)
+
+    fun confirmed(group: MessengerRoom, events: Map<String, String>): Boolean =
+        sameGroup(group) && revisions == events
+
+    private fun sameGroup(group: MessengerRoom?): Boolean =
+        group != null && group.id == roomId && group.canUseConference() && normalized(group) == members
+
+    companion object {
+        private fun normalized(room: MessengerRoom) = room.members.map { it.copy(label = null) }.sortedBy { it.userId }
+
+        fun capture(session: Any, owner: String, room: MessengerRoom, events: Map<String, String>): ConferenceReview? {
+            if (!room.canUseConference() || room.members.size !in 2..GROUP_MAX_MEMBERS ||
+                room.members.none { it.userId == owner && it.membership == MessengerMembership.Joined } ||
+                events.size != room.members.size || events.keys != room.members.map { it.userId }.toSet() ||
+                events.values.toSet().size != events.size || events.values.any { !validPollEventId(it) } ||
+                room.members.any { it.membershipEvent != null && it.membershipEvent != events[it.userId] }) return null
+            return ConferenceReview(session, owner, room.id, normalized(room), events.toMap())
+        }
+    }
+}
+
 private const val VOLATILE_CONFERENCE_PROTOCOL = "matrixrtc-volatile-v1"
 internal const val CONFERENCE_FIXTURE_ORIGIN = "https://localhost:8448"
 private const val CONFERENCE_FIXTURE_SFU = "wss://localhost:8449"

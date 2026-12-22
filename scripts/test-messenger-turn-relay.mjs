@@ -18,7 +18,8 @@ if(mixed && (group || probeMode)) throw Error('Transport checks require direct c
 // each independent case a clean bounded server. A call, its two peers and
 // the entire ICE restart always share one server and one set of quotas.
 const cases=group || probeMode ? [''] : ['voice','video','caller','recipient'];
-if(mixed && !tcpFallback) cases.push('pair','both-silent','caller-silent','recipient-silent','caller-outage','recipient-outage');
+if(mixed && !tcpFallback) cases.push('pair','pair-udp-tcp','pair-tcp-udp',
+  'both-silent','caller-silent','recipient-silent','caller-outage','recipient-outage');
 for(const scenario of cases) await runFixture(scenario);
 
 async function runFixture(scenario) {
@@ -35,7 +36,7 @@ async function runFixture(scenario) {
     'realm=messenger.test','use-auth-secret','static-auth-secret='+secret,'no-tls','no-dtls','no-cli','no-tcp-relay',
     'no-multicast-peers','allow-loopback-peers',mixed?'total-quota=8':'total-quota=12','user-quota=4','relay-threads=1',
     ...(tcpFallback?['no-udp']:[]),
-    ...(mixed?['max-bps=256000','bps-capacity=1000000','max-allocate-lifetime=600']:[]),
+    ...(mixed?['max-bps=96000','bps-capacity=1000000','max-allocate-lifetime=600']:[]),
     'pidfile='+join(work,'turn.pid'),'log-file='+join(work,'turn.log'),'simple-log',
   ].join('\n')+'\n',{mode:0o600});
   const child=spawn(process.env.TURN_EXECUTABLE||'turnserver',['-c',config],{stdio:'ignore'});

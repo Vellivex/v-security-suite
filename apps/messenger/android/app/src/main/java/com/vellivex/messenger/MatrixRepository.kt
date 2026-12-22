@@ -1590,24 +1590,59 @@ class MatrixRepository internal constructor(
             .optString("eventId").startsWith("$")
     }
 
-    internal suspend fun openConference(roomId: String, service: ConferenceService, video: Boolean): MessengerConferenceSession =
+    // Pending invitations suppress the ordinary call-link revisions. Include their
+    // current state events in this check as well, without enabling links or seats.
+    private suspend fun conferenceRevisions(room: Room, snapshot: MessengerRoom): Map<String, String> {
+        val events = room.stateEvents(StateEventType.RoomMember)
+        checkNotNull(checkedGroupProfileJoins(snapshot.members, events))
+        val ids = snapshot.members.mapTo(hashSetOf()) { it.userId }
+        return events.filter { it.stateKey in ids }.associate { it.stateKey to checkNotNull(it.eventId) }
+    }
+
+    internal fun conferenceReviewCurrent(review: ConferenceReview): Boolean {
+        val c = connection ?: return false
+        return !c.authRejected && review.current(c.conferenceSession, state.value)
+    }
+
+    internal suspend fun reviewConference(owner: String, displayed: MessengerRoom): ConferenceReview =
+        withContext(Dispatchers.IO) {
+            gate.withLock {
+                val c = safetySession(owner)
+                check(!closed && c.blocksReady && c.recoveryConfirmed && !c.authRejected &&
+                    erasure.permitsSessionAccess() && state.value.permitsConference(displayed.id))
+                requireRoom(c, displayed.id).use { room ->
+                    val snapshot = checkNotNull(roomSnapshot(c, room))
+                    val events = conferenceRevisions(room, snapshot)
+                    val review = checkNotNull(ConferenceReview.capture(c.conferenceSession, owner, displayed, events))
+                    check(review.confirmed(snapshot, events) && conferenceReviewCurrent(review))
+                    review
+                }
+            }
+        }
+
+    internal suspend fun openConference(roomId: String, service: ConferenceService, video: Boolean,
+        review: ConferenceReview): MessengerConferenceSession =
         withContext(Dispatchers.IO) {
             // Pin the same protocol and endpoints the caller approved, even
             // if discovery changed while Android was asking for permissions.
+            require(review.roomId == roomId && conferenceReviewCurrent(review))
             require(service.permittedForSession() && service.volatileMembership == !legacyConferenceFixture)
             require(conferenceAvailability(roomId) == ConferenceAvailability(service, null, false))
             gate.withLock {
                 val c = requireConnection()
-                check(!closed && erasure.permitsSessionAccess() && state.value.permitsConference(roomId))
+                check(!closed && c.blocksReady && c.recoveryConfirmed && erasure.permitsSessionAccess() &&
+                    c.client.userId() == review.owner && conferenceReviewCurrent(review))
                 val room = requireRoom(c, roomId)
                 try {
                     val snapshot = requireNotNull(roomSnapshot(c, room))
                     check(snapshot.canUseConference() && room.latestEncryptionState() == EncryptionState.ENCRYPTED)
                     val self = c.client.userId()
                     val http = MessengerCallHttp(appContext, self, sessionNamespace, group = true)
+                    check(review.confirmed(snapshot, conferenceRevisions(room, snapshot)) &&
+                        conferenceReviewCurrent(review) && erasure.permitsSessionAccess())
                     MessengerConferenceSession.open(c.client, room, service, video, !service.volatileMembership && snapshot.hasConferenceCall,
                         lease = { withContext(Dispatchers.IO) { http.conferenceDevices(roomId) } },
-                        current = { state.value.userId == self && state.value.permitsConference(roomId) })
+                        current = { connection === c && !c.authRejected && state.value.userId == self && state.value.permitsConference(roomId) })
                 } catch (failure: Throwable) {
                     room.close()
                     throw failure
@@ -4809,6 +4844,7 @@ class MatrixRepository internal constructor(
         val groupDeliveries = DeviceDeliveryQueue(groupQueue = true)
         val profiles = GroupProfileSync()
         val labels = GroupLabelCache()
+        val conferenceSession = Any()
         val checkedTimers = mutableSetOf<String>()
         val unavailableTimers = mutableSetOf<String>()
         val timerCreators = mutableSetOf<String>()

@@ -12,7 +12,7 @@
   const pendingStats = new Map();
   const statsWait = 1000;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
-  let relayBusy = false, pairedRoute = false;
+  let relayBusy = false, pairedRoute = false, icePaired = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
@@ -277,8 +277,13 @@
     }
     if (!restarted) bridge.status('connecting');
   }
+  function pairReady() {
+    const ready = pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+    if (ready) icePaired = true;
+    return ready;
+  }
   function transportReady() {
-    return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
+    return pairReady() &&
       (!pc.connectionState || pc.connectionState === 'connected');
   }
   function reportRoute() {
@@ -287,6 +292,8 @@
     // enter the UI, and no hint can mark a call connected.
     if (!transportReady()) audioHint = undefined;
     const route = transportReady() ? audioHint || 'audio' :
+      relayOnly && pairReady() ? 'secure' :
+      relayOnly && restarted && pairedRoute && mediaRelay.urls.length === 2 ? 'mixed' :
       relayOnly ? 'relay' : localNamesOnly ? 'local' : 'pairing';
     if (route !== lastRoute) {
       lastRoute = route;
@@ -448,7 +455,7 @@
         retryTimer?.wake();
         return;
       }
-      const firstRelayAudio = !established && relayOnly && pairedRoute && received;
+      const firstRelayAudio = !established && relayOnly && pairedRoute && mediaRelay.urls.length === 1 && received;
       const notify = !established || interrupted || confirmRestart;
       cancelProbe();
       clearTimeout(watchdog);
@@ -576,6 +583,7 @@
     // choosing a working UDP control path with no audio after setConfiguration.
     // Preserve the actual capture tracks, their mute state and the setup timer.
     const previous = pc;
+    icePaired = false;
     pc = null;
     previous.close();
     detachOutput();
@@ -587,7 +595,13 @@
     // A working leg keeps its transport, even if its peer reports a stall.
     // The alternative is the same validated endpoint, never a new address.
     if (!relayOnly || !backupRelay || established) return true;
-    mediaRelay = backupRelay;
+    // Two phones can each get a relay allocation yet need different paths
+    // to that relay. A lockstep UDP-to-TCP switch misses either mixed pair.
+    // On the sole retry after an unpaired offer, retire the failed peer and
+    // let ICE choose independently at each end. No parallel peer or new URL.
+    // Keep a single alternative if ICE worked but the media never arrived.
+    const mixed = restarted && pairedRoute && !pairReady() && !icePaired;
+    mediaRelay = mixed ? {...backupRelay,urls:[backupRelay.urls[0],mediaRelay.urls[0]]} : backupRelay;
     backupRelay = undefined;
     if (replacingPeer) return true;
     try {

@@ -65,7 +65,10 @@ def stage(path, public, certificate=None, private_key=None, *, stockholm=False):
         "listening-port=3478","min-port=49160","max-port=49191","realm="+DOMAIN,
         "use-auth-secret","static-auth-secret="+key,"fingerprint","no-cli","no-dtls","no-tcp-relay",
         "no-multicast-peers","no-auth-pings","stale-nonce=600","relay-threads=1","user-quota=4",
-        "total-quota=8","max-bps=256000","bps-capacity=1000000","max-allocate-lifetime=600",
+        # Coturn reserves bandwidth per allocation. Leave space for the old
+        # pair and both new routes without increasing the total budget.
+        "total-quota=8","max-bps=96000" if stockholm else "max-bps=256000",
+        "bps-capacity=1000000","max-allocate-lifetime=600",
         "pidfile=/run/vellivex-turn-pilot/coturn.pid","log-file=/dev/null","simple-log","no-stdout-log",
     ]
     for block in PRIVATE_DESTINATIONS:

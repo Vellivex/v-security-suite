@@ -37,20 +37,22 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private data class ConferenceChoice(val service: ConferenceService, val video: Boolean)
+private data class ConferenceChoice(val service: ConferenceService, val video: Boolean, val review: ConferenceReview)
+private const val REVIEW_CHANGED = "The group or account changed. Check the members again before joining."
 
 @Composable
 internal fun MessengerConferenceControls(state: MessengerState, repository: MatrixRepository,
     foreground: Boolean, onStatus: (String) -> Unit) {
     val room = state.selectedRoom ?: return
     if (!state.permitsConference(room.id)) return
-    key(state.userId, room.id) {
-        ConferenceControls(room, repository, foreground, onStatus)
+    val owner = state.userId ?: return
+    key(repository, owner, room.id) {
+        ConferenceControls(owner, room, repository, foreground, onStatus)
     }
 }
 
 @Composable
-private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository,
+private fun ConferenceControls(owner: String, room: MessengerRoom, repository: MatrixRepository,
     foreground: Boolean, onStatus: (String) -> Unit) {
     val context = LocalContext.current
     val calls = (context.applicationContext as MessengerApplication).calls
@@ -78,8 +80,12 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val choice = pending
         pending = null
-        if (choice != null && granted(choice.video)) approved = choice
-        else onStatus("Allow microphone access for a voice call and camera access for video.")
+        when {
+            choice == null -> Unit
+            !repository.conferenceReviewCurrent(choice.review) -> onStatus(REVIEW_CHANGED)
+            granted(choice.video) -> approved = choice
+            else -> onStatus("Allow microphone access for a voice call and camera access for video.")
+        }
     }
     var retry by remember { mutableStateOf(0) }
     var unavailable by remember(retry) { mutableStateOf(false) }
@@ -124,15 +130,41 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
         } else Text("The group creator can enable conference calls for this chat.")
         return
     }
+    fun review(video: Boolean) {
+        if (checking || pending != null || approved != null || !unlocked()) return
+        checking = true
+        scope.launch {
+            try {
+                val selected = repository.reviewConference(owner, room)
+                if (unlocked() && repository.conferenceReviewCurrent(selected) && offer?.service == endpoint)
+                    asking = ConferenceChoice(endpoint, video, selected)
+                else onStatus(REVIEW_CHANGED)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { onStatus("Couldn’t confirm the group members. Reconnect and check again.") }
+            finally { checking = false }
+        }
+    }
+    val ready = !checking && pending == null && approved == null
     Row {
-        TextButton(onClick = { asking = ConferenceChoice(endpoint, false) }) {
+        TextButton(enabled = ready, onClick = { review(false) }) {
             Text(if (!endpoint.volatileMembership && room.hasConferenceCall) "Join with voice" else "Group voice call")
         }
-        TextButton(onClick = { asking = ConferenceChoice(endpoint, true) }) {
+        TextButton(enabled = ready, onClick = { review(true) }) {
             Text(if (!endpoint.volatileMembership && room.hasConferenceCall) "Join with video" else "Group video call")
         }
     }
-    asking?.let { choice ->
+    // A changed room can remain eligible. Invalidate the old confirmation even
+    // if it still contains the same number of verified members.
+    LaunchedEffect(room.members, endpoint) {
+        val choice = asking ?: pending ?: approved ?: return@LaunchedEffect
+        if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) {
+            asking = null
+            pending = null
+            approved = null
+            onStatus(REVIEW_CHANGED)
+        }
+    }
+    asking?.takeIf { it.service == endpoint && repository.conferenceReviewCurrent(it.review) }?.let { choice ->
         val label = if (choice.video) "video" else "voice"
         AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Join group $label call?") },
@@ -140,14 +172,31 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
                 val attendance = if (choice.service.volatileMembership)
                     "People in the call can see who joins. Messenger keeps attendance out of the group’s chat history."
                 else "This test server records call membership in the room."
-                Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. $attendance\n\n" +
-                    "The conference server at ${java.net.URI(choice.service.sfu).host} sees your IP address and forwards end-to-end encrypted media.\n\n" +
-                    "Check your microphone and camera in the lobby. The screen stays on. Locking your phone or leaving Messenger ends the call for you.",
-                    modifier = Modifier.verticalScroll(rememberScrollState()))
+                val reviewed = choice.review
+                var expanded by remember(choice) { mutableStateOf(false) }
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. $attendance")
+                    Text("${reviewed.joined} joined · ${reviewed.invited} invited · ${reviewed.members.size} of $GROUP_MAX_MEMBERS group places used")
+                    TextButton(onClick = { expanded = !expanded }) {
+                        Text(if (expanded) "Hide verified IDs" else "Review verified IDs")
+                    }
+                    if (expanded) for (member in reviewed.members) {
+                        val status = when {
+                            member.userId == owner -> "You"
+                            member.membership == MessengerMembership.Invited -> "Invited"
+                            else -> "Joined"
+                        }
+                        Text("$status · ${member.userId}")
+                    }
+                    Text("The messaging server sees members and invitations. Only joined members can enter. People can join or leave during the call.")
+                    Text("The conference server at ${java.net.URI(choice.service.sfu).host} sees your IP address and forwards end-to-end encrypted media.\n\n" +
+                        "Check your microphone and camera in the lobby. The screen stays on. Locking your phone or leaving Messenger ends the call for you.")
+                }
             },
             confirmButton = { Button(onClick = {
                 asking = null
-                if (unlocked()) {
+                if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) onStatus(REVIEW_CHANGED)
+                else if (unlocked()) {
                     if (granted(choice.video)) approved = choice
                     else { pending = choice; launcher.launch(permissions(choice.video)) }
                 }
@@ -158,7 +207,8 @@ private fun ConferenceControls(room: MessengerRoom, repository: MatrixRepository
         val choice = approved ?: return@LaunchedEffect
         if (!foreground) return@LaunchedEffect
         approved = null
-        if (unlocked() && granted(choice.video) && calls.claimGroupCall()) active = choice
+        if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) onStatus(REVIEW_CHANGED)
+        else if (unlocked() && granted(choice.video) && calls.claimGroupCall()) active = choice
         else onStatus("Unlock Messenger and finish your current call before joining.")
     }
     active?.let { choice ->
@@ -180,7 +230,7 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
     val latestFinish by rememberUpdatedState(finish)
     LaunchedEffect(roomId, choice) {
         try {
-            session = repository.openConference(roomId, choice.service, choice.video)
+            session = repository.openConference(roomId, choice.service, choice.video, choice.review)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
