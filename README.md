@@ -6,13 +6,17 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 39 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha39/Vellivex-Messenger-0.1.0-alpha39-universal.apk)**
+**[Download Vellivex Messenger Alpha 40 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha40/Vellivex-Messenger-0.1.0-alpha40-universal.apk)**
 
 Use a test account on a supported 64-bit phone running Android 8 or later. Back up your chats, keep the recovery key separately and choose **Update** on both phones. Stop if Android asks you to uninstall Messenger or clear its storage.
 
-**Test the relay on each phone.** In **Calls → Call settings**, switch on **Always relay private calls**. Choose **Test relay audio → Run test** on one phone at a time. The check uses generated sound without the microphone, camera or speaker. It measures incoming audio packets in both directions on this phone.
+**Try a voice call.** In **Calls → Call settings**, switch on **Always relay private calls** on both phones. Place a voice call to a verified contact and check speech in each direction. Try turning off one screen for a minute and call back the other way. Physical phone tests, including GrapheneOS, are pending.
 
-**Try a voice call.** After both tests pass, call a verified contact, listen in both directions and try turning off one screen for a minute. Swap callers and repeat. If the call stalls, note the exact line under Connecting on each phone. Checks on physical phones, including GrapheneOS, are pending.
+**If the call stays on Connecting**, check the line underneath on both phones. Alpha 40 can recover from a stalled audio check or a replaced audio track. A successful **Test relay audio** checks generated sound on one phone. It cannot confirm that both people can hear each other.
+
+**Settings and groups.** Settings and pop-ups now use lighter labels. Before creating a group, review the selected contact IDs. The server can see invitations and group membership.
+
+**After reading.** In a verified direct chat, open **Timer for incoming texts → After reading**. A new text starts a countdown when it comes into view. Earlier deadlines still apply. This setting is local to this phone. Signing out clears local timers and copies may remain on other devices.
 
 The temporary Stockholm relay sees your IP address and forwards encrypted traffic. All signed-in testers share 1 GiB across both directions until it runs out or 31 December 2026 ends. Relay-only calls stop if the relay is unavailable. Direct calls can reveal your address to a contact. Optional network discovery shares your address with Cloudflare.
 
@@ -22,11 +26,11 @@ The temporary Stockholm relay sees your IP address and forwards encrypted traffi
 
 **Stockholm conference trial.** In Calls, check call services first. A separate test room can hold up to 20 verified group members. The server sees IP addresses and group membership. Testers share 512 MiB of media and local control traffic in both directions. A full room may use this in a few minutes. The trial closes near that limit or by 23:49 UK time on 31 December 2026. A 20-person test passed in isolation. Conference calling on physical phones is still unverified.
 
-Use **Check background delivery** in your profile to review Android restrictions. Choose **Hide notification details** in one chat to keep previews and quick replies off its alerts. [Read the Alpha 39 guide](https://github.com/Vellivex/v-security-suite/blob/d1275f034334932a25b2754c48a648591cdb4aec/apps/messenger/docs/alpha39-android.md).
+Use **Check background delivery** in your profile to review Android restrictions. Choose **Hide notification details** in one chat to keep previews and quick replies off its alerts. [Read the Alpha 40 guide](https://github.com/Vellivex/v-security-suite/blob/b70b8211278ee868878e190fd170bbb6820a7602/apps/messenger/docs/alpha40-android.md).
 
-**SHA-256** `fa113b3c626f0afbd911c514e3c3fe229574540f8a64992e38cf866d584a7d1e`
+**SHA-256** `0fa276cf6d6046e1001498ff7c3f5583302f113f790ac9f371e41af221dbcc22`
 
-Previous release · [Download Vellivex Messenger Alpha 38 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha38/Vellivex-Messenger-0.1.0-alpha38-universal.apk) · [Alpha 38 release notes](https://www.vellivex.com/blog/messenger-alpha38-android-download)
+Previous release · [Download Vellivex Messenger Alpha 39 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha39/Vellivex-Messenger-0.1.0-alpha39-universal.apk) · [Alpha 39 release notes](https://www.vellivex.com/blog/messenger-alpha39-android-download)
 
 ## Other tools
 
