@@ -6,21 +6,23 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 34 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha34/Vellivex-Messenger-0.1.0-alpha34-universal.apk)**
+**[Download Vellivex Messenger Alpha 38 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha38/Vellivex-Messenger-0.1.0-alpha38-universal.apk)**
 
-Alpha 34 is an Android test release. The original Vellivex blue is back. Hold a chat to select several, then archive them or mark them read or unread. Swipe a message towards the centre of the screen to reply.
+Use a test account on a supported 64-bit phone running Android 8 or later. Back up your chats, keep the recovery key separately and choose **Update** on both phones. Stop if Android asks you to uninstall Messenger or clear its storage.
 
-Switch chats to leave a draft in memory for up to 30 minutes. Only ordinary text in eligible conversations is retained. Drafts clear when the screen switches off or Messenger locks.
+**Try a call on the same Wi-Fi.** On both phones, open **Calls → Call settings** and enable **Always relay private calls**. Call a verified contact, check the audio in both directions and turn off one screen for a minute. Swap callers and repeat. Testing on physical phones, including GrapheneOS, is still pending.
 
-Update both phones to try the call setup changes. You can see when Messenger is waiting for the other phone or for audio. If only the caller hears sound, the answering phone can request one retry over a working control channel.
+The temporary Stockholm relay sees your IP address and forwards encrypted traffic. All signed-in testers share 1 GiB across both directions until it runs out or 31 December 2026 ends. Relay-only calls stop if the relay is unavailable. Direct calls can reveal your address to a contact. Optional network discovery shares your address with Cloudflare.
 
-Under **Calls**, the optional **Help connect across networks** setting lets Cloudflare see your IP address for network discovery. It starts off. Direct calls can reveal your IP address to the other person. Keep **Always relay private calls** on if you need to hide it. This requires a working relay. Live calls support up to three people.
+**Find a contact.** Open **Username and invite link** in your profile. An exact name or valid invitation lets another signed-in user see your Vellivex ID. Replacing a link invalidates the old link. Anyone who saved your ID can keep it. Verify each contact separately.
 
-Use a test account on a supported 64-bit device running Android 8 or later. Check your chat backup and keep the recovery key safe. Open the APK and choose **Update** on both phones. Stop if asked to uninstall or clear storage. Calls and updates still need checks on physical phones, including GrapheneOS.
+**Host a call.** Review both guests before approving a new three-person call group. The service sees membership and the group remains until you leave. Live calls support up to three people.
 
-**SHA-256** `2bac58086b7c47522e0e09d782fcefe7c9791539dcee905d41d7171af4a76c93`
+Search recent messages, set quiet hours and choose a local viewing timer for new incoming texts. An after-opening timer on this phone cannot remove other copies. [Read the Alpha 38 guide](https://github.com/Vellivex/v-security-suite/blob/706863978a4d3c85eca04633bf12427b7dcd9c01/apps/messenger/docs/alpha38-android.md).
 
-Previous release · [Download Vellivex Messenger Alpha 33 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha33/Vellivex-Messenger-0.1.0-alpha33-universal.apk) · [Alpha 33 release notes](https://www.vellivex.com/blog/messenger-alpha33-android-download)
+**SHA-256** `7d91b92345bd8442c3d883aafaee2489ffb6399fc8aaf42d82044c990f8c87f5`
+
+Previous release · [Download Vellivex Messenger Alpha 34 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha34/Vellivex-Messenger-0.1.0-alpha34-universal.apk) · [Alpha 34 release notes](https://www.vellivex.com/blog/messenger-alpha34-android-download)
 
 ## Other tools
 
