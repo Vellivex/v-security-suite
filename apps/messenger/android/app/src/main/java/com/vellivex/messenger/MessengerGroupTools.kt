@@ -1,7 +1,6 @@
 package com.vellivex.messenger
 
 import android.content.Intent
-import android.graphics.Color
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -24,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,10 +33,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
-import androidx.core.graphics.createBitmap
-import androidx.core.graphics.set
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -261,13 +259,12 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
     val scope = rememberCoroutineScope()
     var active by remember(room.id, state.userId) { mutableStateOf(GroupLinkStatus()) }
     var duration by remember(room.id, state.userId) { mutableStateOf(GroupLinkDuration.Week) }
-    val link = active.url
     var reset by remember(room.id, state.userId) { mutableStateOf<GroupLinkAction?>(null) }
     var notice by remember(room.id) { mutableStateOf("Loading…") }
     var ready by remember(room.id) { mutableStateOf(false) }
-    suspend fun update(action: GroupLinkAction) {
+    suspend fun update(action: GroupLinkAction): GroupLinkStatus? {
         ready = false
-        val next = repository.groupLinkStatus(room.id, action, duration)
+        val next = try { repository.groupLinkStatus(room.id, action, duration) } finally { ready = true }
         active = next ?: GroupLinkStatus()
         notice = when {
             next == null -> "Could not update this link. Check your group permissions."
@@ -276,7 +273,7 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
                 "Expires " + java.text.DateFormat.getDateTimeInstance().format(java.util.Date(next.expires)) +
                 ". Signing out or disabling it stops new approvals."
         }
-        ready = true
+        return next
     }
     LaunchedEffect(room.id, state.userId, room.canInvite, state.connection) { update(GroupLinkAction.Read) }
     LaunchedEffect(active.expires) {
@@ -301,24 +298,20 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
             dismissButton = { TextButton(onClick = { reset = null }) { Text("Cancel") } })
         return
     }
-    AlertDialog(onDismissRequest = close, title = { Text("Group invitation link") }, text = {
+    AlertDialog(onDismissRequest = close, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text("Group invitation link") }, text = {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(room.title, fontWeight = FontWeight.Medium)
             Text("The link shares your ID. A verified contact can request an invitation in a private chat. Review each request on this phone.")
-            if (link.isNotEmpty() && room.canInvite) {
-                val qr = remember(link) {
-                    val bits = QRCodeWriter().encode(link, BarcodeFormat.QR_CODE, 480, 480)
-                    createBitmap(bits.width, bits.height).also { bitmap ->
-                        for (y in 0 until bits.height) for (x in 0 until bits.width)
-                            bitmap[x, y] = if (bits[x, y]) Color.BLACK else Color.WHITE
-                    }.asImageBitmap()
-                }
-                Image(qr, "Scan to request a group invitation", Modifier.size(220.dp))
-                OutlinedButton(enabled = ready && room.canInvite && !state.busy, onClick = {
-                    val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
+            val expected = active
+            if (expected.canShowGroupLink(room.id, state)) {
+                GroupLinkSharing(expected, ready && !state.busy, recheck = {
+                    update(GroupLinkAction.Read) == expected && expected.canShowGroupLink(room.id, repository.state.value)
+                }) {
+                    val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, expected.url)
                     context.startActivity(Intent.createChooser(share, "Share invitation link"))
-                }) { Text("Share link") }
+                }
             }
             if (active.expires > 0L) {
                 TextButton(enabled = ready && !state.busy, onClick = { scope.launch { update(GroupLinkAction.Revoke) } }) {
@@ -350,6 +343,40 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
             if (!room.canInvite) Text("Check membership, permissions and available space before sending more invitations.")
         }
     }, confirmButton = { TextButton(onClick = close) { Text("Close") } })
+}
+
+@Composable
+internal fun GroupLinkSharing(link: GroupLinkStatus, enabled: Boolean, recheck: suspend () -> Boolean, share: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val latest by rememberUpdatedState(link)
+    var visible by remember(link) { mutableStateOf(false) }
+    var pending by remember(link) { mutableStateOf<Any?>(null) }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { visible = false; pending = null }
+    fun present(qr: Boolean) {
+        if (!enabled || pending != null) return
+        // A delayed check cannot carry a gesture across a pause, rotation or subsequent tap.
+        val gesture = Any()
+        visible = false
+        pending = gesture
+        scope.launch {
+            try {
+                if (recheck() && pending === gesture && latest == link) {
+                    if (qr) visible = true else share()
+                }
+            } finally { if (pending === gesture) pending = null }
+        }
+    }
+    if (visible) {
+        LaunchedEffect(link) { delay(60_000); visible = false }
+        if (enabled) {
+            val image = remember(link) { renderContactCode(link.url).asImageBitmap() }
+            Image(image, "Scan to request a group invitation", Modifier.size(220.dp))
+        }
+        TextButton(onClick = { visible = false }) { Text("Hide QR code") }
+    } else {
+        OutlinedButton(enabled = enabled && pending == null, onClick = { present(true) }) { Text("Show QR code") }
+    }
+    OutlinedButton(enabled = enabled && pending == null, onClick = { present(false) }) { Text("Share link") }
 }
 
 @Composable

@@ -115,8 +115,8 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
                 TextButton(onClick = { filtersOpen = true }, modifier = Modifier.semantics {
                     contentDescription = "Filter conversation search"
                 }) { Text(filter.label + " ▾") }
-                DropdownMenu(filtersOpen, onDismissRequest = { filtersOpen = false }) {
-                    for (option in ChatSearchFilter.entries) DropdownMenuItem(text = { Text(option.label) },
+                DropdownMenu(filtersOpen, onDismissRequest = { filtersOpen = false }, containerColor = VxRaised) {
+                    for (option in ChatSearchFilter.entries) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(option.label) },
                         onClick = { filter = option; filtersOpen = false; keyboard.clearFocus() })
                 }
             }

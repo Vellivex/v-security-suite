@@ -119,21 +119,21 @@ internal fun MessageActionsMenu(message: MessengerMessage, reply: (() -> Unit)?,
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(20.dp),
             containerColor = VxRaised) {
-            if (active && reply != null) DropdownMenuItem(text = { Text("Reply") },
+            if (active && reply != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Reply") },
                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, tint = VxBlue) }, onClick = { menu = false; reply() })
-            if (active && edit != null && message.canEdit()) DropdownMenuItem(text = { Text("Edit") },
+            if (active && edit != null && message.canEdit()) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Edit") },
                 leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = VxBlue) }, onClick = { menu = false; edit() })
-            if (active && forward != null && message.canForward()) DropdownMenuItem(text = { Text("Forward") },
+            if (active && forward != null && message.canForward()) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Forward") },
                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Send, null, tint = VxBlue) }, onClick = { menu = false; forward() })
-            if (active) DropdownMenuItem(text = { Text("React") },
+            if (active) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("React") },
                 leadingIcon = { Icon(Icons.Outlined.Face, null, tint = VxBlue) }, onClick = { menu = false; picking = true })
-            if (active && pin != null && message.canPinMessage()) DropdownMenuItem(
+            if (active && pin != null && message.canPinMessage()) DropdownMenuItem(colors = vxMenuItemColors(),
                 text = { Text(if (message.messagePinned) "Unpin message" else "Pin message for everyone") },
                 leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) },
                 onClick = { menu = false; if (message.messagePinned) pin(0L) else pinning = true })
             if (safety != null) {
                 if (active) HorizontalDivider(color = Color(0x247F96B8))
-                DropdownMenuItem(text = { Text(if (message.own) "Delete message" else "Delete, block or report",
+                DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (message.own) "Delete message" else "Delete, block or report",
                     color = Color(0xFFFF929B)) }, leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = Color(0xFFFF929B)) },
                     onClick = { menu = false; safety() })
             }
@@ -284,9 +284,12 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 Text("The timer starts when the server receives a text. Each updated phone hides it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incoming) {
-                Text("Hide new texts and replies from this contact on this phone. Time starts when the server receives a text. The earlier timer wins. Changing this setting keeps previous deadlines.")
+                Text("Hide new texts and replies from this contact on this phone. Earlier deadlines always win. Changes apply only to future texts.")
                 openingOptions?.invoke()
                 Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
+                Text("Fixed limit · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
+                Text("Starts when the server receives a text, even if unread. Turning this limit off keeps any after-reading timer.",
+                    style = MaterialTheme.typography.bodySmall)
             } else {
                 if (forAccount) {
                     Text("Applies to new texts and replies in all existing and new chats on this phone. A chat’s own setting, including Off, takes priority.")
@@ -353,10 +356,26 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
     val timers = repository.safetyPolicy(account)?.incomingTimers
     val current = timers?.active(room)
     val window = timers?.afterOpening(room)
+    val read = timers?.afterReading(room)
+    var editingRead by remember(account, room) { mutableStateOf(false) }
     var editingWindow by remember(account, room) { mutableStateOf(false) }
     var saving by remember(account, room) { mutableStateOf(false) }
     var error by remember(account, room) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    if (editingRead) {
+        ReadingTimerDialog(current, read, saving, error, choose = { choice ->
+            if (!saving) {
+                saving = true
+                scope.launch {
+                    try {
+                        if (repository.setReadingTimer(account, room, current, choice)) close()
+                        else error = "Couldn’t save the reading timer. Check the contact and incoming limit."
+                    } finally { saving = false }
+                }
+            }
+        }, close = { editingRead = false; error = null })
+        return
+    }
     if (editingWindow && current != null) {
         OpeningTimerDialog(current, window, saving, error, choose = { choice ->
             if (!saving) {
@@ -382,7 +401,13 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
             }
         }
     }, inherit = null, close = close, incoming = true, editable = timers != null, openingOptions = {
-        if (current != null && current.millis > OPEN_TEXT_WINDOWS.first()) {
+        TextButton(enabled = timers != null && !saving && window == null,
+            onClick = { editingRead = true; error = null }) {
+            Text("After reading · " + (read?.label ?: "Off"))
+        }
+        if (window != null) Text("Turn off After opening to use automatic reading.", style = MaterialTheme.typography.bodySmall)
+        if (read != null) Text("Turn off After reading to use the one-time viewer.", style = MaterialTheme.typography.bodySmall)
+        else if (current != null && current.millis > OPEN_TEXT_WINDOWS.first()) {
             TextButton(enabled = !saving, onClick = { editingWindow = true; error = null }) {
                 Text("After opening · " + (window?.label ?: "Off"))
             }

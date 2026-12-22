@@ -4,6 +4,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MessengerRelayCheckTest {
+    @Test fun silentRoutesTryTheMatchingTransportButStopAndSuccessAreFinal() {
+        val eligible = setOf(RelayCheck.NoRelay, RelayCheck.NoRoute, RelayCheck.NoAudio)
+        assertEquals(eligible, RelayCheck.entries.filter { it.tryPairedRoute() }.toSet())
+    }
+
     @Test fun onlyMatchedUdpTcpPairsAreTriedOneTransportAtATime() {
         val udp = "turn:example.test:3478?transport=udp"
         val tcp = "turn:example.test:3478?transport=tcp"

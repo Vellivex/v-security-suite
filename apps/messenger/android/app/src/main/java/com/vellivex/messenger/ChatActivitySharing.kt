@@ -59,5 +59,17 @@ internal fun MessengerRoom.activityPeers(account: String): Set<String> {
 }
 
 internal fun visibleReadTarget(messages: List<MessengerMessage>, visibleIds: Set<String>): String? =
-    messages.lastOrNull { !it.own && it.delivery == MessengerDelivery.Received && it.openWindowMillis == 0L &&
+    messages.lastOrNull { !it.own && it.delivery == MessengerDelivery.Received && !it.bodyCovered &&
         it.id.startsWith('$') && it.id in visibleIds }?.id
+
+// Select every covered text in this viewport. The public receipt cursor deliberately
+// selects just one message and cannot represent skipped or separately loaded pages.
+internal fun visibleTimedTexts(messages: List<MessengerMessage>, visibleIds: Set<String>): List<MessengerMessage> =
+    messages.filter { it.waitingForRead && !it.own && it.delivery == MessengerDelivery.Received &&
+        it.openWindowMillis == 0L && it.text.isEmpty() && validPollEventId(it.id) && it.id in visibleIds }
+
+internal fun readableRow(offset: Int, height: Int, viewportStart: Int, viewportEnd: Int): Boolean {
+    if (height <= 0 || viewportStart >= viewportEnd) return false
+    val pixels = minOf(offset.toLong() + height, viewportEnd.toLong()) - maxOf(offset, viewportStart)
+    return pixels * 2 >= minOf(height.toLong(), viewportEnd.toLong() - viewportStart)
+}

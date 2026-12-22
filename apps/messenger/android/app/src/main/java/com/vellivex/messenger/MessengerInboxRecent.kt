@@ -80,7 +80,7 @@ internal class InboxRecent private constructor(
                 it.userId == row.sender && it.membership == MessengerMembership.Joined && it.verified
             } ?: return null else null
             if (!room.isGroup && !row.own && row.sender != room.peerId) return null
-            val message = policy.incomingTimers.applyTo(room, row)
+            val message = policy.incomingTimers.applyTo(room, row, now)
             val author = when {
                 !showText || message.expiresAt != null || message.attachment?.viewOnce == true -> null
                 message.own && !room.selfNotes -> "You"

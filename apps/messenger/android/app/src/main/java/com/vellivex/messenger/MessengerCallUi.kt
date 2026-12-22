@@ -80,6 +80,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -173,7 +174,7 @@ internal fun CallAction(
     stacked: Boolean = false, onClick: () -> Unit,
 ) {
     val foreground = when {
-        !enabled -> CallColors.muted.copy(alpha = .6f)
+        !enabled -> VxDisabled
         solid -> CallColors.night
         else -> tint
     }
@@ -218,6 +219,18 @@ internal class MessengerCallAnswerGesture : ViewModel() {
     var link by mutableStateOf<MessengerCallLink?>(null)
 }
 
+// Android may still report a locked screen for a few frames after resuming.
+// Only wait for an existing Answer gesture. Never dismiss the keyguard here.
+internal suspend fun awaitAnswerScreen(current: () -> Boolean, unlocked: () -> Boolean,
+    pause: suspend (Long) -> Unit = { delay(it) }): Boolean {
+    repeat(20) {
+        if (!current()) return false
+        if (unlocked()) return true
+        pause(100L)
+    }
+    return current() && unlocked()
+}
+
 // Bind the capture decision to this exact invitation, including while Android
 // owns the permission prompt. A video invitation remains a video invitation on
 // the wire even when this phone chooses only to receive the caller's picture.
@@ -238,6 +251,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateAsState()
     val calls = (context.applicationContext as MessengerApplication).calls
     val active = calls.current
     LaunchedEffect(calls.result, foreground) {
@@ -306,22 +320,40 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             permission.launch(request.permissions())
         }
     }
-    // Android can return a permission result before the activity resumes.
-    LaunchedEffect(accepted, foreground) {
+    suspend fun answerScreen(invite: MessengerCallInvite) = awaitAnswerScreen(current = {
+        lifecycle.currentState == Lifecycle.State.RESUMED && repository.state.value.userId == self &&
+            repository.incomingCall.value == invite && invite.isCurrent(invite.roomId, invite.caller, self)
+    }, unlocked = ::deviceUnlocked)
+
+    // onResume can precede the lifecycle's RESUMED event. Keep the gesture through
+    // that transition and repeat the live permission and identity checks at claim.
+    LaunchedEffect(accepted, foreground, lifecycleState) {
         val request = accepted ?: return@LaunchedEffect
-        if (!foreground || !deviceUnlocked()) return@LaunchedEffect
+        if (!foreground || lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        if (request.invite.callee == self) {
+            if (!answerScreen(request.invite)) {
+                if (lifecycle.currentState == Lifecycle.State.RESUMED) accepted = null
+                return@LaunchedEffect
+            }
+        } else if (!deviceUnlocked()) return@LaunchedEffect
         withContext(Dispatchers.Main.immediate) {
             claim(request)
             accepted = null
         }
     }
-    LaunchedEffect(answerCallId, incoming?.callId, foreground) {
+    LaunchedEffect(answerCallId, incoming?.callId, foreground, lifecycleState) {
         val id = answerCallId ?: return@LaunchedEffect
-        if (!foreground || !deviceUnlocked()) return@LaunchedEffect
-        withContext(Dispatchers.Main.immediate) {
+        if (!foreground || lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        val invite = repository.incomingCall.value
+        if (invite?.callId != id || invite.callee != self) {
             clearAnswer()
-            val invite = repository.incomingCall.value
-            if (invite?.callId == id && invite.callee == self) begin(invite, settings.discoverNetworks)
+            return@LaunchedEffect
+        }
+        val ready = answerScreen(invite)
+        withContext(Dispatchers.Main.immediate) {
+            if (lifecycle.currentState != Lifecycle.State.RESUMED || repository.incomingCall.value != invite) return@withContext
+            clearAnswer()
+            if (ready) begin(invite, settings.discoverNetworks)
         }
     }
     LaunchedEffect(calls.groupCallActive, incoming?.callId) {

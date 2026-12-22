@@ -399,7 +399,7 @@ internal fun VxCallsContent(
                                 color = CallColors.raised, shape = CircleShape,
                                 modifier = Modifier.size(48.dp).semantics { contentDescription = "Share call link" }) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    CallIcon(CallSymbol.Link, if (option.mayShare) CallColors.white else CallColors.muted.copy(alpha = .6f))
+                                    CallIcon(CallSymbol.Link, if (option.mayShare) CallColors.white else VxDisabled)
                                 }
                             }
                         }

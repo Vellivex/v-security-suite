@@ -1,6 +1,14 @@
 package com.vellivex.messenger
 
 import android.content.Context
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -16,6 +24,31 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class MessengerQuietHoursUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun settingsAndMenusHaveReadableTextEvenIfTheHostUsesBlack() {
+        compose.setContent {
+            CompositionLocalProvider(LocalContentColor provides Color.Black) {
+                VxTheme {
+                    assertEquals(VxWhite, LocalContentColor.current)
+                    for (surface in listOf(VxInk, VxPanel, VxRaised, MaterialTheme.colorScheme.surfaceContainerHigh)) {
+                        for (foreground in listOf(VxWhite, VxMuted, VxDisabled)) {
+                            assertTrue((foreground.luminance() + .05f) / (surface.luminance() + .05f) >= 4.5f)
+                        }
+                    }
+                    Column {
+                        for (active in listOf(true, false)) {
+                            DropdownMenuItem(colors = vxMenuItemColors(), enabled = active, text = {
+                                assertEquals(if (active) VxWhite else VxDisabled, LocalContentColor.current)
+                                Text(if (active) "Notifications" else "Unavailable")
+                            }, onClick = {})
+                        }
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Notifications").assertIsDisplayed()
+        compose.onNodeWithText("Unavailable").assertIsNotEnabled()
+    }
 
     @Test fun chooseWeekdaysAndKeepCalls() {
         var selected: QuietHours? = null

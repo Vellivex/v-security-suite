@@ -104,6 +104,10 @@ internal enum class DirectCallStage(val title: String, val detail: String? = nul
     RelayBusy("Relay busy", "Wait a moment and try calling again."),
     CheckingLocal("Connecting…", "One phone offered only local network names. Guest Wi-Fi can block this route.", 2),
     CheckingAudio("Connecting…", "Network connected. Waiting for audio from the other phone.", 3),
+    CheckingMicrophone("Connecting…", "Microphone input is paused on this phone. Check Android’s mic access.", 3),
+    CheckingSender("Connecting…", "This phone hasn’t sent audio yet. Check microphone access.", 3),
+    WaitingForPeerAudio("Connecting…", "This phone sent audio. Waiting for audio from the other phone.", 3),
+    WaitingForPlayback("Connecting…", "Audio arrived. Waiting for this phone’s audio track to start.", 3),
     CheckingReceiver("Connecting…", "Network connected. This phone is still checking incoming audio.", 3),
     Retrying("Reconnecting…", "Trying the audio connection again.", 2),
     RetryingSetup("Retrying call setup…", "Check that both phones are online.", 2),
@@ -125,6 +129,10 @@ internal fun directCallDisplayStage(progress: DirectCallStage, retryingService: 
 
 internal fun callRouteStage(value: String, relayOnly: Boolean): DirectCallStage? = when (value) {
     "audio" -> DirectCallStage.CheckingAudio
+    "mic" -> DirectCallStage.CheckingMicrophone
+    "nosend" -> DirectCallStage.CheckingSender
+    "sent" -> DirectCallStage.WaitingForPeerAudio
+    "arrived" -> DirectCallStage.WaitingForPlayback
     "stats" -> DirectCallStage.CheckingReceiver
     "relay" -> if (relayOnly) DirectCallStage.CheckingRelay else null
     "busy" -> if (relayOnly) DirectCallStage.RelayBusy else null
@@ -134,6 +142,14 @@ internal fun callRouteStage(value: String, relayOnly: Boolean): DirectCallStage?
 }
 
 internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean, route: DirectCallStage? = null): String = when {
+    route == DirectCallStage.CheckingMicrophone ->
+        "Microphone input paused on this phone. Check Android’s mic access and close other recording apps."
+    route == DirectCallStage.CheckingSender ->
+        "This phone didn’t send audio. Check Messenger’s microphone permission and Android’s mic access."
+    route == DirectCallStage.WaitingForPeerAudio ->
+        "This phone sent audio but received none. Check the other phone’s microphone and connection."
+    route == DirectCallStage.WaitingForPlayback ->
+        "Audio reached this phone but its audio track didn’t start. Update Android System WebView and try again."
     route == DirectCallStage.CheckingReceiver ->
         "This phone couldn’t verify incoming audio. Update Android System WebView and try again."
     route == DirectCallStage.CheckingAudio ->
@@ -279,7 +295,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     finish(mediaFailure())
                     break
                 }
-                delay(left)
+                // The service poll can outlast an entire setup retry. Check
+                // the local renderer independently until media is verified.
+                delay(minOf(left, CALL_AUDIO_CHECK_MS))
+                if (!completed && (continuity.mediaTimeLeft(SystemClock.elapsedRealtime()) ?: 0L) > 0L)
+                    browser.checkAudio()
             }
         }
     }
@@ -387,6 +407,22 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 }
             }
         }
+        suspend fun deliver(value: String, answering: Boolean = false) {
+            sendSealedCallSignal(value, active = {
+                !completed && (!answering || canAnswer()) &&
+                    continuity.mediaTimeLeft(SystemClock.elapsedRealtime()) != 0L
+            }, verify = {
+                retryingService = true
+                delay(400L)
+                step = CallStep.VerifyPeer
+                awaitSync()
+                check(repository.checkCallPeer(invite.roomId, peer))
+                step = CallStep.SendSignal
+            }) { sameSignal ->
+                withContext(Dispatchers.IO) { relay.send(invite.callId, sameSignal) }
+            }
+            retryingService = false
+        }
         try {
             awaitSync()
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
@@ -425,7 +461,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 val sealed = cipher.seal(accept)
                 step = CallStep.SendSignal
                 if (!canAnswer()) return expired()
-                withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
+                deliver(sealed, answering = true)
                 expiry.cancel()
                 progress = DirectCallStage.AwaitingOffer
             }
@@ -454,12 +490,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     check(repository.checkCallPeer(invite.roomId, peer))
                     nextTrustCheck = now + 12_000
                 }
-                if (answered && now >= nextAudioCheck) {
-                    // Piggyback on the existing call loop, including when the
-                    // display is off. WebView events can be delayed even before
-                    // first audio. No new network request or periodic wakeup.
+                if (connected && now >= nextAudioCheck) {
+                    // Once connected use the existing poll loop. The setup
+                    // and recovery deadline owns the checks while interrupted.
                     browser.checkAudio()
-                    nextAudioCheck = SystemClock.elapsedRealtime() + 4_000
+                    nextAudioCheck = SystemClock.elapsedRealtime() + CALL_AUDIO_CHECK_MS
                 }
                 while (true) {
                     // An accept or offer needs a local SDP reply before the other
@@ -475,7 +510,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     step = CallStep.SealSignal
                     val sealed = cipher.seal(outgoing)
                     step = CallStep.SendSignal
-                    withContext(Dispatchers.IO) { relay.send(invite.callId, sealed) }
+                    deliver(sealed)
                     if (!continuity.established) {
                         progress = if (caller) DirectCallStage.AwaitingReply else route ?: DirectCallStage.CheckingPair
                     }

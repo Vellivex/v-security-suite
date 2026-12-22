@@ -3,37 +3,51 @@ package com.vellivex.messenger
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A transition changes only messages sent from this instant onwards. Zero turns the timer off.
- * Persisting transitions, not a copy of the message, gives paginated and reloaded events the
- * same local deadline. The enclosing session safety file provides encryption and account binding. */
-internal data class IncomingTimerChange(val since: Long, val duration: Long, val afterOpen: Long = 0L) {
+/** A transition only affects new messages. A send-time limit can coexist with either a
+ * one-shot viewer or a normal in-chat countdown. No message bodies are stored here. */
+internal data class IncomingTimerChange(val since: Long, val duration: Long, val afterOpen: Long = 0L,
+    val afterRead: Long = 0L) {
     init {
         require(since > 0 && (duration == 0L || ChatExpiry.fromMillis(duration) != null))
         require(afterOpen == 0L || afterOpen < duration && afterOpen in OPEN_TEXT_WINDOWS)
+        require(afterRead == 0L || afterOpen == 0L && ChatExpiry.fromMillis(afterRead) != null)
     }
 }
 
-internal data class IncomingTimers(private val rooms: Map<String, List<IncomingTimerChange>> = emptyMap()) {
+internal data class IncomingReadStart(val sentAt: Long, val readAt: Long) {
+    init { require(sentAt > 0 && readAt > 0) }
+}
+
+internal data class IncomingTimers(
+    private val rooms: Map<String, List<IncomingTimerChange>> = emptyMap(),
+    private val starts: Map<String, Map<String, IncomingReadStart>> = emptyMap(),
+) {
     fun active(room: String): ChatExpiry? =
-        rooms[room]?.lastOrNull()?.duration?.let { ChatExpiry.fromMillis(it) }
+        rooms[room]?.lastOrNull()?.duration?.let(ChatExpiry::fromMillis)
 
     fun afterOpening(room: String): ChatExpiry? =
         rooms[room]?.lastOrNull()?.afterOpen?.let(ChatExpiry::fromMillis)
 
+    fun afterReading(room: String): ChatExpiry? =
+        rooms[room]?.lastOrNull()?.afterRead?.let(ChatExpiry::fromMillis)
+
     fun change(room: String, duration: ChatExpiry?, since: Long, newestSeen: Long = 0L,
-        afterOpening: ChatExpiry? = null): IncomingTimers {
+        afterOpening: ChatExpiry? = null, afterReading: ChatExpiry? = null): IncomingTimers {
         require(room.isNotBlank())
         val previous = rooms[room].orEmpty()
         val millis = duration?.millis ?: 0L
         val window = afterOpening?.millis ?: 0L
+        val read = afterReading?.millis ?: 0L
         if ((previous.lastOrNull()?.duration ?: 0L) == millis &&
-            (previous.lastOrNull()?.afterOpen ?: 0L) == window) return this
-        if (window > 0L) require(rooms.values.sumOf { rows -> rows.count { it.afterOpen > 0L } } < MAX_OPEN_RULES)
+            (previous.lastOrNull()?.afterOpen ?: 0L) == window &&
+            (previous.lastOrNull()?.afterRead ?: 0L) == read) return this
+        if (window > 0L) require(rooms.values.sumOf { rows -> rows.count { it.afterOpen > 0L } } < MAX_WINDOW_RULES)
+        if (read > 0L) require(rooms.values.sumOf { rows -> rows.count { it.afterRead > 0L } } < MAX_WINDOW_RULES)
         // Reject clock rollback instead of changing the policy on earlier messages.
         require(since > 0 && newestSeen >= 0 && newestSeen - since <= 30_000L && newestSeen < Long.MAX_VALUE)
         val start = maxOf(since, newestSeen + 1)
         require(start > (previous.lastOrNull()?.since ?: 0L))
-        return IncomingTimers(rooms + (room to (previous + IncomingTimerChange(start, millis, window))))
+        return copy(rooms = rooms + (room to (previous + IncomingTimerChange(start, millis, window, read))))
     }
 
     private fun rule(room: String, timestamp: Long): IncomingTimerChange? {
@@ -42,30 +56,57 @@ internal data class IncomingTimers(private val rooms: Map<String, List<IncomingT
         return changes.getOrNull(if (i >= 0) i else -i - 2)
     }
 
+    // Even an unread row with no fixed limit must stay out of previews, quick replies,
+    // search, history and delivery acknowledgements. Null means a completely untimed text.
     fun deadline(room: String, timestamp: Long): Long? {
-        val duration = rule(room, timestamp)?.duration ?: return null
-        if (duration == 0L) return null
-        // An out-of-range timestamp must not bypass a local disappearance rule.
-        return if (timestamp > Long.MAX_VALUE - duration) 0L else timestamp + duration
+        val change = rule(room, timestamp) ?: return null
+        if (change.duration == 0L) return if (change.afterRead > 0L) Long.MAX_VALUE else null
+        return safeEnd(timestamp, change.duration)
     }
 
-    fun applyTo(room: MessengerRoom, message: MessengerMessage): MessengerMessage =
-        applyDeadline(room, message).withoutPrivateBody()
+    private fun safeEnd(at: Long, duration: Long) = if (at > Long.MAX_VALUE - duration) 0L else at + duration
+
+    fun deadline(room: String, timestamp: Long, event: String, now: Long): Long? {
+        val limit = deadline(room, timestamp) ?: return null
+        val start = starts[room]?.get(event) ?: return limit
+        if (start.sentAt != timestamp || now < start.readAt) return 0L
+        val duration = rule(room, timestamp)?.afterRead ?: return 0L
+        return minOf(limit, safeEnd(start.readAt, duration))
+    }
+
+    /** Commit a whole visible batch once. The same row may reappear after an edit, page
+     * load or restart. Its first read is final even after the current setting changes. */
+    fun startReading(room: MessengerRoom, rows: List<MessengerMessage>, now: Long): IncomingTimers {
+        require(now > 0)
+        val existing = starts[room.id].orEmpty()
+        val additions = mutableMapOf<String, IncomingReadStart>()
+        for (row in rows) {
+            if (row.id in existing || !validPollEventId(row.id)) continue
+            val actual = applyDeadline(room, row, now)
+            if (!actual.waitingForRead || (actual.expiresAt ?: 0L) <= now || actual.text.isBlank()) continue
+            additions[actual.id] = IncomingReadStart(actual.timestampMillis, now)
+        }
+        return if (additions.isEmpty()) this else copy(starts = starts + (room.id to (existing + additions)))
+    }
+
+    fun applyTo(room: MessengerRoom, message: MessengerMessage, now: Long = System.currentTimeMillis()): MessengerMessage =
+        applyDeadline(room, message, now).withoutPrivateBody()
 
     // Only the repository’s private timeline can hold an unopened body. Never publish it in UI state.
-    fun applyDeadline(room: MessengerRoom, message: MessengerMessage): MessengerMessage {
+    fun applyDeadline(room: MessengerRoom, message: MessengerMessage, now: Long = System.currentTimeMillis()): MessengerMessage {
         if (room.isGroup || room.selfNotes || room.peerId != message.sender || message.own ||
             message.delivery != MessengerDelivery.Received || message.attachment != null ||
             message.callRecord || message.callInvite != null || message.groupCallEvent != null ||
             message.groupRequest != null || message.location != null || message.poll != null ||
             message.text.isBlank()) return message
-        val expiry = deadline(room.id, message.timestampMillis) ?: return message
+        val expiry = deadline(room.id, message.timestampMillis, message.id, now) ?: return message
         if (messengerTransferName(message.text) != null) return message
         val end = minOf(message.expiresAt ?: expiry, expiry)
-        val window = rule(room.id, message.timestampMillis)?.afterOpen ?: 0L
-        if (message.expiresAt == end && message.openWindowMillis == window) return message
+        val change = rule(room.id, message.timestampMillis) ?: return message
+        val waiting = change.afterRead > 0L && starts[room.id]?.containsKey(message.id) != true
+        if (message.expiresAt == end && message.openWindowMillis == change.afterOpen && message.waitingForRead == waiting) return message
         // Include replies, forwards and edits. An edit keeps the original event timestamp.
-        return message.copy(expiresAt = end, openWindowMillis = window)
+        return message.copy(expiresAt = end, openWindowMillis = change.afterOpen, waitingForRead = waiting)
     }
 
     fun encode(): JSONObject = JSONObject().also { json ->
@@ -77,52 +118,77 @@ internal data class IncomingTimers(private val rooms: Map<String, List<IncomingT
     }
 
     // Keep the original [since, duration] tuples intact for older installations.
-    fun openingRules(): JSONObject = JSONObject().also { json ->
+    fun openingRules() = windows { it.afterOpen }
+    fun readingRules() = windows { it.afterRead }
+
+    private fun windows(duration: (IncomingTimerChange) -> Long): JSONObject = JSONObject().also { json ->
         for ((room, changes) in rooms) {
             val values = JSONArray()
-            for (change in changes) if (change.afterOpen > 0L)
-                values.put(JSONArray().put(change.since).put(change.afterOpen))
+            for (change in changes) if (duration(change) > 0L)
+                values.put(JSONArray().put(change.since).put(duration(change)))
             if (values.length() > 0) json.put(room, values)
         }
     }
 
+    fun readStarts(): JSONObject = JSONObject().also { json ->
+        for ((room, events) in starts) {
+            val values = JSONObject()
+            for ((event, start) in events) values.put(event, JSONArray().put(start.sentAt).put(start.readAt))
+            json.put(room, values)
+        }
+    }
+
     companion object {
-        private const val MAX_OPEN_RULES = 4096
+        private const val MAX_WINDOW_RULES = 4096
+
+        private fun JSONArray.checkedPair(): Pair<Long, Long> {
+            require(length() == 2 && (get(0) is Int || get(0) is Long) && (get(1) is Int || get(1) is Long))
+            return getLong(0) to getLong(1)
+        }
+
+        private fun decodeWindows(json: JSONObject, rooms: JSONObject): Map<String, MutableMap<Long, Long>> {
+            var count = 0
+            return json.keys().asSequence().associateWith { room ->
+                require(rooms.has(room))
+                val result = mutableMapOf<Long, Long>()
+                val rules = json.getJSONArray(room)
+                require(rules.length() in 1..(MAX_WINDOW_RULES - count))
+                count += rules.length()
+                for (i in 0 until rules.length()) {
+                    val (since, window) = rules.getJSONArray(i).checkedPair()
+                    require(window > 0L && result.put(since, window) == null)
+                }
+                result
+            }
+        }
 
         fun decode(policy: JSONObject): IncomingTimers {
-            val opening = if (policy.has("incomingOpenWindows")) policy.getJSONObject("incomingOpenWindows") else JSONObject()
-            if (!policy.has("incomingTimers")) {
-                require(opening.length() == 0)
-                return IncomingTimers()
-            }
-            val json = policy.getJSONObject("incomingTimers")
-            require(opening.keys().asSequence().all(json::has))
-            var count = 0
-            return IncomingTimers(json.keys().asSequence().associateWith { room ->
-                val windows = mutableMapOf<Long, Long>()
-                if (opening.has(room)) {
-                    val rules = opening.getJSONArray(room)
-                    require(rules.length() in 1..(MAX_OPEN_RULES - count))
-                    count += rules.length()
-                    for (i in 0 until rules.length()) {
-                        val value = rules.getJSONArray(i)
-                        require(value.length() == 2 && (value.get(0) is Int || value.get(0) is Long) &&
-                            (value.get(1) is Int || value.get(1) is Long) && value.getLong(1) in OPEN_TEXT_WINDOWS)
-                        require(windows.put(value.getLong(0), value.getLong(1)) == null)
-                    }
-                }
+            fun field(name: String) = if (policy.has(name)) policy.getJSONObject(name) else JSONObject()
+            val json = field("incomingTimers")
+            val opening = decodeWindows(field("incomingOpenWindows"), json)
+            val reading = decodeWindows(field("incomingReadWindows"), json)
+            val timers = IncomingTimers(json.keys().asSequence().associateWith { room ->
                 require(room.isNotBlank())
                 val rows = json.getJSONArray(room)
                 require(rows.length() > 0)
                 var previous = 0L
                 List(rows.length()) { index ->
-                    val row = rows.getJSONArray(index)
-                    require(row.length() == 2)
-                    val since = row.getLong(0)
+                    val (since, duration) = rows.getJSONArray(index).checkedPair()
                     require(since > previous)
                     previous = since
-                    IncomingTimerChange(since, row.getLong(1), windows.remove(since) ?: 0L)
-                }.also { require(windows.isEmpty()) }
+                    IncomingTimerChange(since, duration, opening[room]?.remove(since) ?: 0L,
+                        reading[room]?.remove(since) ?: 0L)
+                }.also { require(opening[room].isNullOrEmpty() && reading[room].isNullOrEmpty()) }
+            })
+            val saved = field("incomingReadStarts")
+            return timers.copy(starts = saved.keys().asSequence().associateWith { room ->
+                val events = saved.getJSONObject(room)
+                require(events.length() > 0)
+                events.keys().asSequence().associateWith { event ->
+                    val (sentAt, readAt) = events.getJSONArray(event).checkedPair()
+                    require(validPollEventId(event) && (timers.rule(room, sentAt)?.afterRead ?: 0L) > 0L)
+                    IncomingReadStart(sentAt, readAt)
+                }
             })
         }
     }

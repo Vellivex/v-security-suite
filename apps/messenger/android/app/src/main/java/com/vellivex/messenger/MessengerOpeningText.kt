@@ -6,8 +6,11 @@ import kotlinx.coroutines.flow.asStateFlow
 // Limits the plaintext held by this viewer to a single short direct text and a maximum of five minutes.
 internal val OPEN_TEXT_WINDOWS = listOf(5_000L, 30_000L, 60_000L, 300_000L)
 
-internal fun MessengerMessage.withoutPrivateBody() = if (openWindowMillis == 0L) this else
-    MessengerMessage(id, sender, "", timestampMillis, own, delivery, expiresAt = expiresAt, openWindowMillis = openWindowMillis)
+internal val MessengerMessage.bodyCovered: Boolean get() = openWindowMillis != 0L || waitingForRead
+
+internal fun MessengerMessage.withoutPrivateBody() = if (!bodyCovered) this else
+    MessengerMessage(id, sender, "", timestampMillis, own, delivery, expiresAt = expiresAt,
+        openWindowMillis = openWindowMillis, waitingForRead = waitingForRead)
 
 internal fun MessengerRoom.allowsPrivateOpening(owner: String, peer: String, key: ContactKeyRevision?): Boolean =
     membership == MessengerMembership.Joined && encrypted && !isGroup && !selfNotes && members.isEmpty() &&

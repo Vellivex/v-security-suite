@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,14 +44,30 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-private fun verifiedContacts(state: MessengerState): List<MessengerRoom> = state.rooms.filter { room ->
-    !room.isGroup && room.encrypted && room.peerVerified && room.membership == MessengerMembership.Joined &&
-        room.peerId != null && room.peerId != state.userId
-}.distinctBy { it.peerId }.sortedBy { it.title.lowercase() }
+// Only keep the identity the user saw. A new room, key or display name invalidates the choice.
+// Do not retain contact details in saved state or log them via the generated data class string.
+internal data class GroupInviteContact(val id: String, val title: String, private val room: String,
+    private val revision: ContactKeyRevision?) {
+    override fun toString() = "GroupInviteContact"
+}
 
-internal fun groupContactMatches(room: MessengerRoom, search: String): Boolean {
+internal fun groupInviteContacts(state: MessengerState): List<GroupInviteContact> {
+    val owner = state.userId ?: return emptyList()
+    return state.rooms.mapNotNull { room ->
+        val id = room.peerId ?: return@mapNotNull null
+        if (id == owner || room.isGroup || room.selfNotes || !room.encrypted || !room.peerVerified ||
+            room.membership != MessengerMembership.Joined || room.contactKeyChanged || room.contactComparison.requiresCheck)
+            return@mapNotNull null
+        GroupInviteContact(id, room.title, room.id, room.contactKeyRevision)
+    }.distinctBy { it.id }.sortedWith(compareBy({ it.title.lowercase() }, { it.id }))
+}
+
+internal fun groupContactMatches(room: MessengerRoom, search: String): Boolean =
+    groupContactMatches(room.title, room.peerId, search)
+
+private fun groupContactMatches(title: String, id: String?, search: String): Boolean {
     val term = search.trim()
-    return term.isEmpty() || room.title.contains(term, ignoreCase = true) || room.peerId?.contains(term, ignoreCase = true) == true
+    return term.isEmpty() || title.contains(term, ignoreCase = true) || id?.contains(term, ignoreCase = true) == true
 }
 
 @Composable
@@ -151,11 +168,11 @@ internal fun GroupMemberDirectory(roomId: String, members: List<MessengerGroupMe
 }
 
 @Composable
-private fun GroupContactIdentity(contact: MessengerRoom, id: String) {
-    VxAvatar(contact.title, id, 32.dp)
+private fun GroupContactIdentity(contact: GroupInviteContact) {
+    VxAvatar(contact.title, contact.id, 32.dp)
     Column {
-        Text(contact.title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
-        Text(id, style = MaterialTheme.typography.bodySmall)
+        Text(contact.id, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
+        Text(contact.title, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -163,15 +180,42 @@ private fun GroupContactIdentity(contact: MessengerRoom, id: String) {
 internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () -> Unit, create: (String, List<String>) -> Unit) {
     var name by remember(state.userId) { mutableStateOf("") }
     var search by remember(state.userId) { mutableStateOf("") }
-    var selected by remember(state.userId) { mutableStateOf(emptySet<String>()) }
-    var review by remember(state.userId) { mutableStateOf(false) }
-    val contacts = remember(state.rooms, state.userId) { verifiedContacts(state) }
-    val invitees = contacts.mapNotNull { it.peerId }.filter { it in selected }
-    val reviewing = review && invitees.isNotEmpty()
-    val shown = remember(contacts, search, reviewing, invitees) {
-        contacts.filter { if (reviewing) it.peerId in invitees else groupContactMatches(it, search) }
+    var selected by remember(state.userId) { mutableStateOf(emptySet<GroupInviteContact>()) }
+    var changed by remember(state.userId) { mutableStateOf(false) }
+    var selectedOnly by remember(state.userId) { mutableStateOf(false) }
+    val contacts = remember(state.rooms, state.userId) { groupInviteContacts(state) }
+    val recipients = remember(contacts, selected) { contacts.filter { it in selected } }
+    val invitees = recipients.map { it.id }
+    var reviewing by remember(state.userId, recipients) { mutableStateOf(false) }
+    // Remove stale choices permanently, even if verification later returns for the same ID.
+    if (recipients.size != selected.size) SideEffect {
+        selected = recipients.toSet()
+        selectedOnly = false
+        changed = true
+    }
+    val shown = remember(contacts, search, selectedOnly, recipients) {
+        if (selectedOnly) recipients else contacts.filter { groupContactMatches(it.title, it.id, search) }
     }
     val validName = normalizedGroupName(name)?.takeIf(::validPrivateGroupName)
+    val ready = validName != null && validGroupInvitees(state.userId, invitees) && recipients.size == selected.size
+    if (reviewing && ready && validName != null) {
+        AlertDialog(onDismissRequest = { if (!creating) reviewing = false }, title = { Text("Review invitations") },
+            text = {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(validName, fontWeight = FontWeight.SemiBold)
+                    Text("Check all ${recipients.size} IDs. The server and group members can see who was invited, even before anyone accepts.",
+                        style = MaterialTheme.typography.bodySmall)
+                    for (contact in recipients) Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) { GroupContactIdentity(contact) }
+                    state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { create(validName, invitees) }, enabled = !creating && !state.busy) {
+                Text(if (creating) "Creating…" else "Create group")
+            } },
+            dismissButton = { TextButton(onClick = { reviewing = false }, enabled = !creating) { Text("Edit group") } })
+        return
+    }
     AlertDialog(onDismissRequest = { if (!creating) close() }, title = { Text("New group") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -185,32 +229,33 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
                 } else {
                     Text("Choose 2–${GROUP_MAX_MEMBERS - 1} verified contacts · ${invitees.size} selected", fontWeight = FontWeight.Medium)
                 }
-                if (invitees.isNotEmpty()) FilterChip(selected = reviewing, enabled = !creating,
-                    onClick = { review = !reviewing }, label = { Text(if (reviewing) "Back to all contacts" else "Review selection") })
-                if (contacts.isNotEmpty() && !reviewing) GroupContactSearch(search, !creating) { search = it; review = false }
-                if (!reviewing && search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
+                if (changed) Text("A selected contact changed or is no longer available. Check who is still selected.",
+                    color = MaterialTheme.colorScheme.error)
+                if (invitees.isNotEmpty()) FilterChip(selected = selectedOnly, enabled = !creating,
+                    onClick = { selectedOnly = !selectedOnly }, label = { Text(if (selectedOnly) "Back to all contacts" else "Show selected") })
+                if (contacts.isNotEmpty() && !selectedOnly) GroupContactSearch(search, !creating) { search = it }
+                if (!selectedOnly && search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
                 for (contact in shown) {
-                    val id = requireNotNull(contact.peerId)
-                    val checked = id in invitees
+                    val checked = contact in selected
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = if (checked) .15f else .05f))
                         .toggleable(value = checked, enabled = !creating && (checked || invitees.size < GROUP_MAX_MEMBERS - 1),
                             role = Role.Checkbox, onValueChange = {
-                                selected = if (it) invitees.toSet() + id else invitees.toSet() - id
-                                if (selected.isEmpty()) review = false
+                                selected = if (it) selected + contact else selected - contact
+                                changed = false
+                                if (selected.isEmpty()) selectedOnly = false
                             })
                         .padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Checkbox(checked = checked, onCheckedChange = null)
-                        GroupContactIdentity(contact, id)
+                        GroupContactIdentity(contact)
                     }
                 }
                 state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
-            TextButton(onClick = { if (validName != null) create(validName, invitees) },
-                enabled = !creating && !state.busy && validName != null && validGroupInvitees(state.userId, invitees)) {
-                Text(if (creating) "Creating…" else "Create group")
+            TextButton(onClick = { reviewing = true }, enabled = !creating && !state.busy && ready) {
+                Text("Review invitations")
             }
         },
         dismissButton = { TextButton(onClick = close, enabled = !creating) { Text("Cancel") } })
@@ -235,7 +280,7 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
     if (adding && canAdd) {
         val candidates = remember(state.rooms, state.userId, members) {
             val existing = members.mapTo(mutableSetOf()) { it.userId }
-            verifiedContacts(state).filter { requireNotNull(it.peerId) !in existing }
+            groupInviteContacts(state).filter { it.id !in existing }
         }
         GroupInviteDialog(candidates, state.busy, cancel = { adding = false }, invite = { id, complete ->
             invite(id) { sent ->
@@ -287,29 +332,35 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
 }
 
 @Composable
-private fun GroupInviteDialog(contacts: List<MessengerRoom>, busy: Boolean, cancel: () -> Unit,
+private fun GroupInviteDialog(contacts: List<GroupInviteContact>, busy: Boolean, cancel: () -> Unit,
     invite: (String, (Boolean) -> Unit) -> Unit) {
-    var chosen by remember { mutableStateOf<String?>(null) }
+    var chosen by remember { mutableStateOf<GroupInviteContact?>(null) }
+    var changed by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
-    val shown = remember(contacts, search) { contacts.filter { groupContactMatches(it, search) } }
-    val selected = chosen?.takeIf { id -> contacts.any { it.peerId == id } }
+    val shown = remember(contacts, search) { contacts.filter { groupContactMatches(it.title, it.id, search) } }
+    val selected = chosen?.takeIf { it in shown }
+    if (chosen != null && selected == null) SideEffect { chosen = null; changed = true }
     AlertDialog(onDismissRequest = { if (!sending) cancel() }, title = { Text("Add member") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (contacts.isEmpty()) Text("No other verified contacts to invite. Verify a contact in a direct conversation first.")
-                if (contacts.isNotEmpty()) GroupContactSearch(search, !sending) { search = it; chosen = null; failed = false }
+                if (contacts.isNotEmpty()) {
+                    Text("Check the ID. The server and group members can see who you invite, even before they join.",
+                        style = MaterialTheme.typography.bodySmall)
+                    GroupContactSearch(search, !sending) { search = it; chosen = null; failed = false }
+                }
+                if (changed) Text("The selected contact changed. Choose a verified contact again.", color = MaterialTheme.colorScheme.error)
                 if (search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
                 for (contact in shown) {
-                    val id = requireNotNull(contact.peerId)
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = if (id == selected) .15f else .05f))
-                        .selectable(selected = id == selected, role = Role.RadioButton, enabled = !sending,
-                            onClick = { chosen = id; failed = false }).padding(10.dp), verticalAlignment = Alignment.CenterVertically,
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = if (contact == selected) .15f else .05f))
+                        .selectable(selected = contact == selected, role = Role.RadioButton, enabled = !sending,
+                            onClick = { chosen = contact; changed = false; failed = false }).padding(10.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        RadioButton(selected = id == selected, onClick = null)
-                        GroupContactIdentity(contact, id)
+                        RadioButton(selected = contact == selected, onClick = null)
+                        GroupContactIdentity(contact)
                     }
                 }
                 if (failed) Text("The invitation could not be sent. Check the group members and your connection.", color = MaterialTheme.colorScheme.error)
@@ -318,7 +369,7 @@ private fun GroupInviteDialog(contacts: List<MessengerRoom>, busy: Boolean, canc
             TextButton(enabled = selected != null && !busy && !sending, onClick = {
                 if (!sending && selected != null) {
                     sending = true
-                    invite(selected) { sent -> sending = false; failed = !sent }
+                    invite(selected.id) { sent -> sending = false; failed = !sent }
                 }
             }) { Text(if (sending) "Inviting…" else "Send invitation") }
         }, dismissButton = { TextButton(onClick = cancel, enabled = !sending) { Text("Cancel") } })

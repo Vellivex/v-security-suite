@@ -32,24 +32,26 @@ import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerState, list: LazyListState,
-    sharing: ChatSharing, exposed: Boolean, lastEditAt: Long): ChatActivityStatus {
+    sharing: ChatSharing, exposed: Boolean, lastEditAt: Long, readingAttempt: Int = 0): ChatActivityStatus {
     val focused = LocalWindowInfo.current.isWindowFocused
     val owner = LocalLifecycleOwner.current
     val view = LocalView.current
     val lifecycle by owner.lifecycle.currentStateAsState()
     val account = state.userId ?: return ChatActivityStatus()
     val roomId = state.selectedRoomId ?: return ChatActivityStatus()
+    val waiting = !state.busy && state.verification == null && state.messages.any { it.waitingForRead }
     if (repository == null || !exposed || !focused || !view.hasWindowFocus() || lifecycle != Lifecycle.State.RESUMED || !state.canSend ||
-        state.connection != MessengerConnection.Synced || (!sharing.read && !sharing.typing)) return ChatActivityStatus()
+        state.connection != MessengerConnection.Synced || (!sharing.read && !sharing.typing && !waiting)) return ChatActivityStatus()
 
     var coverageRevision by remember { mutableIntStateOf(0) }
-    val visit = remember(repository, account, roomId, state.selectedRoom?.members, sharing, coverageRevision) {
+    val visit = remember(repository, account, roomId, state.selectedRoom?.members, state.selectedRoom?.contactKeyRevision, sharing, coverageRevision) {
         ChatVisit(account, roomId)
     }
     val startedAt = remember(visit) { SystemClock.elapsedRealtime() }
@@ -75,6 +77,32 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
             if (tree.isAlive) tree.removeOnWindowFocusChangeListener(window)
         }
     }
+    if (waiting) {
+        // Avoid prefetch, scrolling through history, partial slivers and covered windows.
+        // Revoke queued work as soon as the visible set changes or the window loses focus.
+        LaunchedEffect(visit, list, state.selectedRoom?.contactComparison, readingAttempt) {
+            snapshotFlow {
+                if (list.isScrollInProgress) emptyList() else {
+                    val layout = list.layoutInfo
+                    val ids = layout.visibleItemsInfo.filter {
+                        readableRow(it.offset, it.size, layout.viewportStartOffset, layout.viewportEndOffset)
+                    }.mapNotNullTo(mutableSetOf()) { it.key as? String }
+                    visibleTimedTexts(messages, ids)
+                }
+            }.collectLatest { rows ->
+                if (rows.isEmpty()) return@collectLatest
+                delay(200)
+                if (!visit.visible) return@collectLatest
+                try {
+                    repository.startVisibleTextTimers(visit, rows)
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) {
+                    // Leave the body covered. Retry only on a new visible batch or an explicit tap.
+                }
+            }
+        }
+    }
+    if (!sharing.read && !sharing.typing) return status
     LaunchedEffect(visit) {
         try {
             while (visit.visible) {

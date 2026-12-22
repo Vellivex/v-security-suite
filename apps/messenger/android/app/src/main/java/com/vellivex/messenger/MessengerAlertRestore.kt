@@ -1,7 +1,10 @@
 package com.vellivex.messenger
 
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import org.matrix.rustcomponents.sdk.SyncServiceState
 
 internal enum class AlertRestoreState { Stop, Ready, Busy, Offline, Try, Restart }
@@ -15,6 +18,22 @@ internal fun SyncServiceState.alertHealth(authRejected: Boolean) = when {
 }
 
 private val alertRetryWaits = longArrayOf(5_000L, 20_000L, 60_000L, 120_000L, 300_000L)
+
+// A screen or session update can arrive immediately after Android restores network
+// access. Conflate wakeups, but keep the return of connectivity until it is observed.
+internal class AlertRestoreWakeups {
+    private val changes = Channel<Unit>(Channel.CONFLATED)
+    private val network = AtomicBoolean(false)
+
+    fun check() { changes.trySend(Unit) }
+    fun networkReturned() { network.set(true); check() }
+    fun close() { changes.close() }
+
+    suspend fun waitForChange(timeout: Long?): Boolean {
+        if (timeout == null) changes.receive() else withTimeoutOrNull(timeout) { changes.receive() }
+        return network.getAndSet(false)
+    }
+}
 
 /**
  * Restore only a saved session for an opted-in foreground service. Keep watching
@@ -77,9 +96,9 @@ internal suspend fun maintainAlertSession(
                 restartAt - now
             }
         }
-        if (waitForChange(wait) && elapsed() >= earliestRestore) {
-            // Ignore a stale callback from registration and never let network
-            // flapping run a restore more often than the shortest retry.
+        if (waitForChange(wait) && (elapsed() >= earliestRestore || restoreAt > earliestRestore)) {
+            // Even an early handover shortens a long outage backoff. Keep the original
+            // five-second floor and ignore a registration callback during the first retry.
             restoreStep = 0
             restoreAt = earliestRestore
         }

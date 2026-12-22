@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -93,18 +95,29 @@ class MessengerGroupUiTest {
         compose.onNodeWithText(self).assertDoesNotExist()
         compose.onNodeWithText(group.title).assertDoesNotExist()
         compose.onNodeWithText(alice).performScrollTo().performClick()
-        compose.onNodeWithText("Create group").assertIsNotEnabled()
+        compose.onNodeWithText("Review invitations").assertIsNotEnabled()
         val search = compose.onNode(hasSetTextAction() and hasText("Search contacts"))
         search.performScrollTo().assertIsDisplayed().performTextReplacement("bob")
         compose.onNodeWithText(alice).assertDoesNotExist()
         compose.onNodeWithText(bob).performScrollTo().assertIsDisplayed().performClick()
-        compose.onNodeWithText("Create group").assertIsNotEnabled()
+        compose.onNodeWithText("Review invitations").assertIsNotEnabled()
         compose.onNode(hasSetTextAction() and hasText("Group name")).performScrollTo().assertIsDisplayed()
             .performTextReplacement("  Weekend  ")
+        compose.onNodeWithText("Review invitations").assertIsEnabled().performClick()
+        compose.onNodeWithText(alice).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(bob).performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Create group").assertIsEnabled()
+        compose.runOnIdle { assertNull(submission) }
         compose.runOnIdle { contacts = listOf(contact(alice), contact(bob, false)) }
-        compose.onNodeWithText("Create group").assertIsNotEnabled()
+        compose.onNodeWithText("Create group").assertDoesNotExist()
+        compose.onNodeWithText("Review invitations").assertIsNotEnabled()
         compose.runOnIdle { contacts = listOf(contact(alice), contact(bob)) }
+        compose.onNodeWithText("Review invitations").assertIsNotEnabled()
+        compose.onNodeWithText(bob).performScrollTo().performClick()
+        compose.onNodeWithText("Review invitations").performClick()
+        compose.onNodeWithText("Edit group").performClick()
+        compose.onNodeWithText(alice).assertDoesNotExist()
+        compose.onNodeWithText("Review invitations").performClick()
         compose.onNodeWithText("Create group").performClick()
         compose.runOnIdle { assertEquals("Weekend" to listOf(alice, bob), submission) }
     }
@@ -156,7 +169,8 @@ class MessengerGroupUiTest {
     @Test
     fun authorizedMemberCanOnlyInviteVerifiedContactsOutsideTheRoster() {
         val room = group.copy(canInvite = true)
-        val state = MessengerState(userId = self, rooms = listOf(room, contact(alice), contact(bob), contact(cara), contact("@unverified:example.test", false)))
+        var state by mutableStateOf(MessengerState(userId = self, rooms = listOf(room, contact(alice), contact(bob),
+            contact(cara).copy(contactKeyRevision = ContactKeyRevision("original")), contact("@unverified:example.test", false))))
         var invited: String? = null
         compose.setContent { MaterialTheme {
             GroupMembersDialog(room, state, close = {}, direct = {}, leave = {}, invite = { id, complete -> invited = id; complete(true) })
@@ -166,10 +180,64 @@ class MessengerGroupUiTest {
         compose.onNodeWithText(alice).assertDoesNotExist()
         compose.onNodeWithText(bob).assertDoesNotExist()
         compose.onNodeWithText("@unverified:example.test").assertDoesNotExist()
-        compose.onNodeWithText(cara).performClick()
+        compose.onNodeWithText(cara).performScrollTo().performClick()
+        compose.onNodeWithText("Send invitation").assertIsEnabled()
+        compose.runOnIdle {
+            state = state.copy(rooms = listOf(room, contact(cara).copy(contactKeyRevision = ContactKeyRevision("replacement"))))
+        }
+        compose.onNodeWithText("Send invitation").assertIsNotEnabled()
+        compose.runOnIdle { assertNull(invited) }
+        compose.onNodeWithText(cara).performScrollTo().performClick()
         compose.onNodeWithText("Send invitation").performClick()
         compose.runOnIdle { assertEquals(cara, invited) }
         compose.onNodeWithText("Invitation sent to $cara.").assertIsDisplayed()
+    }
+
+    @Test
+    fun groupQrAndSharingRequireAGestureAndFreshCheckForEachLink() {
+        var current by mutableStateOf(GroupLinkStatus(GroupLink(self, "G".repeat(32)).url(), System.currentTimeMillis() + 120_000))
+        var allowed = false
+        var checks = 0
+        var shared = 0
+        compose.setContent { MaterialTheme {
+            Column { GroupLinkSharing(current, true, recheck = { checks++; allowed }) { shared++ } }
+        } }
+        val qr = "Scan to request a group invitation"
+        compose.onNodeWithContentDescription(qr).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, checks) }
+        compose.onNodeWithText("Show QR code").performClick()
+        compose.onNodeWithContentDescription(qr).assertDoesNotExist()
+        compose.onNodeWithText("Share link").performClick()
+        compose.runOnIdle { assertEquals(2, checks); assertEquals(0, shared); allowed = true }
+        compose.onNodeWithText("Show QR code").performClick()
+        compose.onNodeWithContentDescription(qr).assertIsDisplayed()
+        compose.runOnIdle { current = current.copy(url = GroupLink(self, "R".repeat(32)).url()) }
+        compose.onNodeWithContentDescription(qr).assertDoesNotExist()
+        compose.onNodeWithText("Show QR code").performClick()
+        compose.onNodeWithText("Hide QR code").performClick()
+        compose.onNodeWithContentDescription(qr).assertDoesNotExist()
+        compose.onNodeWithText("Show QR code").performClick()
+        compose.onNodeWithContentDescription(qr).assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(60_100L)
+        compose.onNodeWithContentDescription(qr).assertDoesNotExist()
+        compose.onNodeWithText("Share link").performClick()
+        compose.runOnIdle { assertEquals(6, checks); assertEquals(1, shared) }
+    }
+
+    @Test
+    fun aDelayedCheckCannotShareAReplacedLink() {
+        val check = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        var current by mutableStateOf(GroupLinkStatus(GroupLink(self, "G".repeat(32)).url(), System.currentTimeMillis() + 120_000))
+        var shared = 0
+        compose.setContent { MaterialTheme {
+            Column { GroupLinkSharing(current, true, recheck = { check.await() }) { shared++ } }
+        } }
+        compose.onNodeWithText("Share link").performClick()
+        compose.onNodeWithText("Share link").assertIsNotEnabled()
+        compose.runOnIdle { current = current.copy(url = GroupLink(self, "R".repeat(32)).url()) }
+        compose.onNodeWithText("Share link").assertIsEnabled()
+        compose.runOnIdle { check.complete(true) }
+        compose.runOnIdle { assertEquals(0, shared) }
     }
 
     @Test

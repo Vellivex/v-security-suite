@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -14,6 +15,55 @@ class MessengerCallProtocolTest {
     private val room = "!dm:example.org"
     private val caller = "@alice:example.org"
     private val callee = "@bob:example.org"
+
+    @Test fun lostSendAcknowledgementReusesExactlyOneSignalAfterCheckingThePeer() = runBlocking<Unit> {
+        for (error in listOf(EOFException(), SocketTimeoutException(), UnknownHostException(),
+            SocketException(), MessengerCallRelay.RelayError(502), MessengerCallRelay.RelayError(503),
+            MessengerCallRelay.RelayError(504))) {
+            val events = mutableListOf<String>()
+            val sealed = "same-synthetic-signal"
+            sendSealedCallSignal(sealed, { true }, { events += "verified" }) { value ->
+                assertSame(sealed, value)
+                events += "sent"
+                if (events.size == 1) throw error
+            }
+            assertEquals(listOf("sent", "verified", "sent"), events)
+        }
+    }
+
+    @Test fun aDuplicateIsNeverSentAfterHangupExpiryRevocationOrASecondFailure() = runBlocking<Unit> {
+        for (failure in listOf("ended", "expired", "revoked", "twice")) {
+            var active = true
+            var checks = 0
+            var sends = 0
+            val error = runCatching {
+                sendSealedCallSignal("test", { active }, {
+                    checks++
+                    if (failure == "expired") active = false
+                    check(failure != "revoked")
+                }) {
+                    sends++
+                    if (failure == "ended") active = false
+                    throw SocketTimeoutException()
+                }
+            }.exceptionOrNull()
+            assertNotNull(error)
+            assertEquals(if (failure == "ended") 0 else 1, checks)
+            assertEquals(if (failure == "twice") 2 else 1, sends)
+        }
+    }
+
+    @Test fun failedAuthenticationAndMalformedRepliesNeverRepeatASend() = runBlocking<Unit> {
+        for (error in listOf(400, 401, 403, 404, 429, 500).map { MessengerCallRelay.RelayError(it) } +
+            listOf(SSLHandshakeException("Untrusted issuer"), IOException("Invalid call response."))) {
+            var sends = 0
+            val result = runCatching {
+                sendSealedCallSignal("test", { true }, { fail("Unexpected retry") }) { sends++; throw error }
+            }
+            assertSame(error, result.exceptionOrNull())
+            assertEquals(1, sends)
+        }
+    }
 
     @Test fun delayedAcceptCannotReviveAnInvitationAfterSleepOrClockCorrections() {
         val window = MessengerAnswerWindow(expiresAt = 35_000L, wallNow = 30_000L, elapsedStart = 800L)
@@ -252,6 +302,27 @@ class MessengerCallProtocolTest {
         assertEquals(DirectCallStage.Reconnecting,
             directCallDisplayStage(DirectCallStage.Reconnecting, true, true, true))
         assertNull(callRouteStage("paused", true))
+    }
+
+    @Test fun audioDirectionsStayAdvisoryAndNeverSuggestDisablingPrivateCalling() {
+        for ((hint, expected) in mapOf(
+            "mic" to DirectCallStage.CheckingMicrophone,
+            "nosend" to DirectCallStage.CheckingSender,
+            "sent" to DirectCallStage.WaitingForPeerAudio,
+            "arrived" to DirectCallStage.WaitingForPlayback,
+        )) {
+            assertTrue(hint.length <= 7)
+            assertEquals(expected, callRouteStage(hint, true))
+            assertEquals(expected, callRouteStage(hint, false))
+            assertEquals("Connecting…", expected.title)
+            val help = directCallRouteHelp(true, false, expected)
+            assertFalse(help.contains("Help connect"))
+            assertTrue(help.contains(when (hint) {
+                "sent" -> "other phone"
+                "arrived" -> "WebView"
+                else -> "mic"
+            }))
+        }
     }
 
     @Test fun aTransientSetupReadCanRecoverWithoutExtendingTheInvitation() {

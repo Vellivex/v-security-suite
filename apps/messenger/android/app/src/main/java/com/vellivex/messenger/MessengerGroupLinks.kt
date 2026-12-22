@@ -55,6 +55,18 @@ internal data class GroupLinkStatus(val url: String = "", val expires: Long = 0L
     override fun toString() = "GroupLinkStatus"
 }
 
+// The link intentionally omits the room. Only reveal the result of a current repository
+// check for this exact open group, while the same admin can still issue invitations.
+internal fun GroupLinkStatus.canShowGroupLink(roomId: String, state: MessengerState,
+    now: Long = System.currentTimeMillis()): Boolean {
+    val room = state.selectedRoom ?: return false
+    if (state.connection != MessengerConnection.Synced || room.id != roomId || !room.isGroup ||
+        !room.encrypted || room.membership != MessengerMembership.Joined || !room.canInvite ||
+        companionBinding != null || now < 0 || expires <= now || expires - now > LINK_LIFETIME) return false
+    val group = parseGroupLink(url) ?: return false
+    return group.owner == state.userId && group.callExpires == null
+}
+
 internal class GroupLink(val owner: String, val code: String, val callExpires: Long? = null) {
     init {
         require(matrixUserId(owner) == owner && owner.startsWith('@') && codePattern.matches(code))

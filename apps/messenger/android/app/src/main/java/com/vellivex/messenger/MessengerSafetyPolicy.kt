@@ -90,6 +90,8 @@ internal data class MessengerSafetyPolicy(
             .put("sharedTimers", packSharedTimers(sharedTimers))
             .put("hidden", markers).put("incomingTimers", incomingTimers.encode())
             .apply { incomingTimers.openingRules().takeIf { it.length() > 0 }?.let { put("incomingOpenWindows", it) } }
+            .apply { incomingTimers.readingRules().takeIf { it.length() > 0 }?.let { put("incomingReadWindows", it) } }
+            .apply { incomingTimers.readStarts().takeIf { it.length() > 0 }?.let { put("incomingReadStarts", it) } }
             .toString().encodeToByteArray()
     }
 

@@ -40,6 +40,29 @@ internal class MessengerAnswerWindow(
 
 internal const val CALL_SETUP_MS = 40_000L
 internal const val CALL_RECONNECT_MS = 25_000L
+internal const val CALL_AUDIO_CHECK_MS = 4_000L
+
+private fun temporaryCallFailure(error: IOException): Boolean = when (error) {
+    is MessengerCallRelay.RelayError -> error.status in setOf(502, 503, 504)
+    is SocketException, is SocketTimeoutException, is UnknownHostException, is EOFException -> true
+    else -> false
+}
+
+// A lost response can follow a successful delivery. The direct call service
+// deduplicates the identical sealed value, even when its signal queue is full.
+// Never seal it again or retry an invitation, room change or rejected request.
+internal suspend fun sendSealedCallSignal(value: String, active: () -> Boolean,
+    verify: suspend () -> Unit, send: suspend (String) -> Unit) {
+    check(active())
+    try {
+        send(value)
+    } catch (error: IOException) {
+        if (!temporaryCallFailure(error) || !active()) throw error
+        verify()
+        if (!active()) throw error
+        send(value)
+    }
+}
 
 /** Remember only the current Android network handle for the lifetime of the call.
  * The first callback is a baseline. Android may replace it without delivering onLost.
@@ -112,14 +135,12 @@ internal class MessengerCallContinuity {
         return mediaTimeLeft(now) == 0L
     }
 
-    // A poll can safely reuse its cursor. Never replay a write, retry a refused credential,
-    // or ignore a malformed reply. A successful read replenishes this small retry budget.
+    // A poll can safely reuse its cursor. A successful read replenishes
+    // this budget independently of the single duplicate allowed for a send.
     fun retryPollAfter(error: IOException, now: Long? = null): Long? {
         // Setup polls use the same authenticated cursor as an established call.
         // Neither a successful retry nor an ICE state change renews the invitation.
-        val gatewayTimeout = error is MessengerCallRelay.RelayError && error.status in setOf(502, 503, 504)
-        if (!gatewayTimeout && error !is SocketException && error !is SocketTimeoutException &&
-                error !is UnknownHostException && error !is EOFException) return null
+        if (!temporaryCallFailure(error)) return null
         val first = listOfNotNull(interruptedAt, handoffAt).minOrNull()
         val left = if (now != null && first != null) {
             val changeLeft = CALL_RECONNECT_MS - (now - first)

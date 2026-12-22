@@ -1244,27 +1244,27 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
             }
             Box {
                 IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Messaging options") }
-                DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
-                    if (canChoose) DropdownMenuItem(text = { Text("Select chats") }, onClick = {
+                DropdownMenu(expanded = options, onDismissRequest = { options = false }, containerColor = VxRaised) {
+                    if (canChoose) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Select chats") }, onClick = {
                         options = false
                         selection.ids = emptySet()
                     })
-                    if (inbox != null) DropdownMenuItem(text = { Text("Note to Self") }, onClick = {
+                    if (inbox != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Note to Self") }, onClick = {
                         options = false
                         inboxScope.launch { inbox.repository.personalNotesRoom()?.let(open) }
                     })
-                    if (inbox?.value != null) DropdownMenuItem(text = {
+                    if (inbox?.value != null) DropdownMenuItem(colors = vxMenuItemColors(), text = {
                         Text(if (inbox.previewsHidden) "Show chat previews" else "Hide chat previews")
                     }, enabled = !inbox.writing, onClick = {
                         options = false
                         inbox.togglePreviews()
                     })
-                    if (inbox != null && inbox.owner == state.userId) DropdownMenuItem(
+                    if (inbox != null && inbox.owner == state.userId) DropdownMenuItem(colors = vxMenuItemColors(),
                         text = { Text("Default disappearing timer") },
                         leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                         onClick = { options = false; accountTimerOpen = true })
-                    DropdownMenuItem(text = { Text("Nearby text") }, onClick = { options = false; nearby() })
-                    DropdownMenuItem(text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
+                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
+                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
                 }
             }
         }
@@ -1513,9 +1513,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         if (highlight != null) { kotlinx.coroutines.delay(4_000L); highlight = null }
     }
     val localReader = rememberLocalTextReader(state)
+    var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
         !localReader.active && jump == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
-            !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt)
+            !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
     val timeline = rememberChatTimeline(state, activityRepository, unlockedHistory)
@@ -1618,79 +1619,79 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 DropdownMenu(expanded = options, onDismissRequest = { options = false },
                     shape = RoundedCornerShape(20.dp), containerColor = VxRaised) {
                     if (actions != null) {
-                        DropdownMenuItem(text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
                             leadingIcon = { Icon(Icons.Outlined.Star, null, tint = Accent) },
                             enabled = !state.busy, onClick = { options = false; actions.setPinned(!room.pinned) })
-                        DropdownMenuItem(text = { Text("Search conversation") },
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Search conversation") },
                             leadingIcon = { Icon(Icons.Outlined.Search, null, tint = Accent) }, onClick = { options = false; searching = true })
                         if (inbox?.value != null && room.canUsePrivateContact())
-                            DropdownMenuItem(text = { Text("Nickname and note") },
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nickname and note") },
                                 leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = Accent) },
                                 onClick = { options = false; privateContact = true })
                         HorizontalDivider(color = Muted.copy(alpha = 0.18f))
-                        if (timeline.size > state.messages.size) DropdownMenuItem(text = {
+                        if (timeline.size > state.messages.size) DropdownMenuItem(colors = vxMenuItemColors(), text = {
                             Text("First restored message (" + (timeline.size - state.messages.size) + ")")
                         }, leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) }, onClick = {
                             options = false
                             val first = timeline.indexOfFirst { it is ChatTimelineItem.Restored }
                             if (first >= 0) chatScope.launch { list.scrollToItem(first + 1) }
                         })
-                        if (archiveAccess?.available == true) DropdownMenuItem(text = {
+                        if (archiveAccess?.available == true) DropdownMenuItem(colors = vxMenuItemColors(), text = {
                             Text(if (unlockedHistory == null) "Open restored history" else "Hide restored messages in all chats")
                         }, leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) }, onClick = {
                             options = false
                             if (unlockedHistory == null) archiveAccess.requested = true else archiveAccess.unlocked = null
                         })
-                        if (actions.pinMessage != null) DropdownMenuItem(text = { Text("Pinned messages") },
+                        if (actions.pinMessage != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Pinned messages") },
                             leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) },
                             onClick = { options = false; showPins = true })
-                        if (activityRepository != null) DropdownMenuItem(text = { Text("Scheduled messages") },
+                        if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Scheduled messages") },
                             leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                             onClick = { options = false; showSchedule = true })
-                        if (state.canSend && messengerTransferName(draft) == null) DropdownMenuItem(text = { Text("Format text") },
+                        if (state.canSend && messengerTransferName(draft) == null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Format text") },
                             leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = VxSky) },
                             onClick = { options = false; showFormatting = true })
                         if (activityRepository != null) HorizontalDivider(color = Muted.copy(alpha = 0.18f))
                         if (activityRepository != null && room.peerVerified && room.encrypted && !room.selfNotes)
-                            DropdownMenuItem(text = { Text("Shared text timer") },
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Shared text timer") },
                                 onClick = { options = false; showSharedTimer = true })
-                        if (activityRepository != null) DropdownMenuItem(text = { Text("Default timer for my texts") },
+                        if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Default timer for my texts") },
                             onClick = { options = false; showDefaultTimer = true })
                         if (activityRepository != null && account != null && room.peerId != null && !room.isGroup &&
                             !room.selfNotes && room.peerVerified && room.encrypted)
-                            DropdownMenuItem(text = { Text("Timer for incoming texts") },
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timer for incoming texts") },
                                 onClick = { options = false; showIncomingTimer = true })
-                        DropdownMenuItem(text = { Text("Timer for next text") }, enabled = timerReview != null,
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timer for next text") }, enabled = timerReview != null,
                             onClick = { options = false; showTimer = true })
                     }
                     if (actions != null) HorizontalDivider(color = Muted.copy(alpha = 0.18f))
                     if (inbox?.value != null) {
-                        DropdownMenuItem(text = { Text("Chat colours and wallpaper") },
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat colours and wallpaper") },
                             leadingIcon = { Icon(Icons.Outlined.Settings, null, tint = Accent) }, onClick = { options = false; coloursOpen = true })
                         if (state.canSend && room.peerId != null)
-                            DropdownMenuItem(text = { Text("Share my profile") },
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Share my profile") },
                                 leadingIcon = { Icon(Icons.Outlined.Share, null, tint = Accent) }, onClick = { options = false; shareProfile = true })
                     }
-                    if (sharing != null && state.canSend && !room.selfNotes) DropdownMenuItem(text = { Text("Chat privacy") },
+                    if (sharing != null && state.canSend && !room.selfNotes) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat privacy") },
                         leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
                         onClick = { options = false; privacyOpen = true })
-                    if (activityRepository != null) DropdownMenuItem(text = { Text("Share current location") },
+                    if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Share current location") },
                         leadingIcon = { Icon(Icons.Outlined.LocationOn, null, tint = Accent) },
                         enabled = state.canSend && !state.busy && state.connection == MessengerConnection.Synced,
                         onClick = { options = false; locationAudience = room })
-                    if (room.isGroup && polls != null) DropdownMenuItem(text = { Text("New poll") },
+                    if (room.isGroup && polls != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("New poll") },
                         leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, tint = Accent) },
                         enabled = state.canSend && !state.busy && state.connection == MessengerConnection.Synced,
                         onClick = { options = false; showPoll = true })
                     if (activityRepository != null && room.peerId != null && !room.isGroup && !room.selfNotes && room.encrypted)
-                        DropdownMenuItem(text = { Text("Contact security code") },
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact security code") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
                             enabled = state.connection == MessengerConnection.Synced && !state.busy,
                             onClick = { options = false; showContactCode = true })
-                    if (activityRepository != null) DropdownMenuItem(text = { Text("Chat safety") },
+                    if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat safety") },
                         leadingIcon = { Icon(Icons.Outlined.Info, null, tint = Accent) },
                         onClick = { options = false; safetyTarget = SafetyTarget() })
-                    DropdownMenuItem(text = { Text("Notifications") },
+                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Notifications") },
                         leadingIcon = { Icon(Icons.Outlined.Notifications, null, tint = Accent) }, onClick = { options = false; muteSettings = true })
                 }
             }
@@ -1797,7 +1798,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             }
                             val attachment = msg.attachment
                             val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
-                            if (msg.openWindowMillis > 0L) {
+                            if (msg.waitingForRead) {
+                                WaitingTimedText(msg.id, readingAttempt) { readingAttempt++ }
+                            } else if (msg.openWindowMillis > 0L) {
                                 PrivateTextButton(localReader, state, activityRepository, msg)
                             } else if (msg.location != null) {
                                 MessengerLocationCard(msg.location)
@@ -1836,7 +1839,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             if (!msg.own && msg.groupRequest != null && activityRepository != null)
                                 GroupRequestButton(msg, state, activityRepository)
                             ReactionCounts(msg, canAct) { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) }
-                            msg.expiresAt?.let { deadline ->
+                            msg.expiresAt?.takeUnless { it == Long.MAX_VALUE }?.let { deadline ->
                                 val label = remember(deadline) {
                                     java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
                                         java.text.DateFormat.MEDIUM).format(Date(deadline))
@@ -2259,85 +2262,87 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
     }
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = SecureFlagPolicy.SecureOn)) {
-        Column(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Done") }
-                Text("Your Vellivex ID", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                TextButton(onClick = signOut) { Text("Sign out", color = VxCoral) }
-            }
-            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                    .background(Brush.linearGradient(listOf(Color(0xFF204053), VxPanel, Color(0xFF1B3048))))
-                    .vxContours().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Image(qr, "QR code for your public contact ID", Modifier.size(180.dp)
-                        .clip(RoundedCornerShape(16.dp)).background(Color.White).padding(8.dp),
-                        filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
-                    Text(userId, textAlign = TextAlign.Center, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Button(onClick = {
-                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, invitation)
-                        }, "Share your Vellivex ID"))
-                    }) {
-                        Icon(Icons.Outlined.Share, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Share invitation")
-                    }
-                    Text("Your invitation contains your contact ID. Your email and encryption keys stay private.",
-                        color = VxWhite, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center)
+        CompositionLocalProvider(LocalContentColor provides VxWhite) {
+            Column(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Done") }
+                    Text("Your Vellivex ID", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = signOut) { Text("Sign out", color = VxCoral) }
                 }
-                if (recoveryReady) key(userId) { ContactDirectoryEntry(userId, safetyRepository) }
-                if (recoveryReady) LocalInbox.current?.let { LocalProfileButton(it) }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
-                    VxProfileTile("App Lock", VxBlue, Modifier.weight(1f), openAppLock) { Icon(Icons.Outlined.Lock, null) }
-                    if (recoveryReady) {
-                        VxProfileTile("Media and storage", VxSky, Modifier.weight(1f), mediaSettings) {
-                            Icon(Icons.Outlined.Settings, null)
-                        }
-                    } else VxProfileTile("Set up recovery", VxSky, Modifier.weight(1f), setupRecovery) {
-                        Icon(Icons.Outlined.CheckCircle, null)
-                    }
-                }
-                if (recoveryReady) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
-                        VxProfileTile("Chat backups", Color(0xFFFFBE99), Modifier.weight(1f), history) {
-                            Icon(Icons.Outlined.Email, null)
-                        }
-                        VxProfileTile("Hardened tools", Color(0xFF8FC9FF), Modifier.weight(1f), tools) {
-                            Icon(Icons.Outlined.Star, null)
-                        }
-                    }
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(VxPanel).padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Recovery is set up", color = Accent, fontWeight = FontWeight.SemiBold)
-                        Text("Keep your saved key somewhere private. $RECOVERED_HISTORY_NOTE",
-                            color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
-                        MessengerSafetySettings(userId, safetyRepository)
-                    }
-                    val alertStatus = when {
-                        !alertsRequested -> "Background alerts are off"
-                        !alertsAllowed -> "Android is blocking message and call alerts"
-                        alertsRunning -> "Background alerts are on"
-                        else -> "Background alerts are paused"
-                    }
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(VxPanel).padding(18.dp),
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                        .background(Brush.linearGradient(listOf(Color(0xFF204053), VxPanel, Color(0xFF1B3048))))
+                        .vxContours().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(alertStatus, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                        Text("Alerts say “New Vellivex message”. Android controls sound, banners and lock-screen display. Reopen Messenger after force-stopping it.",
-                            color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
-                        Text("Enable background alerts to ring for incoming calls while Messenger is in the background.", fontSize = 13.sp)
-                        OutlinedButton(onClick = toggleAlerts) { Text(if (alertsRequested) "Stop background alerts" else "Enable background alerts") }
-                        MessengerNotificationOptions()
-                        MessengerAlertReadiness(alertsRequested, alertsRunning)
+                        Image(qr, "QR code for your public contact ID", Modifier.size(180.dp)
+                            .clip(RoundedCornerShape(16.dp)).background(Color.White).padding(8.dp),
+                            filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
+                        Text(userId, textAlign = TextAlign.Center, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Button(onClick = {
+                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, invitation)
+                            }, "Share your Vellivex ID"))
+                        }) {
+                            Icon(Icons.Outlined.Share, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Share invitation")
+                        }
+                        Text("Your invitation contains your contact ID. Your email and encryption keys stay private.",
+                            color = VxWhite, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center)
                     }
-                    MessengerUpdateCard(updateCheck)
+                    if (recoveryReady) key(userId) { ContactDirectoryEntry(userId, safetyRepository) }
+                    if (recoveryReady) LocalInbox.current?.let { LocalProfileButton(it) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
+                        VxProfileTile("App Lock", VxBlue, Modifier.weight(1f), openAppLock) { Icon(Icons.Outlined.Lock, null) }
+                        if (recoveryReady) {
+                            VxProfileTile("Media and storage", VxSky, Modifier.weight(1f), mediaSettings) {
+                                Icon(Icons.Outlined.Settings, null)
+                            }
+                        } else VxProfileTile("Set up recovery", VxSky, Modifier.weight(1f), setupRecovery) {
+                            Icon(Icons.Outlined.CheckCircle, null)
+                        }
+                    }
+                    if (recoveryReady) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
+                            VxProfileTile("Chat backups", Color(0xFFFFBE99), Modifier.weight(1f), history) {
+                                Icon(Icons.Outlined.Email, null)
+                            }
+                            VxProfileTile("Hardened tools", Color(0xFF8FC9FF), Modifier.weight(1f), tools) {
+                                Icon(Icons.Outlined.Star, null)
+                            }
+                        }
+                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(VxPanel).padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Recovery is set up", color = Accent, fontWeight = FontWeight.SemiBold)
+                            Text("Keep your saved key somewhere private. $RECOVERED_HISTORY_NOTE",
+                                color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
+                            MessengerSafetySettings(userId, safetyRepository)
+                        }
+                        val alertStatus = when {
+                            !alertsRequested -> "Background alerts are off"
+                            !alertsAllowed -> "Android is blocking message and call alerts"
+                            alertsRunning -> "Background alerts are on"
+                            else -> "Background alerts are paused"
+                        }
+                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(VxPanel).padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(alertStatus, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            Text("Alerts say “New Vellivex message”. Android controls sound, banners and lock-screen display. Reopen Messenger after force-stopping it.",
+                                color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
+                            Text("Enable background alerts to ring for incoming calls while Messenger is in the background.", fontSize = 13.sp)
+                            OutlinedButton(onClick = toggleAlerts) { Text(if (alertsRequested) "Stop background alerts" else "Enable background alerts") }
+                            MessengerNotificationOptions()
+                            MessengerAlertReadiness(alertsRequested, alertsRunning)
+                        }
+                        MessengerUpdateCard(updateCheck)
+                    }
+                    TextButton(onClick = deleteAccount) { Text("Delete account", color = VxCoral) }
+                    Text("Vellivex Messenger ${BuildConfig.VERSION_NAME}\nFree core messaging", color = Muted,
+                        fontSize = 12.sp, textAlign = TextAlign.Center)
                 }
-                TextButton(onClick = deleteAccount) { Text("Delete account", color = VxCoral) }
-                Text("Vellivex Messenger ${BuildConfig.VERSION_NAME}\nFree core messaging", color = Muted,
-                    fontSize = 12.sp, textAlign = TextAlign.Center)
             }
         }
     }
@@ -2351,7 +2356,7 @@ private fun VxProfileTile(title: String, tint: Color, modifier: Modifier, action
         Box(Modifier.size(40.dp).clip(RoundedCornerShape(13.dp)).background(tint.copy(alpha=.13f)), Alignment.Center) {
             CompositionLocalProvider(LocalContentColor provides tint, content = icon)
         }
-        Text(title, style = MaterialTheme.typography.titleSmall)
+        Text(title, style = MaterialTheme.typography.titleSmall, color = VxWhite)
     }
 }
 

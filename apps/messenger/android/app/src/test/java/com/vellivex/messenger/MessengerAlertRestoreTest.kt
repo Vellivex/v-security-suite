@@ -58,6 +58,37 @@ class MessengerAlertRestoreTest {
         assertEquals(11_000L, monitor.now)
     }
 
+    @Test fun handoverDuringTheRetryFloorShortensFiveMinuteOutageWithoutAnImmediateRetry() = runBlocking {
+        val monitor = Monitor(AlertRestoreState.Try)
+        monitor.run(restore = { false }) {
+            when (monitor.waits.size) {
+                1, 2, 3, 4, 7 -> { monitor.now += requireNotNull(it); false }
+                5, 6 -> { monitor.now += 1_000L; true }
+                else -> { monitor.status = AlertRestoreState.Stop; false }
+            }
+        }
+        assertEquals(listOf(5000L, 20000L, 60000L, 120000L, 300000L, 4000L, 3000L, 5000L), monitor.waits)
+        assertEquals(210_000L, monitor.now)
+        assertEquals(6, monitor.restores)
+    }
+
+    @Test fun routineWakeupsCannotOverwriteOrReplayTheNetworkReturn() = runBlocking {
+        val signals = AlertRestoreWakeups()
+        try {
+            signals.check()
+            signals.networkReturned()
+            repeat(50) { signals.check() }
+            assertTrue(signals.waitForChange(1_000L))
+            signals.check()
+            assertFalse(signals.waitForChange(1_000L))
+            signals.networkReturned()
+            signals.networkReturned()
+            assertTrue(signals.waitForChange(1_000L))
+            signals.check()
+            assertFalse(signals.waitForChange(1_000L))
+        } finally { signals.close() }
+    }
+
     @Test fun wakingAfterOptOutDoesNotReopenSession() = runBlocking {
         val monitor = Monitor(AlertRestoreState.Try)
         monitor.run(restore = { false }) {

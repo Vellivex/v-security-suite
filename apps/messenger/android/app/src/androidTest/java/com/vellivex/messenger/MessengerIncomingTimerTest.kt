@@ -133,4 +133,70 @@ class MessengerIncomingTimerTest {
             MessengerSessionStore(context, senderKey).clear()
         }
     }
+
+    @Test fun visibleBatchStartsLocallyAndUnseenTextStillWaitsAfterRestart() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString().take(12)
+        val readerKey = "timeread-$suffix"
+        val senderKey = "timesend-$suffix"
+        var reader = MatrixRepository(context, readerKey)
+        val sender = MatrixRepository(context, senderKey)
+        try {
+            for ((client, name) in listOf(reader to readerKey, sender to senderKey)) {
+                fixture.signIn(client, "$name@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+            }
+            val id = directRoom(reader, sender)
+            verifyPair(reader, sender, id)
+            reader.cancelVerification()
+            reader.closeRoom()
+            assertTrue(reader.openRoom(id))
+            val account = requireNotNull(reader.state.value.userId)
+            assertTrue(reader.setChatSharing(account, id, ChatSharing()))
+            assertTrue(reader.setReadingTimer(account, id, null, ChatTimerChoice(ChatExpiry.Hour)))
+            delay(2_000)
+            val bodies = listOf("Visible one", "Unseen two", "Visible three")
+            for (body in bodies) assertTrue(sender.sendMessage(body))
+            val markers = withTimeout(45_000) {
+                reader.state.first { it.messages.count { row -> row.waitingForRead } == 3 }
+                    .messages.filter { it.waitingForRead }
+            }
+            assertTrue(markers.all { it.text.isEmpty() })
+            val visible = listOf(markers.first(), markers.last())
+            val paused = ChatVisit(account, id).apply { this.visible = false }
+            reader.startVisibleTextTimers(paused, visible)
+            assertTrue(reader.state.value.messages.none { it.text in bodies })
+            reader.startVisibleTextTimers(ChatVisit(account, id), visible)
+            val started = reader.state.value.messages.filter { it.text in bodies }
+            assertEquals(listOf(bodies.first(), bodies.last()), started.map { it.text })
+            val deadline = requireNotNull(started.first().expiresAt)
+            assertEquals(deadline, started.last().expiresAt)
+            assertTrue(reader.setReadingTimer(account, id, null, ChatTimerChoice(null)))
+            reader.close()
+            reader = MatrixRepository(context, readerKey)
+            assertTrue(reader.restore())
+            withTimeout(45_000) {
+                reader.state.first { it.recovery == MessengerRecovery.Ready && it.rooms.any { r -> r.id == id } }
+            }
+            assertTrue(reader.openRoom(id))
+            val restored = withTimeout(45_000) {
+                reader.state.first { it.messages.count { row -> row.id in markers.map { m -> m.id } } == 3 }
+            }
+            assertEquals(started.map { it.text }, restored.messages.filter { it.expiresAt == deadline }.map { it.text })
+            val unread = restored.messages.single { it.waitingForRead }
+            assertEquals(markers[1].id, unread.id)
+            assertEquals("", unread.text)
+            reader.startVisibleTextTimers(ChatVisit(account, id), listOf(unread))
+            val later = reader.state.value.messages.single { it.id == unread.id }
+            assertEquals(bodies[1], later.text)
+            assertTrue(requireNotNull(later.expiresAt) > deadline)
+            assertTrue(sender.state.value.messages.filter { it.text in bodies }.all { it.expiresAt == null })
+        } finally {
+            reader.close()
+            sender.close()
+            MessengerSessionStore(context, readerKey).clear()
+            MessengerSessionStore(context, senderKey).clear()
+        }
+    }
 }

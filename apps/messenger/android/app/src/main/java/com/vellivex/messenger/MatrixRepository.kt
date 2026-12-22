@@ -2694,7 +2694,7 @@ class MatrixRepository internal constructor(
                 val text = content.optString("body")
                 val localExpiry = if (textMessage && room.peerId == sender && !room.isGroup && !room.selfNotes &&
                     !content.has(GROUP_REQUEST_FIELD) && messengerTransferName(text) == null)
-                    c.safety.policy.incomingTimers.deadline(roomId, event.timestamp.toLong()) else null
+                    c.safety.policy.incomingTimers.deadline(roomId, event.timestamp.toLong(), eventId, System.currentTimeMillis()) else null
                 if (localExpiry != null && localExpiry <= System.currentTimeMillis()) return@withLock
                 if (content.has(EXPIRY_FIELD)) {
                     val now = System.currentTimeMillis()
@@ -3168,8 +3168,11 @@ class MatrixRepository internal constructor(
     internal suspend fun setOpeningTimer(account: String, roomId: String, expected: ChatExpiry,
         afterOpen: ChatTimerChoice): Boolean = saveIncomingTimer(account, roomId, ChatTimerChoice(expected), afterOpen)
 
+    internal suspend fun setReadingTimer(account: String, roomId: String, expectedLimit: ChatExpiry?,
+        afterRead: ChatTimerChoice): Boolean = saveIncomingTimer(account, roomId, ChatTimerChoice(expectedLimit), null, afterRead)
+
     private suspend fun saveIncomingTimer(account: String, roomId: String, choice: ChatTimerChoice,
-        afterOpen: ChatTimerChoice?): Boolean =
+        afterOpen: ChatTimerChoice?, afterRead: ChatTimerChoice? = null): Boolean =
         operation(false, "Could not save the incoming text timer. Check your phone clock and conversation.") {
             val c = safetySession(account)
             val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
@@ -3179,8 +3182,13 @@ class MatrixRepository internal constructor(
                 room.peerId == null || !room.encrypted || !room.peerVerified || room.membership != MessengerMembership.Joined ||
                 policy.visibleRoom(room) == null) return@operation false
             val sameLimit = choice.duration == policy.incomingTimers.active(roomId)
-            if (afterOpen == null && sameLimit) return@operation true
-            if (afterOpen != null && (!sameLimit || !c.blocksReady || state.value.verification != null ||
+            if (afterOpen == null && afterRead == null && sameLimit) return@operation true
+            // Changing a fixed limit must never silently turn off an automatic read countdown.
+            // Switching between a single view and normal reading requires disabling the old mode.
+            val currentRead = policy.incomingTimers.afterReading(roomId)
+            if (afterOpen != null && currentRead != null ||
+                afterRead != null && policy.incomingTimers.afterOpening(roomId) != null) return@operation false
+            if ((afterOpen != null || afterRead != null) && (!sameLimit || !c.blocksReady || state.value.verification != null ||
                     !room.allowsPrivateOpening(account, room.peerId, slot.room.contactKeyRevision) ||
                     !openingPair(c, roomId, account, room.peerId))) return@operation false
             synchronized(slot) {
@@ -3191,7 +3199,7 @@ class MatrixRepository internal constructor(
                 val newest = slot.items.asSequence().filterNotNull().filter { it.visible && !it.message.own }
                     .maxOfOrNull { it.message.timestampMillis } ?: 0L
                 val timers = policy.incomingTimers.change(roomId, choice.duration, System.currentTimeMillis(), newest,
-                    afterOpen?.duration)
+                    afterOpen?.duration, if (afterRead != null) afterRead.duration else currentRead)
                 if (timers != policy.incomingTimers) {
                     c.safety.save(policy.copy(incomingTimers = timers))
                     val rendered = visibleMessages(slot)
@@ -3306,6 +3314,52 @@ class MatrixRepository internal constructor(
             erasure.permitsSessionAccess() }
     }
 
+    // Local first reads are independent of public read receipts. Only authenticated, still-visible
+    // timeline rows qualify. Commit the whole batch before publishing any of their bodies.
+    internal suspend fun startVisibleTextTimers(visit: ChatVisit, expected: List<MessengerMessage>): Unit =
+        withContext(Dispatchers.IO) {
+            gate.withLock {
+                val slot = currentVisit(visit) ?: return@withLock
+                val c = connection ?: return@withLock
+                val id = visit.roomId
+                val peer = slot.room.peerId ?: return@withLock
+                fun eligible(): Boolean {
+                    val screen = state.value
+                    val room = screen.selectedRoom ?: return false
+                    return currentVisit(visit) === slot && connection === c && !slot.closed && !slot.historyScan &&
+                        c.blocksReady && c.recoveryConfirmed && !screen.busy && screen.verification == null &&
+                        room.allowsPrivateOpening(visit.account, peer, slot.room.contactKeyRevision) &&
+                        c.safety.policy.visibleRoom(room) != null && openingScreenActive()
+                }
+                if (expected.isEmpty() || !eligible() || !openingPair(c, id, visit.account, peer)) return@withLock
+                val request = kotlinx.coroutines.currentCoroutineContext()
+                request.ensureActive()
+                synchronized(slot) {
+                    if (!eligible() || slot.activeOpening?.closed?.value == false) return@withLock
+                    val policy = c.safety.policy
+                    val shown = state.value.messages
+                    val now = System.currentTimeMillis()
+                    val rows = expected.mapNotNull { marker ->
+                        if (!marker.waitingForRead || marker.text.isNotEmpty() ||
+                            shown.singleOrNull { it.id == marker.id } != marker ||
+                            !policy.allows(id, marker.sender, marker.id, marker.timestampMillis)) return@mapNotNull null
+                        val entry = slot.items.singleOrNull { it?.message?.id == marker.id } ?: return@mapNotNull null
+                        if (!entry.fromServer || !entry.visible || entry.file != null || entry.ticket != null) return@mapNotNull null
+                        val actual = policy.incomingTimers.applyDeadline(slot.room, entry.message, now)
+                        actual.takeIf { it.withoutPrivateBody() == marker.withoutPrivateBody() }
+                    }
+                    val timers = policy.incomingTimers.startReading(slot.room, rows, now)
+                    if (timers === policy.incomingTimers || !eligible()) return@withLock
+                    request.ensureActive()
+                    c.safety.save(policy.copy(incomingTimers = timers))
+                    val refreshed = visibleMessages(slot)
+                    mutableState.update { if (it.selectedRoomId == id && it.userId == visit.account && opened === slot)
+                        it.copy(messages = refreshed) else it }
+                    mutableInboxChanges.tryEmit(id)
+                }
+            }
+        }
+
     internal suspend fun updateChatActivity(visit: ChatVisit, visible: String?, typing: Boolean,
         sharing: ChatSharing): ChatActivityStatus = withContext(Dispatchers.IO) {
         gate.withLock {
@@ -3338,7 +3392,7 @@ class MatrixRepository internal constructor(
                     checkCanSend(c, slot, requireJoinedPeer = true)
                     // Typing or a membership lookup may have suspended while a message expired or was redacted.
                     val target = state.value.messages.firstOrNull { it.id == latestRead }
-                    if (visit.visible && target != null && target.openWindowMillis == 0L && !target.own && target.delivery == MessengerDelivery.Received &&
+                    if (visit.visible && target != null && !target.bodyCovered && !target.own && target.delivery == MessengerDelivery.Received &&
                         (target.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis() &&
                         c.safety.policy.allows(visit.roomId, target.sender, target.id, target.timestampMillis)) {
                         slot.timeline.sendReadReceipt(ReceiptType.READ, latestRead)
@@ -3871,9 +3925,10 @@ class MatrixRepository internal constructor(
                 continue
             }
             if (entry.visible && !entry.message.own)
-                entry.message = policy.incomingTimers.applyDeadline(slot.room, entry.message)
+                entry.message = policy.incomingTimers.applyDeadline(slot.room, entry.message, now)
             val expiry = entry.message.expiresAt ?: continue
-            if (expiry <= now) slot.items[i] = null else firstExpiry = minOf(firstExpiry ?: expiry, expiry)
+            if (expiry <= now) slot.items[i] = null
+            else if (expiry != Long.MAX_VALUE) firstExpiry = minOf(firstExpiry ?: expiry, expiry)
         }
         val entries = slot.items.filterNotNull().filter {
             val m = it.message
@@ -3895,7 +3950,7 @@ class MatrixRepository internal constructor(
         val messages = visible.filterIndexed { index, entry ->
             index >= visible.size - slot.visibleLimit || pins.contains(entry.message.id)
         }.map { entry ->
-            if (entry.message.openWindowMillis > 0L) return@map entry.message.withoutPrivateBody()
+            if (entry.message.bodyCovered) return@map entry.message.withoutPrivateBody()
             val recipients = delivered[entry.message.id]
             if (recipients != null && entry.message.canShowDeviceDelivery())
                 return@map if (slot.room.isGroup) entry.message.copy(groupDeliveredTo = recipients)

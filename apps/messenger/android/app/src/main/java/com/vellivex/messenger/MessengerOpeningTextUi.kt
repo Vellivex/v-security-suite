@@ -142,3 +142,41 @@ internal fun PrivateTextButton(reader: LocalTextReader, state: MessengerState, r
     }, enabled = ready) { Text("Open for up to $duration") }
     if (state.connection != MessengerConnection.Synced) Text("Reconnect to open.", style = MaterialTheme.typography.bodySmall)
 }
+
+@Composable
+internal fun ReadingTimerDialog(limit: ChatExpiry?, selected: ChatExpiry?, saving: Boolean, error: String?,
+    choose: (ChatTimerChoice) -> Unit, close: () -> Unit) {
+    AlertDialog(onDismissRequest = { if (!saving) close() }, title = { Text("After reading") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("New incoming texts appear automatically when they come into view in this chat. Each timer starts then. You can reopen the chat until it runs out.")
+            Text(if (limit == null) "Unread texts wait unless the sender set an earlier deadline."
+                else "Your ${limit.label} limit still runs from delivery to the server, even while unread. Earlier sender deadlines also apply.",
+                style = MaterialTheme.typography.bodyMedium)
+            Text("Only on this phone. Reconnect and verify this contact to start reading. Your read receipt setting is separate. Other devices and older apps may keep copies. Signing out clears local timers.",
+                style = MaterialTheme.typography.bodySmall)
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Text("After reading · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val choices = (ChatExpiry.entries + requireNotNull(ChatExpiry.fromMillis(5_000L))).sortedBy { it.millis }
+                for (window in listOf(null) + choices) {
+                    OutlinedButton(enabled = !saving, onClick = { choose(ChatTimerChoice(window)) }) {
+                        Text((if (window == selected) "✓ " else "") + (window?.label ?: "Off"))
+                    }
+                }
+            }
+            CustomChatTimer(saving, choose)
+        }
+    }, confirmButton = { TextButton(onClick = close, enabled = !saving) { Text("Back") } })
+}
+
+@Composable
+internal fun WaitingTimedText(id: String, attempt: Int, retry: () -> Unit) {
+    var delayed by remember(id, attempt) { mutableStateOf(false) }
+    LaunchedEffect(id, attempt) { delay(2_000L); delayed = true }
+    Text("Timed text", color = VxSky, style = MaterialTheme.typography.labelLarge)
+    if (delayed) {
+        Text("Keep this text in view. Check your connection, verified contact and phone storage.",
+            style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = retry) { Text("Try reading again") }
+    }
+}

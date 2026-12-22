@@ -19,6 +19,45 @@ class MessengerHardenedReceiptTest {
         return encoded + "." + encode.encodeToString(sig)
     }
 
+    @Test fun refreshWaitsForActualIssueTimeWithoutMovingEitherBoundary() {
+        val signed = ticket()
+        var time = 98L
+        var waits = 0
+        assertEquals(true, HardenedReceipt.awaitIssueTime(signed, user, keys.public.encoded, { time }) { delay ->
+            waits++
+            assertEquals(2000L, delay)
+            assertNull(HardenedReceipt.expiresAt(signed, user, keys.public.encoded, time))
+            time = 100L
+        })
+        assertEquals(1, waits)
+        assertEquals(200L, HardenedReceipt.expiresAt(signed, user, keys.public.encoded, time))
+        assertEquals(true, HardenedReceipt.awaitIssueTime(signed, user, keys.public.encoded, { time }) { error("already valid") })
+        for (after in listOf(90L, 99L, 200L)) {
+            time = 99L
+            assertEquals(false, HardenedReceipt.awaitIssueTime(signed, user, keys.public.encoded, { time }) { time = after })
+        }
+    }
+
+    @Test fun invalidOrDistantReceiptsCannotCauseWaitsOrUnlock() {
+        fun refuses(value: String, now: Long, account: String = user) {
+            assertEquals(false, HardenedReceipt.awaitIssueTime(value, account, keys.public.encoded, { now }) { error("unexpected wait") })
+        }
+        refuses(ticket(), 97L)
+        refuses(ticket(), 200L)
+        refuses(ticket(), 99L, "@other:example.test")
+        refuses(ticket() + "=", 99L)
+        refuses(ticket(expiry = "100"), 99L)
+        refuses(ticket(expiry = "9999999"), 99L)
+        refuses(ticket(), Long.MIN_VALUE)
+    }
+
+    @Test fun interruptedRefreshStopsBeforeActivationAndRestoresInterrupt() {
+        try {
+            assertEquals(false, HardenedReceipt.awaitIssueTime(ticket(), user, keys.public.encoded, { 99L }) { throw InterruptedException() })
+            assertEquals(true, Thread.currentThread().isInterrupted)
+        } finally { Thread.interrupted() }
+    }
+
     @Test fun acceptsOnlyMatchingSignedUnexpiredOfflineReceipt() {
         val signed = ticket()
         assertEquals(200L, HardenedReceipt.expiresAt(signed, user, keys.public.encoded, 100))

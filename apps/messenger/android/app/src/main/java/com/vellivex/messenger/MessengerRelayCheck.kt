@@ -65,6 +65,13 @@ internal enum class RelayCheck(val heading: String, val detail: String, val busy
     Unavailable("Check unavailable", "The audio test could not finish on this phone. Check Android System WebView and try again.")
 }
 
+// A usable UDP allocation may still fail to deliver media. As in a real
+// relay-only call, try the paired TCP route within the same time limit.
+internal fun RelayCheck.tryPairedRoute(): Boolean = when (this) {
+    RelayCheck.NoRelay, RelayCheck.NoRoute, RelayCheck.NoAudio -> true
+    else -> false
+}
+
 internal fun relayCheckStep(value: String): RelayCheck = when (value) {
     "ready", "starting" -> RelayCheck.Loading
     "allocating" -> RelayCheck.Opening
@@ -228,7 +235,7 @@ internal fun RelayAudioCheckButton(owner: String, online: Boolean) {
                     if (!permitted() || step?.busy != true) return@withTimeoutOrNull RelayCheck.Stopped
                     val attempt = JSONObject(relay.toString()).put("urls", JSONArray(route))
                     outcome = runRelayAudioCheck(host, attempt, ::permitted) { if (step?.busy == true) step = it }
-                    if (outcome != RelayCheck.NoRelay && outcome != RelayCheck.NoRoute) break
+                    if (!outcome.tryPairedRoute()) break
                 }
                 outcome
             } ?: RelayCheck.Unavailable

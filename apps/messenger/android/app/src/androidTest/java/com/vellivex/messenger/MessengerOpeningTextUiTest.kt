@@ -38,4 +38,19 @@ class MessengerOpeningTextUiTest {
         compose.onNodeWithText("Off").performScrollTo().performClick()
         compose.runOnIdle { assertNull(window) }
     }
+
+    @Test fun automaticReadingIsAvailableWithoutAFixedLimitAndCanBeDisabledSeparately() {
+        var window by mutableStateOf<ChatExpiry?>(null)
+        var saving by mutableStateOf(false)
+        compose.setContent { VxTheme {
+            ReadingTimerDialog(null, window, saving, null, choose = { window = it.duration }, close = {})
+        } }
+        compose.onNodeWithText("Unread texts wait", substring = true).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("5 seconds").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(5_000L, window?.millis); saving = true }
+        compose.onNodeWithText("Off").assertIsNotEnabled()
+        compose.runOnIdle { saving = false }
+        compose.onNodeWithText("Off").performScrollTo().performClick()
+        compose.runOnIdle { assertNull(window) }
+    }
 }

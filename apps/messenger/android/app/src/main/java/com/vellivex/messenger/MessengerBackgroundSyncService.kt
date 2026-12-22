@@ -30,8 +30,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,14 +50,13 @@ class MessengerBackgroundSyncService : Service() {
     private var listensForDevice = false
     private var listensForNetwork = false
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
-    private enum class Wake { Check, NetworkReturned }
-    private val reconnect = Channel<Wake>(Channel.CONFLATED)
+    private val reconnect = AlertRestoreWakeups()
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         private var lastUsable: Network? = null
         @Volatile var blocked: Network? = null
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             if (capabilities.permitsInternet()) {
-                if (network != lastUsable) reconnect.trySend(Wake.NetworkReturned)
+                if (network != lastUsable) reconnect.networkReturned()
                 lastUsable = network
             } else if (network == lastUsable) lastUsable = null
         }
@@ -68,7 +65,7 @@ class MessengerBackgroundSyncService : Service() {
             if (blocked) this.blocked = network
             else if (this.blocked == network) {
                 this.blocked = null
-                reconnect.trySend(Wake.NetworkReturned)
+                reconnect.networkReturned()
             }
         }
         override fun onLost(network: Network) {
@@ -80,10 +77,10 @@ class MessengerBackgroundSyncService : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> redactPostedPreview()
-                Intent.ACTION_SCREEN_ON -> reconnect.trySend(Wake.Check)
+                Intent.ACTION_SCREEN_ON -> reconnect.check()
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED ->
                     if (getSystemService(PowerManager::class.java)?.isDeviceIdleMode == false)
-                        reconnect.trySend(Wake.NetworkReturned)
+                        reconnect.networkReturned()
             }
         }
     }
@@ -246,7 +243,7 @@ class MessengerBackgroundSyncService : Service() {
                         stopSelf()
                     } else {
                         postNotification(SYNC_STATUS_NOTIFICATION_ID, statusNotification(phase, needsRestore))
-                        reconnect.trySend(Wake.Check)
+                        reconnect.check()
                     }
                 }
         }
@@ -296,7 +293,7 @@ class MessengerBackgroundSyncService : Service() {
             combine(repository.alertSync, messenger.alertPreferences.enabled) { health, enabled -> health to enabled }
                 .collect { (health, enabled) ->
                     if (!enabled || health == AlertSyncHealth.AuthRejected) stopSelf()
-                    reconnect.trySend(Wake.Check)
+                    reconnect.check()
                 }
         }
         scope.launch {
@@ -305,11 +302,8 @@ class MessengerBackgroundSyncService : Service() {
                 restore = repository::restore,
                 restart = { repository.restartAlertSync { restoreState() == AlertRestoreState.Restart } },
                 elapsed = SystemClock::elapsedRealtime,
-            ) { timeout ->
-                val wake = if (timeout == null) reconnect.receive()
-                    else withTimeoutOrNull(timeout) { reconnect.receive() }
-                wake == Wake.NetworkReturned
-            }
+                waitForChange = reconnect::waitForChange,
+            )
             stopSelf()
         }
     }

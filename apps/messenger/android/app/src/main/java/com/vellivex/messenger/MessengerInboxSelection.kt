@@ -128,7 +128,7 @@ internal fun InboxSelectionDock(selection: InboxSelection, rooms: List<Messenger
                 InboxAction.Read, InboxAction.Unread)) {
                 val enabled = ready && chosen.any(action::needed)
                 val tint = when {
-                    !enabled -> VxMuted.copy(alpha = .55f)
+                    !enabled -> VxDisabled
                     action == InboxAction.Read -> VxBlue
                     action == InboxAction.Unread -> VxSky
                     else -> VxWhite

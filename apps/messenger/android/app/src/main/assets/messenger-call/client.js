@@ -8,12 +8,30 @@
   let watchdog, deadline, videoSender, mediaRelay, backupRelay, retryTimer, stopGathering;
   let restartAllowed = false, restarted = false, established = false, localNamesOnly = false, lastRoute;
   let interrupted = false, audioOnly = false, handoffTimer, probe;
-  let requestRecovery, stall, controlReady = false, audioSample, output;
+  let requestRecovery, stall, controlReady = false, audioSample, audioHint, output;
+  const pendingStats = new Map();
+  const statsWait = 1000;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   let relayBusy = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
+  // A native check can arrive before an overdue WebView timer after sleep.
+  // Both paths share one callback, one due time and one cancellation.
+  function mediaTimer(callback, delay) {
+    const due = performance.now() + delay;
+    let timer = setTimeout(fire, delay);
+    function cancel() {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    function fire() {
+      if (timer === undefined) return;
+      cancel();
+      return callback();
+    }
+    return {cancel, wake() { if (performance.now() >= due) return fire(); }};
+  }
   function stop() {
     if (closed) return;
     closed = true;
@@ -21,7 +39,7 @@
     cameraChange++;
     clearTimeout(watchdog);
     clearTimeout(deadline);
-    clearTimeout(retryTimer);
+    retryTimer?.cancel();
     cancelProbe();
     stopGathering?.();
     if (stream) stream.getTracks().forEach(track => track.stop());
@@ -73,8 +91,15 @@
     remote.onplaying = remote.onpause = null;
     remote.srcObject = picture.srcObject = null;
   }
+  function outputAttached() {
+    if (!output || output.transport !== pc || output.track.readyState !== 'live' ||
+        (output.receiver?.track && output.receiver.track !== output.track)) return false;
+    const tracks = remote.srcObject?.getAudioTracks();
+    return tracks?.length === 1 && tracks[0] === output.track;
+  }
   function bindAudio(transport, track, receiver) {
-    if (output?.track === track && output.transport === transport) return;
+    if (track.readyState !== 'live' || (receiver?.track && receiver.track !== track)) return;
+    if (output?.track === track && outputAttached()) return;
     clearTimeout(output?.retry);
     const player = {transport, track, receiver, paused:output?.paused || false, pending:false};
     output = player;
@@ -109,6 +134,9 @@
         } else state(true);
       } finally { player.pending = false; }
     };
+    // Attaching a new MediaStream can itself start an autoplay element.
+    // Retain a deliberate pause until the user chooses Resume audio.
+    remote.autoplay = !player.paused;
     remote.srcObject = new MediaStream([track]);
     track.onunmute = () => {
       if (current() && (!established || interrupted)) {
@@ -117,18 +145,19 @@
       }
     };
     track.onmute = () => { if (current() && established) networkChanged(); };
-    player.play(true);
+    if (!player.paused) player.play(true);
   }
   function findIncomingAudio() {
-    if (closed || output || !pc?.getTransceivers || stage !== 'negotiated') return;
+    if (closed || !pc?.getTransceivers || stage !== 'negotiated' || (outputAttached() && !output.track.muted)) return;
     // Some WebViews resume with an active receiver before dispatching ontrack.
-    // A reserved slot or send-only microphone is never a remote media source.
+    // Repair a detached player or replaced track only from a single live,
+    // negotiated receive slot. Never guess between multiple microphones.
     let slots;
     try { slots = pc.getTransceivers(); } catch { return; }
-    const slot = slots.find(t => t.mid != null &&
+    const matches = slots.filter(t => t.mid != null &&
       (t.currentDirection === 'sendrecv' || t.currentDirection === 'recvonly') &&
       t.receiver?.track?.kind === 'audio' && t.receiver.track.readyState === 'live');
-    if (slot) bindAudio(pc, slot.receiver.track, slot.receiver);
+    if (matches.length === 1) bindAudio(pc, matches[0].receiver.track, matches[0].receiver);
   }
   window.callResumeAudio = () => {
     if (!closed && established && !interrupted && output?.paused) output.play(false);
@@ -252,30 +281,45 @@
     return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
       (!pc.connectionState || pc.connectionState === 'connected');
   }
-  function reportRoute(unreadable = false) {
+  function reportRoute() {
     if (closed || established || stage !== 'negotiated') return;
     // Fixed labels only. No addresses, route names or session descriptions
     // enter the UI, and no hint can mark a call connected.
-    const route = transportReady() ? (unreadable ? 'stats' : 'audio') :
+    if (!transportReady()) audioHint = undefined;
+    const route = transportReady() ? audioHint || 'audio' :
       relayOnly ? 'relay' : localNamesOnly ? 'local' : 'pairing';
     if (route !== lastRoute) {
       lastRoute = route;
       bridge.routeHint?.(route);
     }
   }
+  function reportWaiting(sample, packets) {
+    if (closed || established || stage !== 'negotiated' || !transportReady()) return;
+    const mic = stream.getAudioTracks()[0];
+    // A sender having sent packets proves neither speech nor delivery. Only
+    // the existing live receiver and incoming packet check can open the call.
+    audioHint = 'audio';
+    if (mic?.enabled && mic.muted) audioHint = 'mic';
+    else if (packets > 0 && audioPath(false) && !playable()) audioHint = 'arrived';
+    else if (packets === null) audioHint = 'stats';
+    else if (packets === 0 && sample.sent) audioHint = 'sent';
+    else if (packets === 0 && sample.sent === false && mic?.enabled) audioHint = 'nosend';
+    reportRoute();
+  }
   function audioPath(requireUnmuted) {
-    return transportReady() &&
-      remote.srcObject?.getAudioTracks().some(t => t.readyState === 'live' && (!requireUnmuted || !t.muted));
+    return transportReady() && outputAttached() && (!requireUnmuted || !output.track.muted);
   }
   function playable() {
     return audioPath(true);
   }
   function cancelProbe() {
-    clearTimeout(handoffTimer);
-    clearTimeout(probe?.timer);
+    handoffTimer?.cancel();
+    probe?.timer?.cancel();
+    for (const finish of pendingStats.keys()) finish(null);
     forgetStall();
     probe = null;
     audioSample = null;
+    audioHint = undefined;
   }
   function audioPackets(stats) {
     let packets = 0, found = false;
@@ -289,28 +333,52 @@
     if (!found) return undefined;
     return Number.isSafeInteger(packets) ? packets : null;
   }
-  async function inboundAudio(transport) {
+  // A WebView stats promise can remain outstanding across sleep. Let the
+  // matching receiver or a fresh sample take over. A timeout supplies no
+  // evidence, and cancellation also suppresses the receiver fallback.
+  function readStats(source) {
+    const pending = source.getStats();
+    return new Promise(resolve => {
+      const started = performance.now();
+      function finish(report) {
+        if (!pendingStats.delete(finish)) return;
+        clearTimeout(timer);
+        resolve(report === null || performance.now() - started < statsWait ? report : undefined);
+      }
+      const timer = setTimeout(finish, statsWait);
+      pendingStats.set(finish, started);
+      Promise.resolve(pending).then(finish, () => finish());
+    });
+  }
+  async function inboundAudio(transport, setup) {
     const player = output;
     let missing = null;
     try {
-      const stats = await transport.getStats();
-      const packets = audioPackets(stats);
-      if (closed || transport !== pc || player !== output) return null;
-      if (packets != null) return packets;
-      // No inbound stream yet is common on the first sample. An invalid
-      // counter is different and cannot prove a stall or a successful call.
-      if (stats.size && packets === undefined) missing = 0;
+      const stats = await readStats(transport);
+      if (stats === null || closed || transport !== pc || player !== output) return null;
+      if (setup && stats) stats.forEach(row => {
+        if (row.type === 'outbound-rtp' && (row.kind || row.mediaType) === 'audio' &&
+            Number.isSafeInteger(row.packetsSent) && row.packetsSent >= 0) {
+          setup.sent = setup.sent || row.packetsSent > 0;
+        }
+      });
+      const packets = stats && audioPackets(stats);
+      if (packets > 0) return packets;
+      // A zero can lag the exact receiver at startup. Check the matching
+      // microphone before declaring a stall. Invalid counters are inconclusive.
+      if (packets === 0 || (stats?.size && packets === undefined)) missing = 0;
     } catch { /* A WebView can expose only the selected receiver's counters. */ }
     if (closed || !player || output !== player || player.transport !== transport ||
         player.receiver?.track !== player.track || typeof player.receiver.getStats !== 'function') return missing;
     try {
-      const packets = audioPackets(await player.receiver.getStats());
-      if (closed || player !== output || transport !== pc) return null;
+      const stats = await readStats(player.receiver);
+      if (stats === null || closed || player !== output || transport !== pc) return null;
+      const packets = stats && audioPackets(stats);
       return packets === undefined ? missing : packets;
     } catch { return !closed && player === output && transport === pc ? missing : null; }
   }
   function forgetStall() {
-    clearTimeout(stall?.timer);
+    stall?.timer?.cancel();
     stall = null;
   }
   async function reportStall() {
@@ -331,16 +399,21 @@
     const initial = await inboundAudio(transport);
     // An empty first read during startup is inconclusive. Let the next
     // native check obtain a baseline without inventing a zero or a stall.
-    if (starting && initial === null && stall === check) stall = null;
-    if (!current() || (starting ? initial !== 0 : !(initial > 0))) return;
+    if (!current() || (starting ? initial !== 0 : !(initial > 0))) {
+      if (stall === check) forgetStall();
+      return;
+    }
     // Recheck even if the track is now muted. Only the other endpoint may
     // restart ICE. No packet counts or network details leave this renderer.
     const stillStalled = async () => {
       const packets = await inboundAudio(transport);
       return current() && packets === initial && (!starting || audioPath(false));
     };
-    check.timer = setTimeout(async () => {
+    check.timer = mediaTimer(async () => {
       if (await stillStalled()) requestRecovery(stillStalled);
+      // A missing second sample must not permanently block the next
+      // native check. It still needs a fresh baseline and the full delay.
+      else if (stall === check) forgetStall();
     }, starting ? 6500 : 1800);
   }
   function verifyAudio(confirmRestart = false) {
@@ -353,8 +426,10 @@
     probe = check;
     async function sample() {
       if (closed || probe !== check || transport !== pc) return;
+      check.timer = undefined;
       const canRead = typeof transport.getStats === 'function' || typeof output?.receiver?.getStats === 'function';
-      const packets = canRead ? await inboundAudio(transport) : null;
+      const setup = !established ? {} : undefined;
+      const packets = canRead ? await inboundAudio(transport, setup) : null;
       if (closed || probe !== check || transport !== pc) return;
       if (stage !== 'negotiated' || !playable()) {
         probe = null;
@@ -365,16 +440,19 @@
       // WebViews without getStats still require a secure transport and
       // a live, unmuted remote track. A stale sample is never sufficient.
       if (canRead && !received) {
-        reportRoute(packets === null);
+        reportWaiting(setup, packets);
         if (packets !== null) check.previous = packets;
-        check.timer = setTimeout(sample, 300);
+        check.timer = mediaTimer(sample, 300);
+        // Give fresh audio the first chance to cancel an overdue retry.
+        handoffTimer?.wake();
+        retryTimer?.wake();
         return;
       }
       const notify = !established || interrupted || confirmRestart;
       cancelProbe();
       clearTimeout(watchdog);
       clearTimeout(deadline);
-      clearTimeout(retryTimer);
+      retryTimer?.cancel();
       retryTimer = undefined;
       established = true;
       interrupted = false;
@@ -386,7 +464,7 @@
     if (!caller || restarted || !restartAllowed || retryTimer !== undefined || navigator.onLine === false) return;
     // Keep the remaining restart for a persistent break. During a brief
     // radio handover the existing ICE pair can recover on its own.
-    retryTimer = setTimeout(() => {
+    retryTimer = mediaTimer(() => {
       retryTimer = undefined;
       if (interrupted && navigator.onLine !== false) restart();
     }, 1800);
@@ -411,7 +489,7 @@
     if (probe || stage !== 'negotiated') return;
     // The native hint carries no network details. Check for continuing
     // traffic before interrupting a call that is still working.
-    handoffTimer = setTimeout(interrupt, 1500);
+    handoffTimer = mediaTimer(interrupt, 1500);
     verifyAudio(confirmRestart);
   }
   function resumeRecipientCheck() {
@@ -431,22 +509,43 @@
   // loop. A missing counter or a single old sample is never a reason to
   // restart. The normal handoff probe must also confirm the interruption.
   window.callCheckAudio = async () => {
-    if (closed || !pc || stage !== 'negotiated' || audioSample?.pending) return;
+    if (closed || !pc || stage !== 'negotiated') return;
+    // The Android service can wake first. Retire overdue work even when
+    // WebView timers have not run. Never overlap two current samples.
+    const checkedAt = performance.now();
+    for (const [finish,started] of pendingStats) if (checkedAt - started >= statsWait) finish();
+    if (audioSample?.pending) {
+      if (checkedAt - audioSample.at < 2 * statsWait) return;
+      audioSample = null;
+    }
     // A first unmute may precede readable stats. The pending playback probe
     // must not prevent a fresh baseline for a confirmed one-way setup stall.
+    findIncomingAudio();
     resumeRecipientCheck();
-    if (probe) return;
+    stall?.timer?.wake();
+    if (probe) return probe.timer?.wake();
     if (!established || interrupted) {
       // Do not depend on a delayed track, unmute or connection event after
       // screen-off. The existing packet checks and deadlines still apply.
-      findIncomingAudio();
       reportRoute();
-      verifyAudio();
+      // A microphone or receiver can be suspended before the first unmute.
+      // Inspect that direction on the native tick even when playback cannot
+      // begin. Never turn an outbound counter into proof of incoming media.
+      if (!established && transportReady() && !playable()) {
+        const sample = {pending:true,at:checkedAt};
+        audioSample = sample;
+        const packets = await inboundAudio(pc, sample);
+        if (audioSample !== sample) return;
+        audioSample = null;
+        if (!playable()) reportWaiting(sample, packets);
+      }
+      if (!playable()) retryTimer?.wake();
+      else verifyAudio();
       return;
     }
     if (!playable()) return networkChanged();
-    if (remote.paused === true) remote.onpause?.();
-    const transport = pc, previous = audioSample, sample = {pending:true};
+    if (remote.paused === true && !output.pending) remote.onpause?.();
+    const transport = pc, previous = audioSample, sample = {pending:true,at:checkedAt};
     audioSample = sample;
     const packets = await inboundAudio(transport);
     if (closed || audioSample !== sample || transport !== pc) return;
@@ -525,8 +624,17 @@
     const generation = sdp => sdp?.match(/^a=ice-ufrag:([^\s]+)$/m)?.[1];
     const expected = generation(description.sdp);
     const current = () => !expected || generation(pc.localDescription?.sdp) === expected;
-    const gathered = () => pc.iceGatheringState === 'complete' && current() &&
-      pc.localDescription?.sdp.includes('a=candidate:');
+    const gathered = () => {
+      const sdp = pc.localDescription?.sdp;
+      if (!current() || !sdp?.includes('a=candidate:')) return false;
+      if (pc.iceGatheringState === 'complete') return true;
+      // One bundled transport and a single relay URL need only one verified
+      // route. Some Android WebViews keep gathering after that route arrives.
+      // Preserve the full discovery window for direct and multi-server calls.
+      return Boolean(expected && relayOnly && Array.isArray(mediaRelay?.urls) &&
+        mediaRelay.urls.length === 1 && pc.getConfiguration?.().iceTransportPolicy === 'relay' &&
+        sdp.includes('a=fingerprint:sha-256 ') && window.VellivexCallControls?.relayDescription(sdp));
+    };
     // Some WebViews publish "complete" before localDescription contains
     // candidates, particularly during an ICE restart. Watch both events and
     // read back the browser's SDP, never manufacture or de-obfuscate routes.
@@ -679,7 +787,7 @@
     reportRoute();
     if (answer && !retry && event.allowRestart === true) {
       restartAllowed = true;
-      if (!established) retryTimer = setTimeout(restart, 6500);
+      if (!established) retryTimer = mediaTimer(restart, 6500);
     }
     // If only the caller hears audio it cancels its setup timer. A live
     // receiver with no first packet can use the same confirmed stall report

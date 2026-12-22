@@ -36,7 +36,8 @@ internal val VxRaised = Color(0xFF20323F)
 internal val VxBlue = Color(0xFFA5E5ED)
 internal val VxSky = Color(0xFF91C8FF)
 internal val VxWhite = Color(0xFFF0F6F9)
-internal val VxMuted = Color(0xFFAABCC7)
+internal val VxMuted = Color(0xFFC4D6E1)
+internal val VxDisabled = Color(0xFF9BB1BF)
 internal val VxCoral = Color(0xFFFF868D)
 
 @Composable
@@ -56,9 +57,20 @@ internal fun VxTheme(content: @Composable () -> Unit) {
         ),
         shapes = Shapes(small = RoundedCornerShape(14.dp), medium = RoundedCornerShape(18.dp),
             large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp)),
-        content = content,
-    )
+    ) {
+        // MaterialTheme does not set LocalContentColor. Dialogs and settings
+        // drawn outside a Surface must never inherit the platform black default.
+        androidx.compose.runtime.CompositionLocalProvider(
+            LocalContentColor provides MaterialTheme.colorScheme.onBackground, content = content)
+    }
 }
+
+@Composable
+internal fun vxMenuItemColors() = MenuDefaults.itemColors(
+    textColor = VxWhite, leadingIconColor = VxBlue, trailingIconColor = VxMuted,
+    disabledTextColor = VxDisabled, disabledLeadingIconColor = VxDisabled,
+    disabledTrailingIconColor = VxDisabled,
+)
 
 // Colour is decoration only. Trust, unread and call state always come from the room.
 private val avatarSwatches = listOf(

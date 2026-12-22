@@ -25,7 +25,31 @@ internal object HardenedReceipt {
     const val SKU = "vellivex-messenger-hardened"
     const val MAX_LENGTH = 2048
 
-    fun expiresAt(ticket: String, userId: String, publicKey: ByteArray, now: Long): Long? = try {
+    private data class Period(val issued: Long, val expiry: Long) {
+        fun validAt(now: Long) = now >= issued && now < expiry
+    }
+
+    fun expiresAt(ticket: String, userId: String, publicKey: ByteArray, now: Long): Long? =
+        verifiedPeriod(ticket, userId, publicKey)?.takeIf { it.validAt(now) }?.expiry
+
+    // Only a refresh on the network worker may wait. Never advance the local
+    // clock or relax the validity checks for offline access or PIN actions.
+    fun awaitIssueTime(ticket: String, userId: String, publicKey: ByteArray, clock: () -> Long,
+        pause: (Long) -> Unit = { Thread.sleep(it) }): Boolean {
+        val period = verifiedPeriod(ticket, userId, publicKey) ?: return false
+        val now = clock()
+        if (period.validAt(now)) return true
+        if (now <= 0L || now >= period.issued || period.issued - now > 2L) return false
+        try {
+            pause((period.issued - now) * 1000L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return false
+        }
+        return period.validAt(clock())
+    }
+
+    private fun verifiedPeriod(ticket: String, userId: String, publicKey: ByteArray): Period? = try {
         require(ticket.length in 1..MAX_LENGTH && matrixUserId(userId) == userId)
         val fields = ticket.split('.')
         require(fields.size == 3 && fields.first() == "VXH1")
@@ -45,7 +69,8 @@ internal object HardenedReceipt {
         fun timestamp(raw: String) = raw.toLong().also { require(it > 0 && it.toString() == raw) }
         val issued = timestamp(claims[2])
         val expiry = timestamp(claims[3])
-        expiry.takeIf { issued <= now && now < it && it - issued <= 32L * 86400 }
+        require(expiry > issued && expiry - issued <= 32L * 86400)
+        Period(issued, expiry)
     } catch (_: Exception) { null }
 
     private fun unpack(text: String): ByteArray {
@@ -73,7 +98,7 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
 
     val issuerConfigured: Boolean get() = issuerKey != null
 
-    fun accept(userId: String, ticket: String): Boolean = withSession(userId) { path, key ->
+    fun accept(userId: String, ticket: String, requestStoreId: String? = null): Boolean = withSession(userId, requestStoreId) { path, key ->
         val text = ticket.trim()
         requireNotNull(HardenedReceipt.expiresAt(text, userId, checkNotNull(issuerKey), now()))
         val cipher = Cipher.getInstance(ALGORITHM).apply { init(Cipher.ENCRYPT_MODE, key); updateAAD(aad(userId)) }
@@ -102,14 +127,16 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
      * previously verified, unexpired offline receipt usable. */
     fun refresh(userId: String): HardenedSubscriptionStatus {
         check(issuerConfigured)
-        val response = post(userId, "status")
+        val (response, requestStoreId) = post(userId, "status")
         val state = response.getString("state")
         when (state) {
             "active" -> {
-                check(accept(userId, response.getString("entitlement")))
+                val ticket = response.getString("entitlement").trim()
+                check(HardenedReceipt.awaitIssueTime(ticket, userId, checkNotNull(issuerKey), now))
+                check(accept(userId, ticket, requestStoreId))
             }
             "available", "pending" -> {
-                check(withSession(userId) { file, _ -> file.delete(); !file.baseFile.exists() } == true)
+                check(withSession(userId, requestStoreId) { file, _ -> file.delete(); !file.baseFile.exists() } == true)
             }
             "unavailable" -> Unit
             else -> error("Unrecognised Hardened access status")
@@ -124,7 +151,7 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
 
     private fun providerLink(userId: String, route: String, host: String, pathPrefix: String): String {
         check(issuerConfigured)
-        return post(userId, route).getString("url").also { raw ->
+        return post(userId, route).body.getString("url").also { raw ->
             val url = URI(raw)
             require(raw.length <= 4096 && url.scheme == "https" && url.rawAuthority == host &&
                 url.rawPath.startsWith(pathPrefix) && url.rawPath.length > pathPrefix.length)
@@ -135,11 +162,13 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
         check(validUntil(userId) != null)
         val body = JSONObject().put("email", email).put("flow", flow.id).put("browser", flow.browser)
             .put("audience", "https://${requireNotNull(flow.tool.host)}").put("path", flow.tool.path)
-        val proof = post(userId, "web-access", body).getString("proof")
+        val proof = post(userId, "web-access", body).body.getString("proof")
         authorizeMessengerTool(proof)
     }
 
-    private fun post(userId: String, route: String, body: JSONObject = JSONObject()): JSONObject {
+    private data class Reply(val body: JSONObject, val storeId: String)
+
+    private fun post(userId: String, route: String, body: JSONObject = JSONObject()): Reply {
         val session = checkNotNull(sessions.read())
         try {
             require(userId == session.session.userId)
@@ -166,7 +195,7 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
                         size += n
                     }
                     require(size in 1..4096)
-                    JSONObject(buffer.decodeToString(endIndex = size))
+                    Reply(JSONObject(buffer.decodeToString(endIndex = size)), session.storeId)
                 }
             } finally { conn.disconnect() }
         } finally { session.storeKey.fill(0) }
@@ -190,10 +219,11 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
 
     /** The SDK store secret is random and device-protected. Domain separation derives a key
      * specifically for this receipt. Session sign-out/erasure removes its storage directory. */
-    private fun <T> withSession(userId: String, action: (AtomicFile, SecretKeySpec) -> T): T? = try {
+    private fun <T> withSession(userId: String, requestStoreId: String? = null, action: (AtomicFile, SecretKeySpec) -> T): T? = try {
         synchronized(lock) {
             val saved = sessions.read() ?: return@synchronized null
             try {
+                if (requestStoreId != null && saved.storeId != requestStoreId) return@synchronized null
                 if (saved.session.userId != userId || !sessions.hasSdkStore(saved)) return@synchronized null
                 val dir = File(sessionDirectory, saved.storeId)
                 val path = AtomicFile(File(dir, "hardened-receipt.gcm"))

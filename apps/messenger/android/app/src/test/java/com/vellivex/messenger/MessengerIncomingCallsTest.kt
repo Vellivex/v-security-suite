@@ -13,6 +13,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MessengerIncomingCallsTest {
+    @Test fun aResumedAnswerCanOutlastTheLastFramesOfKeyguardDismissal() = runBlocking {
+        var elapsed = 0L
+        assertTrue(awaitAnswerScreen(current = { true }, unlocked = { elapsed >= 300 }) { elapsed += it })
+        assertEquals(300L, elapsed)
+        assertTrue(awaitAnswerScreen(current = { true }, unlocked = { true }) { fail("Already unlocked") })
+    }
+
+    @Test fun aStaleOrStillLockedAnswerIsNeverReleased() = runBlocking {
+        var elapsed = 0L
+        // Loss of the invitation, recipient or resumed state wins even on the unlock frame.
+        assertFalse(awaitAnswerScreen(current = { elapsed < 200 }, unlocked = { elapsed >= 200 }) { elapsed += it })
+        assertEquals(200L, elapsed)
+        elapsed = 0L
+        assertFalse(awaitAnswerScreen(current = { true }, unlocked = { false }) { elapsed += it })
+        assertEquals(2_000L, elapsed)
+        assertFalse(awaitAnswerScreen(current = { false }, unlocked = { true }) { fail("Stale gesture") })
+    }
+
     private fun invite() = newMessengerCallInvite("!chat:example.org", "@a:example.org", "@b:example.org", true)
 
     @Test fun cameraFreeAnswerPreservesTheInvitationAndOnlyAsksForMicrophone() {
