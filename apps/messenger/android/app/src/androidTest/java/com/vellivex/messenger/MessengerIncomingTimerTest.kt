@@ -9,11 +9,31 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class MessengerIncomingTimerTest {
+    private companion object {
+        // Each test signs in two different synthetic accounts. All tests in this
+        // class share one loopback address with a six-request, 60-second budget.
+        private var pairsStarted = 0
+        private var firstPairFinishedAt = 0L
+    }
+
+    @Before fun respectSignInWindow() {
+        // Anchor after the first two sign-ins, before starting the next pair.
+        // Never retry a rejected request or change the service's admission rules.
+        if (pairsStarted == 1) firstPairFinishedAt = SystemClock.elapsedRealtime()
+        if (pairsStarted == 3) {
+            val remaining = firstPairFinishedAt + 62_000L - SystemClock.elapsedRealtime()
+            if (remaining > 0L) SystemClock.sleep(remaining)
+            pairsStarted = 0
+        }
+        pairsStarted++
+    }
+
     @Test fun localViewConsumesOnlyOneCoveredTextAndItsHideSurvivesRestart() = runBlocking<Unit> {
         val fixture = localFixture()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
