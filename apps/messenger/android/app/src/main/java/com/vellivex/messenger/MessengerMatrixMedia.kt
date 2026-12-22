@@ -164,8 +164,14 @@ internal fun incomingMedia(type: MessageType, server: String): IncomingMedia? {
 }
 
 /** Authenticated Matrix v1 media download. Only the current homeserver receives the token. */
-internal suspend fun downloadMedia(session: Session, origin: String, file: MatrixMediaFile, size: Long): ByteArray {
+internal suspend fun downloadMedia(session: Session, origin: String, file: MatrixMediaFile, size: Long,
+    expiresAt: Long? = null): ByteArray {
+    suspend fun checkRead() {
+        currentCoroutineContext().ensureActive()
+        check(mediaDeadlineOpen(expiresAt, System.currentTimeMillis()))
+    }
     require(size in 1..MAX_ATTACHMENT_BYTES.toLong())
+    checkRead()
     val server = android.net.Uri.encode(file.server)
     val url = URL("$origin/_matrix/client/v1/media/download/$server/${file.mediaId}?allow_redirect=false")
     val http = url.openConnection() as HttpURLConnection
@@ -183,14 +189,16 @@ internal suspend fun downloadMedia(session: Session, origin: String, file: Matri
         http.inputStream.use { input ->
             var offset = 0
             while (offset < result.size) {
-                currentCoroutineContext().ensureActive()
+                checkRead()
                 check(android.os.SystemClock.elapsedRealtime() < deadline)
                 val count = input.read(result, offset, minOf(32 * 1024, result.size - offset))
                 check(count > 0)
                 offset += count
             }
+            checkRead()
             check(input.read() == -1)
         }
+        checkRead()
         return file.decrypt(result)
     } finally {
         result.fill(0)

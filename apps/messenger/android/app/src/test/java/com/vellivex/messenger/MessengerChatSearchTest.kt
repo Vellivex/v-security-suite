@@ -33,11 +33,40 @@ class MessengerChatSearchTest {
 
     @Test fun timersAndSingleViewMediaNeverAppearInSearchEvenBySender() {
         val excluded = listOf(message.copy(expiresAt = 10_000),
+            message.copy(waitingForRead = true), message.copy(openWindowMillis = 1_000L),
             attachment(MessengerAttachmentKind.Image, true), attachment(MessengerAttachmentKind.Video).copy(openedHere = true))
         for (filter in ChatSearchFilter.entries) {
             assertTrue(searchChatMessages(excluded, "contact", filter).isEmpty())
             assertTrue(searchChatMessages(excluded, "", filter).isEmpty())
         }
+    }
+
+    @Test fun onlyTheDisplayedAttachmentNameIsSearchable() {
+        val item = message.copy(attachment = MessengerAttachment(MessengerAttachmentKind.File,
+            "private-directory/timetable.pdf", "application/pdf", 1))
+        assertTrue(searchChatMessages(listOf(item), "private-directory").isEmpty())
+        assertEquals(listOf(item), searchChatMessages(listOf(item), "timetable", ChatSearchFilter.Files))
+    }
+
+    @Test fun cacheAndPartialPagesRespectTheVisibleLimitAndBoundEveryRequest() {
+        val cached = earlierSearchPlan(200, 920, atStart = false, extended = true)
+        assertEquals(700, cached.displayLimit)
+        assertEquals(0, cached.request)
+        val local = earlierSearchPlan(700, 920, atStart = true, extended = true)
+        assertEquals(920, local.displayLimit)
+        assertEquals(0, local.request)
+        assertEquals(EarlierSearchResult.Start, earlierSearchResult(920, 920, atStart = true))
+        val partial = earlierSearchPlan(700, 235, atStart = false, extended = true)
+        assertEquals(500, partial.request)
+        assertEquals(735, partial.displayLimit)
+        assertEquals(100, earlierSearchPlan(700, 235, atStart = false, extended = false).request)
+        val last = earlierSearchPlan(5_000, 4_990, atStart = false, extended = true)
+        assertEquals(5_000, last.displayLimit)
+        assertEquals(10, last.request)
+        assertEquals(EarlierSearchResult.More, earlierSearchResult(5_000, 4_990, atStart = false))
+        assertEquals(EarlierSearchResult.Limit, earlierSearchResult(5_000, 5_000, atStart = false))
+        assertEquals(0, earlierSearchPlan(5_000, 5_100, atStart = false, extended = true).request)
+        assertEquals(0, earlierSearchPlan(1_000, 30, atStart = true, extended = true).request)
     }
 
     @Test fun selectionFollowsAnEventAcrossUpdatesAndFallsBackWhenRemoved() {

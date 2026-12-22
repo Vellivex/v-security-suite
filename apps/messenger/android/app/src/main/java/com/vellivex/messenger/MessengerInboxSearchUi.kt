@@ -77,6 +77,7 @@ internal fun InboxMessageSearch(
     val needle = inboxSearchNeedle(query)
     var filter by remember(inbox) { mutableStateOf(ChatSearchFilter.All) }
     var archived by remember(inbox) { mutableStateOf(inbox.view == InboxView.Archive) }
+    var depth by remember(inbox) { mutableStateOf(InboxSearchDepth.Recent) }
     var revision by remember(inbox) { mutableIntStateOf(0) }
     val rooms = remember(state.rooms, verifying, archived, policy, owner) {
         state.rooms.filter {
@@ -85,7 +86,11 @@ internal fun InboxMessageSearch(
     }
     // Drop stale results synchronously before starting a new scan. No query,
     // hit, event ID or snippet is written to a saved-state handle.
-    var page by remember(inbox, rooms, policy, verifying, needle, filter, blocks, revision) {
+    var boundaries by remember(inbox, rooms, policy, verifying, needle, filter, blocks, revision, depth) {
+        mutableStateOf<List<InboxPageCursor>>(emptyList())
+    }
+    val after = boundaries.lastOrNull()
+    var page by remember(inbox, rooms, policy, verifying, needle, filter, blocks, revision, depth, after) {
         mutableStateOf(InboxMessagePage())
     }
     LaunchedEffect(inbox, rooms) {
@@ -93,13 +98,14 @@ internal fun InboxMessageSearch(
             if (rooms.any { it.id == changed }) revision++
         }
     }
-    LaunchedEffect(lifecycle, inbox, rooms, policy, verifying, needle, filter, blocks, revision) {
+    LaunchedEffect(lifecycle, inbox, rooms, policy, verifying, needle, filter, blocks, revision, depth, after) {
         if (needle.isEmpty() || policy == null || rooms.isEmpty()) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             try {
                 delay(280L)
                 searchInboxMessages(owner, rooms, policy, verifying, needle, filter,
-                    read = { if (visible()) repository.localInboxMessages(owner, it) else null },
+                    read = { if (visible()) repository.localInboxMessages(owner, it, depth = depth) else null },
+                    depth = depth, after = after,
                     progress = { page = if (visible()) it else InboxMessagePage() })
             } finally {
                 if (!visible()) page = InboxMessagePage()
@@ -108,7 +114,10 @@ internal fun InboxMessageSearch(
     }
     InboxMessageResults(state, rooms, inbox.value?.privateContacts.orEmpty(), policy,
         needle, filter, { filter = it }, archived, { archived = !archived }, page, modifier,
-        retry = { revision++ }, open = { if (visible()) inbox.openMessage(it) })
+        depth = depth, changeDepth = { depth = it }, pageNumber = boundaries.size + 1,
+        newer = { boundaries = boundaries.dropLast(1) },
+        older = { if (boundaries.lastOrNull() === after) page.next?.let { boundaries = boundaries + it } },
+        retry = { revision++ }, open = { if (visible() && it in page.hits) inbox.openMessage(it) })
 }
 
 @Composable
@@ -116,13 +125,17 @@ internal fun InboxMessageResults(
     state: MessengerState, rooms: List<MessengerRoom>, contacts: Map<String, PrivateContact>,
     policy: MessengerSafetyPolicy?, needle: String, filter: ChatSearchFilter, choose: (ChatSearchFilter) -> Unit,
     archived: Boolean, toggleArchived: () -> Unit, page: InboxMessagePage, modifier: Modifier = Modifier,
+    depth: InboxSearchDepth = InboxSearchDepth.Recent, changeDepth: ((InboxSearchDepth) -> Unit)? = null,
+    pageNumber: Int = 1, newer: () -> Unit = {}, older: () -> Unit = {},
     retry: () -> Unit, open: (InboxMessageHit) -> Unit,
 ) {
     val owner = state.userId ?: return
     val byId = remember(rooms) { rooms.associateBy { it.id } }
     val searching = needle.isNotEmpty() && page.scanned < rooms.size
     val list = rememberLazyListState()
-    LaunchedEffect(needle, filter, archived) { list.scrollToItem(0) }
+    val extended = depth == InboxSearchDepth.Extended
+    val paged = !searching && (pageNumber > 1 || page.next != null)
+    LaunchedEffect(needle, filter, archived, depth, pageNumber) { list.scrollToItem(0) }
     LazyColumn(modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(14.dp, 6.dp, 14.dp, 18.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
@@ -136,6 +149,15 @@ internal fun InboxMessageResults(
                         label = { Text(option.label) })
                 }
             }
+            if (rooms.isNotEmpty() && changeDepth != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (extended) "Up to 1,000 per chat on this phone" else "Up to 200 per chat on this phone",
+                        modifier = Modifier.weight(1f), color = VxMuted, fontSize = 13.sp, lineHeight = 17.sp)
+                    TextButton(onClick = {
+                        changeDepth(if (extended) InboxSearchDepth.Recent else InboxSearchDepth.Extended)
+                    }) { Text(if (extended) "Recent only" else "Search older messages", color = VxBlue) }
+                }
+            }
             if (searching) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
         if (needle.isEmpty() || rooms.isEmpty()) item {
@@ -144,7 +166,7 @@ internal fun InboxMessageResults(
                 Icon(Icons.Outlined.Lock, null, tint = VxBlue)
                 Text(if (needle.isEmpty()) "Find a word or filename" else "No verified chats to search",
                     color = VxWhite, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                Text("Search stays on this phone. It covers up to 200 recent messages per verified chat, including groups and Note to Self.",
+                Text("Search stays on this phone. It covers available messages in verified chats, groups and Note to Self.",
                     color = VxWhite, fontSize = 14.sp, lineHeight = 20.sp)
                 Text("Disappearing messages, view-once media and restored copies stay out of results.",
                     color = VxMuted, fontSize = 13.sp, lineHeight = 18.sp)
@@ -153,12 +175,14 @@ internal fun InboxMessageResults(
             item {
                 val label = when {
                     searching -> "Searching chats · ${page.scanned} of ${rooms.size}"
-                    page.total > INBOX_SEARCH_LIMIT -> "Latest $INBOX_SEARCH_LIMIT of ${page.total} matches"
+                    paged && page.hits.isEmpty() -> "Results changed. Try searching again."
+                    paged -> "Page $pageNumber · ${page.total} matches"
                     page.total == 0 -> "No matching messages"
                     page.total == 1 -> "1 matching message"
                     else -> "${page.total} matching messages"
                 }
                 Text(label, fontWeight = FontWeight.SemiBold, color = VxBlue, fontSize = 15.sp)
+                if (paged) InboxPageButtons(pageNumber, page.next != null, newer, older)
             }
             items(page.hits, key = { "${it.target.room.length}:${it.target.room}${it.target.event}" }) { hit ->
                 val room = byId[hit.target.room] ?: return@items
@@ -168,15 +192,24 @@ internal fun InboxMessageResults(
             }
             if (!searching) item {
                 Column {
+                    if (paged && page.hits.size > 8) InboxPageButtons(pageNumber, page.next != null, newer, older)
                     if (page.unavailable > 0) {
                         Text("Couldn’t check ${page.unavailable} of ${rooms.size} chats.", color = VxMuted)
                         TextButton(onClick = retry) { Text("Try again") }
                     }
-                    Text("Searched recent messages on this phone. Open a chat to search earlier messages and restored copies.",
+                    Text("Only messages available on this phone were searched. Open a chat to load earlier messages or search unlocked restored copies.",
                         color = VxMuted, fontSize = 13.sp, lineHeight = 18.sp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun InboxPageButtons(page: Int, hasOlder: Boolean, newer: () -> Unit, older: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        TextButton(onClick = newer, enabled = page > 1) { Text("Newer results") }
+        TextButton(onClick = older, enabled = hasOlder) { Text("Older results") }
     }
 }
 

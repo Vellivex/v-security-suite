@@ -63,7 +63,7 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
     var filtersOpen by remember { mutableStateOf(false) }
     var resultsOpen by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
-    var more by remember { mutableStateOf(true) }
+    var history by remember { mutableStateOf(EarlierSearchResult.More) }
     var revision by remember { mutableIntStateOf(0) }
     var selectedId by remember(query, filter) { mutableStateOf<String?>(null) }
     var matches by remember(query, filter, messages) { mutableStateOf<List<ChatTimelineItem>?>(null) }
@@ -92,6 +92,21 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
         resultsOpen = false
         keyboard.clearFocus()
         revision++
+    }
+    val largerPage = actions.earlierSearch != null &&
+        state.selectedRoom?.inboxReadable(state.userId.orEmpty(), state.verification?.userId) == true
+    fun earlier(extended: Boolean) {
+        if (loading || state.busy || (extended && !largerPage)) return
+        keyboard.clearFocus()
+        loading = true
+        val load = actions.earlierSearch
+        if (load != null) load(extended) { result ->
+            loading = false
+            history = result
+        } else actions.earlier { remaining ->
+            loading = false
+            history = if (remaining) EarlierSearchResult.More else EarlierSearchResult.Start
+        }
     }
     BackHandler { close(target) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
@@ -130,15 +145,24 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
                     IconButton(onClick = { hits.getOrNull(current - 1)?.let { select(it.id) } },
                         enabled = current > 0) { Icon(Icons.Outlined.KeyboardArrowDown, "Newer match") }
                 } else Text(if (matches == null) "Searching…" else "No matches")
-                if (more) TextButton(onClick = {
-                    loading = true
-                    keyboard.clearFocus()
-                    actions.earlier { remaining -> loading = false; more = remaining }
-                }, enabled = !loading && !state.busy, modifier = Modifier.semantics {
-                    contentDescription = "Search earlier messages"
-                }) { Text(if (loading) "Loading…" else "Earlier") }
-                else Text("No earlier pages available", style = MaterialTheme.typography.labelSmall)
             } else Text("Search loaded messages or choose a filter", style = MaterialTheme.typography.labelSmall)
+        }
+        if (searching) when (history) {
+            EarlierSearchResult.Start -> Text("Start of conversation reached", style = MaterialTheme.typography.labelSmall)
+            EarlierSearchResult.Limit -> Text("Search limit reached · 5,000 messages", style = MaterialTheme.typography.labelSmall)
+            else -> Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween) {
+                TextButton(onClick = { earlier(false) }, enabled = !loading && !state.busy,
+                    modifier = Modifier.semantics { contentDescription = "Search earlier messages" }) {
+                    Text(when {
+                        loading -> "Loading…"
+                        history == EarlierSearchResult.Retry -> "Try again"
+                        else -> "Earlier"
+                    })
+                }
+                if (largerPage) TextButton(onClick = { earlier(true) }, enabled = !loading && !state.busy) {
+                    Text("Load up to 500 earlier messages")
+                }
+            }
         }
     }
     if (resultsOpen) AlertDialog(onDismissRequest = { resultsOpen = false },

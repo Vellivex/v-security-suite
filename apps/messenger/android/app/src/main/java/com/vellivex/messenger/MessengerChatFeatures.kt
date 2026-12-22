@@ -97,6 +97,26 @@ internal enum class ChatSearchFilter(val label: String) {
     }
 }
 
+internal const val MAX_SEARCH_HISTORY = 5_000
+internal enum class EarlierSearchResult { More, Start, Limit, Retry }
+internal class EarlierSearchPlan(val displayLimit: Int, val request: Int)
+
+// Expand cached rows first. Count actual rows so a partial SDK page cannot
+// spend the entire visible history allowance. A tap issues at most one read.
+internal fun earlierSearchPlan(limit: Int, available: Int, atStart: Boolean, extended: Boolean): EarlierSearchPlan {
+    val shown = minOf(limit, available)
+    val step = minOf(if (extended) 500 else 100, MAX_SEARCH_HISTORY - shown)
+    val cached = minOf(step, available - shown)
+    val request = if (atStart || cached > 0) 0 else step
+    return EarlierSearchPlan(maxOf(limit, shown + cached + request), request)
+}
+
+internal fun earlierSearchResult(limit: Int, available: Int, atStart: Boolean): EarlierSearchResult = when {
+    atStart && available <= limit -> EarlierSearchResult.Start
+    minOf(limit, available) >= MAX_SEARCH_HISTORY -> EarlierSearchResult.Limit
+    else -> EarlierSearchResult.More
+}
+
 // Only search the current safety-filtered timeline. Never build a second, persistent index.
 internal fun searchChatMessages(messages: List<MessengerMessage>, query: String,
     filter: ChatSearchFilter = ChatSearchFilter.All, checkActive: () -> Unit = {}): List<MessengerMessage> {
@@ -104,10 +124,10 @@ internal fun searchChatMessages(messages: List<MessengerMessage>, query: String,
     if (needle.isEmpty() && filter == ChatSearchFilter.All) return emptyList()
     return messages.asReversed().filter { m ->
         checkActive()
-        if (m.expiresAt != null || m.attachment?.viewOnce == true || m.openedHere ||
+        if (m.expiresAt != null || m.bodyCovered || m.attachment?.viewOnce == true || m.openedHere ||
             m.groupRequest != null || messengerTransferName(m.text) != null || !filter.accepts(m)) return@filter false
         needle.isEmpty() || m.sender.contains(needle, ignoreCase = true) ||
-            m.attachment?.name?.contains(needle, ignoreCase = true) == true ||
+            m.attachment?.let { safeMediaName(it.name).contains(needle, ignoreCase = true) } == true ||
             parseChatDisplay(m.text).text.contains(needle, ignoreCase = true) ||
             m.poll?.choices?.any { it.contains(needle, ignoreCase = true) } == true
     }

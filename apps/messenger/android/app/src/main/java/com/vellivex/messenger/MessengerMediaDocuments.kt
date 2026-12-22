@@ -96,3 +96,17 @@ internal class PrivateTextDocument private constructor(private val offsets: IntA
         }
     }
 }
+
+// The send and receive paths must agree on which private reader validates a timed
+// document. A PDF must pass the isolated rasteriser. A header alone is insufficient.
+internal suspend fun validateTimedDocument(meta: MessengerAttachment, bytes: ByteArray,
+    expiresAt: Long? = null, now: () -> Long = System::currentTimeMillis,
+    renderFirstPage: suspend () -> Boolean): Boolean {
+    if (meta.size != bytes.size.toLong() || !mediaDeadlineOpen(expiresAt, now())) return false
+    val valid = when {
+        meta.isPrivatePdf() -> bytes.hasPdfHeader() && renderFirstPage()
+        meta.isPrivateTextDocument() -> PrivateTextDocument.inspect(meta, bytes) != null
+        else -> false
+    }
+    return valid && mediaDeadlineOpen(expiresAt, now())
+}

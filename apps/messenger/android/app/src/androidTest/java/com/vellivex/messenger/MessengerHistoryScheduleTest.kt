@@ -96,6 +96,55 @@ class MessengerHistoryScheduleTest {
         }
     }
 
+    @Test fun freshPhoneTransferShowsVerifiedCountsAndRequiresAChoiceWhileVisible() {
+        var review by mutableStateOf(HistoryPhoneReview(HistoryCount(4, 1, 2), 1024, 1, 3))
+        var visible by mutableStateOf(true)
+        compose.setContent {
+            VxTheme {
+                if (visible) androidx.compose.runtime.key(review) { HistoryPhoneReviewPanel(review) }
+            }
+        }
+        for (label in listOf("Messages · 4", "Attachments · 1", "Included from restored history · 1",
+            "Unavailable media messages left out · 2", "Restored messages left out because of privacy settings or chat access · 3"))
+            compose.onNodeWithText(label).assertExists()
+        compose.runOnIdle { assertFalse(review.decision.isCompleted) }
+        compose.onNodeWithText("Choose transfer app").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(review.decision.isCompleted)
+            assertTrue(runBlocking { review.decision.await() })
+            review = HistoryPhoneReview(HistoryCount(2, 0, 0), 512, null, 0)
+        }
+        compose.onNodeWithText("Included from restored history", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("left out", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Cancel transfer").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertTrue(review.decision.isCompleted)
+            assertFalse(runBlocking { review.decision.await() })
+            review = HistoryPhoneReview(HistoryCount(1, 0, 0), 256, null, 0)
+        }
+        compose.runOnIdle {
+            assertFalse(review.decision.isCompleted)
+            visible = false
+        }
+        compose.runOnIdle {
+            assertTrue(review.decision.isCompleted)
+            assertFalse(runBlocking { review.decision.await() })
+        }
+    }
+
+    @Test fun restoreDistinguishesBackupOmissionsFromTemporaryAccessRestrictions() {
+        var available by mutableStateOf(HistoryAvailability(3, 1))
+        compose.setContent { VxTheme { HistoryAvailabilityPanel(HistoryCount(5, 2, 4), available) } }
+        compose.onNodeWithText("Messages available · 3 of 5").assertExists()
+        compose.onNodeWithText("Attachments available · 1 of 2").assertExists()
+        compose.onNodeWithText("Some messages are hidden", substring = true).assertExists()
+        compose.runOnIdle { available = HistoryAvailability(5, 2) }
+        compose.onNodeWithText("Messages available · 5 of 5").assertExists()
+        compose.onNodeWithText("Attachments available · 2 of 2").assertExists()
+        compose.onNodeWithText("Some messages are hidden", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Media messages left out at backup time · 4").assertExists()
+    }
+
     @Test fun phoneGuideSeparatesOfflineTransfersLiveExportsAndReceiving() {
         var connected by mutableStateOf(false)
         var local by mutableStateOf(false)

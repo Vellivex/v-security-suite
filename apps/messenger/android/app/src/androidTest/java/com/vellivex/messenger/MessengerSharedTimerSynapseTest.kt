@@ -106,6 +106,8 @@ class MessengerSharedTimerSynapseTest {
             assertNull(owner.readAttachment(room, file.id))
             assertNull(owner.readAttachment(room, timed.id))
 
+            if (android.os.Build.VERSION.SDK_INT >= 30) timedPdfRoundTrip(writer, owner, room)
+
             val hour = ChatTimerChoice(ChatExpiry.Hour)
             val off = ChatTimerChoice(null)
             assertFalse(writer.setDefaultTextTimer(member, hour)) // Settings require leaving this conversation.
@@ -142,5 +144,53 @@ class MessengerSharedTimerSynapseTest {
             MessengerSessionStore(context, ownerKey).clear()
             MessengerSessionStore(context, writerKey).clear()
         }
+    }
+
+    // Exercise the repository as well as the standalone PDF renderer. A v4 file
+    // must open on both phones, then stay inaccessible after the chat reloads.
+    private suspend fun timedPdfRoundTrip(sender: MatrixRepository, reader: MatrixRepository, room: String) {
+        val output = java.io.ByteArrayOutputStream()
+        val pdf = android.graphics.pdf.PdfDocument()
+        try {
+            val page = pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(140, 180, 1).create())
+            page.canvas.drawColor(android.graphics.Color.BLUE)
+            pdf.finishPage(page)
+            pdf.writeTo(output)
+        } finally { pdf.close() }
+        val bytes = output.toByteArray()
+        val timer = checkNotNull(ChatExpiry.fromMillis(25_000L))
+        val caption = "Synthetic timed PDF"
+        try {
+            val invalid = ByteArray(bytes.size)
+            "%PDF-1.5".encodeToByteArray().copyInto(invalid)
+            assertFalse(sender.sendAttachment(room, "unreadable.pdf", "application/pdf", invalid, mediaExpiry = timer))
+            assertTrue(sender.sendAttachment(room, "page.pdf", "application/pdf", bytes, caption = caption, mediaExpiry = timer))
+            val clients = listOf(sender, reader)
+            val copies = clients.map { client ->
+                withTimeout(20_000) {
+                    client.state.first { it.messages.any { row -> row.text == caption } }
+                        .messages.single { it.text == caption }
+                }
+            }
+            assertTrue(copies.first().own)
+            assertFalse(copies.last().own)
+            assertEquals(copies.first().id, copies.last().id)
+            assertEquals(copies.first().expiresAt, copies.last().expiresAt)
+            for ((client, row) in clients.zip(copies)) {
+                assertTrue(requireNotNull(row.attachment).isPrivatePdf())
+                assertEquals(row.timestampMillis + timer.millis, row.expiresAt)
+                assertFalse(row.canExportAttachment() || row.canForward() || row.canPinMessage() || row.eligibleForHistory())
+                val received = checkNotNull(client.readAttachment(room, row.id))
+                try { assertArrayEquals(bytes, received) } finally { received.fill(0) }
+            }
+            val id = copies.first().id
+            withTimeout(35_000) {
+                for (client in clients) client.state.first { it.messages.none { m -> m.id == id } }
+            }
+            for (client in clients) assertNull(client.readAttachment(room, id))
+            reader.closeRoom()
+            assertTrue(reader.openRoom(room))
+            assertNull(reader.readAttachment(room, id))
+        } finally { bytes.fill(0) }
     }
 }

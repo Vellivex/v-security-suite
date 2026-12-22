@@ -22,10 +22,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal fun openPhoneShare(context: Context, file: HistoryPhoneFile) {
     try {
@@ -37,6 +41,58 @@ internal fun openPhoneShare(context: Context, file: HistoryPhoneFile) {
     } catch (failure: Exception) {
         file.stop()
         throw failure
+    }
+}
+
+// Only counts enter the review. Keep the temporary file in the transfer coroutine,
+// and discard it on cancellation, failed handoff, timeout or loss of access.
+internal class HistoryPhoneReview(
+    val counts: HistoryCount, val bytes: Long, val restoredAdded: Int?, val restoredExcluded: Int,
+) {
+    val decision = CompletableDeferred<Boolean>()
+}
+
+internal suspend fun offerHistoryFile(current: () -> Boolean, confirm: suspend () -> Boolean,
+    share: () -> Unit, discard: () -> Unit): Boolean {
+    var offered = false
+    try {
+        currentCoroutineContext().ensureActive()
+        if (!current() || !confirm()) return false
+        currentCoroutineContext().ensureActive()
+        if (!current()) return false
+        share()
+        offered = true
+        return true
+    } finally {
+        if (!offered) discard()
+    }
+}
+
+@Composable
+internal fun HistoryPhoneReviewPanel(review: HistoryPhoneReview) {
+    androidx.lifecycle.compose.LifecycleResumeEffect(review) {
+        onPauseOrDispose { review.decision.complete(false) }
+    }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Check your transfer", style = MaterialTheme.typography.titleLarge)
+        Text("Messenger verified this encrypted file. Note these totals now and compare them on your new phone before removing anything here.")
+        Surface(Modifier.fillMaxWidth(), color = VxRaised, contentColor = VxWhite, shape = RoundedCornerShape(20.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Messages · ${review.counts.messages}", fontWeight = FontWeight.SemiBold)
+                Text("Attachments · ${review.counts.attachments}", fontWeight = FontWeight.SemiBold)
+                Text("File size · " + android.text.format.Formatter.formatFileSize(LocalContext.current, review.bytes), color = VxMuted)
+                review.restoredAdded?.let { Text("Included from restored history · $it", color = VxBlue) }
+            }
+        }
+        if (review.counts.unavailable > 0)
+            Text("Unavailable media messages left out · ${review.counts.unavailable}", color = MaterialTheme.colorScheme.error)
+        if (review.restoredExcluded > 0)
+            Text("Restored messages left out because of privacy settings or chat access · ${review.restoredExcluded}",
+                color = MaterialTheme.colorScheme.error)
+        Text("This review closes in two minutes. Your chosen app can keep a copy of the encrypted file. Keep your backup code separate.",
+            style = MaterialTheme.typography.bodySmall)
+        Button(onClick = { review.decision.complete(true) }, modifier = Modifier.fillMaxWidth()) { Text("Choose transfer app") }
+        OutlinedButton(onClick = { review.decision.complete(false) }, modifier = Modifier.fillMaxWidth()) { Text("Cancel transfer") }
     }
 }
 
@@ -108,7 +164,7 @@ internal fun HistoryPhoneGuide(
         if (oldPhone) {
             PhoneStep(1, "Create a fresh backup while connected, or choose an encrypted backup already on this phone.")
             PhoneStep(2, "Keep the 64-character backup code separate. Choose Quick Share if available, or another trusted transfer app, and confirm your new phone.")
-            PhoneStep(3, "Keep this phone signed in until you check the chats and files on your new phone.")
+            PhoneStep(3, "Compare the message and attachment totals on both phones. Keep this phone signed in until you check your chats and files.")
             Button(onClick = { fresh(false) }, enabled = connected, modifier = Modifier.fillMaxWidth()) {
                 Text(if (local) "Send live chats" else "Create and send backup")
             }
@@ -121,7 +177,7 @@ internal fun HistoryPhoneGuide(
         } else {
             PhoneStep(1, "Accept the .vxh file from your old phone and save it in Downloads, or open the folder where you saved it online.")
             PhoneStep(2, "Sign in to the same Vellivex account and complete recovery. This step needs a connection and your account recovery key.")
-            PhoneStep(3, "Choose the file below, enter its separate backup code and check the message and file counts before restoring.")
+            PhoneStep(3, "Choose the file below, enter its separate backup code and compare the totals with your old phone before restoring.")
             Button(onClick = receive, modifier = Modifier.fillMaxWidth()) { Text("Check received backup") }
             Text("Restoring replaces this phone’s local archive. Live chats stay unchanged. Choose Show in verified chats to read the restored copies.",
                 color = VxMuted, fontSize = 13.sp, lineHeight = 18.sp)

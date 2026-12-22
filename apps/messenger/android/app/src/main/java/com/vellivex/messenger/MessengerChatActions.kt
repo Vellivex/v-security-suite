@@ -91,6 +91,7 @@ internal class MessengerChatActions(
     val forward: (String, String, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
     val timed: (String, ChatExpiry, String?, () -> Unit) -> Unit = { _, _, _, _ -> },
     val earlier: ((Boolean) -> Unit) -> Unit = { it(false) },
+    val earlierSearch: ((Boolean, (EarlierSearchResult) -> Unit) -> Unit)? = null,
     val setPinned: (Boolean) -> Unit = {},
     val pinMessage: ((String, Boolean, Long) -> Unit)? = null,
     val reviewed: ((String, String?, SitePreview?, TextTimerReview, () -> Unit) -> Unit)? = null,

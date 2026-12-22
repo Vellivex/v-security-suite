@@ -31,10 +31,11 @@ class MessengerInboxSearchTest {
     private suspend fun search(
         rooms: List<MessengerRoom>, query: String = "message", filter: ChatSearchFilter = ChatSearchFilter.All,
         safety: MessengerSafetyPolicy = policy, verifying: String? = null,
+        depth: InboxSearchDepth = InboxSearchDepth.Recent, after: InboxPageCursor? = null,
         read: suspend (MessengerRoom) -> List<MessengerMessage>?,
     ): InboxMessagePage {
         var page = InboxMessagePage()
-        searchInboxMessages(owner, rooms, safety, verifying, query, filter, read) { page = it }
+        searchInboxMessages(owner, rooms, safety, verifying, query, filter, read, depth, after) { page = it }
         return page
     }
 
@@ -132,15 +133,77 @@ class MessengerInboxSearchTest {
         assertEquals(row(32).id, result.hits.last().target.event)
     }
 
-    @Test fun onlyEligibleLiveRowInCorrectChatCanBeHighlighted() {
-        val target = InboxJump(direct.id, row(2).id)
+    @Test fun onlyEligibleLiveRowInCorrectChatCanBeHighlighted() = runBlocking {
+        val target = search(listOf(direct)) { listOf(row(2)) }.hits.single().target
         val copy = ChatTimelineItem.Restored(HistoryLine(direct.id, direct.title, row(2).id, contact, time, "Message"))
         val items = listOf(copy, ChatTimelineItem.Live(row(2)))
-        assertEquals(1, target.match(owner, direct, items, null))
-        assertEquals(-1, target.match(owner, direct, listOf(copy), null))
-        assertEquals(-1, target.match(owner, group, items, null))
-        assertEquals(-1, target.match(owner, direct, items, contact))
-        assertEquals(-1, target.match(owner, direct, listOf(ChatTimelineItem.Live(row(2).copy(expiresAt = time))), null))
+        assertEquals(1, target.match(owner, direct, items, null, policy))
+        assertEquals(-1, target.match(owner, direct, listOf(copy), null, policy))
+        assertEquals(-1, target.match(owner, group, items, null, policy))
+        assertEquals(-1, target.match(owner, direct, items, contact, policy))
+        assertEquals(-1, target.match(owner, direct, items, null, null))
+        assertEquals(-1, target.match(owner, direct, items + items.last(), null, policy))
+        assertEquals(-1, target.match(owner, direct, items, null, policy.hide(direct.id, target.event)))
+        assertEquals(-1, target.match(owner, direct.copy(contactKeyRevision = ContactKeyRevision("rotated")), items, null, policy))
+        assertEquals(-1, target.match(owner, direct, items, null, policy.copy(
+            incomingTimers = IncomingTimers().change(direct.id, ChatExpiry.Hour, time))))
+        val changed = listOf(row(2).copy(expiresAt = time), row(2).copy(timestampMillis = time),
+            row(2).copy(waitingForRead = true), row(2).copy(openWindowMillis = 10_000L),
+            row(2, mine = true), row(2).copy(delivery = MessengerDelivery.Queued))
+        for (row in changed) {
+            assertEquals(-1, target.match(owner, direct, listOf(ChatTimelineItem.Live(row)), null, policy))
+        }
+    }
+
+    @Test fun extendedSearchAndOpeningShareTheSameBoundedLocalWindow() = runBlocking {
+        val rows = (1..1_200).map { index ->
+            row(index, if (index in listOf(200, 201, 1_000, 1_001)) "Station" else "Other")
+        }
+        val recent = search(listOf(direct), "station") { rows }
+        assertEquals(listOf(row(1_001).id), recent.hits.map { it.target.event })
+        assertEquals(InboxSearchDepth.Recent, recent.hits.single().target.depth)
+        val extended = search(listOf(direct), "station", depth = InboxSearchDepth.Extended) { rows }
+        assertEquals(listOf(row(1_001).id, row(1_000).id, row(201).id), extended.hits.map { it.target.event })
+        val target = extended.hits.last().target
+        val live = chatTimeline(rows.takeLast(target.depth.limit), emptyList())
+        assertEquals(1_000, live.size)
+        assertEquals(0, target.match(owner, direct, live, null, policy))
+        assertEquals(-1, target.match(owner, direct, live.drop(1), null, policy))
+        assertEquals(-1, target.match(owner, direct, live, null, policy.phoneBlock(contact, false, true)))
+        assertFalse(target.toString().contains("Station"))
+    }
+
+    @Test fun pagingWithTiedTimestampsReturnsEachEligibleRoomEventExactlyOnce() = runBlocking {
+        val rows = (1..131).map { row(it).copy(timestampMillis = time) }
+        val expected = listOf(direct, group).flatMap { chat -> rows.map { chat.id to it.id } }.toSet()
+        val pages = mutableListOf<Int>()
+        val seen = mutableSetOf<Pair<String, String>>()
+        var after: InboxPageCursor? = null
+        do {
+            val rooms = if (pages.size % 2 == 0) listOf(direct, group) else listOf(group, direct)
+            val page = search(rooms, after = after) { rows }
+            assertEquals(expected.size, page.total)
+            for (hit in page.hits) assertTrue(seen.add(hit.target.room to hit.target.event))
+            pages += page.hits.size
+            after = page.next
+            assertTrue(pages.size <= 3)
+        } while (after != null)
+        assertEquals(listOf(100, 100, 62), pages)
+        assertEquals(expected, seen)
+    }
+
+    @Test fun olderPagesRecheckBlockedRoomsAndDoNotRetainHiddenSnippets() = runBlocking {
+        val rows = (1..500).map { row(it) }
+        val first = search(listOf(direct), depth = InboxSearchDepth.Extended) { rows }
+        val next = requireNotNull(first.next)
+        assertFalse(next.toString().contains("message"))
+        val hidden = policy.hide(direct.id, row(400).id)
+        val second = search(listOf(direct), safety = hidden, depth = InboxSearchDepth.Extended, after = next) { rows }
+        assertEquals(row(399).id, second.hits.first().target.event)
+        assertEquals(499, second.total)
+        val blocked = search(listOf(direct), safety = policy.phoneBlock(contact, false, true),
+            depth = InboxSearchDepth.Extended, after = next) { error("Blocked chat was opened") }
+        assertTrue(blocked.hits.isEmpty())
     }
 
     @Test fun cancelledScanPublishesNothingAndDoesNotOpenTheNextChat() = runBlocking {

@@ -29,7 +29,7 @@ internal fun MessengerMessage.canExportAttachment(): Boolean =
     attachment?.viewOnce == false && expiresAt == null
 
 internal fun MessengerMessage.liveAttachment(at: Long = System.currentTimeMillis()): Boolean =
-    attachment != null && (expiresAt == null || at < expiresAt)
+    attachment != null && mediaDeadlineOpen(expiresAt, at)
 
 internal class TimedMedia(val media: IncomingMedia, val expiresAt: Long)
 

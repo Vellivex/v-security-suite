@@ -1,9 +1,81 @@
 package com.vellivex.messenger
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
 class MessengerHistoryPhoneTest {
+    @Test fun codeHintsCountOnlyTypedCharactersAndNeverEchoThem() {
+        assertEquals("0 of 64 characters", historyCodeHint(" - ", 64))
+        assertEquals("8 of 64 characters", historyCodeHint("Aa-bB 12\n34", 64))
+        assertEquals("8 of 8 characters", historyCodeHint("0f12-3456", 8))
+        assertTrue(historyCodeHint("a".repeat(65), 64).startsWith("Too many characters"))
+        val invalid = historyCodeHint("abcd-wxyz", 64)
+        assertTrue(invalid.startsWith("Use digits"))
+        assertFalse(invalid.contains("abcd"))
+        assertFalse(invalid.contains("wxyz"))
+    }
+
+    @Test fun phoneShareNeedsExplicitApprovalAndCurrentAccessBeforeAndAfterReview() = runBlocking {
+        var current = false
+        var shared = 0
+        var discarded = 0
+        suspend fun offer(confirm: suspend () -> Boolean) =
+            offerHistoryFile({ current }, confirm, { shared++ }, { discarded++ })
+        assertFalse(offer { error("Stale offer reached review") })
+        current = true
+        assertFalse(offer { false })
+        assertFalse(offer { current = false; true })
+        assertEquals(3, discarded)
+        assertEquals(0, shared)
+        current = true
+        assertTrue(offer { true })
+        assertEquals(1, shared)
+        assertEquals(3, discarded)
+    }
+
+    @Test fun cancelledReviewAndFailedChooserDiscardTheTemporaryCopy() = runBlocking {
+        var discarded = 0
+        val decision = CompletableDeferred<Boolean>()
+        val waiting = launch(start = CoroutineStart.UNDISPATCHED) {
+            offerHistoryFile({ true }, { decision.await() }, { error("Cancelled review shared") }, { discarded++ })
+        }
+        waiting.cancelAndJoin()
+        decision.complete(true)
+        assertEquals(1, discarded)
+        val failure = runCatching {
+            offerHistoryFile({ true }, { true }, { error("No chooser") }, { discarded++ })
+        }.exceptionOrNull()
+        assertEquals("No chooser", failure?.message)
+        assertEquals(2, discarded)
+    }
+
+    @Test fun restoredTotalsIgnoreSearchAndNeverIncludeIneligibleAttachments() {
+        fun row(time: Long, name: String? = null) = HistoryLine("!room:example.test", "Chat",
+            "\$message" + time, "@peer:example.test", time, "Body ||concealed||", name?.let {
+                MessengerAttachment(MessengerAttachmentKind.File, it, "application/pdf", 4)
+            })
+        val text = row(1)
+        val report = row(2, "Report.pdf")
+        val notes = row(3, "Notes.pdf")
+        val blocked = row(4, "Restricted.pdf")
+        val rows = listOf(text, report, notes, blocked)
+        fun results(query: String, files: Boolean) = historyBrowserResult(rows, query, files) { it !== blocked }
+            .also { assertEquals(HistoryAvailability(3, 2), it.available) }.matches
+        assertEquals(listOf(notes, report, text), results("", false))
+        assertEquals(listOf(notes, report), results("chat", true))
+        assertEquals(listOf(report), results(" REPORT ", true))
+        assertTrue(results("restricted", false).isEmpty())
+        assertTrue(results("concealed", false).isEmpty())
+        val locked = historyBrowserResult(rows, "", false) { false }
+        assertEquals(HistoryAvailability(0, 0), locked.available)
+        assertTrue(locked.matches.isEmpty())
+    }
+
     private val owner = "@owner:example.test"
     private val peer = "@peer:example.test"
     private val room = MessengerRoom("!room:example.test", "Chat", peer, MessengerMembership.Joined,

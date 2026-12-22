@@ -94,4 +94,97 @@ class MessengerChatSearchUiTest {
         compose.onNodeWithText("Match 30").assertIsDisplayed()
         compose.onNodeWithText("Write a message").assertIsDisplayed()
     }
+
+    @Test fun olderSearchIsOptInAndPreviousPageContainsTheOriginalLiveResult() {
+        val owner = "@me:test.invalid"
+        val peer = "@other:test.invalid"
+        val room = MessengerRoom("!chat:test.invalid", "Travel", peer, MessengerMembership.Joined,
+            true, true, contactKeyRevision = ContactKeyRevision("test"))
+        val state = MessengerState(userId = owner, rooms = listOf(room),
+            connection = MessengerConnection.Synced, recovery = MessengerRecovery.Ready)
+        val policy = MessengerSafetyPolicy()
+        val rows = (1..301).map { number ->
+            MessengerMessage("\$event$number", peer, if (number <= 101) "Station $number" else "Other",
+                1_620_000_000_000L + number, false, MessengerDelivery.Received)
+        }
+        fun page(depth: InboxSearchDepth, after: InboxPageCursor? = null) = runBlocking {
+            var result = InboxMessagePage()
+            searchInboxMessages(owner, state.rooms, policy, null, "station", ChatSearchFilter.All,
+                read = { rows }, depth = depth, after = after, progress = { result = it })
+            result
+        }
+        val first = page(InboxSearchDepth.Extended)
+        val last = page(InboxSearchDepth.Extended, requireNotNull(first.next))
+        val recent = page(InboxSearchDepth.Recent)
+        val depth = mutableStateOf(InboxSearchDepth.Recent)
+        val number = mutableStateOf(1)
+        var selected: InboxJump? = null
+        compose.setContent {
+            VxTheme {
+                val results = if (depth.value == InboxSearchDepth.Recent) recent else if (number.value == 1) first else last
+                InboxMessageResults(state, state.rooms, emptyMap(), policy, "station", ChatSearchFilter.All,
+                    {}, false, {}, results, depth = depth.value, changeDepth = { depth.value = it; number.value = 1 },
+                    pageNumber = number.value, newer = { number.value-- }, older = { number.value++ },
+                    retry = {}, open = { selected = it.target })
+            }
+        }
+        compose.onNodeWithText("No matching messages").assertIsDisplayed()
+        compose.onNodeWithText("Search older messages").performClick()
+        compose.onNodeWithText("Station 101").assertIsDisplayed()
+        compose.onNodeWithText("Older results").performClick()
+        compose.onNodeWithText("Station 1").performClick()
+        compose.runOnIdle {
+            assertEquals(rows.first().id, selected?.event)
+            assertEquals(InboxSearchDepth.Extended, selected?.depth)
+        }
+        compose.onNodeWithText("Newer results").performClick()
+        compose.onNodeWithText("Station 101").assertIsDisplayed()
+        compose.onNodeWithText("Recent only").performClick()
+        compose.onNodeWithText("No matching messages").assertIsDisplayed()
+    }
+
+    @Test fun extendedInChatLoadNeedsATapAndKeepsTheSelectedEventAcrossPartialPages() {
+        val owner = "@me:test.invalid"
+        val peer = "@other:test.invalid"
+        val room = MessengerRoom("!earlier:test.invalid", "Travel", peer, MessengerMembership.Joined,
+            true, true, contactKeyRevision = ContactKeyRevision("test"))
+        fun row(n: Int) = MessengerMessage("\$event$n", peer, "Station $n", 1_620_000_000_000L + n,
+            false, MessengerDelivery.Received)
+        val rows = mutableStateOf(listOf(row(3)))
+        val requests = mutableListOf<Boolean>()
+        val actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> },
+            earlierSearch = { extended, done ->
+                requests += extended
+                if (requests.size == 1) {
+                    rows.value = listOf(row(2), row(3))
+                    done(EarlierSearchResult.More)
+                } else {
+                    rows.value = listOf(row(1), row(2), row(3))
+                    done(EarlierSearchResult.Start)
+                }
+            })
+        compose.setContent {
+            val state = MessengerState(userId = owner, rooms = listOf(room), selectedRoomId = room.id,
+                messages = rows.value, recovery = MessengerRecovery.Ready, connection = MessengerConnection.Synced)
+            VxTheme { Chat(state, {}, { _, _ -> }, {}, {}, {}, actions = actions) }
+        }
+        compose.onNodeWithContentDescription("Conversation options").performClick()
+        compose.onNodeWithText("Search conversation").performClick()
+        compose.onNodeWithText("Text, sender or filename").performTextInput("station")
+        fun expect(label: String) {
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("focused_search_result").assertIsDisplayed()
+        }
+        expect("1 of 1")
+        compose.runOnIdle { assertEquals(0, requests.size) }
+        compose.onNodeWithText("Load up to 500 earlier messages").performClick()
+        expect("1 of 2")
+        compose.onNodeWithContentDescription("Older match").performClick()
+        expect("2 of 2")
+        compose.onNodeWithContentDescription("Search earlier messages").performClick()
+        expect("2 of 3")
+        compose.runOnIdle { assertEquals(listOf(true, false), requests) }
+        compose.onNodeWithText("Start of conversation reached").assertIsDisplayed()
+        compose.onNodeWithText("Load up to 500 earlier messages").assertDoesNotExist()
+    }
 }

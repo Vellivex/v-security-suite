@@ -926,8 +926,22 @@ class MatrixRepository internal constructor(
         true
     }
 
-    suspend fun openRoom(roomId: String): Boolean = operation(false, "Could not open the conversation.") {
+    suspend fun openRoom(roomId: String): Boolean = openRoom(roomId, null)
+
+    internal suspend fun openInboxMessage(target: InboxJump): Boolean = openRoom(target.room, target)
+
+    private suspend fun openRoom(roomId: String, target: InboxJump?): Boolean = operation(false, "Could not open the conversation.") {
         val c = requireConnection()
+        fun checkSearchAccess(chat: MessengerRoom?) {
+            if (target == null) return
+            val current = state.value
+            if (closed || !c.blocksReady || !c.recoveryConfirmed || !erasure.permitsSessionAccess() ||
+                current.userId != c.client.userId() || current.selectedRoomId != null ||
+                current.recovery != MessengerRecovery.Ready || current.connection == MessengerConnection.SignedOut ||
+                chat == null || !target.current(c.client.userId(), chat, c.safety.policy, current.verification?.userId))
+                fail("This search result is no longer available.")
+        }
+        if (target != null) checkSearchAccess(state.value.rooms.singleOrNull { it.id == roomId })
         val room = requireRoom(c, roomId)
         room.use {
             val initial = roomSnapshot(c, it) ?: fail("This conversation is unavailable on this service.")
@@ -954,11 +968,13 @@ class MatrixRepository internal constructor(
                     } ?: fail("The contact changed. Open the conversation again.")
                 }
             } else initial
+            checkSearchAccess(info)
             updateSdkRoomSubscriptions(c, state.value.rooms, info.id.takeIf { joined })
             closeTimeline()
             mutableState.update { s -> s.copy(selectedRoomId = roomId, messages = emptyList(),
                 rooms = if (info === initial) s.rooms else s.rooms.map { item -> if (item.id == roomId) info else item }) }
-            if (joined && (!info.isGroup || info.canReadHistory)) attachTimeline(c, it, info)
+            if (joined && (!info.isGroup || info.canReadHistory))
+                attachTimeline(c, it, info, target?.depth ?: InboxSearchDepth.Recent)
         }
         true
     }
@@ -1325,23 +1341,39 @@ class MatrixRepository internal constructor(
     }
 
     suspend fun loadEarlierMessages(roomId: String): Boolean =
-        operation(false, "Could not load earlier messages. Check the connection and try again.") {
-            val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
-            if (slot.visibleLimit >= MAX_SEARCH_HISTORY) return@operation false
-            val policy = requireConnection().safety.policy
-            fun moreVisible() = slot.items.count { entry ->
+        searchEarlierMessages(roomId, extended = false) == EarlierSearchResult.More
+
+    internal suspend fun searchEarlierMessages(roomId: String, extended: Boolean): EarlierSearchResult =
+        operation(EarlierSearchResult.Retry, "Could not load earlier messages. Check the connection and try again.") {
+            val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation EarlierSearchResult.Retry
+            val c = requireConnection()
+            fun allowed(): Boolean {
+                val current = state.value
+                val chat = current.selectedRoom ?: return false
+                if (closed || connection !== c || opened !== slot || !erasure.permitsSessionAccess() ||
+                    current.userId != slot.ownUserId || chat.id != roomId) return false
+                return !extended || (c.blocksReady && c.recoveryConfirmed && slot.matches(chat) &&
+                    current.recovery == MessengerRecovery.Ready && current.connection != MessengerConnection.SignedOut &&
+                    c.safety.policy.visibleRoom(chat)?.inboxReadable(slot.ownUserId, current.verification?.userId) == true)
+            }
+            if (!allowed()) return@operation EarlierSearchResult.Retry
+            fun available() = slot.items.count { entry ->
                 entry?.visible == true && with(entry.message) {
-                    policy.allows(roomId, sender, id, timestampMillis)
+                    c.safety.policy.allows(roomId, sender, id, timestampMillis)
                 }
-            } > slot.visibleLimit
-            val hasCached = synchronized(slot) { moreVisible() }
-            val reachedStart = if (hasCached || slot.reachedStart) slot.reachedStart else slot.timeline.paginateBackwards(100u)
+            }
+            val plan = synchronized(slot) { earlierSearchPlan(slot.visibleLimit, available(), slot.reachedStart, extended) }
+            val reachedStart = if (plan.request == 0) slot.reachedStart else withTimeoutOrNull(20_000L) {
+                slot.timeline.paginateBackwards(plan.request.toUShort())
+            } ?: fail("Could not load earlier messages. Check the connection and try again.")
+            if (!allowed()) return@operation EarlierSearchResult.Retry
             synchronized(slot) {
+                if (slot.closed) return@synchronized EarlierSearchResult.Retry
                 slot.reachedStart = reachedStart
-                slot.visibleLimit = (slot.visibleLimit + 100).coerceAtMost(MAX_SEARCH_HISTORY)
+                slot.visibleLimit = plan.displayLimit
                 val rendered = visibleMessages(slot)
                 mutableState.update { if (it.selectedRoomId == roomId) it.copy(messages = rendered) else it }
-                slot.visibleLimit < MAX_SEARCH_HISTORY && (!slot.reachedStart || moreVisible())
+                earlierSearchResult(slot.visibleLimit, available(), slot.reachedStart)
             }
         }
 
@@ -1637,13 +1669,9 @@ class MatrixRepository internal constructor(
         require(caption.encodeToByteArray().size <= 1024)
         require(!viewOnce || (meta.allowsViewOnce() && caption.isEmpty()))
         require(mediaExpiry == null || (!viewOnce && meta.supportsMediaTimer()))
-        if (mediaExpiry != null && meta.kind == MessengerAttachmentKind.File) {
-            if (meta.isPrivatePdf()) {
-                // Recheck the actual send buffer, even if the review already showed a page.
-                val page = checkNotNull(privatePdfPage(appContext, meta, bytes, 0))
-                page.bitmap.recycle()
-            } else require(PrivateTextDocument.inspect(meta, bytes) != null)
-        }
+        // Recheck the actual send buffer, even if review already showed a page.
+        if (mediaExpiry != null && meta.kind == MessengerAttachmentKind.File)
+            require(privateDocumentReady(meta, bytes, null))
         val target = operation<Pair<Connection, OpenTimeline>?>(null, "Verify the conversation before attaching a file.") {
             val c = requireConnection()
             val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
@@ -1705,6 +1733,13 @@ class MatrixRepository internal constructor(
         }
     }
 
+    private suspend fun privateDocumentReady(meta: MessengerAttachment, bytes: ByteArray, deadline: Long?) =
+        validateTimedDocument(meta, bytes, deadline) {
+            val first = privatePdfPage(appContext, meta, bytes, 0) ?: return@validateTimedDocument false
+            first.bitmap.recycle()
+            true
+        }
+
     suspend fun readAttachment(roomId: String, messageId: String): ByteArray? =
         readMedia(roomId, messageId, openingOnce = false)
 
@@ -1712,34 +1747,36 @@ class MatrixRepository internal constructor(
         readMedia(roomId, messageId, openingOnce = true)
 
     private suspend fun readMedia(roomId: String, messageId: String, openingOnce: Boolean): ByteArray? =
-        mediaTransfer(null, "Could not verify or download this attachment.") {
-            val request = operation<MediaRead?>(null, "Reopen the verified conversation to download this attachment.") {
-                val c = requireConnection()
-                val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
-                val message = checkedMediaMessage(c, slot, messageId)
-                val meta = checkNotNull(message.message.attachment)
-                if (openingOnce != meta.viewOnce || (openingOnce &&
-                        (message.message.own || slot.receipts.contains(roomId, messageId)))) return@operation null
-                val session = c.client.session()
-                MediaRead(c, slot, checkNotNull(message.file), meta, message.message.expiresAt,
-                    session, auth.checkedBaseUrl(session.homeserverUrl), message.ticket?.claimFor(slot.ownUserId))
-            } ?: return@mediaTransfer null
-            val bytes = downloadMedia(request.session, request.origin, request.file, request.meta.size)
-            var released = false
-            try {
-                if (request.expiresAt != null && request.meta.kind == MessengerAttachmentKind.File &&
-                    PrivateTextDocument.inspect(request.meta, bytes) == null) return@mediaTransfer null
+        receiveAttachmentBytes { hold ->
+            mediaTransfer(false, "Could not verify or download this attachment.") {
+                val request = operation<MediaRead?>(null, "Reopen the verified conversation to download this attachment.") {
+                    val c = requireConnection()
+                    val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
+                    val message = checkedMediaMessage(c, slot, messageId)
+                    val target = AttachmentReadTarget(slot.ownUserId, slot.room, message.message)
+                    if (openingOnce != target.attachment.viewOnce || (openingOnce &&
+                            (message.message.own || slot.receipts.contains(roomId, messageId)))) return@operation null
+                    val session = c.client.session()
+                    MediaRead(c, slot, checkNotNull(message.file), target, session,
+                        auth.checkedBaseUrl(session.homeserverUrl), message.ticket?.claimFor(slot.ownUserId))
+                } ?: return@mediaTransfer false
+                val meta = request.target.attachment
+                val deadline = request.target.expiresAt
+                val bytes = downloadMedia(request.session, request.origin, request.file, meta.size, deadline)
+                hold(bytes, deadline)
+                if (deadline != null && meta.kind == MessengerAttachmentKind.File &&
+                    !privateDocumentReady(meta, bytes, deadline)) return@mediaTransfer false
                 if (openingOnce) {
-                    val claim = request.claim ?: return@mediaTransfer null
+                    val claim = request.claim ?: return@mediaTransfer false
                     val granted = claimForCurrentView(stillCurrent = {
                         operation(false, "The conversation changed during download.") {
                             currentMedia(request, messageId, openingOnce = true) != null &&
                                 !request.slot.receipts.contains(roomId, messageId)
                         }
                     }, claim = { viewOnceRequest(request.session, request.origin, claim).opt("granted") == true })
-                    if (!granted) return@mediaTransfer null
+                    if (!granted) return@mediaTransfer false
                 }
-                val allowed = operation(false, "The conversation changed during download.") {
+                operation(false, "The conversation changed during download.") {
                     val message = currentMedia(request, messageId, openingOnce) ?: return@operation false
                     if (openingOnce) {
                         if (message.message.own || !request.slot.receipts.consume(roomId, messageId)) return@operation false
@@ -1751,20 +1788,14 @@ class MatrixRepository internal constructor(
                     }
                     true
                 }
-                if (!allowed) return@mediaTransfer null
-                released = true
-                bytes
-            } finally {
-                if (!released) bytes.fill(0)
             }
         }
 
     private suspend fun currentMedia(request: MediaRead, messageId: String, openingOnce: Boolean): TimelineEntry? {
         if (connection !== request.connection || opened !== request.slot || state.value.recovery != MessengerRecovery.Ready) return null
         return checkedMediaMessage(request.connection, request.slot, messageId).takeIf { message ->
-            message.file?.sameAs(request.file) == true && message.message.attachment == request.meta &&
-                message.message.expiresAt == request.expiresAt && request.meta.viewOnce == openingOnce &&
-                (!openingOnce || !message.message.own)
+            message.file?.sameAs(request.file) == true && request.target.matches(state.value.selectedRoom, message.message) &&
+                request.target.attachment.viewOnce == openingOnce && (!openingOnce || !message.message.own)
         }
     }
 
@@ -1772,7 +1803,7 @@ class MatrixRepository internal constructor(
         requireRoom(c, slot.room.id).use { room ->
             val current = roomSnapshot(c, room)
             if (current == null || !slot.matches(current) || room.latestEncryptionState() != EncryptionState.ENCRYPTED ||
-                (if (current.isGroup) !current.canReadHistory else !current.peerVerified)
+                !current.allowsMediaRead() || current.contactKeyRevision != slot.room.contactKeyRevision
             ) fail("Verify the conversation before downloading attachments.")
         }
         return synchronized(slot) { slot.items.lastOrNull { it?.message?.id == messageId && it.file != null &&
@@ -1799,7 +1830,7 @@ class MatrixRepository internal constructor(
         }
 
     private class MediaRead(val connection: Connection, val slot: OpenTimeline, val file: MatrixMediaFile,
-        val meta: MessengerAttachment, val expiresAt: Long?, val session: org.matrix.rustcomponents.sdk.Session,
+        val target: AttachmentReadTarget, val session: org.matrix.rustcomponents.sdk.Session,
         val origin: String, val claim: JSONObject?)
 
     private fun fitsTextOrCipherPackage(text: String): Boolean =
@@ -3506,7 +3537,8 @@ class MatrixRepository internal constructor(
      * paginate, subscribe to typing, mark as read, offer a call or retry missing keys.
      * Query text never enters this function. No result is saved to disk.
      */
-    internal suspend fun localInboxMessages(owner: String, room: MessengerRoom, preview: Boolean = false):
+    internal suspend fun localInboxMessages(owner: String, room: MessengerRoom, preview: Boolean = false,
+        depth: InboxSearchDepth = InboxSearchDepth.Recent):
         List<MessengerMessage>? = withContext(Dispatchers.IO) {
         fun current(c: Connection): Boolean {
             val state = this@MatrixRepository.state.value
@@ -3524,7 +3556,10 @@ class MatrixRepository internal constructor(
                 val c = connection?.takeIf(::current) ?: return@withContext null
                 val receipts = sessionStore.viewOnceReceipts(c.storeId)
                 val timeline = requireRoom(c, room.id).use { it.timeline() }
-                c to OpenTimeline(room, owner, timeline, c.groupCallOrigins, receipts).apply { historyScan = true }
+                c to OpenTimeline(room, owner, timeline, c.groupCallOrigins, receipts).apply {
+                    historyScan = true
+                    if (!preview) visibleLimit = depth.limit
+                }
             }
             try {
                 val initial = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -3557,7 +3592,7 @@ class MatrixRepository internal constructor(
         slot.closed = true
         if (slot.historyFailed) return@synchronized null
         val visible = visibleMessages(slot)
-        val candidates = if (preview) visible.takeLast(1) else visible.takeLast(MAX_VISIBLE_MESSAGES)
+        val candidates = if (preview) visible.takeLast(1) else visible.takeLast(slot.visibleLimit)
         // A local echo may temporarily share a server event ID.
         // Suppress ambiguous rows until the remote event replaces it.
         val server = HashSet<String>()
@@ -3793,9 +3828,13 @@ class MatrixRepository internal constructor(
             writer.finish(unavailable)
         }
 
-    private suspend fun attachTimeline(c: Connection, room: Room, info: MessengerRoom) {
+    private suspend fun attachTimeline(c: Connection, room: Room, info: MessengerRoom,
+        depth: InboxSearchDepth = InboxSearchDepth.Recent) {
         val timeline = room.timeline()
         val slot = OpenTimeline(info, c.client.userId(), timeline, c.groupCallOrigins, sessionStore.viewOnceReceipts(c.storeId))
+        // Use the same bounded window before the SDK delivers its first update.
+        // Opening a result never asks the server for older pages.
+        slot.visibleLimit = depth.limit
         opened = slot
         try {
             slot.typingListener = room.subscribeToTypingNotifications(object : TypingNotificationsListener {
@@ -4829,8 +4868,7 @@ class MatrixRepository internal constructor(
         const val REACTION_FIELD = "com.vellivex.reaction"
         const val REACTION_FALLBACK = "Reacted to a message"
         const val MAX_TEXT_BYTES = 4_096
-        const val MAX_VISIBLE_MESSAGES = 200
-        const val MAX_SEARCH_HISTORY = 5000
+        const val MAX_VISIBLE_MESSAGES = INBOX_RECENT_MESSAGES
 
         fun sameRoomRoster(room: MessengerRoom, current: MessengerRoom): Boolean = current.id == room.id &&
             current.membership == MessengerMembership.Joined && current.encrypted && current.isGroup == room.isGroup && current.selfNotes == room.selfNotes &&

@@ -742,6 +742,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                             }
                         },
                         earlier = { done -> model.run { done(loadEarlierMessages(roomId)) } },
+                        earlierSearch = { extended, done -> model.run { done(searchEarlierMessages(roomId, extended)) } },
                         setPinned = { pinned -> model.run { setConversationPinned(roomId, pinned) } },
                         pinMessage = { id, value, duration -> model.run { pinMessage(roomId, id, value, duration) } },
                     )
@@ -1500,13 +1501,17 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var jump by remember(inbox, account, roomId) {
         mutableStateOf(inbox?.searchJump?.takeIf { it.room == roomId && account == inbox.owner })
     }
-    var highlight by remember(account, roomId) { mutableStateOf<String?>(null) }
+    var highlight by remember(account, roomId) { mutableStateOf<InboxJump?>(null) }
+    var unavailableResult by remember(account, roomId) { mutableStateOf(false) }
     LaunchedEffect(jump) {
         jump?.let {
             inbox?.consumeJump(it)
             // A redaction or cache change can remove a result as its chat opens.
             kotlinx.coroutines.delay(5_000L)
-            jump = null
+            if (jump === it) {
+                unavailableResult = true
+                jump = null
+            }
         }
     }
     LaunchedEffect(highlight) {
@@ -1527,15 +1532,19 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         if (position >= 0) chatScope.launch { list.scrollToItem(position + 1) }
     }
     // Follow new replies even at the visible-message limit and after the keyboard resizes the list.
-    val jumpPosition = jump?.match(account.orEmpty(), room, timeline, state.verification?.userId) ?: -1
+    fun resultPosition(target: InboxJump): Int {
+        if (account == null) return -1
+        return target.match(account, room, timeline, state.verification?.userId, inbox?.repository?.safetyPolicy(account))
+    }
+    val jumpPosition = jump?.let(::resultPosition) ?: -1
     LaunchedEffect(state.selectedRoomId, timeline.size, latestMessage, viewportSize, searching, jump, jumpPosition) {
-        if (searching) { jump = null; highlight = null }
+        if (searching) { jump = null; highlight = null; unavailableResult = false }
         if (!searching && timeline.isNotEmpty() && viewportSize.height > 0) {
             if (jump != null) {
                 if (jumpPosition < 0) return@LaunchedEffect
                 val id = timeline[jumpPosition].id
                 searchAnchor = id to latestMessage?.id
-                highlight = id
+                highlight = jump
                 jump = null
             }
             val anchor = searchAnchor?.takeIf { it.second == latestMessage?.id }?.first
@@ -1566,7 +1575,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 searchAnchor = selected?.let { it to latestMessage?.id }
                 searching = false
             }
-        } else highlight
+        } else highlight?.takeIf { resultPosition(it) >= 0 }?.event
         if (!searching) Row(Modifier.fillMaxWidth().background(Surface)
             .padding(horizontal = 4.dp, vertical = if (short) 2.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to messages", tint = VxWhite) }
@@ -1694,6 +1703,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Notifications") },
                         leadingIcon = { Icon(Icons.Outlined.Notifications, null, tint = Accent) }, onClick = { options = false; muteSettings = true })
                 }
+            }
+        }
+        if (unavailableResult && !searching) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("This search result is no longer available.", color = VxMuted,
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+                TextButton(onClick = { unavailableResult = false }) { Text("Dismiss") }
             }
         }
         if (room != null && room.contactComparison.requiresCheck) {

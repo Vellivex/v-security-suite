@@ -4,6 +4,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -92,6 +93,7 @@ private fun EncryptedHistoryPanel(
     var copies by remember { mutableStateOf<List<HistoryChoice>?>(null) }
     var transferJob by remember { mutableStateOf<Job?>(null) }
     var missingMedia by remember { mutableStateOf<Pair<HistoryCount, CompletableDeferred<Boolean>>?>(null) }
+    var phoneReview by remember { mutableStateOf<HistoryPhoneReview?>(null) }
     val toPhone = selection?.toPhone == true
     val includeRestored = selection?.action == HistoryAction.ExportWithRestored
     val exporting = selection?.action == HistoryAction.Export || includeRestored
@@ -170,13 +172,27 @@ private fun EncryptedHistoryPanel(
                 }
                 if (request.toPhone) {
                     val file = checkNotNull(outcome.phoneFile)
-                    if (lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) {
-                        file.stop()
-                        return@launch
-                    }
-                    openPhoneShare(context, file)
-                    // Return to the access control even if the user dismisses the chooser.
-                    finishedShare()
+                    var declined = false
+                    val offered = offerHistoryFile(current = {
+                        lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED && request.valid() &&
+                            request.store == repository.historyStoreId(owner) &&
+                            (!exporting || (repository.state.value.connection == MessengerConnection.Synced &&
+                                repository.blockSync.value.current))
+                    }, confirm = {
+                        // Saved copies already have a verified totals screen and a confirmation.
+                        if (!exporting) true else {
+                            input = ""; localInput = ""; visible = false
+                            val review = HistoryPhoneReview(outcome.summary, file.size,
+                                outcome.restoredAdded.takeIf { includeRestored }, outcome.restoredExcluded)
+                            phoneReview = review
+                            val answer = try { withTimeoutOrNull(120_000L) { review.decision.await() } }
+                                finally { phoneReview = null }
+                            declined = answer == false
+                            answer == true
+                        }
+                    }, share = { openPhoneShare(context, file) }, discard = file::stop)
+                    if (offered || declined) finishedShare()
+                    else error = "The transfer expired or lost access. Nothing was shared. Prepare the backup again."
                     return@launch
                 }
                 completed = outcome
@@ -217,6 +233,7 @@ private fun EncryptedHistoryPanel(
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 when {
+                    busy && phoneReview != null -> HistoryPhoneReviewPanel(checkNotNull(phoneReview))
                     busy && missingMedia != null -> {
                         val (counts, answer) = checkNotNull(missingMedia)
                         HistoryMediaConfirmation(counts) { answer.complete(it) }
@@ -290,7 +307,10 @@ private fun EncryptedHistoryPanel(
                         retry = { input = ""; error = null; copies = null },
                         chooseFiles = { select(HistoryAction.Import, sendFile = toPhone) }, toPhone = toPhone,
                         restore = { chosen -> transfer(selection, chosen) })
-                    history != null -> {
+                    history != null -> HistoryBrowser(owner, state, repository, archiveKey, history,
+                        save = { select(HistoryAction.SaveAttachment, it) }) {
+                        if (selection.action == HistoryAction.Import)
+                            Text("Restored on this phone. Live chats stay unchanged. Check your messages and open a few attachments before retiring the old phone.")
                         if (combining) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
                         if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {
                             Text("Show local copies alongside live messages until you leave the app. Sender details come from the backup. Nothing is sent to other people.")
@@ -299,8 +319,6 @@ private fun EncryptedHistoryPanel(
                                 close()
                             }) { Text("Show in verified chats") }
                         }
-                        HistoryBrowser(owner, state, repository, archiveKey, history,
-                            save = { select(HistoryAction.SaveAttachment, it) })
                     }
                     result != null -> {
                         if (exporting) {
@@ -352,29 +370,22 @@ private fun EncryptedHistoryPanel(
                             if (selection.action == HistoryAction.SaveAttachment) Text("Saving this attachment makes an unencrypted copy outside Messenger.")
                         }
                         if (combining || includeRestored) {
-                            OutlinedTextField(localInput, { if (it.length <= 96) localInput = it },
-                                label = { Text("Current local archive code") },
-                                visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                                modifier = Modifier.fillMaxWidth())
+                            HistoryCodeField("Current local archive code", localInput, visible, 64) { localInput = it }
                         }
-                        OutlinedTextField(input, { if (it.length <= 96) input = it },
-                            label = { Text(when {
-                                confirmFullCode -> "Confirm new backup code"
-                                exporting -> "Last 8 characters"
-                                combining -> "Incoming backup code"
-                                else -> "Backup code"
-                            }) },
-                            visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                            modifier = Modifier.fillMaxWidth())
+                        val label = when {
+                            confirmFullCode -> "Confirm new backup code"
+                            exporting -> "Last 8 characters"
+                            combining -> "Incoming backup code"
+                            else -> "Backup code"
+                        }
+                        HistoryCodeField(label, input, visible, if (exporting && !confirmFullCode) 8 else 64) { input = it }
                         if (confirmFullCode && normalizeHistoryCode(input).length >= 64 && !confirmedHistoryCode(generated, input))
                             Text("The new code does not match.", color = MaterialTheme.colorScheme.error)
                         if (includeRestored && archiveKey == key)
                             Text("Enter the previous code for the archive on this phone.", color = MaterialTheme.colorScheme.error)
                         TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide code" else "Show code") }
                         Button(onClick = { transfer(selection) }, enabled = valid) {
-                            Text(if (toPhone && exporting) "Encrypt and choose transfer app" else when (selection.action) {
+                            Text(if (toPhone && exporting) "Encrypt and review backup" else when (selection.action) {
                                 HistoryAction.Schedule -> "Enable daily backups"
                                 HistoryAction.Export -> "Encrypt and save"
                                 HistoryAction.ExportWithRestored -> "Verify and save both histories"
@@ -394,6 +405,27 @@ private fun EncryptedHistoryPanel(
                 }
             }
         }
+    }
+}
+
+// Entry feedback is based only on what the user typed. Existing code checks still govern every action.
+internal fun historyCodeHint(input: String, expected: Int): String {
+    val typed = normalizeHistoryCode(input)
+    return when {
+        typed.any { it !in '0'..'9' && it !in 'a'..'f' } -> "Use digits 0–9 and letters A–F. Spaces and hyphens are optional."
+        typed.length > expected -> "Too many characters. Enter exactly $expected."
+        else -> "${typed.length} of $expected characters"
+    }
+}
+
+@Composable
+private fun HistoryCodeField(label: String, input: String, visible: Boolean, expected: Int, edit: (String) -> Unit) {
+    CompositionLocalProvider(androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides null) {
+        OutlinedTextField(input, { if (it.length <= 96) edit(it) },
+            label = { Text(label) }, supportingText = { Text(historyCodeHint(input, expected)) },
+            visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+            modifier = Modifier.fillMaxWidth())
     }
 }
 
@@ -458,13 +490,49 @@ internal fun HistoryRecoveryResults(
     }
 }
 
+internal data class HistoryAvailability(val messages: Int, val attachments: Int)
+internal class HistoryBrowserResult(val available: HistoryAvailability, val matches: List<HistoryLine>)
+
+// Count only eligible rows, before applying the local search. Changing a query should
+// never make a successful restore look incomplete or reveal a hidden row's metadata.
+internal fun historyBrowserResult(rows: List<HistoryLine>, query: String, filesOnly: Boolean,
+    allowed: (HistoryLine) -> Boolean): HistoryBrowserResult {
+    val needle = query.trim()
+    var messages = 0
+    var attachments = 0
+    val matches = rows.filter { row ->
+        if (!allowed(row)) return@filter false
+        messages++
+        if (row.attachment != null) attachments++
+        (!filesOnly || row.attachment != null) && (row.title.contains(needle, true) || row.matchesHistory(needle))
+    }.sortedByDescending { it.time }
+    return HistoryBrowserResult(HistoryAvailability(messages, attachments), matches)
+}
+
+@Composable
+internal fun HistoryAvailabilityPanel(counts: HistoryCount, available: HistoryAvailability) {
+    Surface(Modifier.fillMaxWidth(), color = VxRaised, contentColor = VxWhite, shape = MaterialTheme.shapes.large) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Read-only history", style = MaterialTheme.typography.titleMedium)
+            Text("Messages available · ${available.messages} of ${counts.messages}")
+            Text("Attachments available · ${available.attachments} of ${counts.attachments}")
+            if (counts.unavailable > 0)
+                Text("Media messages left out at backup time · ${counts.unavailable}", color = VxCoral)
+            if (available.messages < counts.messages)
+                Text("Some messages are hidden. Check sync and contact verification. Privacy settings can also limit what appears.",
+                    style = MaterialTheme.typography.bodySmall, color = VxMuted)
+        }
+    }
+}
+
 @Composable
 private fun ColumnScope.HistoryBrowser(
     owner: String, state: MessengerState, repository: MatrixRepository, code: String,
-    history: HistoryIndex, save: (HistoryLine) -> Unit,
+    history: HistoryIndex, save: (HistoryLine) -> Unit, actions: @Composable () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    var selected by remember { mutableStateOf<HistoryLine?>(null) }
+    var filesOnly by remember { mutableStateOf(false) }
+    val list = rememberLazyListState()
     val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     val status by repository.blockSync.collectAsState()
     val store = repository.historyStoreId(owner)
@@ -472,22 +540,21 @@ private fun ColumnScope.HistoryBrowser(
     val permissions = remember(history, state.rooms, state.connection, status, store, policy) {
         repository.restoredAccess(owner, history.storeId)
     }
-    var filtered by remember(history, permissions, query) { mutableStateOf<List<HistoryLine>?>(null) }
-    LaunchedEffect(history, permissions, query) {
-        val needle = query.trim()
-        filtered = withContext(Dispatchers.Default) {
-            history.rows.filter { row ->
+    var selected by remember(history) { mutableStateOf<HistoryLine?>(null) }
+    var available by remember(history, permissions) { mutableStateOf<HistoryAvailability?>(null) }
+    var filtered by remember(history, permissions, query, filesOnly) { mutableStateOf<List<HistoryLine>?>(null) }
+    LaunchedEffect(history, permissions, query, filesOnly) {
+        val result = withContext(Dispatchers.Default) {
+            historyBrowserResult(history.rows, query, filesOnly) { row ->
                 ensureActive()
-                permissions[row.room]?.allows(row) == true && repository.historyAllowed(owner, row) &&
-                    (row.title.contains(needle, true) || row.matchesHistory(needle))
-            }.sortedByDescending { it.time }
+                permissions[row.room]?.allows(row) == true && repository.historyAllowed(owner, row)
+            }
         }
+        selected?.let { if (it !in result.matches) selected = null }
+        available = result.available
+        filtered = result.matches
     }
     val rows = filtered.orEmpty()
-    if (filtered == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-    else Text("Read-only history · " + rows.size + " of " + history.rows.size + " messages")
-    if (history.counts.unavailable > 0) Text("Media messages unavailable at backup time: " + history.counts.unavailable)
-    if (filtered != null && rows.isEmpty() && query.isEmpty()) Text("Sync your chats and verify your contacts to see eligible messages.")
     val row = selected
     if (row != null && row in rows && row.attachment != null && repository.historyAllowed(owner, row)) {
         val attachment = row.attachment
@@ -509,9 +576,28 @@ private fun ColumnScope.HistoryBrowser(
         }
         OutlinedButton(enabled = preview != null, onClick = { save(row) }) { Text("Save a copy…") }
     } else {
-        OutlinedTextField(query, { query = it.take(120) }, label = { Text("Search history") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(Modifier.weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item("summary") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    available?.let { HistoryAvailabilityPanel(history.counts, it) }
+                    actions()
+                }
+            }
+            item("search") {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompositionLocalProvider(androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides null) {
+                        OutlinedTextField(query, { query = it.take(120) }, label = { Text("Search history") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+                    }
+                    if (history.counts.attachments > 0)
+                        FilterChip(selected = filesOnly, onClick = { filesOnly = !filesOnly }, label = { Text("Attachments only") })
+                    if (filtered == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else if (query.isNotBlank() || filesOnly)
+                        Text(if (rows.isEmpty()) "No matching items." else "Matching items · ${rows.size}",
+                            style = MaterialTheme.typography.bodySmall)
+                }
+            }
             items(rows, key = { "${it.room.length}:${it.room}${it.id}" }) { message ->
                 if (repository.historyAllowed(owner, message)) {
                     Card(Modifier.fillMaxWidth()) {

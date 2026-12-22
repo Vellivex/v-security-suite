@@ -87,7 +87,7 @@ internal class InboxController(
         launch {
             try {
                 if (searchJump === target && repository.state.value.selectedRoomId == null)
-                    repository.openRoom(target.room)
+                    repository.openInboxMessage(target)
             } finally {
                 if (repository.state.value.selectedRoomId != target.room) consumeJump(target)
             }
@@ -367,16 +367,16 @@ internal fun RoomInboxMenu(room: MessengerRoom, inbox: InboxController) {
         IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp).semantics {
             contentDescription = "Conversation options for ${room.title}"
         }) { Text("•••", color = VxMuted) }
-        DropdownMenu(expanded = show, onDismissRequest = { show = false }) {
-            if (canEdit) DropdownMenuItem(text = { Text("Nickname and note") }, enabled = !inbox.writing, onClick = {
+        DropdownMenu(expanded = show, onDismissRequest = { show = false }, containerColor = VxRaised) {
+            if (canEdit) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nickname and note") }, enabled = !inbox.writing, onClick = {
                 show = false
                 editContact = true
             })
-            DropdownMenuItem(text = { Text(if (room.archived) "Unarchive" else "Archive") }, onClick = {
+            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (room.archived) "Unarchive" else "Archive") }, onClick = {
                 show = false
                 scope.launch { inbox.repository.changeInboxStatus(room.id, archived = !room.archived) }
             })
-            DropdownMenuItem(text = { Text(if (room.unread) "Mark as read" else "Mark as unread") }, onClick = {
+            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (room.unread) "Mark as read" else "Mark as unread") }, onClick = {
                 show = false
                 scope.launch { inbox.repository.changeInboxStatus(room.id, unread = !room.unread) }
             })

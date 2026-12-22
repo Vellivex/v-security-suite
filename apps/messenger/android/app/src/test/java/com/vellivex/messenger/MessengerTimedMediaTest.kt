@@ -222,4 +222,28 @@ class MessengerTimedMediaTest {
             assertNull(read(event, 1000L + millis))
         }
     }
+
+    @Test fun timedPdfAndCaptionNeverReachInboxSearchOrPreviewsOnEitherSide() {
+        val me = "@me:test.invalid"
+        val contact = "@peer:test.invalid"
+        val room = MessengerRoom("!chat:test.invalid", "Contact", contact, MessengerMembership.Joined,
+            encrypted = true, peerVerified = true, contactKeyRevision = ContactKeyRevision("fixture"))
+        val file = meta("application/pdf").copy(size = 4096L, name = "sensitive.pdf")
+        val policy = MessengerSafetyPolicy()
+        for (own in listOf(false, true)) {
+            val event = MessengerMessage("\$pdf", if (own) me else contact, "Private invoice", 1_000L, own,
+                if (own) MessengerDelivery.Sent else MessengerDelivery.Received, file, expiresAt = 2_000L)
+            assertNull(inboxProjection(me, room, event, policy, preview = false, now = 1_500L))
+            val preview = requireNotNull(inboxProjection(me, room, event, policy, preview = true, now = 1_500L))
+            assertEquals("", preview.text)
+            assertEquals("", preview.attachment?.name)
+            assertEquals("", preview.attachment?.mimeType)
+            assertEquals(0L, preview.attachment?.size)
+            assertNull(inboxProjection(me, room, event, policy, preview = true, now = 2_000L))
+            assertTrue(searchChatMessages(listOf(event), "", ChatSearchFilter.Files).isEmpty())
+            assertFalse(event.canShowDeviceDelivery() || event.canExportAttachment() || event.canForward() || event.eligibleForHistory())
+            assertFalse(replySummary(event).contains(file.name))
+            assertFalse(replySummary(event).contains(event.text))
+        }
+    }
 }

@@ -4,9 +4,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.util.PriorityQueue
 
 internal const val INBOX_SEARCH_LIMIT = 100
 internal const val INBOX_QUERY_LIMIT = 128
+internal const val INBOX_RECENT_MESSAGES = 200
+
+internal enum class InboxSearchDepth(val limit: Int) {
+    Recent(INBOX_RECENT_MESSAGES), Extended(1_000)
+}
+
+// A page boundary holds no excerpt or query. Room and event IDs break ties
+// between messages arriving at the same millisecond, even across chats.
+internal class InboxPageCursor(val timestamp: Long, val room: String, val event: String)
+private val pageOrder = compareByDescending<InboxPageCursor> { it.timestamp }.thenBy { it.room }.thenBy { it.event }
+private val hitOrder = Comparator<InboxMessageHit> { left, right -> pageOrder.compare(left.cursor, right.cursor) }
 
 /** Only the existing trusted timeline can supply these rows. Never retain a sensitive
  * body for an inbox preview or make a disappearing or view-once message searchable. */
@@ -16,7 +28,7 @@ internal fun inboxProjection(
 ): MessengerMessage? {
     if (InboxRecent.from(owner, room, row, policy, showText = false, now = now) == null) return null
     val message = policy.incomingTimers.applyTo(room, row, now)
-    if (!preview) return message.takeIf { it.eligibleForHistory() && it.location == null }
+    if (!preview) return message.takeIf { it.eligibleForHistory() && !it.bodyCovered && it.location == null }
     if (message.expiresAt == null && message.attachment?.viewOnce != true && !message.openedHere) return message
     return MessengerMessage(message.id, message.sender, "", message.timestampMillis, message.own, message.delivery,
         attachment = message.attachment?.let { MessengerAttachment(it.kind, "", "", 0L, viewOnce = it.viewOnce) },
@@ -25,27 +37,38 @@ internal fun inboxProjection(
 
 /** A jump carries no search text or message content. Only live, eligible events
  * can be highlighted, even if an imported history record claims the same ID. */
-internal class InboxJump(val room: String, val event: String) {
-    fun match(owner: String, chat: MessengerRoom?, timeline: List<ChatTimelineItem>, verifying: String?): Int {
-        if (chat == null || chat.id != room || !chat.inboxReadable(owner, verifying)) return -1
-        return timeline.indexOfFirst {
-            it is ChatTimelineItem.Live && it.id == event && it.message.eligibleForHistory()
-        }
+internal class InboxJump(
+    val room: String, val event: String, val sender: String, val timestamp: Long, val depth: InboxSearchDepth,
+    private val access: InboxRecent, private val incomingText: Boolean,
+) {
+    fun current(owner: String, chat: MessengerRoom, policy: MessengerSafetyPolicy, verifying: String?): Boolean =
+        chat.id == room && access.current(owner, chat, policy, verifying, System.currentTimeMillis()) &&
+            (!incomingText || policy.incomingTimers.deadline(room, timestamp) == null)
+
+    fun match(owner: String, chat: MessengerRoom?, timeline: List<ChatTimelineItem>, verifying: String?,
+        policy: MessengerSafetyPolicy?): Int {
+        if (chat == null || policy == null || !current(owner, chat, policy, verifying)) return -1
+        val index = timeline.indexOfFirst { it is ChatTimelineItem.Live && it.id == event }
+        if (index < 0 || timeline.indexOfLast { it is ChatTimelineItem.Live && it.id == event } != index) return -1
+        val row = (timeline[index] as ChatTimelineItem.Live).message
+        if (row.sender != sender || row.timestampMillis != timestamp ||
+            inboxProjection(owner, chat, row, policy, preview = false) == null) return -1
+        return index
     }
 }
 
-internal class InboxMessageHit(
-    val target: InboxJump, val sender: String, val timestamp: Long, val excerpt: String,
-    private val access: InboxRecent, private val incomingText: Boolean,
-) {
+internal class InboxMessageHit(val target: InboxJump, val excerpt: String) {
+    val sender get() = target.sender
+    val timestamp get() = target.timestamp
+    val cursor = InboxPageCursor(timestamp, target.room, target.event)
     fun current(owner: String, room: MessengerRoom, policy: MessengerSafetyPolicy, verifying: String?): Boolean =
-        room.id == target.room && access.current(owner, room, policy, verifying, System.currentTimeMillis()) &&
-            (!incomingText || policy.incomingTimers.deadline(room.id, timestamp) == null)
+        target.current(owner, room, policy, verifying)
 }
 
 internal class InboxMessagePage(
     val hits: List<InboxMessageHit> = emptyList(), val scanned: Int = 0,
     val unavailable: Int = 0, val total: Int = 0,
+    val next: InboxPageCursor? = null,
 )
 
 private val breaks = Regex("[\\s\\p{Cc}\\u2028-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]+")
@@ -64,7 +87,7 @@ private fun excerpt(value: String, needle: String): String? {
 }
 
 private fun MessengerMessage.matchInbox(needle: String, filter: ChatSearchFilter): String? {
-    if (!eligibleForHistory() || location != null) return null
+    if (!eligibleForHistory() || bodyCovered || location != null) return null
     val display = parseChatDisplay(text).text
     // Check links in the rendered text so a concealed URL cannot reveal itself by matching a filter.
     if (!filter.accepts(if (filter == ChatSearchFilter.Links) copy(text = display) else this)) return null
@@ -78,36 +101,44 @@ internal suspend fun searchInboxMessages(
     owner: String, rooms: List<MessengerRoom>, policy: MessengerSafetyPolicy, verifying: String?,
     query: String, filter: ChatSearchFilter,
     read: suspend (MessengerRoom) -> List<MessengerMessage>?,
+    depth: InboxSearchDepth = InboxSearchDepth.Recent, after: InboxPageCursor? = null,
     progress: (InboxMessagePage) -> Unit,
 ) {
     val needle = inboxSearchNeedle(query)
     if (needle.isEmpty()) return
-    val results = mutableListOf<InboxMessageHit>()
+    // Keep only the current page, even if a very broad term matches every row.
+    val results = PriorityQueue(INBOX_SEARCH_LIMIT, hitOrder.reversed())
     var unavailable = 0
     var total = 0
+    var remaining = 0
     val eligible = rooms.distinctBy { it.id }.filter { policy.visibleRoom(it)?.inboxReadable(owner, verifying) == true }
     for ((index, room) in eligible.withIndex()) {
         currentCoroutineContext().ensureActive()
         val rows = read(room)
         if (rows == null) unavailable++ else {
-            val matches = withContext(Dispatchers.Default) {
+            withContext(Dispatchers.Default) {
                 val seen = hashSetOf<String>()
-                rows.asReversed().mapNotNull { row ->
+                for (row in rows.takeLast(depth.limit).asReversed()) {
                     ensureActive()
-                    val text = row.matchInbox(needle, filter) ?: return@mapNotNull null
-                    val access = InboxRecent.from(owner, room, row, policy, showText = false) ?: return@mapNotNull null
-                    if (access.expiresAt != null || !seen.add(row.id)) return@mapNotNull null
-                    InboxMessageHit(InboxJump(room.id, row.id), row.sender, row.timestampMillis, text, access,
+                    val text = row.matchInbox(needle, filter) ?: continue
+                    val access = InboxRecent.from(owner, room, row, policy, showText = false) ?: continue
+                    if (access.expiresAt != null || !seen.add(row.id)) continue
+                    total++
+                    val target = InboxJump(room.id, row.id, row.sender, row.timestampMillis, depth, access,
                         incomingText = room.peerId == row.sender && row.attachment == null && row.poll == null)
+                    val hit = InboxMessageHit(target, text)
+                    if (after != null && pageOrder.compare(hit.cursor, after) <= 0) continue
+                    remaining++
+                    results.add(hit)
+                    if (results.size > INBOX_SEARCH_LIMIT) results.poll()
                 }
             }
-            total += matches.size
-            results.addAll(matches)
-            results.sortByDescending { it.timestamp }
-            if (results.size > INBOX_SEARCH_LIMIT) results.subList(INBOX_SEARCH_LIMIT, results.size).clear()
         }
         currentCoroutineContext().ensureActive()
-        if (index == eligible.lastIndex || index % 4 == 0)
-            progress(InboxMessagePage(results.toList(), index + 1, unavailable, total))
+        if (index == eligible.lastIndex || index % 4 == 0) {
+            val hits = results.sortedWith(hitOrder)
+            val next = if (index == eligible.lastIndex && remaining > INBOX_SEARCH_LIMIT) hits.last().cursor else null
+            progress(InboxMessagePage(hits, index + 1, unavailable, total, next))
+        }
     }
 }

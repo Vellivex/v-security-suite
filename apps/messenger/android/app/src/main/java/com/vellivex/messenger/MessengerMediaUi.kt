@@ -64,9 +64,6 @@ internal class ChatMediaActions(
 )
 private data class MediaRead(val event: MessengerMessage, val export: Uri? = null)
 
-internal fun MessengerRoom?.allowsMediaRead(): Boolean = this != null && encrypted && membership == MessengerMembership.Joined &&
-    (if (isGroup) canReadHistory else peerVerified)
-
 internal fun mediaDetails(attachment: MessengerAttachment): String {
     val size = if (attachment.size < 1024 * 1024) "${(attachment.size.coerceAtLeast(0) + 1023) / 1024} KiB"
         else java.lang.String.format(java.util.Locale.ROOT, "%.1f MiB", attachment.size / 1_048_576.0)
@@ -113,8 +110,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var timerUnavailable by remember(owner, room) { mutableStateOf(false) }
     val mediaExpiry = mediaChoice?.duration
     fun selectTimer(value: ChatExpiry?) { mediaChoice = ChatTimerChoice(value); timerUnavailable = false }
-    var onceViewer by remember { mutableStateOf<MessengerAttachment?>(null) }
-    var openedId by remember { mutableStateOf<String?>(null) }
+    var opened by remember { mutableStateOf<AttachmentReadTarget?>(null) }
+    val openedId = opened?.id
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var confirmation by remember { mutableStateOf<MediaRead?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -128,7 +125,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         keptSound = false
         draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false; mediaChoice = null; timerUnavailable = false
     }
-    fun clearPreview() { previewBytes?.fill(0); previewBytes = null; openedId = null; onceViewer = null }
+    fun clearPreview() { previewBytes?.fill(0); previewBytes = null; opened = null }
     fun clearUi() {
         runningJob?.cancel(); runningJob = null; progress = null
         choosing = false; gifCatalog = false; browsing = null; recording = false; notice = null; confirmation = null
@@ -138,9 +135,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         clearDraft(); clearPreview()
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
-    val timedPreview = openedId?.let { id -> state.messages.firstOrNull { it.id == id }?.expiresAt }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
-        if (onceViewer != null || photosTarget != null || timedPreview != null || clipSelection != null) clearUi()
+        if (opened?.attachment?.viewOnce == true || photosTarget != null || opened?.expiresAt != null || clipSelection != null) clearUi()
     }
     LaunchedEffect(photosTarget, state.userId, state.selectedRoom, state.canSend) {
         if (photosTarget?.matches(state) == false) clearUi()
@@ -156,15 +152,24 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     LaunchedEffect(state.selectedRoom.allowsMediaRead()) {
         if (!state.selectedRoom.allowsMediaRead()) clearUi()
     }
-    LaunchedEffect(openedId, state.messages) {
-        val id = openedId ?: return@LaunchedEffect
-        if (state.messages.none { it.id == id && it.liveAttachment() }) clearUi()
+    // Keep the original deadline even if the timeline drops or replaces the event.
+    val preview = opened
+    val currentPreview = preview?.takeIf { it.current(state) }
+    LaunchedEffect(preview, currentPreview) {
+        if (preview != null && currentPreview == null && opened === preview) clearUi()
     }
-    LaunchedEffect(openedId, timedPreview) {
-        val id = openedId ?: return@LaunchedEffect
-        val deadline = timedPreview ?: return@LaunchedEffect
-        kotlinx.coroutines.delay((deadline - System.currentTimeMillis()).coerceAtLeast(0L))
-        if (openedId == id) clearUi()
+    LaunchedEffect(preview) {
+        val deadline = preview?.expiresAt ?: return@LaunchedEffect
+        val window = MediaPreviewWindow(deadline, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
+        while (opened === preview) {
+            val left = window.remaining(System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
+            if (left == 0L) {
+                clearUi()
+                repo.refreshTimedMessages()
+                break
+            }
+            kotlinx.coroutines.delay(minOf(left, 1_000L))
+        }
     }
     fun task(label: String, operation: suspend () -> Unit) {
         if (runningJob?.isActive == true) return
@@ -189,12 +194,19 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         val attachment = request.event.attachment ?: return
         if (!request.event.liveAttachment() || (request.export != null && !request.event.canExportAttachment())) return
         if (attachment.viewOnce && (request.event.own || request.event.openedHere)) return
+        if (request.event.expiresAt != null && attachment.isPrivatePdf() && android.os.Build.VERSION.SDK_INT < 30) {
+            notice = "Opening a timed PDF privately requires Android 11 or later."
+            return
+        }
         if (!isMediaWifi(context)) when (mediaPolicy(context)) {
             MobileMediaPolicy.WifiOnly -> { notice = "Connect to Wi-Fi to download this attachment, or change Media and storage in your profile."; return }
             MobileMediaPolicy.Ask -> if (!approvedMobile) { confirmation = request; return }
             MobileMediaPolicy.Allow -> Unit
         }
         val destination = request.export
+        val target = if (destination == null) opened ?: return
+            else AttachmentReadTarget(owner, state.selectedRoom ?: return, request.event)
+        if (!target.matches(state.selectedRoom, request.event) || !target.current(repo.state.value)) return
         task(if (destination == null) "Downloading attachment…" else "Saving attachment…") {
             val bytes = if (attachment.viewOnce) {
                 repo.openViewOnce(room, request.event.id) ?: throw MessengerFailure("View-once media needs a connection. The item may have been opened on another device, expired, or become unavailable.")
@@ -206,11 +218,10 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 val current = repo.state.value
                 if (current.userId != owner || current.selectedRoomId != room || !current.selectedRoom.allowsMediaRead() ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@task
-                val latest = current.messages.firstOrNull { it.id == request.event.id } ?: return@task
-                if (latest.attachment != attachment || latest.expiresAt != request.event.expiresAt ||
-                    !latest.liveAttachment() || !request.event.liveAttachment()) return@task
+                val latest = current.messages.singleOrNull { it.id == request.event.id } ?: return@task
+                if (!target.matches(current.selectedRoom, latest) || !request.event.liveAttachment()) return@task
                 if (destination == null) {
-                    if (openedId != request.event.id) return@task
+                    if (opened !== target) return@task
                     previewBytes = bytes
                     retained = true
                 } else {
@@ -363,7 +374,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     val selectedSource = browsing
     val pending = draft
     val operation = progress
-    val once = onceViewer
+    val once = currentPreview?.attachment?.takeIf { it.viewOnce }
     val sharedDuration = state.selectedRoom?.takeUnless { it.sharedTimerUnavailable }
         ?.let { ChatExpiry.fromMillis(it.sharedTextMillis) }
     LaunchedEffect(owner, room, pending, batch, sharedDuration, state.selectedRoom?.sharedTimerUnavailable) {
@@ -685,16 +696,21 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         preview = { event ->
             if (runningJob?.isActive != true && (event.attachment?.viewOnce != true || (!event.own && !event.openedHere))) {
                 clearUi()
-                onceViewer = event.attachment?.takeIf { it.viewOnce }
-                openedId = event.id
-                read(MediaRead(event))
+                val chat = state.selectedRoom
+                if (chat != null && event.liveAttachment()) {
+                    val target = AttachmentReadTarget(owner, chat, event)
+                    if (target.current(repo.state.value)) {
+                        opened = target
+                        read(MediaRead(event))
+                    }
+                }
             }
         },
         save = { event -> clearUi(); chooseSave(event) },
-        openedId = openedId,
+        openedId = currentPreview?.id,
         transferring = progress != null,
         reader = { event ->
-            val bytes = previewBytes
+            val bytes = previewBytes?.takeIf { opened === currentPreview && currentPreview?.matches(state.selectedRoom, event) == true }
             val request = confirmation
             val detail = notice
             val operation = progress
