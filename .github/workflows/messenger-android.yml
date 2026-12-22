@@ -1,375 +1,635 @@
-name: Vellivex Messenger alpha checks
-
+name: Messenger Android inbox Answer relay QA
 on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
   push:
-    branches: [main, feat/vellivex-messenger-alpha]
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
-
-permissions: {}
-
-concurrency:
-  group: messenger-alpha-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  # A new source push replaces obsolete checks; a delayed PR event must not cancel that push.
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
+    branches: [qa/messenger-alpha41-inbox-relay]
+permissions:
+  actions: read
+  contents: read
 env:
-  CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-  MATRIX_RUST_VERSION: '1.96.0'
-  MATRIX_CARGO_NDK_VERSION: '4.1.2'
-  MATRIX_ANDROID_NDK_VERSION: '29.0.14206865'
+  PRODUCT_COMMIT: "d145ffd096d1ad3f72b00cfb52dcf3e0d4f508ce"
+  SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
 
 jobs:
-  matrix-native:
+  inbox-relay:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-alpha41-inbox-relay'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-linux-android, x86_64-linux-android]
-    env:
-      NATIVE_TARGET: ${{ matrix.target }}
+    timeout-minutes: 60
     steps:
-      - name: Fetch public source without repository credentials
+      - name: Fetch the exact Vellivex source commit
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
           git init .
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
+          git fetch --depth=2 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Restore matching Matrix native output
-        id: native-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: messenger-matrix-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('apps/messenger/sdk/build.sh', 'apps/messenger/sdk/sources.json', 'apps/messenger/sdk/peer-device-verification.patch') }}
-      - name: Compile the pinned Matrix SDK for ${{ matrix.target }}
-        id: native
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          rustup toolchain install "$MATRIX_RUST_VERSION" --profile minimal --no-self-update
-          rustup target add --toolchain "$MATRIX_RUST_VERSION" "$NATIVE_TARGET"
-          cargo "+$MATRIX_RUST_VERSION" install --locked --version "$MATRIX_CARGO_NDK_VERSION" cargo-ndk
-          export RUSTUP_TOOLCHAIN="$MATRIX_RUST_VERSION"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          rm -rf -- "$RUNNER_TEMP/messenger-native"
-          mkdir -p "$RUNNER_TEMP/messenger-native" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --native-only --target "$NATIVE_TARGET" \
-            --output-dir "$RUNNER_TEMP/messenger-native" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/$NATIVE_TARGET.log"
-      - name: Share the native SDK build output with packaging
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-${{ matrix.target }}-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
-      - name: Cache the successful Matrix native output
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Retain the native SDK build log
-        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-log-${{ matrix.target }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/${{ matrix.target }}.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  matrix-sdk:
-    needs: matrix-native
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      aar_id: ${{ steps.upload-sdk.outputs.artifact-id }}
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the arm64 native SDK
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/messenger-android.yml'
+          git checkout --detach "$PRODUCT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          echo "CHECK_SHA=$PRODUCT_COMMIT" >> "$GITHUB_ENV"
+      - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: messenger-native-aarch64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/aarch64-linux-android
+          github-token: ${{ github.token }}
+          run-id: 50848667153
+          artifact-ids: 17459767374
+          path: ${{ runner.temp }}/messenger-sdk
+          merge-multiple: true
           digest-mismatch: error
-      - name: Download the x86-64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-x86_64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/x86_64-linux-android
-          digest-mismatch: error
-      - name: Generate SDK bindings and package both native libraries
-        id: package
+      - name: Verify frozen Matrix AAR and configure the Google Cloud Maven Central mirror
         shell: bash
         run: |
           set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platforms;android-34' "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
           bundle="$RUNNER_TEMP/messenger-sdk"
-          mkdir -p "$bundle" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --assemble-from "$RUNNER_TEMP/messenger-native" \
-            --output "$bundle/vellivex-matrix-sdk.aar" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/assemble.log"
-          cd -- "$bundle"
-          unzip -tq vellivex-matrix-sdk.aar
-          sha256sum --check --strict vellivex-matrix-sdk.aar.sha256
-          test -s vellivex-matrix-sdk.aar.provenance.json
-          printf '%s\n' "$CHECK_SHA" > source-commit.txt
-      - name: Upload the complete Matrix SDK AAR for reuse
-        id: upload-sdk
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - name: Require the SDK artifact ID
-        shell: bash
-        env:
-          SDK_ARTIFACT_ID: ${{ steps.upload-sdk.outputs.artifact-id }}
-        run: '[[ "$SDK_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - name: Retain the SDK packaging log
-        if: ${{ !cancelled() && steps.package.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-assembly-log-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/assemble.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  android-build:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Install Android platform and build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          javac -version
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
-          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-      - name: Check debug and release builds and assemble the universal Messenger APK
-        working-directory: apps/messenger/android
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            -PmessengerUniversalApk=true -PmessengerProductionServerUrl=https://messenger.vellivex.com \
-            testReleaseUnitTest lintRelease assembleRelease
-      - name: Retain unsigned universal APK for offline release signing
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vellivex-messenger-unsigned-universal-${{ env.CHECK_SHA }}
-          path: apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
-          if-no-files-found: error
-          retention-days: 3
-
-  backend-test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install pinned Synapse dependency and run backend unit tests
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          python3.12 -m venv .venv
-          . .venv/bin/activate
-          python -m pip install -r requirements.txt
-          python -m unittest discover -s tests -p 'test_*.py'
-      - name: Exercise email login through loopback Synapse
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          state_dir=$(mktemp -d)
-          .venv/bin/python dev_server.py \
-            --state-dir "$state_dir" --port 8008 --mailbox-port 8025 &
-          server_pid=$!
-          cleanup() {
-            kill "$server_pid" 2>/dev/null || true
-            wait "$server_pid" || true
-            rm -rf -- "$state_dir"
+          test "$(git rev-parse HEAD)" = "$CHECK_SHA"
+          test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+          test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
+          (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories.maven {
+                  name = 'GoogleMavenCentralMirror'
+                  url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+              }
           }
-          trap cleanup EXIT
-          curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
-            --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null
-          .venv/bin/python tests/smoke.py --port 8008 --mailbox-port 8025 \
-            --mailbox-key-file "$state_dir/mailbox-key"
-
-  deployment-smoke:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Fetch public source without repository credentials
+          settingsEvaluated { settings ->
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
+                  repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
+                          repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+                      }
+                  }
+              }
+          }
+          GROOVY
+      - name: Prepare standard Linux runner and isolated emulator prerequisites
+        timeout-minutes: 18
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install encrypted backup tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y age
-      - name: Exercise private deployment and encrypted restore with disposable Docker volumes
-        shell: bash
-        run: python3 apps/messenger/server/tests/deploy_smoke.py
-
-  android-integration:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Enable hardware acceleration on the hosted runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -c /dev/kvm ]]; then
-            echo '::error::This runner has no KVM device for the Android integration test.'
-            exit 1
-          fi
+          export JAVA_HOME="${JAVA_HOME_21_X64:?}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          test -c /dev/kvm
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             sudo chown "$(id -u):$(id -g)" /dev/kvm
             sudo chmod u+rw /dev/kvm
           fi
-      - name: Install the local virtual audio backend
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg pulseaudio pulseaudio-utils
-      - name: Run native production HTTPS and local Synapse instrumentation
-        id: instrumentation
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          test -s "$ubuntu_sources"
+          apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          # Bound package downloads before boot. Retry setup only, never the Android assertions.
+          if ! sudo timeout --kill-after=30s 240s apt-get "${apt_sources[@]}" update -qq; then
+            sudo timeout --kill-after=30s 240s apt-get "${apt_sources[@]}" update -qq
+          fi
+          sudo timeout --kill-after=30s 300s apt-get "${apt_sources[@]}" install -y --no-install-recommends libpulse0 pulseaudio pulseaudio-utils python3.12-venv
+          # Never install or enable a system TURN service. Unpack signed Ubuntu repository
+          # packages (and any missing libraries) into runner temp, with no maintainer scripts.
+          turn="$RUNNER_TEMP/relay-coturn"
+          mkdir -p "$turn/packages/partial" "$turn/root"
+          if dpkg-query -W -f='${db:Status-Status}' coturn 2>/dev/null | grep -qx installed; then exit 1; fi
+          sudo timeout --kill-after=30s 300s apt-get "${apt_sources[@]}" -o "Dir::Cache::archives=$turn/packages" --download-only install -y --no-install-recommends coturn
+          for archive in "$turn"/packages/*.deb; do
+            dpkg-deb -x "$archive" "$turn/root"
+          done
+          test -x "$turn/root/usr/bin/turnserver"
+          LD_LIBRARY_PATH="$turn/root/usr/lib/x86_64-linux-gnu:$turn/root/lib/x86_64-linux-gnu" ldd "$turn/root/usr/bin/turnserver" > "$turn/libraries"
+          if grep -q 'not found' "$turn/libraries"; then exit 1; fi
+          # Retry only Android SDK setup if a downloaded emulator archive is unusable.
+          ready=false
+          for delay in 0 10 25; do
+            sleep "$delay"
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'emulator' 'platform-tools' 'system-images;android-35;default;x86_64' &&
+              "$ANDROID_HOME/emulator/emulator" -accel-check; then
+              ready=true
+              break
+            fi
+          done
+          test "$ready" = true
+      - name: Build stock Android APK and run inbox Answer with a private Synapse and TCP relay
         shell: bash
         run: |
           set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
+          export JAVA_HOME="${JAVA_HOME_21_X64:?}"
           export PATH="$JAVA_HOME/bin:$PATH"
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          export ORG_GRADLE_PROJECT_matrixSdkAar="$sdk_bundle/vellivex-matrix-sdk.aar"
-          bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
-      - name: Upload Android test reports and the empty-onboarding screenshot
-        if: ${{ !cancelled() && steps.instrumentation.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-android-test-evidence-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/messenger-evidence/MessengerProductionHttpsTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerChatLayoutTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingSmokeTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerSavedSessionTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockSettingsFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNotificationPreferencesTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCallWebViewTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerMediaUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAttachmentGalleryTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNearbyTextTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLockedMediaOpenTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerErasureTransportTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyDeviceTest*.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUninstall.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLocalSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingRestartTest.log
-            ${{ runner.temp }}/messenger-evidence/vellivex-alpha-onboarding.png
-          if-no-files-found: warn
-          retention-days: 7
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+          test -z "$(git status --porcelain)"
+          temp="$RUNNER_TEMP/inbox-relay-qa"
+          mkdir -m 700 "$temp"
+          messenger="$GITHUB_WORKSPACE/apps/messenger"
+          android="$messenger/android"
+          tests="$android/app/src/androidTest/java/com/vellivex/messenger"
+          test_source="$tests/MessengerInboxRelayTest.kt"
+          test ! -e "$test_source"
+          trap 'rm -f -- "$test_source"; rm -rf -- "$temp"' EXIT
+          echo 'b2dde7afc0d67ebc7409062ee34a19730ec0bd227745e97765cf53d25f8027e9  apps/messenger/scripts/run-android-integration.sh' | sha256sum -c -
+          echo 'd7961a659d9d2d74f73581ca1cecc5ef90223195753dd2d17b48dbba38f73122  apps/messenger/server/dev_server.py' | sha256sum -c -
+          cat > "$temp/fixture.py" <<'INBOX_EOF'
+          """Configure a fresh private dev Synapse instance and whitelist test evidence."""
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import secrets
+          import sys
+
+          TURN_URI = 'turn:127.0.0.1:3478?transport=tcp'
+          STAGES = [
+              'inbox fixture ready', 'verified accounts with relay required', 'encrypted invitation sent',
+              'caller fetched authenticated TURN', 'inbox Answer pressed', 'recipient opened relay-only call',
+              'caller received sealed acceptance', 'caller posted sealed relay offer', 'caller received sealed relay answer',
+              'both endpoints received audio', 'peer0', 'peer1',
+              'two-way audio advances at Home and while the screen is off',
+              'ongoing notification muted during sleep, duplicate action could not reopen the microphone',
+              'foreground service and media stopped using notification End while Messenger remained locked',
+              'callee hangup confirmed at caller', 'encrypted invitation sent',
+              'reverse call initiated with Android UI and remote decline received',
+          ]
+
+
+          def prepare(work):
+              if work.stat().st_mode & 0o077:
+                  raise SystemExit('Private directory required')
+              secret = secrets.token_hex(32)
+              with (work / 'turn-secret').open('x') as output:
+                  output.write(secret)
+              config = [
+                  "listening-ip=127.0.0.1", "relay-ip=10.77.0.1", "listening-port=3478",
+                  "min-port=49152", "max-port=49176", "realm=messenger.test", "use-auth-secret",
+                  "static-auth-secret=" + secret, "no-tls", "no-dtls", "no-cli", "no-tcp-relay",
+                  "no-multicast-peers", "no-udp", "denied-peer-ip=0.0.0.0-255.255.255.255",
+                  "allowed-peer-ip=10.77.0.1", "total-quota=8", "user-quota=4", "relay-threads=1",
+                  "max-bps=256000", "bps-capacity=1000000", "max-allocate-lifetime=600", "simple-log",
+                  f"pidfile={work}/turn.pid", f"log-file={work}/turn.log", f"userdb={work}/turn.db",
+              ]
+              with (work / 'turn.conf').open('x') as output:
+                  output.write('\n'.join(config) + '\n')
+
+
+          def add_turn(path, work):
+              # Preserve every module, authentication rule, listener and device check.
+              data = json.loads(path.read_text())
+              if (any(k.startswith('turn_') for k in data) or data['public_baseurl'] != 'http://127.0.0.1:8008/'
+                      or data['enable_registration'] or data['allow_guest_access']
+                      or data['listeners'][0]['bind_addresses'] != ['127.0.0.1']):
+                  raise SystemExit('Unexpected dev server configuration')
+              data.update(turn_uris=[TURN_URI], turn_user_lifetime='10m',
+                          turn_allow_guests=False, turn_shared_secret_path=str(work / 'turn-secret'))
+              path.write_text(json.dumps(data) + '\n')
+              return path
+
+
+          def serve(work, server):
+              sys.path.insert(0, str(server))
+              import dev_server
+              configure = dev_server.configure
+
+              def configure_fixture(*args, **kwargs):
+                  return add_turn(configure(*args, **kwargs), work)
+
+              # Only this test process has the extra generated config. The homeserver,
+              # authentication module and call routes run from the stock product sources.
+              dev_server.configure = configure_fixture
+              sys.argv = [str(server / 'dev_server.py'), '--state-dir', str(work / 'matrix'),
+                          '--port', '8008', '--mailbox-port', '8025']
+              return dev_server.main()
+
+
+          def verify(log):
+              lines = log.read_text(errors='replace').splitlines()
+              prefix = 'INSTRUMENTATION_STATUS: messengerCallTestStage='
+              seen = []
+              for line in lines:
+                  if not line.startswith(prefix):
+                      continue
+                  event = line[len(prefix):]
+                  if re.fullmatch(r'progress (unknown|[01]{4}) (unknown|[01]{4})', event):
+                      print(event, flush=True)
+                      continue
+                  if event in STAGES and event not in ('peer0', 'peer1'):
+                      seen.append(event)
+                      print(event, flush=True)
+                      continue
+                  if re.fullmatch(r'relay proof failed (pending|[01]{3}) (pending|[01]{3})', event):
+                      print(event, flush=True)
+                  numeric = r'([1-9][0-9]{0,16})-([1-9][0-9]{0,16})'
+                  match = re.fullmatch(r'relay tcp peer=([01]) ' + ' '.join(
+                      name + '=' + numeric for name in ('rx', 'rb', 'tx', 'tb', 'time')), event)
+                  if not match:
+                      raise SystemExit('Unexpected or incomplete relay evidence')
+                  counters = list(map(int, match.groups()[1:]))
+                  if not all(b > a for a, b in zip(counters[::2], counters[1::2])):
+                      raise SystemExit('Stalled audio evidence')
+                  seen.append('peer' + match.group(1))
+                  print(event, flush=True)
+              once_restarted = STAGES[:9] + STAGES[7:9] + STAGES[9:]
+              if (seen not in (STAGES, once_restarted) or lines.count('INSTRUMENTATION_STATUS_CODE: 0') != 1 or
+                      lines.count('INSTRUMENTATION_CODE: -1') != 1 or 'OK (1 test)' not in lines or
+                      any(line.startswith(('INSTRUMENTATION_STATUS_CODE: -', 'INSTRUMENTATION_FAILED')) for line in lines)):
+                  raise SystemExit('Inbox relay test did not complete with all required evidence')
+
+
+          if __name__ == '__main__':
+              os.umask(0o077)
+              action, *locations = sys.argv[1:]
+              raise SystemExit({'prepare': prepare, 'serve': serve, 'verify': verify}[action](*map(Path, locations)))
+          INBOX_EOF
+          cat > "$temp/helper.kt.part" <<'INBOX_EOF'
+              // Four fixed bits only. Transport connected, microphone live, audio arrived, playback active.
+              private fun mediaProgress(web: WebView): String {
+                  val bits = evaluate(web, """
+                      (() => {
+                        const pc = window.fixturePeer;
+                        const player = document.getElementById('remote');
+                        return [pc?.connectionState === 'connected',
+                          pc?.getSenders().some(s => s.track?.kind === 'audio' && s.track.readyState === 'live' &&
+                            s.track.enabled && !s.track.muted),
+                          (window.fixtureReceivedAudio || window.fixtureAudioRx || 0) > 0,
+                          player && !player.paused && !player.muted && player.readyState >= 2]
+                          .map(value => value ? '1' : '0').join('');
+                      })()
+                  """.trimIndent()).trim('"')
+                  return bits.takeIf { Regex("[01]{4}").matches(it) } ?: "unknown"
+              }
+
+              private fun checkRelayDescription(message: String) {
+                  val lines = JSONObject(message).getString("sdp").lineSequence().filter { it.startsWith("a=candidate:") }.toList()
+                  check(lines.isNotEmpty() && lines.all { line ->
+                      val fields = line.split(" ")
+                      fields.size >= 8 && fields[4] == "10.77.0.1" && fields[6] == "typ" && fields[7] == "relay" &&
+                          ("raddr" !in fields || fields.getOrNull(fields.indexOf("raddr") + 1) in listOf("0.0.0.0", "::"))
+                  })
+              }
+
+              // Read the existing UI instrumentation's WebView references. Do not change the peer's
+              // media, getStats reports, signaling messages, permission decisions or bridge callbacks.
+              private val relaySample = """
+                  (() => {
+                    const pc = window.fixturePeer;
+                    if (!pc || window.relaySampleBusy) return false;
+                    window.relaySampleBusy = true;
+                    window.relayStats = null;
+                    pc.getStats().then(report => {
+                      if (pc !== window.fixturePeer) return;
+                      const audio = document.getElementById('remote');
+                      const rows = [...report.values()];
+                      const incoming = rows.filter(r => r.type === 'inbound-rtp' && r.kind === 'audio');
+                      const outgoing = rows.filter(r => r.type === 'outbound-rtp' && r.kind === 'audio');
+                      const rx = incoming[0], tx = outgoing[0];
+                      const transport = report.get(rx?.transportId);
+                      const pair = report.get(transport?.selectedCandidatePairId);
+                      const local = report.get(pair?.localCandidateId);
+                      const remote = report.get(pair?.remoteCandidateId);
+                      const config = pc.getConfiguration();
+                      const selected = config.iceTransportPolicy === 'relay' &&
+                        config.iceServers?.length === 1 && config.iceServers[0].urls?.length === 1 &&
+                        config.iceServers[0].urls[0] === 'turn:127.0.0.1:3478?transport=tcp' &&
+                        pc.connectionState === 'connected' && ['connected','completed'].includes(pc.iceConnectionState) &&
+                        incoming.length === 1 && outgoing.length === 1 && rx.transportId === tx.transportId &&
+                        transport?.type === 'transport' && transport.dtlsState === 'connected' &&
+                        pair?.type === 'candidate-pair' && pair.nominated === true && pair.state === 'succeeded' &&
+                        local?.type === 'local-candidate' && local.candidateType === 'relay' &&
+                        (!local.relayProtocol || local.relayProtocol === 'tcp') &&
+                        remote?.type === 'remote-candidate' && remote.candidateType === 'relay';
+                      const receivers = pc.getReceivers().filter(r => r.track?.kind === 'audio');
+                      const track = receivers[0]?.track;
+                      const senders = pc.getSenders().filter(s => s.track);
+                      const source = senders[0]?.track;
+                      const mic = senders.length === 1 && source.kind === 'audio' && source.enabled &&
+                        !source.muted && source.readyState === 'live' && !window.fixtureCameraRequests;
+                      const playing = receivers.length === 1 && track.readyState === 'live' && !track.muted &&
+                        audio.srcObject?.getTracks().length === 1 && audio.srcObject.getAudioTracks()[0] === track &&
+                        !audio.paused && !audio.muted && audio.volume > 0 && audio.readyState >= 2;
+                      window.relayStats = {selected:!!selected, mic:!!mic, playing:!!playing,
+                        rx:rx?.packetsReceived||0, rb:rx?.bytesReceived||0, tx:tx?.packetsSent||0,
+                        tb:tx?.bytesSent||0, time:Math.floor(audio.currentTime*1000)||0};
+                    }).catch(() => {}).finally(() => { window.relaySampleBusy = false; });
+                    return true;
+                  })()
+              """.trimIndent()
+
+              private suspend fun proveRelayAudio(caller: WebView, recipient: WebView) {
+                  val views = listOf(caller, recipient)
+                  val keys = listOf("rx", "rb", "tx", "tb", "time")
+                  var first: List<List<Long>>? = null
+                  val flags = arrayOf("pending", "pending")
+                  suspend fun sample(i: Int): List<Long>? {
+                      val web = views[i]
+                      if (evaluate(web, relaySample) != "true") return null
+                      val deadline = SystemClock.elapsedRealtime() + 600
+                      var value = evaluate(web, "window.relayStats")
+                      while (value == "null" && SystemClock.elapsedRealtime() < deadline) {
+                          delay(30)
+                          value = evaluate(web, "window.relayStats")
+                      }
+                      if (value == "null") return null
+                      val stats = JSONObject(value)
+                      flags[i] = listOf("selected", "mic", "playing").joinToString("") { if (stats.optBoolean(it)) "1" else "0" }
+                      if (flags[i] != "111") return null
+                      return keys.map { stats.getLong(it) }.takeIf { values -> values.all { it > 0 } }
+                  }
+                  val until = SystemClock.elapsedRealtime() + 15_000
+                  while (SystemClock.elapsedRealtime() < until) {
+                      val now = views.indices.mapNotNull { sample(it) }
+                      val previous = first
+                      if (now.size == 2 && previous != null &&
+                          now.indices.all { i -> keys.indices.all { k -> now[i][k] > previous[i][k] } }) {
+                          for (i in now.indices) {
+                              val counters = keys.indices.joinToString(" ") { k ->
+                                  keys[k] + "=" + previous[i][k] + "-" + now[i][k]
+                              }
+                              mark("relay tcp peer=$i $counters")
+                          }
+                          return
+                      }
+                      if (now.size == 2 && previous == null) first = now
+                      delay(1_000)
+                  }
+                  mark("relay proof failed " + flags.joinToString(" "))
+                  error("Unable to verify selected relay and advancing media on both endpoints")
+              }
+          INBOX_EOF
+          cat > "$temp/overlay.py" <<'INBOX_EOF'
+          """Copy the original Kotlin UI test into a distinct class and add relay-specific checks."""
+          from hashlib import sha256
+          from pathlib import Path
+          import sys
+
+          SOURCE_SHA = 'b037f9214edd28bf6efd6167c53edacb13a438eb6935e94d23db21611ecccc8f'
+
+
+          def copy_test(original, target, helper):
+              if sha256(original.read_bytes()).hexdigest() != SOURCE_SHA:
+                  raise SystemExit('Review the incoming call test changes before regenerating')
+              source = original.read_text()
+
+              def replace_one(marker, replacement):
+                  nonlocal source
+                  if source.count(marker) != 1:
+                      raise SystemExit('Unexpected Android test structure')
+                  source = source.replace(marker, replacement)
+
+              replace_one('class MessengerIncomingCallTest {', 'class MessengerInboxRelayTest {')
+              replace_one('        val fixture = localFixture()', '''        val mailbox = context.noBackupFilesDir.resolve("inbox-relay-qa")
+                  val key = try { mailbox.readText().trim() } finally { check(mailbox.delete()) }
+                  check(Regex("[a-f0-9]{64}").matches(key))
+                  val fixture = LocalSynapseFixture("http://127.0.0.1:8008", "http://127.0.0.1:8025", key)
+                  mark("inbox fixture ready")''')
+              replace_one('            verifyPair(caller, app.repository, room)', '''            verifyPair(caller, app.repository, room)
+                      check(app.alertPreferences.setRelayOnly(true) && app.alertPreferences.relayOnly)
+                      mark("verified accounts with relay required")''')
+              replace_one('                        withContext(Dispatchers.Main) { engine.start(true, false) }', '''                        val turn = withContext(Dispatchers.IO) { checkNotNull(pair.relay.mediaRelay()) }
+                                  val urls = turn.getJSONArray("urls")
+                                  check(urls.length() == 1 && urls.getString(0) == "turn:127.0.0.1:3478?transport=tcp")
+                                  mark("caller fetched authenticated TURN")
+                                  withContext(Dispatchers.Main) { engine.start(true, false, turn, relayOnly = true) }''')
+              replace_one('                        compose.onNodeWithTag("incoming_call_answer").performClick()\n                        if (promptForMicrophone)', '''                        check(app.alertPreferences.relayOnly)
+                                  awaitText(relayCheckText(true))
+                                  compose.waitUntil(10_000) {
+                                      compose.onAllNodes(hasTestTag("incoming_call_answer") and isEnabled()).fetchSemanticsNodes().size == 1
+                                  }
+                                  check(evaluate(peerWeb, "!window.fixturePeer && !window.fixtureCapture") == "true")
+                                  compose.onNodeWithTag("incoming_call_answer").performClick()
+                                  mark("inbox Answer pressed")
+                                  if (promptForMicrophone)''')
+              replace_one('                        val receivingWeb = observeRecipient(peerWeb)', '''                        val receivingWeb = observeRecipient(peerWeb)
+                                  scenario.onActivity {
+                                      val active = checkNotNull(app.calls.current)
+                                      check(active.invite == invite && active.relayOnly)
+                                  }
+                                  mark("recipient opened relay-only call")
+                                  var previousProgress = ""
+                                  var nextProgress = 0L
+                                  var nextCheck = SystemClock.elapsedRealtime() + 4_000''')
+              replace_one('                                // In instrumentation this clock drives the actual recipient\'s', '''                                if (SystemClock.elapsedRealtime() >= nextCheck) {
+                                              engine.checkAudio()
+                                              nextCheck = SystemClock.elapsedRealtime() + 4_000
+                                          }
+                                          // In instrumentation this clock drives the actual recipient's''')
+              replace_one('                                    withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(message)) }', '''                                    checkRelayDescription(message)
+                                              withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(message)) }
+                                              mark("caller posted sealed relay offer")''')
+              replace_one('                                    // Last poll returned the answer; wait for actual received RTP below.', """                                    if (SystemClock.elapsedRealtime() >= nextProgress) {
+                                                  val progress = "progress " + mediaProgress(peerWeb) + " " + mediaProgress(receivingWeb)
+                                                  if (progress != previousProgress) mark(progress)
+                                                  previousProgress = progress
+                                                  nextProgress = SystemClock.elapsedRealtime() + 1_500
+                                              }
+                                              // Last poll returned the answer; wait for actual received RTP below.""")
+              replace_one('                                        "accept" -> { assertFalse(accepted); accepted = true }', '''                                        "accept" -> { assertFalse(accepted); accepted = true; mark("caller received sealed acceptance") }''')
+              replace_one('                                        "answer" -> { assertTrue(accepted && sentOffer); receivedAnswer = true }', '''                                        "answer" -> {
+                                                      assertTrue(accepted && sentOffer)
+                                                      checkRelayDescription(message)
+                                                      receivedAnswer = true
+                                                      mark("caller received sealed relay answer")
+                                                  }''')
+              replace_one('                        awaitText("Connected")', """                        awaitText("Connected · Relay only")
+                                  scenario.onActivity {
+                                      val active = checkNotNull(app.calls.current)
+                                      check(active.invite == invite && active.connected && active.relayOnly && active.connectedAt != null)
+                                  }""")
+              replace_one('                awaitText(mode)\n                compose.onNodeWithText(mode).performClick()\n                awaitText("Call")', """                awaitText(mode)
+                          compose.onNodeWithText(mode).performClick()
+                          awaitText("Call")
+                          awaitText(relayCheckText(true))
+                          compose.waitUntil(10_000) {
+                              compose.onAllNodes(hasText("Call") and isEnabled()).fetchSemanticsNodes().size == 1
+                          }""")
+              replace_one('                        verifyBackgroundMedia(scenario, peerWeb, receivingWeb, video)', '''                        proveRelayAudio(peerWeb, receivingWeb)
+                                  verifyBackgroundMedia(scenario, peerWeb, receivingWeb, video)''')
+              replace_one('    companion object {', helper.read_text().rstrip() + '\n\n    companion object {')
+              if target.name != 'MessengerInboxRelayTest.kt' or target.parent != original.parent:
+                  raise SystemExit('Expected a separate instrumentation source adjacent to the original')
+              with target.open('x') as output:
+                  output.write(source)
+
+
+          if __name__ == '__main__':
+              copy_test(*map(Path, sys.argv[1:]))
+          INBOX_EOF
+          cat > "$temp/run-private.sh" <<'INBOX_EOF'
+          #!/usr/bin/env bash
+          # The generator imports only the AVD creation + private sine microphone block.
+          set -euo pipefail
+          umask 077
+          if [[ ${1:-} != --inside ]]; then
+            [[ $# == 5 && -c /dev/kvm && $(id -u) != 0 ]]
+            sdk=$(realpath -e "${ANDROID_HOME:?}")
+            apk=$(realpath -e "$1")
+            assets=$(realpath -e "$2")
+            coturn=$(realpath -e "$3")
+            server=$(realpath -e "$4")
+            venv=$(realpath -e "$5")
+            work=$(mktemp -d /tmp/vxrelay.XXXXXXXX)
+            trap 'rm -rf -- "$work"' EXIT
+            mkdir "$work/home" "$work/tmp"
+            # A new PID namespace reaps all processes (including adb) on exit, even on failure.
+            # Only set up loopback in the new namespace. Drop root before starting any test software.
+            sudo -n unshare --net --pid --fork --kill-child --mount-proc /bin/bash -euc '
+              ip link set lo up
+              ip address add 10.77.0.1/32 dev lo
+              uid=$1
+              gid=$2
+              shift 2
+              exec setpriv --reuid "$uid" --regid "$gid" --init-groups --no-new-privs "$@"
+            ' -- "$(id -u)" "$(id -g)" /usr/bin/env -i HOME="$work/home" TMPDIR="$work/tmp" \
+                LANG=C.UTF-8 JAVA_HOME="${JAVA_HOME:?}" ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+                PATH="$JAVA_HOME/bin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin" \
+                /bin/bash "$(realpath -e "$0")" --inside "$work" "$apk" "$assets" "$coturn" "$server" "$venv"
+            exit
+          fi
+
+          [[ $(id -u) != 0 && $$ == 1 ]]
+          [[ $(ip -o link show | awk '{print $2}') == lo: && -z $(ip route show default) ]]
+          ip -o -4 address show dev lo | grep -Fq '10.77.0.1/32'
+          work_dir=$2
+          apk_dir=$3
+          assets=$4
+          coturn=$5
+          server=$6
+          venv=$7
+          fixture="$(dirname "$(realpath -e "$0")")/fixture.py"
+          cd "$work_dir"
+          sdk="$ANDROID_HOME"
+          sdk_tools="$sdk/cmdline-tools/latest/bin"
+          system_image='system-images;android-35;default;x86_64'
+          emulator="$sdk/emulator/emulator"
+          adb=("$sdk/platform-tools/adb" -s emulator-5554)
+          app_apk="$apk_dir/debug/app-x86_64-debug.apk"
+          test_apk="$apk_dir/androidTest/debug/app-x86_64-debug-androidTest.apk"
+          [[ -s $test_apk ]] || test_apk="$apk_dir/androidTest/debug/app-debug-androidTest.apk"
+          [[ -s $app_apk && -s $test_apk ]]
+          for resource in index.html controls.js client.js; do
+            unzip -p "$app_apk" "assets/messenger-call/$resource" | cmp - "$assets/$resource"
+          done
+          suite=call-voice
+          set -- "$work_dir"
+          export ANDROID_AVD_HOME="$work_dir/avd"
+          mkdir -- "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk_tools/avdmanager" create avd --name vellivex-api35 --package "$system_image"
+          # The call and voice-note tests exercise microphone capture. Use an isolated virtual input tone and
+          # a separate silent output so the virtual guest can never open the operator's physical microphone.
+          emulator_audio=(-no-audio)
+          emulator_camera=()
+          emulator_limits=()
+          if [[ $suite == conference-capacity && ${MESSENGER_CONFERENCE_DEVICE_COUNT:-2} == 2 ]]; then
+            emulator_limits=(-memory 2048 -cores 2)
+          fi
+          if [[ $# == 1 && ( $suite == all || $suite == call-* || $suite == everyday-groups || $suite == hardened || $suite == conference-capacity ) ]]; then
+            emulator_camera=(-camera-front emulated -camera-back emulated)
+          fi
+          if [[ $# == 1 && ( $suite == all || $suite == attachments-extra || $suite == call-* || $suite == everyday-groups || $suite == hardened || $suite == conference-capacity ) ]]; then
+            avd_config="$ANDROID_AVD_HOME/vellivex-api35.avd/config.ini"
+            sed -i -e '/^hw.audioInput=/d' -e '/^hw.audioOutput=/d' "$avd_config"
+            printf '%s\n' 'hw.audioInput=yes' 'hw.audioOutput=yes' >>"$avd_config"
+            export PULSE_RUNTIME_PATH="$work_dir/pulse-runtime" PULSE_STATE_PATH="$work_dir/pulse-state"
+            mkdir -m 700 "$PULSE_RUNTIME_PATH" "$PULSE_STATE_PATH"
+            export PULSE_SERVER="unix:$work_dir/audio.socket" PULSE_SINK=fixture_output PULSE_SOURCE=fixture_input.monitor QEMU_AUDIO_DRV=pa
+            audio_signal=(--load="module-sine sink=fixture_input frequency=660")
+            if [[ $suite == conference-capacity ]]; then audio_signal=(); fi
+            pulseaudio -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 \
+              --load="module-native-protocol-unix socket=$work_dir/audio.socket auth-anonymous=1" \
+              --load="module-null-sink sink_name=fixture_output" --load="module-null-sink sink_name=fixture_input" \
+              "${audio_signal[@]}" >"$work_dir/audio.log" 2>&1 &
+            audio_pid=$!
+            for _ in {1..50}; do
+              if pactl info >/dev/null 2>&1; then break; fi
+              sleep 0.1
+            done
+            if ! pactl list short sources | awk '$2 == "fixture_input.monitor" {found=1} END {exit !found}'; then
+              printf '%s\n' 'The private virtual microphone did not start.' >&2
+              exit 1
+            fi
+            # This private server exposes only the fixture's virtual devices.
+            pactl set-default-source fixture_input.monitor
+            [[ $(pactl get-default-source) == fixture_input.monitor ]]
+            emulator_audio=(-allow-host-audio)
+          fi
+          "${adb[0]}" start-server
+          "$emulator" -avd vellivex-api35 -port 5554 -accel on -gpu swiftshader "${emulator_limits[@]}" \
+            -no-window "${emulator_audio[@]}" "${emulator_camera[@]}" -no-snapshot -no-boot-anim >"$work_dir/emulator.log" 2>&1 &
+          emulator_pid=$!
+
+          boot_complete=''
+          boot_deadline=$((SECONDS + 240))
+          while (( SECONDS < boot_deadline )) && kill -0 "$emulator_pid" 2>/dev/null; do
+            boot_complete=$(timeout 5 "${adb[@]}" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            if [[ "$boot_complete" == 1 ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$boot_complete" != 1 ]]; then
+            printf '%s\n' 'The Android 35 emulator did not boot within four minutes.' >&2
+            exit 1
+          fi
+          "${adb[@]}" shell wm dismiss-keyguard
+          "${adb[@]}" shell settings put global window_animation_scale 0
+          "${adb[@]}" shell settings put global transition_animation_scale 0
+          "${adb[@]}" shell settings put global animator_duration_scale 0
+          "${adb[@]}" shell settings put secure show_ime_with_hard_keyboard 1
+          "${adb[@]}" shell wm size 720x1280
+          "${adb[@]}" shell wm density 320
+
+          test_app=com.vellivex.messenger.alpha
+          runner="$test_app.test/androidx.test.runner.AndroidJUnitRunner"
+          "${adb[@]}" install -t "$app_apk"
+          "${adb[@]}" install -t "$test_apk"
+          # Continue in the clean namespace after the stock emulator and both APKs are ready.
+          python="$venv/bin/python"
+          python3 "$fixture" prepare "$work_dir"
+          LD_LIBRARY_PATH="$coturn/usr/lib/x86_64-linux-gnu:$coturn/lib/x86_64-linux-gnu" "$coturn/usr/bin/turnserver" -c "$work_dir/turn.conf" >"$work_dir/server-log" 2>&1 &
+          turn_pid=$!
+          for _ in {1..60}; do
+            kill -0 "$turn_pid"
+            if ss -H -ltn 'sport = :3478' | grep -Fq '127.0.0.1:3478'; then break; fi
+            sleep 0.1
+          done
+          ss -H -ltn 'sport = :3478' | grep -Fq '127.0.0.1:3478'
+          [[ -z $(ss -H -lun 'sport = :3478') ]]
+
+          export PYTHONDONTWRITEBYTECODE=1
+          "$python" "$fixture" serve "$work_dir" "$server" >"$work_dir/synapse.log" 2>&1 &
+          synapse_pid=$!
+          if ! curl --noproxy '*' --fail --silent --retry 40 --retry-connrefused --retry-delay 1 \
+              --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null; then
+            echo 'Local Synapse did not start' >&2
+            exit 1
+          fi
+          kill -0 "$synapse_pid"
+          # Verify the same registered routes reject anonymous clients before enrolling accounts.
+          codes=(--noproxy '*' -s --max-time 5 -o /dev/null -w '%{http_code}')
+          [[ $(curl "${codes[@]}" http://127.0.0.1:8008/_matrix/client/v3/voip/turnServer) == 401 ]]
+          for route in create send poll end; do
+            [[ $(curl "${codes[@]}" -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:8008/_synapse/client/vellivex/call/$route") == 401 ]]
+          done
+          echo 'Loopback service ready. TURN discovery and call POSTs reject anonymous requests.'
+          # The app's normal local fixture policy admits loopback TURN URLs only.
+          for port in 8008 8025 3478; do
+            "${adb[@]}" reverse "tcp:$port" "tcp:$port"
+          done
+          test -s "$work_dir/matrix/mailbox-key"
+          "${adb[@]}" shell -T "run-as $test_app sh -c 'umask 077; mkdir -p no_backup; cat > no_backup/inbox-relay-qa'" < "$work_dir/matrix/mailbox-key"
+          test_class='com.vellivex.messenger.MessengerInboxRelayTest#voiceCanBeAnsweredFromInboxAndExchangesAudio'
+          status=0
+          timeout --kill-after=5s 480s "${adb[@]}" shell am instrument -w -r -e class "$test_class" \
+            -e disableAnalytics true "$runner" >"$work_dir/instrumentation" 2>&1 || status=$?
+          kill -0 "$turn_pid" "$synapse_pid"
+          python3 "$fixture" verify "$work_dir/instrumentation"
+          [[ $status == 0 ]]
+          echo 'Verified inbox Answer, authenticated call signaling, relay-only bidirectional audio, screen-off media, mute and hangup.'
+          INBOX_EOF
+          python3.12 -m venv "$temp/venv"
+          "$temp/venv/bin/python" -m pip install --no-cache-dir --disable-pip-version-check -r "$messenger/server/requirements.txt"
+          python3 "$temp/overlay.py" "$tests/MessengerIncomingCallTest.kt" "$test_source" "$temp/helper.kt.part"
+          (
+            cd "$android"
+            ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" :app:assembleDebug :app:assembleDebugAndroidTest
+          )
+          git diff --exit-code HEAD -- apps/messenger/android/app/src/main apps/messenger/server apps/messenger/android/app/src/androidTest
+          bash "$temp/run-private.sh" "$android/app/build/outputs/apk" "$android/app/src/main/assets/messenger-call" "$RUNNER_TEMP/relay-coturn/root" "$messenger/server" "$temp/venv"
