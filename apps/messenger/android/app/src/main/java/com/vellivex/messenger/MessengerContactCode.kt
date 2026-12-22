@@ -89,10 +89,36 @@ enum class ContactComparison {
     val requiresCheck: Boolean get() = this == Changed || this == Unavailable || this == Disagreement
 }
 
-// Recheck the exact room and account even when a notification was already displayed.
-internal fun MessengerRoom.permitsVerifiedDirectCall(room: String, peer: String): Boolean =
+internal fun ContactComparison.invalidatesContactReview(start: ContactComparison): Boolean =
+    requiresCheck && this != start
+
+// A saved comparison never doubles as verification of a new contact.
+internal fun MessengerRoom.contactCheckLabel(): String = when {
+    contactComparison == ContactComparison.Changed -> "Contact code changed"
+    contactComparison == ContactComparison.Disagreement -> "Contact keys disagree"
+    contactComparison == ContactComparison.Unavailable -> "Key check unavailable"
+    contactKeyChanged -> "Contact key changed"
+    !peerVerified -> "Contact not verified"
+    contactComparison == ContactComparison.Same -> "Verified · Saved code matches"
+    automaticContactCheck -> "Verified · Checked locally"
+    else -> "Contact verified"
+}
+
+// Tie a pending direct send to the verified recipient the user reviewed. A matching
+// room ID alone does not cover a new, separately verified key for the same account.
+internal fun MessengerRoom.sameVerifiedContact(current: MessengerRoom): Boolean {
+    val peer = peerId ?: return false
+    return contactKeyRevision != null && contactKeyRevision == current.contactKeyRevision &&
+        matchesVerifiedDirect(id, peer) && current.matchesVerifiedDirect(id, peer)
+}
+
+private fun MessengerRoom.matchesVerifiedDirect(room: String, peer: String): Boolean =
     id == room && !isGroup && !selfNotes && peerId == peer && membership == MessengerMembership.Joined &&
         encrypted && peerVerified && !contactKeyChanged && !contactComparison.requiresCheck
+
+// Recheck the exact room and account even when a notification was already displayed.
+internal fun MessengerRoom.permitsVerifiedDirectCall(room: String, peer: String): Boolean =
+    matchesVerifiedDirect(room, peer)
 
 internal fun MessengerState.permitsIncomingAnswer(invite: MessengerCallInvite): Boolean =
     userId == invite.callee && recovery == MessengerRecovery.Ready &&
@@ -115,6 +141,18 @@ internal class ComparedContactCodes private constructor(private val records: Map
     fun automatic(peer: String) = records[peer]?.automatic == true
     // Neither enrolment nor a warning constitutes consent to make a directory request.
     fun permitsDirectoryRefresh(peer: String) = records[peer]?.let { !it.automatic && it.warning == null } == true
+
+    // A null result means both public keys still need checking. A trusted peer
+    // cannot stand in for a verified local session, even with an existing record.
+    fun beforeLocalCheck(peer: String, sessionVerified: Boolean, verifiedDirect: Boolean,
+        hold: ContactComparison?): ContactComparison? {
+        val saved = records[peer]
+        if (!sessionVerified) return saved?.warning ?: hold?.takeIf {
+            it == ContactComparison.Changed || it == ContactComparison.Disagreement
+        } ?: ContactComparison.Unavailable
+        if (saved == null && (hold != null || !verifiedDirect)) return hold ?: ContactComparison.None
+        return null
+    }
 
     // This is an additional continuity restriction on an existing SDK verification.
     // It must not authorise a contact, replace a pin or release an existing warning.

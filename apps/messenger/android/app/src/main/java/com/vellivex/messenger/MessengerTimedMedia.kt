@@ -25,6 +25,11 @@ internal fun initialMediaTimer(personal: ChatTimerChoice?, room: MessengerRoom?)
 internal fun MessengerAttachment.supportsMediaTimer(): Boolean =
     !viewOnce && (kind != MessengerAttachmentKind.File || isPrivateTextDocument() || isPrivatePdf())
 
+// A local incoming timer can cover a file type that a sender cannot send as
+// timed media. Do not download it or fall back to an external document viewer.
+internal fun MessengerMessage.canPreviewTimedFile(): Boolean =
+    expiresAt == null || attachment?.kind != MessengerAttachmentKind.File || attachment.supportsMediaTimer()
+
 internal fun MessengerMessage.canExportAttachment(): Boolean =
     attachment?.viewOnce == false && expiresAt == null
 

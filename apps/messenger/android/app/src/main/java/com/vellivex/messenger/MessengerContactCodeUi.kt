@@ -107,6 +107,19 @@ private fun ContactCodeSession(account: String, room: MessengerRoom, peer: Strin
     var status by remember { mutableStateOf<ContactCodeResult?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
+    // The local account key can change without changing the peer revision. A new
+    // warning must invalidate an earlier scan and its confirmation, even if the
+    // same code later returns. Retry only when the user asks for a fresh check.
+    val checkedState = remember(attempt) { room.contactComparison }
+    var invalidated by remember(attempt) { mutableStateOf(false) }
+    val newWarning = room.contactComparison.invalidatesContactReview(checkedState)
+    LaunchedEffect(newWarning) {
+        if (newWarning) {
+            invalidated = true
+            confirming = false
+            scanning = false
+        }
+    }
     LaunchedEffect(attempt) {
         working = true
         current = null
@@ -133,7 +146,7 @@ private fun ContactCodeSession(account: String, room: MessengerRoom, peer: Strin
     }
     Dialog(onDismissRequest = close, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)) {
         Surface(shape = MaterialTheme.shapes.large) {
-            val code = current
+            val code = current?.takeUnless { invalidated || newWarning }
             if (scanning && code != null) {
                 fun compare(captured: String?, frame: MessengerMediaDraft?) {
                     if (working || !scanning || current !== code) {
@@ -199,10 +212,15 @@ private fun ContactCodeSession(account: String, room: MessengerRoom, peer: Strin
                                 }
                             })
                     } else {
-                        Text(if (status == ContactCodeResult.Stale) "The keys changed or could not be checked. Compare both phones again."
-                            else if (room.contactComparison == ContactComparison.Disagreement)
+                        Text(when {
+                            room.contactComparison == ContactComparison.Disagreement ->
                                 "The phone and service reported different keys. Reconnect and check again before comparing in person."
-                            else "Both keys are required. Check the connection and try again.")
+                            invalidated || newWarning || status == ContactCodeResult.Stale ->
+                                "The keys changed or could not be checked. Compare both phones again."
+                            else -> "Both keys are required. Check the connection and try again."
+                        }, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics {
+                            liveRegion = LiveRegionMode.Polite
+                        })
                         Button(onClick = { attempt++ }) { Text("Check again") }
                     }
                     TextButton(onClick = close) { Text("Close") }
@@ -223,11 +241,20 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
     val warning = when (room.contactComparison) {
         ContactComparison.Changed -> "This phone detected a code change. Compare again in person, even if the previous code has returned."
         ContactComparison.Disagreement -> "This phone and the service reported different keys. Compare again in person before saving, even if the previous code has returned."
+        ContactComparison.Unavailable -> "The previous key check is unavailable. Sending and calls stay paused until the check succeeds."
         else -> null
     }
     if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-    if (room.contactComparison == ContactComparison.Same && (status == null || status == ContactCodeResult.Match))
-        Text("Matches the comparison saved on this phone.", color = VxBlue, style = MaterialTheme.typography.titleSmall)
+    if (warning == null && (status == null || status == ContactCodeResult.Match)) {
+        if (room.contactComparison == ContactComparison.Same)
+            Text("Matches the comparison saved on this phone.", color = VxBlue, style = MaterialTheme.typography.titleSmall)
+        else if (room.automaticContactCheck && room.peerVerified && !room.contactKeyChanged)
+            Text("This phone checks verified keys locally. You haven’t saved a comparison.", color = VxBlue,
+                style = MaterialTheme.typography.bodyMedium)
+        if (!room.peerVerified || room.contactKeyChanged)
+            Text("Use Verify contact before sending. Comparing these codes alone cannot approve a contact.",
+                color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
+    }
     val message = when (status) {
         ContactCodeResult.Match -> "The displayed codes match. This check uses the keys known to each phone."
         ContactCodeResult.Own -> "That’s your own code. Scan the other phone."
@@ -270,10 +297,7 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
         Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
         Button(onClick = scan, modifier = Modifier.fillMaxWidth()) { Text("Scan their code") }
     }
-    if (room.automaticContactCheck)
-        Text("This phone checks the verified keys for changes automatically. Compare the code in person for an additional check.",
-            style = MaterialTheme.typography.bodySmall)
-    Text("This compares the two account keys. It never changes who you trust. Use Verify contact to approve a new identity.",
+    Text("This compares the two account keys. It never changes who you trust.",
         style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = retry) { Text("Check again") }
 }

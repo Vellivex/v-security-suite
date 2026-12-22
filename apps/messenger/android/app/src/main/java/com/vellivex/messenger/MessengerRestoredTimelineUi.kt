@@ -20,7 +20,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-internal class UnlockedHistory(val index: HistoryIndex, val code: String) {
+internal class UnlockedHistory(val index: HistoryIndex, val code: String, focus: RestoredChatTarget? = null) {
+    var pending by mutableStateOf(focus)
     // Once the live timeline has superseded a row, do not bring it back on pagination or deletion.
     val seen = mutableMapOf<String, MutableSet<String>>()
 }
@@ -66,10 +67,11 @@ internal fun rememberChatTimeline(
     if (!status.current || policy == null || archive.index.owner != owner || archive.index.storeId != store)
         return remember(live) { chatTimeline(live, emptyList()) }
     // Reset the prior projection synchronously on any permission or account change.
-    var rows by remember(archive, owner, store, room, policy, status) { mutableStateOf(emptyList<HistoryLine>()) }
-    LaunchedEffect(archive, owner, store, room, policy, status) {
+    val verifying = state.verification?.userId
+    var rows by remember(archive, owner, store, room, policy, status, verifying) { mutableStateOf(emptyList<HistoryLine>()) }
+    LaunchedEffect(archive, owner, store, room, policy, status, verifying) {
         rows = withContext(Dispatchers.Default) {
-            archive.index.chatRows(owner, store, room, policy) { ensureActive() }
+            archive.index.chatRows(owner, store, room, policy, verifying) { ensureActive() }
         }
     }
     val seen = remember(archive, room.id) { archive.seen.getOrPut(room.id) { hashSetOf() } }
@@ -118,6 +120,51 @@ internal fun RestoredChatBubble(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Share the live chat's scroll anchor without ever assigning a backup hit to an InboxJump. */
+internal class RestoredChatFocus(
+    val pending: RestoredChatTarget?, val position: Int, val highlight: String?, val consume: (String) -> Unit,
+)
+
+@Composable
+internal fun rememberRestoredChatFocus(
+    state: MessengerState, repository: MatrixRepository?, archive: UnlockedHistory?,
+    timeline: List<ChatTimelineItem>, searching: Boolean, unavailable: () -> Unit,
+): RestoredChatFocus {
+    val room = state.selectedRoomId
+    val target = archive?.pending
+    var highlight by remember(archive, room) { mutableStateOf<String?>(null) }
+    LaunchedEffect(archive, target, room, searching) {
+        if (searching) highlight = null
+        if (archive == null || target == null) return@LaunchedEffect
+        if (searching || target.room != room) {
+            archive.pending = null
+            return@LaunchedEffect
+        }
+        // The archive projection runs off the UI thread. A live copy may
+        // supersede the result while the conversation opens.
+        kotlinx.coroutines.delay(5_000L)
+        if (archive.pending === target) {
+            archive.pending = null
+            unavailable()
+        }
+    }
+    LaunchedEffect(highlight) {
+        if (highlight != null) {
+            kotlinx.coroutines.delay(4_000L)
+            highlight = null
+        }
+    }
+    val position = if (archive != null && target != null && target.room == room &&
+        !searching && !state.busy && repository?.restoredTargetCurrent(target) == true)
+        target.match(archive.index, timeline) else -1
+    return RestoredChatFocus(target, position, highlight) { id ->
+        if (archive != null && target != null && archive.pending === target) {
+            archive.pending = null
+            highlight = id
         }
     }
 }

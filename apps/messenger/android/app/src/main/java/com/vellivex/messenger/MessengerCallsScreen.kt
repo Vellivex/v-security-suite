@@ -496,7 +496,7 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
     val app = activity.application as MessengerApplication
     val owner = state.userId ?: return
     val calls = app.calls
-    DisposableEffect(owner) { onDispose { calls.recents.clear() } }
+    DisposableEffect(owner) { onDispose { calls.recents.clear(); calls.relayRoutes.clear() } }
     val gesture = activity.callGesture
     val link = gesture.link ?: return
     if (!available || calls.current != null || calls.groupCallActive) return

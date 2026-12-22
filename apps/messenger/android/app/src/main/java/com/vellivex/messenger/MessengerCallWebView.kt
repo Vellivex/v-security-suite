@@ -148,6 +148,7 @@ internal fun callScreenUnlocked(context: Context): Boolean =
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
     val onFailure: (String) -> Unit, private val audioOnly: Boolean = false,
     private val onRouteHint: (DirectCallStage) -> Unit = {},
+    private val onRelayAudio: (Boolean) -> Unit = {},
     private val onPlaybackPaused: (Boolean) -> Unit = {},
     private val onCameraUnavailable: () -> Unit = {}) {
     val events = MessengerLiveCallEvents()
@@ -185,6 +186,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 setup?.status(value)
                 onStatus(value)
             }
+        } }
+        @JavascriptInterface fun relayAudio(tcp: Boolean) { handler.post {
+            if (!closed && started && onlyRelay) onRelayAudio(tcp)
         } }
         @JavascriptInterface fun playbackPaused(paused: Boolean) { handler.post {
             if (!closed && started) onPlaybackPaused(paused)
@@ -294,13 +298,14 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         loadUrl(CALL_DOCUMENT)
     }
 
-    @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null, relayOnly: Boolean = false) {
+    @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null,
+        relayOnly: Boolean = false, preferTcp: Boolean = false) {
         check(!closed && !started)
         require(!relayOnly || mediaRelay != null)
         onlyRelay = relayOnly
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly)")
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp})")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
     fun networkChanged() {

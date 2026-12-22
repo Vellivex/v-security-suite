@@ -17,19 +17,28 @@ internal sealed class ChatTimelineItem {
     }
 }
 
+internal fun MessengerRoom.historyTrustCurrent(owner: String, verifying: String?) =
+    !contactKeyChanged && !contactComparison.requiresCheck &&
+        (verifying == null || (verifying != owner && verifying != peerId && members.none { it.userId == verifying }))
+
 /** Apply the same room and sender checks to the archive browser, local combination and chat rows. */
 internal class RestoredRoomAccess private constructor(
     private val room: MessengerRoom, private val senders: Set<String>, private val policy: MessengerSafetyPolicy,
 ) {
     fun allows(row: HistoryLine) =
-        row.room == room.id && row.sender in senders && row.attachment?.viewOnce != true &&
-            policy.allows(row.room, row.sender, row.id, row.time) &&
-            (row.attachment != null || row.sender != room.peerId || policy.incomingTimers.deadline(row.room, row.time) == null) &&
-            messengerTransferName(row.body) == null
+        row.room == room.id && row.attachment?.viewOnce != true && messengerTransferName(row.body) == null &&
+            allows(row.sender, row.id, row.time, row.attachment != null)
+
+    fun allows(sender: String, event: String, time: Long, media: Boolean): Boolean {
+        if (sender !in senders || !policy.allows(room.id, sender, event, time)) return false
+        return sender != room.peerId || !policy.incomingTimers.protectedAt(room.id, time, media)
+    }
 
     companion object {
-        fun verified(owner: String, room: MessengerRoom, policy: MessengerSafetyPolicy): RestoredRoomAccess? {
-            if (room.contactKeyChanged || policy.visibleRoom(room)?.canArchiveHistory() != true) return null
+        fun verified(owner: String, room: MessengerRoom, policy: MessengerSafetyPolicy,
+            verifying: String? = null): RestoredRoomAccess? {
+            if (!room.historyTrustCurrent(owner, verifying) ||
+                policy.visibleRoom(room)?.canArchiveHistory() != true) return null
             val senders = when {
                 room.selfNotes && !room.isGroup -> setOf(owner)
                 room.isGroup -> room.members.filter { it.verified && it.membership == MessengerMembership.Joined }
@@ -44,10 +53,11 @@ internal class RestoredRoomAccess private constructor(
 
 internal fun HistoryIndex.chatRows(
     account: String, store: String?, room: MessengerRoom, policy: MessengerSafetyPolicy,
+    verifying: String? = null,
     checkActive: () -> Unit = {},
 ): List<HistoryLine> {
     if (account != owner || store == null || storeId != store) return emptyList()
-    val access = RestoredRoomAccess.verified(owner, room, policy) ?: return emptyList()
+    val access = RestoredRoomAccess.verified(owner, room, policy, verifying) ?: return emptyList()
     return rows.filter { row ->
         checkActive()
         access.allows(row)

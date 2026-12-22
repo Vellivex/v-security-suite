@@ -500,6 +500,20 @@ class MessengerNotificationPreferencesTest {
         }
     }
 
+    @Test @SdkSuppress(minSdkVersion = 26)
+    fun timedNotificationsAreGenericLocalOnlyAndRespectTheirDeadline() {
+        val snippet = "File name and caption"
+        for (timeout in listOf(5_000L, 0L)) {
+            val card = MessengerBackgroundSyncService.incomingNotification(context, snippet, timedFor = timeout)
+            assertEquals(timeout, card.timeoutAfter)
+            assertEquals(Notification.VISIBILITY_PRIVATE, card.visibility)
+            assertTrue(card.flags and Notification.FLAG_LOCAL_ONLY != 0)
+            assertTrue(card.actions.isNullOrEmpty())
+            assertFalse(card.extras.toString().contains(snippet))
+            assertFalse(card.publicVersion.extras.toString().contains(snippet))
+        }
+    }
+
     @Test fun androidReceivesOnlyGenericLockScreenContentForOptedInAndDefaultAlerts() {
         val snippet = "Fictional preview"
         val optedIn = MessengerBackgroundSyncService.incomingNotification(context, snippet)

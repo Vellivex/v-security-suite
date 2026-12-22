@@ -21,7 +21,28 @@ internal data class IncomingReadStart(val sentAt: Long, val readAt: Long) {
 internal data class IncomingTimers(
     private val rooms: Map<String, List<IncomingTimerChange>> = emptyMap(),
     private val starts: Map<String, Map<String, IncomingReadStart>> = emptyMap(),
+    private val media: Map<String, List<IncomingTimerChange>> = emptyMap(),
 ) {
+    // Separate opt-in history. Existing text-only settings never restrict a file retroactively.
+    fun activeMedia(room: String): ChatExpiry? =
+        media[room]?.lastOrNull()?.duration?.let(ChatExpiry::fromMillis)
+
+    fun changeMedia(room: String, duration: ChatExpiry?, since: Long, newestSeen: Long = 0L): IncomingTimers {
+        require(room.isNotBlank())
+        if (activeMedia(room) == duration) return this
+        val previous = media[room].orEmpty()
+        val start = nextStart(previous, since, newestSeen)
+        return copy(media = media + (room to (previous + IncomingTimerChange(start, duration?.millis ?: 0L))))
+    }
+
+    fun mediaDeadline(room: String, timestamp: Long): Long? {
+        val change = rule(room, timestamp, media) ?: return null
+        return if (change.duration == 0L) null else safeEnd(timestamp, change.duration)
+    }
+
+    fun protectedAt(room: String, timestamp: Long, attachment: Boolean): Boolean =
+        if (attachment) mediaDeadline(room, timestamp) != null else deadline(room, timestamp) != null
+
     fun active(room: String): ChatExpiry? =
         rooms[room]?.lastOrNull()?.duration?.let(ChatExpiry::fromMillis)
 
@@ -43,15 +64,21 @@ internal data class IncomingTimers(
             (previous.lastOrNull()?.afterRead ?: 0L) == read) return this
         if (window > 0L) require(rooms.values.sumOf { rows -> rows.count { it.afterOpen > 0L } } < MAX_WINDOW_RULES)
         if (read > 0L) require(rooms.values.sumOf { rows -> rows.count { it.afterRead > 0L } } < MAX_WINDOW_RULES)
+        val start = nextStart(previous, since, newestSeen)
+        return copy(rooms = rooms + (room to (previous + IncomingTimerChange(start, millis, window, read))))
+    }
+
+    private fun nextStart(previous: List<IncomingTimerChange>, since: Long, newestSeen: Long): Long {
         // Reject clock rollback instead of changing the policy on earlier messages.
         require(since > 0 && newestSeen >= 0 && newestSeen - since <= 30_000L && newestSeen < Long.MAX_VALUE)
         val start = maxOf(since, newestSeen + 1)
         require(start > (previous.lastOrNull()?.since ?: 0L))
-        return copy(rooms = rooms + (room to (previous + IncomingTimerChange(start, millis, window, read))))
+        return start
     }
 
-    private fun rule(room: String, timestamp: Long): IncomingTimerChange? {
-        val changes = rooms[room] ?: return null
+    private fun rule(room: String, timestamp: Long,
+        source: Map<String, List<IncomingTimerChange>> = rooms): IncomingTimerChange? {
+        val changes = source[room] ?: return null
         val i = changes.binarySearchBy(timestamp) { it.since }
         return changes.getOrNull(if (i >= 0) i else -i - 2)
     }
@@ -95,10 +122,17 @@ internal data class IncomingTimers(
     // Only the repository’s private timeline can hold an unopened body. Never publish it in UI state.
     fun applyDeadline(room: MessengerRoom, message: MessengerMessage, now: Long = System.currentTimeMillis()): MessengerMessage {
         if (room.isGroup || room.selfNotes || room.peerId != message.sender || message.own ||
-            message.delivery != MessengerDelivery.Received || message.attachment != null ||
-            message.callRecord || message.callInvite != null || message.groupCallEvent != null ||
-            message.groupRequest != null || message.location != null || message.poll != null ||
-            message.text.isBlank()) return message
+            message.delivery != MessengerDelivery.Received || message.callRecord || message.callInvite != null ||
+            message.groupCallEvent != null || message.groupRequest != null || message.location != null ||
+            message.poll != null) return message
+        if (message.attachment != null) {
+            // Include blank captions and view-once rows. Keep any earlier sender deadline,
+            // one-use ticket and opened marker, and never apply text viewer rules here.
+            val limit = mediaDeadline(room.id, message.timestampMillis) ?: return message
+            if (message.expiresAt != null && message.expiresAt <= limit) return message
+            return message.copy(expiresAt = limit)
+        }
+        if (message.text.isBlank()) return message
         val expiry = deadline(room.id, message.timestampMillis, message.id, now) ?: return message
         if (messengerTransferName(message.text) != null) return message
         val end = minOf(message.expiresAt ?: expiry, expiry)
@@ -109,8 +143,11 @@ internal data class IncomingTimers(
         return message.copy(expiresAt = end, openWindowMillis = change.afterOpen, waitingForRead = waiting)
     }
 
-    fun encode(): JSONObject = JSONObject().also { json ->
-        for ((room, changes) in rooms) {
+    fun encode() = encodeRules(rooms)
+    fun mediaRules() = encodeRules(media)
+
+    private fun encodeRules(source: Map<String, List<IncomingTimerChange>>) = JSONObject().also { json ->
+        for ((room, changes) in source) {
             val rows = JSONArray()
             for (change in changes) rows.put(JSONArray().put(change.since).put(change.duration))
             json.put(room, rows)
@@ -167,19 +204,22 @@ internal data class IncomingTimers(
             val json = field("incomingTimers")
             val opening = decodeWindows(field("incomingOpenWindows"), json)
             val reading = decodeWindows(field("incomingReadWindows"), json)
-            val timers = IncomingTimers(json.keys().asSequence().associateWith { room ->
+            fun decodeRules(source: JSONObject, text: Boolean) = source.keys().asSequence().associateWith { room ->
                 require(room.isNotBlank())
-                val rows = json.getJSONArray(room)
+                val rows = source.getJSONArray(room)
                 require(rows.length() > 0)
                 var previous = 0L
                 List(rows.length()) { index ->
                     val (since, duration) = rows.getJSONArray(index).checkedPair()
                     require(since > previous)
                     previous = since
-                    IncomingTimerChange(since, duration, opening[room]?.remove(since) ?: 0L,
+                    if (text) IncomingTimerChange(since, duration, opening[room]?.remove(since) ?: 0L,
                         reading[room]?.remove(since) ?: 0L)
-                }.also { require(opening[room].isNullOrEmpty() && reading[room].isNullOrEmpty()) }
-            })
+                    else IncomingTimerChange(since, duration)
+                }.also { if (text) require(opening[room].isNullOrEmpty() && reading[room].isNullOrEmpty()) }
+            }
+            val timers = IncomingTimers(decodeRules(json, text = true),
+                media = decodeRules(field("incomingMediaTimers"), text = false))
             val saved = field("incomingReadStarts")
             return timers.copy(starts = saved.keys().asSequence().associateWith { room ->
                 val events = saved.getJSONObject(room)

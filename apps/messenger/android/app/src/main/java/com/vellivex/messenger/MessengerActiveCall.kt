@@ -45,7 +45,30 @@ internal suspend fun awaitCallDescription(outgoing: ReceiveChannel<String>, time
 // Only the user gesture, microphone permission and verified conversation can create a session.
 // The service holds the foreground grant, while this application-scoped owner keeps the same
 // renderer, cipher and relay cursor across Home, App Lock and activity recreation.
+// An in-memory hint for a single Android default network. A hint never supplies
+// a relay endpoint or relaxes the call's privacy or peer-verification policy.
+internal class RelayRouteMemory<T : Any> {
+    private var network: T? = null
+    private var since = 0L
+    fun clear() { network = null; since = 0L }
+    fun heard(start: T?, end: T?, tcp: Boolean, now: Long) {
+        clear()
+        if (tcp && start != null && start == end && now >= 0L) {
+            network = start
+            since = now
+        }
+    }
+    fun preferTcp(active: T?, now: Long): Boolean {
+        if (active == null || active != network || now < since || now - since >= 600_000L) clear()
+        return network != null
+    }
+}
+
 internal class MessengerActiveCalls(private val app: MessengerApplication) {
+    val relayRoutes = RelayRouteMemory<Network>()
+    fun defaultNetwork(): Network? = try {
+        app.getSystemService(ConnectivityManager::class.java)?.activeNetwork
+    } catch (_: RuntimeException) { null }
     val recents = MessengerCallRecents()
     var current by mutableStateOf<MessengerActiveCall?>(null)
         private set
@@ -195,6 +218,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private var completed = false
     private var begun = false
     private var relayStarted = !caller
+    private var initialRelayNetwork: Network? = null
     private var networkMonitor: ConnectivityManager.NetworkCallback? = null
     private var mediaDeadline: Job? = null
     private var onMuted: ((Boolean) -> Unit)? = null
@@ -233,6 +257,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         if (!completed && !continuity.established) {
             route = hint
             progress = hint
+        }
+    }, onRelayAudio = { tcp ->
+        if (!completed && connected && relayOnly && app.repository.state.value.userId == self) {
+            app.calls.relayRoutes.heard(initialRelayNetwork, app.calls.defaultNetwork(), tcp, SystemClock.elapsedRealtime())
+            initialRelayNetwork = null
         }
     }, onPlaybackPaused = { paused ->
         if (!completed) playbackPaused = paused
@@ -452,7 +481,9 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             }
             step = CallStep.StartMedia
             if (!canAnswer()) return expired()
-            browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly)
+            if (relayOnly) initialRelayNetwork = app.calls.defaultNetwork()
+            val preferTcp = relayOnly && app.calls.relayRoutes.preferTcp(initialRelayNetwork, SystemClock.elapsedRealtime())
+            browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly, preferTcp)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
                 check(JSONObject(accept).getString("type") == "accept")

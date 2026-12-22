@@ -12,7 +12,7 @@
   const pendingStats = new Map();
   const statsWait = 1000;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
-  let relayBusy = false;
+  let relayBusy = false, pairedRoute = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
@@ -448,6 +448,7 @@
         retryTimer?.wake();
         return;
       }
+      const firstRelayAudio = !established && relayOnly && pairedRoute && received;
       const notify = !established || interrupted || confirmRestart;
       cancelProbe();
       clearTimeout(watchdog);
@@ -457,6 +458,9 @@
       established = true;
       interrupted = false;
       if (notify) bridge.status('connected');
+      // Only a first verified inbound packet on a single, paired relay
+      // transport can give Android a hint. Never export URLs or call IDs.
+      if (firstRelayAudio) bridge.relayAudio?.(mediaRelay.urls[0].endsWith('?transport=tcp'));
     }
     sample();
   }
@@ -608,8 +612,8 @@
       localNamesOnly = false;
       cancelProbe();
       if (!interrupted) bridge.status('reconnecting');
-      // UDP can allocate a relay yet never deliver the first audio packet.
-      // Reuse the sole negotiated ICE restart to try TCP in that case.
+      // A relay allocation alone cannot prove media delivery. Use the
+      // sole negotiated restart for the other matching transport.
       if (!tryBackupRelay()) return;
       await sendDescription(await pc.createOffer({iceRestart:true}));
     });
@@ -716,7 +720,7 @@
       videoSender.setStreams?.(stream);
     }
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
     relayOnly = requireRelay === true;
@@ -729,8 +733,9 @@
         url.startsWith('turn:') && url.endsWith('?transport=udp'));
       const tcp = relay.urls.find(url => udp && url === udp.slice(0,-3)+'tcp');
       if (tcp) {
-        mediaRelay = {...relay,urls:[udp]};
-        backupRelay = {...relay,urls:[tcp]};
+        pairedRoute = true;
+        mediaRelay = {...relay,urls:[preferTcp === true ? tcp : udp]};
+        backupRelay = {...relay,urls:[preferTcp === true ? udp : tcp]};
       }
     }
     if (relayOnly && !mediaRelay) return fail('route');

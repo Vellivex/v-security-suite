@@ -240,7 +240,7 @@ for(const transition of ['native grant lost','pause delivered','combined permiss
 function routeEndpoint({empty=0, relay=false, validRelay=false, channel, voiceAnswer=false, generation}={}) {
   if (relay && !channel) channel={label:'vellivex-call-events-v1',readyState:'connecting'};
   const peers=[], sent=[], failures=[], captures=[], statuses=[], listeners={}, configurations=[];
-  const activities=[],routes=[],playback=[];
+  const activities=[],routes=[],playback=[],heard=[];
   const players = Object.fromEntries(['local','remote','picture'].map(name=>[name,{
     paused:true,starts:0,async play(){this.starts++;this.paused=false;},
   }]));
@@ -288,7 +288,7 @@ function routeEndpoint({empty=0, relay=false, validRelay=false, channel, voiceAn
   const window={RTCPeerConnection:Peer,addEventListener(key,fn){listeners[key]=fn;},MessengerCall:{
     ready(){},status:v=>statuses.push(v),failure:r=>failures.push(r),send:s=>sent.push(JSON.parse(s)),
     callActivity:(seat,value)=>activities.push([seat,value]),
-    routeHint:value=>routes.push(value),
+    routeHint:value=>routes.push(value),relayAudio:tcp=>heard.push(tcp),
     playbackPaused:value=>playback.push(value),
   }};
   const navigator={mediaDevices:{async getUserMedia(options){captures.push(options);return stream;}}};
@@ -297,9 +297,9 @@ function routeEndpoint({empty=0, relay=false, validRelay=false, channel, voiceAn
     RTCPeerConnection:Peer,setTimeout:setTimer,clearTimeout:id=>timers.delete(id),performance:{now:()=>now}});
   if(channel) vm.runInContext(controls,context);
   vm.runInContext(script,context);
-  async function start(caller){
+  async function start(caller,preferTcp=false){
     const server=typeof relay==='object'?relay:relay?{urls:'turn:example.test'}:null;
-    window.callStart(caller,voiceAnswer,false,server,Boolean(relay),!voiceAnswer,voiceAnswer);
+    window.callStart(caller,voiceAnswer,false,server,Boolean(relay),!voiceAnswer,voiceAnswer,preferTcp);
     window.callReceive(caller?{type:'accept'}:{type:'offer',sdp:sdp+host});
     await settle();
   }
@@ -309,7 +309,7 @@ function routeEndpoint({empty=0, relay=false, validRelay=false, channel, voiceAn
     timers.delete(callback);callback();await settle();
   }
   return {window,start,tick,sent,captures,peers,configurations,failures,statuses,timers,audio,routes,sdp:sdp+host,
-    incoming,navigator,listeners,activities,playback,players,elapse:ms=>{now+=ms;}};
+    incoming,navigator,listeners,activities,playback,players,heard,elapse:ms=>{now+=ms;}};
 }
 
 test('a late Wi-Fi candidate survives an early gathering-complete event and stop cancels gathering',async()=>{
@@ -583,21 +583,54 @@ function assertRelayAttempts(p, expected) {
   assert.ok(!JSON.stringify(p.sent).includes('synthetic-only'));
 }
 
-async function relayPair() {
+async function relayPair(preferTcp=false) {
   const pair=[true,false].map(()=>routeEndpoint({relay:mixedRelay,validRelay:true}));
   const [a,b]=pair;
-  await a.start(true);
-  b.window.callStart(false,false,false,mixedRelay,true);
+  await a.start(true,preferTcp);
+  b.window.callStart(false,false,false,mixedRelay,true,true,false,preferTcp);
   b.window.callReceive(a.sent[0]);await settle();
   a.window.callReceive(b.sent[1]);await settle();
   for(const p of pair){
-    assertRelayAttempts(p,[udp]);
+    assertRelayAttempts(p,[preferTcp===true?tcp:udp]);
     p.peer=p.peers[0];
     p.deadline=[...p.timers].find(([,ms])=>ms===35000)[0];
     p.window.callMute(true);
   }
   return pair;
 }
+
+test('only actual incoming packets can remember a paired relay, not a connection or zero counters',async()=>{
+  for(const hint of [false,true,'true']){
+    const pair=await relayPair(hint);
+    for(const p of pair){
+      p.peer.receive(0);await settle();
+      assert.deepEqual(p.heard,[]);
+      p.peer.packets=4;await p.tick(300);
+      assert.deepEqual(p.heard,[hint===true]);
+      assert.equal(p.statuses.at(-1),'connected');
+      assertRelayAttempts(p,[hint===true?tcp:udp]);
+      p.window.callStop();
+    }
+  }
+});
+
+test('a remembered TCP route can recover once over the same relay using UDP',async()=>{
+  const [a,b]=await relayPair(true);
+  await a.tick(6500);
+  b.window.callReceive(a.sent[1]);await settle();
+  a.window.callReceive(b.sent[2]);await settle();
+  for(const p of [a,b]){
+    assertRelayAttempts(p,[tcp,udp]);
+    assert.equal(p.timers.get(p.deadline),35000);
+    assert.deepEqual(p.heard,[]);
+    p.peers[1].receive(7);await settle();
+    assert.equal(p.statuses.at(-1),'connected');
+    assert.deepEqual(p.heard,[false]);
+    assert.equal(p.captures.length,1);
+    assert.equal(p.audio.enabled,false);
+    p.window.callStop();
+  }
+});
 
 test('allocated UDP without a working pair or first audio retries both ends over TCP exactly once',async()=>{
   for (const fault of ['failed pair','zero packets','late route']){

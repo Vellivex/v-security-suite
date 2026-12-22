@@ -56,7 +56,8 @@ internal enum class RelayCheck(val heading: String, val detail: String, val busy
     Connecting("Testing the route", "Connecting the two ends through the relay…", true),
     Receiving("Checking audio", "Waiting for audio packets in both directions…", true),
     Passed("Audio travelled both ways", "The relay carried test audio on this phone. Run this check on the other phone too. " +
-        "A call is still needed to check microphones, speakers and the link between the phones."),
+        "A call is still needed to check microphones, speakers and the link between the phones. " +
+        "If only TCP worked, one-to-one relay calls can try it first on this network for ten minutes."),
     NoSettings("Relay settings unavailable", "Check your sign-in and internet connection, then try again. The trial may have ended."),
     NoRelay("Couldn’t reach the relay", "Relay settings were available, but the phone couldn’t open both connections. Try a different network."),
     NoRoute("Relay route failed", "The relay assigned both connections, but they couldn’t connect to each other."),
@@ -231,10 +232,15 @@ internal fun RelayAudioCheckButton(owner: String, online: Boolean) {
                 val urls = relay.getJSONArray("urls")
                 val routes = relayCheckRoutes(List(urls.length()) { urls.getString(it) })
                 var outcome = RelayCheck.Unavailable
+                val initialNetwork = app.calls.defaultNetwork()
                 for (route in routes) {
                     if (!permitted() || step?.busy != true) return@withTimeoutOrNull RelayCheck.Stopped
                     val attempt = JSONObject(relay.toString()).put("urls", JSONArray(route))
                     outcome = runRelayAudioCheck(host, attempt, ::permitted) { if (step?.busy == true) step = it }
+                    if (outcome == RelayCheck.Passed && routes.size == 2 && permitted() && step?.busy == true) {
+                        app.calls.relayRoutes.heard(initialNetwork, app.calls.defaultNetwork(), route == routes.last(),
+                            android.os.SystemClock.elapsedRealtime())
+                    }
                     if (!outcome.tryPairedRoute()) break
                 }
                 outcome

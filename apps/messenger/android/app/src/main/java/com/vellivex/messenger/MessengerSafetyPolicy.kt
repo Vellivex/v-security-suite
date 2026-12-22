@@ -89,6 +89,7 @@ internal data class MessengerSafetyPolicy(
             .put("groups", JSONArray(phoneGroups.toList())).put("times", times)
             .put("sharedTimers", packSharedTimers(sharedTimers))
             .put("hidden", markers).put("incomingTimers", incomingTimers.encode())
+            .apply { incomingTimers.mediaRules().takeIf { it.length() > 0 }?.let { put("incomingMediaTimers", it) } }
             .apply { incomingTimers.openingRules().takeIf { it.length() > 0 }?.let { put("incomingOpenWindows", it) } }
             .apply { incomingTimers.readingRules().takeIf { it.length() > 0 }?.let { put("incomingReadWindows", it) } }
             .apply { incomingTimers.readStarts().takeIf { it.length() > 0 }?.let { put("incomingReadStarts", it) } }

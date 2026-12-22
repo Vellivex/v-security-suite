@@ -263,11 +263,12 @@ internal fun AccountTextTimerDialog(repository: MatrixRepository, account: Strin
 internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
     select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false, shared: Boolean = false, editable: Boolean = true,
     sharedStatus: String? = null, forAccount: Boolean = false, personalStatus: String? = null,
-    openingOptions: (@Composable () -> Unit)? = null) {
+    incomingMedia: Boolean = false, openingOptions: (@Composable () -> Unit)? = null) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
         title = { Text(when {
             shared -> "Shared text timer"
-            incoming -> "Timer for incoming texts"
+            incomingMedia -> "Incoming attachments"
+            incoming -> "Timers for incoming messages"
             forAccount -> "Default disappearing timer"
             forConversation -> "Default timer for my texts"
             else -> "Timer for next text"
@@ -284,11 +285,16 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 Text("The conversation creator sets a limit for new texts and replies on updated phones. The shorter personal or shared timer also preselects a timer for new attachments during review. Senders can change it. Existing messages and V Cipher packages stay unchanged.")
                 Text("The timer starts when the server receives a text. Each updated phone hides it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
+            } else if (incomingMedia) {
+                Text("Hide new photos, videos, voice notes and files from this contact on this phone. Timing starts when the server receives the attachment, even if unopened. An earlier sender deadline still wins.")
+                Text("You can’t save or forward these files. Files without a private preview won’t open. View-once items still open only once.", style = MaterialTheme.typography.bodySmall)
+                Text("Turning this off leaves earlier deadlines in place. Other phones and encrypted history keep their copies. Signing out clears this rule and can restore hidden attachments.", style = MaterialTheme.typography.bodySmall)
+                Text("Attachment limit · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
             } else if (incoming) {
-                Text("Hide new texts and replies from this contact on this phone. Earlier deadlines always win. Changes apply only to future texts.")
+                Text("Hide new messages from this contact on this phone. Texts and attachments have separate timers. Earlier deadlines always win.")
                 openingOptions?.invoke()
-                Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
-                Text("Fixed limit · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
+                Text("Calls are unaffected. Other phones and encrypted history keep their copies. Signing out clears these rules and can restore hidden messages.", style = MaterialTheme.typography.bodySmall)
+                Text("Fixed text limit · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
                 Text("Starts when the server receives a text, even if unread. Turning this limit off keeps any after-reading timer.",
                     style = MaterialTheme.typography.bodySmall)
             } else {
@@ -320,7 +326,7 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 }
             }
             if (editable) CustomChatTimer(saving, select)
-            if (!incoming && !shared) {
+            if (!incoming && !incomingMedia && !shared) {
                 if (forConversation) Text("New attachments start with the shorter personal or shared timer. You can change it during review. V Cipher packages are unaffected.",
                     style = MaterialTheme.typography.bodySmall)
                 Text("Timing starts when the server receives the message. Updated Messenger apps hide it at expiry. Older apps, encrypted history, backups and saved copies can keep it.",
@@ -358,11 +364,27 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
     val current = timers?.active(room)
     val window = timers?.afterOpening(room)
     val read = timers?.afterReading(room)
+    val media = timers?.activeMedia(room)
+    var editingMedia by remember(account, room) { mutableStateOf(false) }
     var editingRead by remember(account, room) { mutableStateOf(false) }
     var editingWindow by remember(account, room) { mutableStateOf(false) }
     var saving by remember(account, room) { mutableStateOf(false) }
     var error by remember(account, room) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    if (editingMedia) {
+        ChatExpiryDialog(media, true, saving, error, select = { choice ->
+            if (!saving) {
+                saving = true
+                scope.launch {
+                    try {
+                        if (repository.setIncomingMediaTimer(account, room, choice)) close()
+                        else error = "Couldn’t save this timer. Check your phone clock and conversation."
+                    } finally { saving = false }
+                }
+            }
+        }, inherit = null, close = { editingMedia = false; error = null }, incomingMedia = true, editable = timers != null)
+        return
+    }
     if (editingRead) {
         ReadingTimerDialog(current, read, saving, error, choose = { choice ->
             if (!saving) {
@@ -402,6 +424,10 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
             }
         }
     }, inherit = null, close = close, incoming = true, editable = timers != null, openingOptions = {
+        TextButton(enabled = timers != null && !saving, onClick = { editingMedia = true; error = null }) {
+            Text("Incoming attachments · " + (media?.label ?: "Off"))
+        }
+        Text("Texts and replies", style = MaterialTheme.typography.titleSmall)
         TextButton(enabled = timers != null && !saving && window == null,
             onClick = { editingRead = true; error = null }) {
             Text("After reading · " + (read?.label ?: "Off"))

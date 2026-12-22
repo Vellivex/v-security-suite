@@ -54,6 +54,76 @@ class IncomingTimersTest {
         assertTrue(state.withoutExpiredTexts(6_100).messages.isEmpty())
     }
 
+    @Test fun mediaRulesAreIndependentProspectiveAndKeepOlderDeadlinesWhenDisabled() {
+        val reading = active.change(room.id, ChatExpiry.Hour, 1_010L, afterReading = timer)
+        val enabled = reading.changeMedia(room.id, timer, 1_010L, newestSeen = 1_080L)
+        assertSame(enabled, enabled.changeMedia(room.id, timer, 1_200L))
+        assertEquals(timer, enabled.activeMedia(room.id))
+        assertNull(enabled.mediaDeadline(room.id, 1_080L))
+        assertEquals(6_081L, enabled.mediaDeadline(room.id, 1_081L))
+        assertNull(enabled.mediaDeadline("!other:example.test", 1_081L))
+        val off = enabled.changeMedia(room.id, null, 1_200L)
+        val policy = MessengerSafetyPolicy(incomingTimers = off).phoneBlock(contact, group = false, block = true)
+        val restored = MessengerSafetyPolicy.decode(policy.encode())
+        assertEquals(policy, restored)
+        assertNull(restored.visibleRoom(room))
+        val timers = restored.incomingTimers
+        assertNull(timers.activeMedia(room.id))
+        assertEquals(6_100L, timers.mediaDeadline(room.id, text.timestampMillis))
+        assertNull(timers.mediaDeadline(room.id, 1_200L))
+        assertEquals(timer, timers.afterReading(room.id))
+        assertEquals(ChatExpiry.Hour, timers.active(room.id))
+        assertTrue(timers.applyTo(room, text).waitingForRead)
+        assertTrue(timers.protectedAt(room.id, 1_200L, attachment = false))
+        assertFalse(timers.protectedAt(room.id, 1_200L, attachment = true))
+        assertEquals(0L, enabled.mediaDeadline(room.id, Long.MAX_VALUE))
+        assertTrue(runCatching { enabled.changeMedia(room.id, null, 1_080L) }.isFailure)
+        assertTrue(runCatching { enabled.changeMedia(room.id, null, 1_100L, newestSeen = 50_000L) }.isFailure)
+        for (rows in listOf("[[1000,5000],[900,0]]", "[[1000,5001]]", "[[1000,-1]]", "[]", "[[1000,0,1]]")) {
+            val invalid = JSONObject("""{"incomingMediaTimers":{"chat":$rows}}""")
+            assertTrue(runCatching { IncomingTimers.decode(invalid) }.isFailure)
+        }
+    }
+
+    @Test fun cappedAttachmentsKeepSenderLimitsAndOneUseProtectionAcrossChatAndHistory() {
+        val timers = IncomingTimers().changeMedia(room.id, timer, 1_000)
+        val media = text.copy(text = "", attachment = MessengerAttachment(MessengerAttachmentKind.Image,
+            "photo.png", "image/png", 512))
+        assertSame(text, timers.applyTo(room, text))
+        assertSame(media, timers.applyTo(room.copy(isGroup = true), media))
+        assertSame(media, timers.applyTo(room.copy(selfNotes = true), media))
+        for (other in listOf(media.copy(own = true), media.copy(sender = "@other:example.test"),
+            media.copy(delivery = MessengerDelivery.Queued))) assertSame(other, timers.applyTo(room, other))
+        val earlier = media.copy(expiresAt = 5_000L)
+        assertSame(earlier, timers.applyTo(room, earlier))
+        for (kind in MessengerAttachmentKind.entries) {
+            val file = requireNotNull(media.attachment).copy(kind = kind)
+            val capped = timers.applyTo(room, media.copy(attachment = file, expiresAt = 50_000L), now = 2_000L)
+            assertEquals(6_100L, capped.expiresAt)
+            assertFalse(capped.waitingForRead)
+            assertEquals(0L, capped.openWindowMillis)
+            assertFalse(capped.canExportAttachment())
+            assertFalse(capped.canForward())
+            assertFalse(capped.canPinMessage())
+            assertFalse(capped.eligibleForHistory())
+            assertTrue(capped.liveAttachment(6_099L))
+            assertFalse(capped.liveAttachment(6_100L))
+            assertTrue(MessengerState(messages = listOf(capped)).withoutExpiredTexts(6_100L).messages.isEmpty())
+        }
+        val once = media.copy(attachment = requireNotNull(media.attachment).copy(viewOnce = true), openedHere = true)
+        val cappedOnce = timers.applyTo(room, once)
+        assertTrue(cappedOnce.attachment?.viewOnce == true && cappedOnce.openedHere)
+        assertEquals(6_100L, cappedOnce.expiresAt)
+        val file = MessengerAttachment(MessengerAttachmentKind.File, "data.bin", "application/octet-stream", 42)
+        val ordinary = media.copy(text = "Caption", attachment = file)
+        assertTrue(ordinary.canExportAttachment())
+        val cappedFile = timers.applyTo(room, ordinary)
+        assertFalse(cappedFile.canPreviewTimedFile())
+        assertFalse(cappedFile.canExportAttachment())
+        assertTrue(searchChatMessages(listOf(cappedFile), "Caption").isEmpty())
+        assertTrue(cappedFile.copy(attachment = file.copy(name = "data.txt", mimeType = "text/plain")).canPreviewTimedFile())
+    }
+
     @Test fun acceptsPreviousPoliciesWithoutTimersAndRejectsCorruptOrReversedRules() {
         val old = JSONObject(MessengerSafetyPolicy().encode().decodeToString())
         old.remove("incomingTimers")

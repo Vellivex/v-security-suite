@@ -31,6 +31,28 @@ class MessengerContactCodeReviewTest {
     private fun sample(seed: Int) = Base64.getEncoder().withoutPadding().encodeToString(ByteArray(32) { (seed + it).toByte() })
     private val code = MessengerContactCode.from(owner, sample(1), peer, sample(2))
 
+    @Test fun localMonitoringAndManualComparisonAreDifferentFromContactApproval() {
+        var current by mutableStateOf(room.copy(automaticContactCheck = true))
+        val local = "This phone checks verified keys locally. You haven’t saved a comparison."
+        val manual = "Matches the comparison saved on this phone."
+        val approval = "Use Verify contact before sending. Comparing these codes alone cannot approve a contact."
+        compose.setContent { VxTheme {
+            Column(Modifier.width(240.dp).verticalScroll(rememberScrollState())) {
+                ContactCodeReview(current, code, null, false, scan = {}, retry = {}, confirm = {}, save = {})
+            }
+        } }
+        compose.onNodeWithText(local).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(manual).assertDoesNotExist()
+        compose.runOnIdle { current = room.copy(contactComparison = ContactComparison.Same, peerVerified = false) }
+        compose.onNodeWithText(local).assertDoesNotExist()
+        compose.onNodeWithText(manual).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(approval).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { current = room.copy(contactComparison = ContactComparison.Changed, peerVerified = false) }
+        compose.onNodeWithText(local).assertDoesNotExist()
+        compose.onNodeWithText(manual).assertDoesNotExist()
+        compose.onNodeWithText("This phone detected a code change.", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun changingViewsNeverSavesAndAMismatchCannotBeConfirmedManually() {
         var status by mutableStateOf<ContactCodeResult?>(null)
         var confirming by mutableStateOf(false)

@@ -39,11 +39,12 @@ internal fun inboxProjection(
  * can be highlighted, even if an imported history record claims the same ID. */
 internal class InboxJump(
     val room: String, val event: String, val sender: String, val timestamp: Long, val depth: InboxSearchDepth,
-    private val access: InboxRecent, private val incomingText: Boolean,
+    private val access: InboxRecent, private val incomingText: Boolean, private val incomingMedia: Boolean = false,
 ) {
     fun current(owner: String, chat: MessengerRoom, policy: MessengerSafetyPolicy, verifying: String?): Boolean =
         chat.id == room && access.current(owner, chat, policy, verifying, System.currentTimeMillis()) &&
-            (!incomingText || policy.incomingTimers.deadline(room, timestamp) == null)
+            (!incomingText || policy.incomingTimers.deadline(room, timestamp) == null) &&
+            (!incomingMedia || policy.incomingTimers.mediaDeadline(room, timestamp) == null)
 
     fun match(owner: String, chat: MessengerRoom?, timeline: List<ChatTimelineItem>, verifying: String?,
         policy: MessengerSafetyPolicy?): Int {
@@ -125,7 +126,8 @@ internal suspend fun searchInboxMessages(
                     if (access.expiresAt != null || !seen.add(row.id)) continue
                     total++
                     val target = InboxJump(room.id, row.id, row.sender, row.timestampMillis, depth, access,
-                        incomingText = room.peerId == row.sender && row.attachment == null && row.poll == null)
+                        incomingText = room.peerId == row.sender && row.attachment == null && row.poll == null,
+                        incomingMedia = room.peerId == row.sender && row.attachment != null)
                     val hit = InboxMessageHit(target, text)
                     if (after != null && pageOrder.compare(hit.cursor, after) <= 0) continue
                     remaining++

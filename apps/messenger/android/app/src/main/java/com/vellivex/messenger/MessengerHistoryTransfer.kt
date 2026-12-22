@@ -32,10 +32,11 @@ internal val historyArchiveChanges = Mutex()
 internal fun MatrixRepository.restoredAccess(owner: String, store: String?): Map<String, RestoredRoomAccess> {
     val current = state.value
     if (store == null || historyStoreId(owner) != store || !blockSync.value.current ||
+        current.userId != owner || current.recovery != MessengerRecovery.Ready ||
         current.connection != MessengerConnection.Synced) return emptyMap()
     val policy = safetyPolicy(owner) ?: return emptyMap()
     return current.rooms.mapNotNull { room ->
-        RestoredRoomAccess.verified(owner, room, policy)?.let { room.id to it }
+        RestoredRoomAccess.verified(owner, room, policy, current.verification?.userId)?.let { room.id to it }
     }.toMap()
 }
 

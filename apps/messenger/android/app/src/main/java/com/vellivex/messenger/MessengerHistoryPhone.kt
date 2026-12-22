@@ -18,7 +18,7 @@ internal class HistoryPhoneAccess private constructor(
         val byId = state.rooms.associateBy { it.id }
         return rooms.all { (id, room) ->
             val current = byId[id] ?: return@all false
-            current.canArchiveHistory() && !current.contactKeyChanged && !current.contactComparison.requiresCheck &&
+            current.canArchiveHistory() && current.historyTrustCurrent(owner, state.verification?.userId) &&
                 current.peerId == room.peerId && current.contactKeyRevision == room.contactKeyRevision &&
                 current.isGroup == room.isGroup && current.selfNotes == room.selfNotes && current.members == room.members
         }
@@ -37,7 +37,7 @@ internal class HistoryPhoneAccess private constructor(
             val allowed = rooms.mapValues { (_, room) ->
                 check(!room.contactComparison.requiresCheck)
                 if (!room.selfNotes && !room.isGroup) checkNotNull(room.contactKeyRevision)
-                checkNotNull(RestoredRoomAccess.verified(owner, room, policy))
+                checkNotNull(RestoredRoomAccess.verified(owner, room, policy, state.verification?.userId))
             }
             for (line in index.rows) {
                 active()

@@ -308,12 +308,12 @@ private fun EncryptedHistoryPanel(
                         chooseFiles = { select(HistoryAction.Import, sendFile = toPhone) }, toPhone = toPhone,
                         restore = { chosen -> transfer(selection, chosen) })
                     history != null -> HistoryBrowser(owner, state, repository, archiveKey, history,
-                        save = { select(HistoryAction.SaveAttachment, it) }) {
+                        save = { select(HistoryAction.SaveAttachment, it) }, close = close) {
                         if (selection.action == HistoryAction.Import)
                             Text("Restored on this phone. Live chats stay unchanged. Check your messages and open a few attachments before retiring the old phone.")
                         if (combining) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
                         if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {
-                            Text("Show local copies alongside live messages until you leave the app. Sender details come from the backup. Nothing is sent to other people.")
+                            Text("Show local copies alongside live messages until you leave the app. Sender details come from the backup. Opening a chat uses its usual read receipt settings.")
                             Button(onClick = {
                                 access.unlocked = UnlockedHistory(history, archiveKey)
                                 close()
@@ -496,6 +496,7 @@ internal class HistoryBrowserResult(val available: HistoryAvailability, val matc
 // Count only eligible rows, before applying the local search. Changing a query should
 // never make a successful restore look incomplete or reveal a hidden row's metadata.
 internal fun historyBrowserResult(rows: List<HistoryLine>, query: String, filesOnly: Boolean,
+    roomId: String? = null, titles: Map<String, String> = emptyMap(),
     allowed: (HistoryLine) -> Boolean): HistoryBrowserResult {
     val needle = query.trim()
     var messages = 0
@@ -504,7 +505,8 @@ internal fun historyBrowserResult(rows: List<HistoryLine>, query: String, filesO
         if (!allowed(row)) return@filter false
         messages++
         if (row.attachment != null) attachments++
-        (!filesOnly || row.attachment != null) && (row.title.contains(needle, true) || row.matchesHistory(needle))
+        (roomId == null || row.room == roomId) && (!filesOnly || row.attachment != null) &&
+            ((titles[row.room] ?: row.title).contains(needle, true) || row.matchesHistory(needle))
     }.sortedByDescending { it.time }
     return HistoryBrowserResult(HistoryAvailability(messages, attachments), matches)
 }
@@ -528,24 +530,27 @@ internal fun HistoryAvailabilityPanel(counts: HistoryCount, available: HistoryAv
 @Composable
 private fun ColumnScope.HistoryBrowser(
     owner: String, state: MessengerState, repository: MatrixRepository, code: String,
-    history: HistoryIndex, save: (HistoryLine) -> Unit, actions: @Composable () -> Unit,
+    history: HistoryIndex, save: (HistoryLine) -> Unit, close: () -> Unit, actions: @Composable () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     var filesOnly by remember { mutableStateOf(false) }
+    var roomId by remember(history) { mutableStateOf(state.selectedRoomId) }
     val list = rememberLazyListState()
     val date = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT) }
     val status by repository.blockSync.collectAsState()
     val store = repository.historyStoreId(owner)
     val policy = repository.safetyPolicy(owner)
-    val permissions = remember(history, state.rooms, state.connection, status, store, policy) {
+    val rooms = remember(state.rooms) { state.rooms.associateBy { it.id } }
+    val titles = remember(rooms) { rooms.mapValues { it.value.title } }
+    val permissions = remember(history, state.rooms, state.connection, state.verification, status, store, policy) {
         repository.restoredAccess(owner, history.storeId)
     }
     var selected by remember(history) { mutableStateOf<HistoryLine?>(null) }
     var available by remember(history, permissions) { mutableStateOf<HistoryAvailability?>(null) }
-    var filtered by remember(history, permissions, query, filesOnly) { mutableStateOf<List<HistoryLine>?>(null) }
-    LaunchedEffect(history, permissions, query, filesOnly) {
+    var filtered by remember(history, permissions, query, filesOnly, roomId) { mutableStateOf<List<HistoryLine>?>(null) }
+    LaunchedEffect(history, permissions, query, filesOnly, roomId) {
         val result = withContext(Dispatchers.Default) {
-            historyBrowserResult(history.rows, query, filesOnly) { row ->
+            historyBrowserResult(history.rows, query, filesOnly, roomId, titles) { row ->
                 ensureActive()
                 permissions[row.room]?.allows(row) == true && repository.historyAllowed(owner, row)
             }
@@ -554,6 +559,54 @@ private fun ColumnScope.HistoryBrowser(
         available = result.available
         filtered = result.matches
     }
+    val access = LocalChatArchive.current
+    val scope = rememberCoroutineScope()
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    var opening by remember(history) { mutableStateOf(false) }
+    var unavailable by remember(history) { mutableStateOf(false) }
+    fun openChat(message: HistoryLine) {
+        if (opening || access == null) return
+        val now = repository.state.value
+        val target = RestoredChatTarget.from(history, message, now, repository.historyStoreId(owner),
+            repository.safetyPolicy(owner), repository.blockSync.value.current)
+        if (target == null || now.busy) {
+            unavailable = true
+            return
+        }
+        opening = true
+        unavailable = false
+        scope.launch {
+            val unlock = UnlockedHistory(history, code, target)
+            var opened = false
+            fun current() = lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                repository.restoredTargetCurrent(target) && repository.historyAllowed(owner, message)
+            try {
+                if (!current()) return@launch
+                access.unlocked = unlock
+                if (now.selectedRoomId == null && !repository.openRestoredChat(target)) return@launch
+                ensureActive()
+                if (access.unlocked !== unlock || repository.state.value.selectedRoomId != target.room ||
+                    !current()) return@launch
+                opened = true
+                close()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Do not expose account or room identifiers in error messages.
+            } finally {
+                if (!opened && access.unlocked === unlock) access.unlocked = null
+                unavailable = !opened
+                opening = false
+            }
+        }
+    }
+    if (opening) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        Text("Opening verified chat…")
+        return
+    }
+    if (unavailable) Text("Couldn’t open that chat. Check sync and verification, then try again.",
+        color = MaterialTheme.colorScheme.error)
     val rows = filtered.orEmpty()
     val row = selected
     if (row != null && row in rows && row.attachment != null && repository.historyAllowed(owner, row)) {
@@ -585,6 +638,12 @@ private fun ColumnScope.HistoryBrowser(
             }
             item("search") {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val selectedRoom = roomId
+                    if (selectedRoom != null) {
+                        if (selectedRoom in permissions) Text("In " + titles[selectedRoom].orEmpty(),
+                            style = MaterialTheme.typography.titleSmall)
+                        OutlinedButton(onClick = { roomId = null }) { Text("Search all verified chats") }
+                    }
                     CompositionLocalProvider(androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides null) {
                         OutlinedTextField(query, { query = it.take(120) }, label = { Text("Search history") },
                             singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -593,26 +652,49 @@ private fun ColumnScope.HistoryBrowser(
                     if (history.counts.attachments > 0)
                         FilterChip(selected = filesOnly, onClick = { filesOnly = !filesOnly }, label = { Text("Attachments only") })
                     if (filtered == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else if (query.isNotBlank() || filesOnly)
+                    else if (query.isNotBlank() || filesOnly || selectedRoom != null)
                         Text(if (rows.isEmpty()) "No matching items." else "Matching items · ${rows.size}",
                             style = MaterialTheme.typography.bodySmall)
                 }
             }
             items(rows, key = { "${it.room.length}:${it.room}${it.id}" }) { message ->
-                if (repository.historyAllowed(owner, message)) {
+                val room = rooms[message.room] ?: return@items
+                if (permissions[message.room]?.allows(message) == true && repository.historyAllowed(owner, message)) {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text(message.title, style = MaterialTheme.typography.titleSmall)
-                            Text((if (message.sender == owner) "You" else message.sender) + " · " + date.format(Date(message.time)),
+                            Text(room.title, style = MaterialTheme.typography.titleSmall)
+                            Text("Sender in backup · " + message.sender + " · " + date.format(Date(message.time)),
                                 style = MaterialTheme.typography.labelSmall)
                             if (message.body.isNotEmpty()) StyledChatText(message.body)
                             message.attachment?.let { attachment ->
                                 TextButton(onClick = { selected = message }) { Text(safeMediaName(attachment.name)) }
                             }
+                            RestoredChatControls(state, room, message, roomId == null, access != null, limit = {
+                                roomId = room.id
+                                scope.launch { list.scrollToItem(1) }
+                            }, open = { openChat(message) })
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun RestoredChatControls(
+    state: MessengerState, room: MessengerRoom, message: HistoryLine, allRooms: Boolean,
+    canUnlock: Boolean, limit: () -> Unit, open: () -> Unit,
+) {
+    val owner = state.userId ?: return
+    if (room.id != message.room || state.connection != MessengerConnection.Synced ||
+        state.recovery != MessengerRecovery.Ready) return
+    if (allRooms) TextButton(onClick = limit) { Text("Search only this chat") }
+    if (!canUnlock || !room.inboxReadable(owner, state.verification?.userId) ||
+        (state.selectedRoomId != null && state.selectedRoomId != room.id)) return
+    if (state.selectedRoomId == room.id && state.messages.any { it.id == message.id }) {
+        Text("A live message takes priority here.", style = MaterialTheme.typography.bodySmall)
+    } else OutlinedButton(onClick = open, enabled = !state.busy) {
+        Text(if (state.selectedRoomId == null) "Open in verified chat" else "Jump to restored copy")
     }
 }

@@ -134,6 +134,65 @@ class MessengerIncomingTimerTest {
         }
     }
 
+    @Test fun incomingAttachmentCapHidesAnOrdinaryFileEvenAfterDisablingAndRestoring() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString().take(12)
+        val readerKey = "media-reader-$suffix"
+        val senderKey = "media-sender-$suffix"
+        var reader = MatrixRepository(context, readerKey)
+        val sender = MatrixRepository(context, senderKey)
+        try {
+            for ((client, name) in listOf(reader to readerKey, sender to senderKey)) {
+                fixture.signIn(client, "$name@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+            }
+            val room = directRoom(reader, sender)
+            verifyPair(reader, sender, room)
+            val account = requireNotNull(reader.state.value.userId)
+            val cap = requireNotNull(ChatExpiry.fromMillis(15_000L))
+            assertTrue(reader.setIncomingMediaTimer(account, room, ChatTimerChoice(cap)))
+            delay(2_000)
+            val bytes = "Synthetic document".encodeToByteArray()
+            assertTrue(sender.sendAttachment(room, "timed-local.txt", "text/plain", bytes, caption = "Limited file"))
+            val file = withTimeout(30_000L) {
+                reader.state.first { it.messages.any { m -> m.attachment?.name == "timed-local.txt" } }
+                    .messages.single { it.attachment?.name == "timed-local.txt" }
+            }
+            assertEquals(file.timestampMillis + cap.millis, file.expiresAt)
+            assertFalse(file.canExportAttachment() || file.canForward() || file.canPinMessage() || file.eligibleForHistory())
+            val imported = HistoryLine(room, "Private", file.id, file.sender, file.timestampMillis, file.text, file.attachment)
+            assertFalse(reader.historyAllowed(account, imported))
+            val opened = requireNotNull(reader.readAttachment(room, file.id))
+            try { assertArrayEquals(bytes, opened) } finally { opened.fill(0) }
+            assertTrue(reader.setIncomingMediaTimer(account, room, ChatTimerChoice(null)))
+            assertFalse(reader.historyAllowed(account, imported))
+            withTimeout(25_000L) { reader.state.first { it.messages.none { m -> m.id == file.id } } }
+            assertNull(reader.readAttachment(room, file.id))
+            assertTrue(sender.state.value.messages.any { it.id == file.id && it.expiresAt == null })
+            assertTrue(sender.sendAttachment(room, "after.txt", "text/plain", bytes))
+            reader.close()
+            reader = MatrixRepository(context, readerKey)
+            assertTrue(reader.restore())
+            withTimeout(45_000L) {
+                reader.state.first { it.recovery == MessengerRecovery.Ready && it.rooms.any { r -> r.id == room } }
+            }
+            assertTrue(reader.openRoom(room))
+            val restored = withTimeout(45_000L) {
+                reader.state.first { it.messages.any { m -> m.attachment?.name == "after.txt" && m.expiresAt == null } }
+            }
+            assertTrue(restored.messages.none { it.id == file.id })
+            assertFalse(reader.historyAllowed(account, imported))
+            assertNull(reader.readAttachment(room, file.id))
+            assertEquals(file.expiresAt, reader.safetyPolicy(account)?.incomingTimers?.mediaDeadline(room, file.timestampMillis))
+        } finally {
+            reader.close()
+            sender.close()
+            MessengerSessionStore(context, readerKey).clear()
+            MessengerSessionStore(context, senderKey).clear()
+        }
+    }
+
     @Test fun visibleBatchStartsLocallyAndUnseenTextStillWaitsAfterRestart() = runBlocking<Unit> {
         val fixture = localFixture()
         val context = InstrumentationRegistry.getInstrumentation().targetContext

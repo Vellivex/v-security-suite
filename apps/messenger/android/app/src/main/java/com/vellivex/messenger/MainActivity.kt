@@ -1520,11 +1520,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val localReader = rememberLocalTextReader(state)
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
-        !localReader.active && jump == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
+        !localReader.active && jump == null && LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
     val timeline = rememberChatTimeline(state, activityRepository, unlockedHistory)
+    val restoredFocus = rememberRestoredChatFocus(state, activityRepository, unlockedHistory, timeline, searching) {
+        unavailableResult = true
+    }
     val latestMessage = state.messages.lastOrNull()
     fun goToPinnedMessage(index: Int) {
         val id = state.messages.getOrNull(index)?.id ?: return
@@ -1537,10 +1540,19 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         return target.match(account, room, timeline, state.verification?.userId, inbox?.repository?.safetyPolicy(account))
     }
     val jumpPosition = jump?.let(::resultPosition) ?: -1
-    LaunchedEffect(state.selectedRoomId, timeline.size, latestMessage, viewportSize, searching, jump, jumpPosition) {
+    LaunchedEffect(state.selectedRoomId, timeline.size, latestMessage, viewportSize, searching, jump, jumpPosition,
+        restoredFocus.pending, restoredFocus.position) {
         if (searching) { jump = null; highlight = null; unavailableResult = false }
         if (!searching && timeline.isNotEmpty() && viewportSize.height > 0) {
-            if (jump != null) {
+            if (restoredFocus.pending != null) {
+                jump = null
+                highlight = null
+                if (restoredFocus.position < 0) return@LaunchedEffect
+                val id = timeline[restoredFocus.position].id
+                searchAnchor = id to latestMessage?.id
+                unavailableResult = false
+                restoredFocus.consume(id)
+            } else if (jump != null) {
                 if (jumpPosition < 0) return@LaunchedEffect
                 val id = timeline[jumpPosition].id
                 searchAnchor = id to latestMessage?.id
@@ -1575,7 +1587,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 searchAnchor = selected?.let { it to latestMessage?.id }
                 searching = false
             }
-        } else highlight?.takeIf { resultPosition(it) >= 0 }?.event
+        } else restoredFocus.highlight ?: highlight?.takeIf { resultPosition(it) >= 0 }?.event
         if (!searching) Row(Modifier.fillMaxWidth().background(Surface)
             .padding(horizontal = 4.dp, vertical = if (short) 2.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to messages", tint = VxWhite) }
@@ -1588,7 +1600,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 Text(heading, color = VxWhite, fontSize = 17.sp, lineHeight = 21.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
-                    room?.contactComparison?.requiresCheck == true -> "Contact code needs checking"
+                    room?.contactComparison?.requiresCheck == true -> room.contactCheckLabel()
                     activity.typing > 0 -> if (room?.isGroup == true) {
                         if (activity.typing == 1) "One member is typing…" else "${activity.typing} members are typing…"
                     } else "Typing…"
@@ -1596,8 +1608,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     room?.selfNotes == true -> "Personal encrypted chat"
                     room?.contactKeyChanged == true -> "Contact key changed"
                     alias != null -> room?.peerId.orEmpty()
-                    room?.peerVerified == true -> "Contact verified"
-                    else -> "Contact not verified"
+                    else -> room?.contactCheckLabel() ?: "Contact not verified"
                 }, color = when {
                     checkNeeded -> VxCoral
                     activity.typing > 0 || (room?.peerVerified == true && alias == null && !room.isGroup) -> Accent
@@ -1668,7 +1679,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             onClick = { options = false; showDefaultTimer = true })
                         if (activityRepository != null && account != null && room.peerId != null && !room.isGroup &&
                             !room.selfNotes && room.peerVerified && room.encrypted)
-                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timer for incoming texts") },
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timers for incoming messages") },
                                 onClick = { options = false; showIncomingTimer = true })
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timer for next text") }, enabled = timerReview != null,
                             onClick = { options = false; showTimer = true })
@@ -1718,9 +1729,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 .background(Color(0xFF392333), RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text(when (room.contactComparison) {
-                    ContactComparison.Changed -> "A saved contact code changed. Compare both phones in person."
+                    ContactComparison.Changed -> "A contact code changed. Compare both phones in person."
                     ContactComparison.Disagreement -> "This phone and the server reported different keys. Compare both phones again."
-                    else -> "Could not check the saved contact code. Reconnect and check again."
+                    else -> "Could not check both account keys. Reconnect and check again."
                 } + " Sending is paused.", modifier = Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
                 if (activityRepository != null) TextButton(onClick = { showContactCode = true },
@@ -2216,10 +2227,7 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
                     !room.encrypted -> "Messaging blocked · room is not encrypted"
                     room.selfNotes -> "Your encrypted notes"
                     room.isGroup -> groupSummary(room)
-                    room.contactComparison == ContactComparison.Changed -> "Saved contact code changed"
-                    room.contactComparison.requiresCheck -> "Contact code needs checking"
-                    room.contactKeyChanged -> "Contact key changed"
-                    verified -> "Verified conversation"
+                    warning || verified -> room.contactCheckLabel()
                     else -> "Verify your contact to start chatting"
                 }, color = when {
                     warning -> Color(0xFFFFABAB)

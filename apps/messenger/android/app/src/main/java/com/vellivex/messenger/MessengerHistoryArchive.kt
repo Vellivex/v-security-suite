@@ -135,7 +135,10 @@ internal class HistoryWriter(output: OutputStream, private val owner: String, co
 internal class HistoryIndex(
     val rows: List<HistoryLine>, val counts: HistoryCount,
     val owner: String, val storeId: String?,
-)
+) {
+    // A focus request cannot be reused for a replacement file or a later unlock.
+    internal val unlock = Any()
+}
 
 /** Consume the complete authenticated stream before exposing even the first row. No plaintext scratch files. */
 internal fun readHistoryIndex(file: File, owner: String, code: String, checkActive: () -> Unit = {}): HistoryIndex {

@@ -194,6 +194,10 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         val attachment = request.event.attachment ?: return
         if (!request.event.liveAttachment() || (request.export != null && !request.event.canExportAttachment())) return
         if (attachment.viewOnce && (request.event.own || request.event.openedHere)) return
+        if (!request.event.canPreviewTimedFile()) {
+            notice = "This file type cannot be previewed privately. The incoming attachment timer prevents saving a copy."
+            return
+        }
         if (request.event.expiresAt != null && attachment.isPrivatePdf() && android.os.Build.VERSION.SDK_INT < 30) {
             notice = "Opening a timed PDF privately requires Android 11 or later."
             return

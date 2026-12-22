@@ -101,6 +101,23 @@ class MessengerInboxSearchTest {
         assertNull(inboxProjection(owner, direct.copy(peerVerified = false), text, safety, true, time + 20))
     }
 
+    @Test fun localAttachmentLimitMasksCaptionsAndFilenamesAndRevokesEarlierSearchHits() = runBlocking {
+        val media = row(5, "Confidential caption").copy(attachment =
+            MessengerAttachment(MessengerAttachmentKind.File, "private.pdf", "application/pdf", 100L))
+        val old = search(listOf(direct), "private.pdf") { listOf(media) }.hits.single()
+        val timers = IncomingTimers().changeMedia(direct.id, ChatExpiry.Hour, time)
+        val current = policy.copy(incomingTimers = timers)
+        assertFalse(old.current(owner, direct, current, null))
+        assertEquals(0, search(listOf(direct), "caption", safety = current) { listOf(media) }.total)
+        assertNull(inboxProjection(owner, direct, media, current, false, time + 10L))
+        val preview = requireNotNull(inboxProjection(owner, direct, media, current, true, time + 10L))
+        assertEquals("", preview.text)
+        assertEquals("", preview.attachment?.name)
+        assertEquals(time + 5L + ChatExpiry.Hour.millis, preview.expiresAt)
+        assertNull(inboxProjection(owner, direct, media, current, true, requireNotNull(preview.expiresAt)))
+        assertEquals(1, search(listOf(direct), "caption", safety = current) { listOf(row(5, "Caption")) }.total)
+    }
+
     @Test fun filtersFileNamesAndChoicesAndTrimsAroundTheMatch() = runBlocking {
         val file = row(1, "").copy(attachment = MessengerAttachment(MessengerAttachmentKind.File,
             "path/ticket.pdf", "application/pdf", 10L))
