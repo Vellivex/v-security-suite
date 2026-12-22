@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import time
 
+from vellivex_contact_state import ContactBook
+
 CODE_TTL = 600
 RESEND_DELAY = 60
 MAX_ATTEMPTS = 5
@@ -136,6 +138,7 @@ class EmailState:
     def __init__(self, database: Path, otp_secret: bytes, identity_secret: bytes, *,
                  ip_hour_limit=6, email_hour_limit=3, day_limit=50, month_limit=None, now=time.time):
         self.database = database
+        self.contacts = ContactBook(self)
         self.otp_secret = otp_secret
         self.identity_secret = identity_secret
         self.ip_hour_limit = ip_hour_limit
@@ -204,6 +207,7 @@ class EmailState:
             db.execute("""CREATE INDEX IF NOT EXISTS erasure_upload_checks ON erasure_authorizations(retry_at, localpart)
                           WHERE erase_uploads=1 AND state='complete'""")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS erasure_previous ON erasure_authorizations(previous_digest)")
+            self.contacts.install(db)
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mail_attempts'").fetchone():
                 db.execute("CREATE TABLE mail_attempts (created_at INTEGER NOT NULL)")
                 db.execute("CREATE INDEX mail_attempt_times ON mail_attempts(created_at)")

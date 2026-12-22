@@ -365,7 +365,10 @@ class MainActivity : FragmentActivity() {
                 return
             }
             intent.dataString?.let { raw ->
-                if (parseGroupLink(raw) != null) invitedContact = raw
+                if (ContactInvite.parse(raw) != null || parseGroupLink(raw)?.callExpires != null) {
+                    invitedContact = raw.takeIf { intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 }
+                    setIntent(Intent(Intent.ACTION_MAIN).setClass(this, MainActivity::class.java))
+                } else if (parseGroupLink(raw) != null) invitedContact = raw
                 else vellivexInvitationContact(raw)?.let { invitedContact = it }
             }
         }
@@ -382,7 +385,8 @@ class MainActivity : FragmentActivity() {
         if (coordinator.phase().blocksMessenger) {
             // No draft, invitation or navigation state belongs on the erased screen.
             outState.clear()
-        } else outState.putString("invitedContact", invitedContact)
+        } else invitedContact?.takeUnless { ContactInvite.parse(it) != null || parseGroupLink(it)?.callExpires != null }
+            ?.let { outState.putString("invitedContact", it) }
     }
 
     override fun onResume() {
@@ -2225,27 +2229,16 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
 @Composable
 private fun NewChatDialog(initialContact: String?, close: () -> Unit, newGroup: () -> Unit, create: (String) -> Unit,
     state: MessengerState, repository: MatrixRepository, openAdmin: (String) -> Unit) {
-    var contact by remember(initialContact) { mutableStateOf(initialContact.orEmpty()) }
+    var contact by remember(initialContact, state.userId) { mutableStateOf(initialContact.orEmpty()) }
     val groupLink = remember(contact) { parseGroupLink(contact.trim()) }
     if (groupLink != null) {
         GroupRequestDialog(groupLink, state, repository, openAdmin, close)
         return
     }
-    AlertDialog(onDismissRequest = close, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        title = { Text("Start a conversation", fontWeight = FontWeight.Bold) },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            if (initialContact == null) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
-                .background(VxPanel).clickable(role = Role.Button, onClick = newGroup).padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                VxAvatar("", "", 42.dp, group = true)
-                Text("New group", Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                Icon(Icons.Outlined.Add, null, tint = VxBlue)
-            }
-            Text(if (initialContact == null) "Ask your contact for their ID or paste their invitation link."
-                else "Check the contact ID from this invitation, then tap Continue.", color = Muted)
-            OutlinedTextField(contact, { contact = it.take(512) }, label = { Text("Contact ID or link") }, singleLine = true)
-        } }, confirmButton = { Button(onClick = { create(contact.trim()) }, enabled = contact.isNotBlank()) { Text("Continue") } },
-        dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
+    val account = state.userId ?: return
+    key(account, initialContact) {
+        StartContactDialog(account, repository, contact, initialContact != null, { contact = it }, newGroup, create, close)
+    }
 }
 
 @Composable
@@ -2293,6 +2286,7 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
                     Text("Your invitation contains your contact ID. Your email and encryption keys stay private.",
                         color = VxWhite, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center)
                 }
+                if (recoveryReady) key(userId) { ContactDirectoryEntry(userId, safetyRepository) }
                 if (recoveryReady) LocalInbox.current?.let { LocalProfileButton(it) }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
                     VxProfileTile("App Lock", VxBlue, Modifier.weight(1f), openAppLock) { Icon(Icons.Outlined.Lock, null) }

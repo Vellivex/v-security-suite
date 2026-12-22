@@ -231,8 +231,14 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
                             current.run(page::send) { latestFinish(null) }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (_: ConferenceAdmissionTimeout) {
+                            latestFinish("The conference service did not answer. Check call services in Calls and try again.")
+                        } catch (_: ConferenceAdmissionDenied) {
+                            latestFinish("Couldn’t get a conference place. Check group verification and try again when a place is free.")
                         } catch (_: ConferenceJoinTimeout) {
-                            latestFinish("Couldn’t join the group call in time. Check your connection and try again.")
+                            latestFinish("The conference did not connect. Check your network and try joining again.")
+                        } catch (_: ConferenceRosterLost) {
+                            latestFinish("Lost confirmation of who’s in the call. Reconnect and join again.")
                         } catch (_: Exception) {
                             latestFinish("The group call could not continue.")
                         }

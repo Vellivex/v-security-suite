@@ -223,7 +223,7 @@ class MessengerOnboardingFlowTest {
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
             }
-            if (seedVersion == 31L || seedVersion == 32L || seedVersion == 33L || seedVersion == 34L || seedVersion == 35L) {
+            if (seedVersion == 31L || seedVersion == 32L || seedVersion == 33L || seedVersion == 34L || seedVersion == 35L || seedVersion == 36L) {
                 seedLocalUpgradeData(device, deviceId, roomId, withRules = seedVersion != 31L)
             }
             if (checksUpgradeFingerprint(seedVersion)) {
@@ -277,7 +277,8 @@ class MessengerOnboardingRestartTest {
                 "34" -> 34L
                 "35" -> 35L
                 "36" -> 36L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 36")
+                "37" -> 37L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 37")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
@@ -310,7 +311,7 @@ class MessengerOnboardingRestartTest {
             compose.waitForText(UI_MESSAGE)
             compose.onNodeWithText(UI_MESSAGE).assertIsDisplayed()
             compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertDoesNotExist()
-            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L || upgradeFromVersion == 33L || upgradeFromVersion == 34L || upgradeFromVersion == 35L) {
+            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L || upgradeFromVersion == 33L || upgradeFromVersion == 34L || upgradeFromVersion == 35L || upgradeFromVersion == 36L) {
                 runBlocking { verifyLocalUpgradeData(device, withRules = upgradeFromVersion != 31L) }
             }
         } else {
@@ -778,7 +779,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "33" -> 33L
         "34" -> 34L
         "35" -> 35L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 35")
+        "36" -> 36L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 36")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))

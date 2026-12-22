@@ -114,6 +114,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("/_matrix/client/*", direct)
         self.assertNotIn("/_synapse/admin", direct)
         self.assertNotIn("/_matrix/federation", direct)
+        for config in (direct, tunnel):
+            for route in ("self", "username", "link", "resolve"):
+                self.assertIn("/_synapse/client/vellivex/contacts/" + route, config)
+            self.assertNotIn("/_synapse/client/vellivex/contacts/*", config)
 
     def test_backup_entries_exclude_otp_and_mail_credentials_and_restore_into_new_path(self):
         synapse = self.root / "synapse"
@@ -148,6 +152,11 @@ class DeploymentTests(unittest.TestCase):
         credential = "A"*43
         self.assertEqual(state.confirm_erasure(state.localpart_for("armed@example.test"), "test-device",
                                                "enroll", code.id, code.code, credential), "armed")
+        contact = state.localpart_for("contact@example.test")
+        state.contacts.change(contact, 0, "username", "original")
+        token = state.contacts.change(contact, 1, "link", "reset")["token"]
+        later = state.localpart_for("closed-later@example.test")
+        state.contacts.change(later, 0, "username", "retired")
         archive = self.root / "test.age"
         def age(args, check):
             shutil.copyfile(args[-1], args[args.index("-o")+1])
@@ -164,7 +173,7 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(source, "running", return_value=True), patch.object(source, "service_states", return_value=set()), \
                 patch.object(source, "compose", side_effect=dump), patch("manage.subprocess.run", side_effect=age):
             backup(source, archive, "age1synthetic")
-            later = state.localpart_for("closed-later@example.test")
+            state.contacts.change(contact, 2, "username", "latest")
             later_receipt = [later, "02"*32, "complete", "", "uploads-v1"]
             state.import_closures([later_receipt])
             newer_backup = self.root / "later.age"
@@ -188,6 +197,11 @@ class DeploymentTests(unittest.TestCase):
         recovered = email_state(dest / "synapse")
         self.assertEqual(sorted(recovered.export_closures()), sorted([*rows, later_receipt]))
         self.assertIsNone(recovered.lookup_credential(credential))
+        self.assertIsNone(recovered.contacts.resolve(contact, "username", "original"))
+        self.assertIsNone(recovered.contacts.resolve(contact, "username", "retired"))
+        self.assertEqual(recovered.contacts.resolve(contact, "username", "latest"), contact)
+        self.assertIsNone(recovered.contacts.resolve(contact, "token", token))
+        self.assertFalse(recovered.contacts.read(contact)["link_active"])
         self.assertIsNone(recovered.consume(code.id, code.code))
         self.assertEqual(recovered.erasure_status(completed), "pending")
         self.assertEqual(set(recovered.restored_closures()), {completed, pending, later})

@@ -42,6 +42,9 @@ internal data class ConferenceGesture(val code: String, val sequence: Int, val s
 }
 
 internal class ConferenceJoinTimeout : IllegalStateException()
+internal class ConferenceAdmissionTimeout : IllegalStateException()
+internal class ConferenceAdmissionDenied : IllegalStateException()
+internal class ConferenceRosterLost : IllegalStateException()
 
 internal data class ConferenceAttendance(
     val participants: List<String> = emptyList(),
@@ -51,6 +54,7 @@ internal data class ConferenceAttendance(
     val notice: String? = null,
     val checkingSeat: Boolean = false,
     val showReactions: Boolean = true,
+    val checkingAdmission: Boolean = false,
 )
 
 internal data class ConferenceCommand(val audience: ConferenceAudience, val gesture: ConferenceGesture)
@@ -77,11 +81,23 @@ internal class ConferenceActivity(
     private var closed = false
     private var notice: Pair<String, Long>? = null
     private var showReactions = true
+    private var admissionDeadline: Long? = null
     private var joinDeadline: Long? = null
+
+    // The lobby may stay open while the caller checks their mic and camera.
+    // Start the admission clock only for a valid, forwarded ticket request.
+    @Synchronized fun ticketRequested() {
+        if (closed || previous != null || joinDeadline != null || admissionDeadline != null) return
+        admissionDeadline = now() + 20_000L
+        tick()
+    }
+
+    @Synchronized fun admissionTimedOut() = !closed && admissionDeadline?.let { now() >= it } == true
 
     // The signed ticket has a 30-second join window. Time in the lobby does not count.
     @Synchronized fun ticketIssued() {
         if (closed || previous != null || joinDeadline != null) return
+        admissionDeadline = null
         joinDeadline = now() + 30_000L
         tick()
     }
@@ -102,6 +118,7 @@ internal class ConferenceActivity(
         fun stillHere(user: String) = same && user in next.seats && old.seats[user] == next.seats[user]
         if (next != null) {
             if (!same) received.clear()
+            admissionDeadline = null
             joinDeadline = null
             previous = next
         }
@@ -122,7 +139,7 @@ internal class ConferenceActivity(
         mutable.value = ConferenceAttendance(audience?.seats?.keys?.sorted().orEmpty(), hands.keys.toList(),
             reactions.mapValues { it.value.first }, inFlight != null || clock < cooldown, notice?.first,
             checkingSeat = audience == null && (joinDeadline != null || previous != null),
-            showReactions = showReactions)
+            showReactions = showReactions, checkingAdmission = admissionDeadline != null)
     }
 
     @Synchronized fun request(code: String): Boolean {
@@ -171,6 +188,7 @@ internal class ConferenceActivity(
         closed = true
         audience = null
         previous = null
+        admissionDeadline = null
         joinDeadline = null
         inFlight = null
         notice = null

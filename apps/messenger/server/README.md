@@ -25,6 +25,27 @@ On a connected test device or emulator, reverse TCP port 8008 with ADB and enter
 
 The code expires after ten minutes. Five incorrect attempts exhaust a challenge. Each challenge can succeed once. Separate devices can use separate valid challenges for the same account. Requests are limited per address and email, with a daily send cap. Request and verification routes each have a separate in-process budget before accessing SQLite. Mail dispatch runs at most twice concurrently. The dev mailbox's GET /<challenge_id> route accepts the Bearer value in the private mailbox-key file. It returns only the synthetic code and expiry.
 
+## Contact usernames and private links
+
+Usernames and links are optional and disabled by default. Each request uses JSON POST under `/_synapse/client/vellivex/contacts/` with a Matrix device bearer in the Authorization header. Send the exact fields below in the body. Leave the query string empty. Only regular, active accounts on the same homeserver can use these routes.
+
+| Route | Request body | Successful response |
+| --- | --- | --- |
+| `self` | `{}` | The owner's `user_id`, lowercase `username` or null, `link_active` boolean and integer `revision` |
+| `username` | `{"username":"Blue_Name","revision":0}` | Updated owner state. Send null for the username to remove it |
+| `link` | `{"action":"reset","revision":1}` | Updated owner state plus a one-time display of the new token. Use `"revoke"` to disable it |
+| `resolve` | `{"username":"blue_name"}` or `{"token":"…"}` | Only `user_id` for the exact match |
+
+Use the last observed revision for edits. A stale request returns HTTP 409 with `M_CONFLICT`. Reload the settings before asking the owner to try again. HTTP 409 with `M_USER_IN_USE` covers reserved or unavailable names. An unknown or unavailable match returns HTTP 404. An older deployment can reject the `self` route. Never fall back to a public directory search.
+
+Usernames have 3 to 32 ASCII letters, digits or underscores and must start with a letter. The `vx_` prefix is reserved. Names are case-insensitive. The broker retains a keyed reservation for old spellings so another account cannot take them over. Each account can claim ten new spellings per rolling day. In a one-minute window the broker permits 30 settings reads, ten lookups, five name edits and five link changes per account. It also limits requests by source address and server-wide. HTTP 429 indicates a limit.
+
+A new token is 32 random bytes encoded as 43 unpadded URL-safe base64 characters. The broker keeps only its digest. A link works repeatedly until reset, revocation, account closure, deactivation or disaster recovery. Keep it out of URLs sent to a web server, logs, analytics and crash reports. Anyone who obtains the token and has an eligible local account can recover the Matrix ID. Changing contact settings cannot withdraw an ID someone already learned. Existing chats still use their original Matrix account IDs. Verify identities in the client before trusting a contact.
+
+For the existing tunnel pilot, follow the [guarded rollout](deploy/CONTACTS.md). For a new deployment, install `vellivex_contact_state.py` and `vellivex_contacts.py` alongside the updated email state and auth modules. Update `deploy/manage.py` for backups and add the four exact paths above to the existing Caddy matcher. Keep forwarding and access-log protections. Restart the single Synapse process. The broker creates its contact tables in the existing private SQLite database. It can read active usernames and their associated account IDs. It offers no listing or partial lookup endpoint.
+
+Encrypted server backups include the names and reservations, excluding all link tokens and digests. Use the latest trusted backup for `--closures-from` to recover contact changes as well as closure receipts. Recovery rejects conflicting reservations and stale changes visible across those snapshots. Changes absent from both backups cannot be detected. After a restore, issue fresh private links. Directly copying an old broker database back into service could reinstate stale access and is outside this recovery flow.
+
 ## Verification
 
     PYTHONPATH=apps/messenger/server /tmp/vellivex-messenger-venv/bin/python -m unittest discover -s apps/messenger/server/tests

@@ -31,6 +31,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.set
 import com.google.zxing.BarcodeFormat
@@ -352,39 +354,67 @@ internal fun GroupLinkDialog(room: MessengerRoom, state: MessengerState, reposit
 
 @Composable
 internal fun GroupRequestDialog(link: GroupLink, state: MessengerState, repository: MatrixRepository,
-    openDirect: (String) -> Unit, close: () -> Unit) {
+    openDirect: ((String) -> Unit)?, close: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val forCall = link.callExpires != null
+    val requester = state.userId
     val direct = state.rooms.firstOrNull { !it.isGroup && it.encrypted && it.peerId == link.owner &&
-        it.membership == MessengerMembership.Joined && it.peerVerified }
-    var sent by remember(link.code, state.userId) { mutableStateOf(false) }
-    var sending by remember(link.code, state.userId) { mutableStateOf(false) }
-    AlertDialog(onDismissRequest = { if (!sending) close() }, title = { Text("Group invitation request") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        it.membership == MessengerMembership.Joined && it.peerVerified &&
+        (!forCall || requester != null && it.callRequestBinding(requester) != null) }
+    var sent by remember(link, requester) { mutableStateOf(false) }
+    var sending by remember(link, requester) { mutableStateOf(false) }
+    var expired by remember(link, requester) { mutableStateOf(!link.current()) }
+    var failed by remember(link, requester) { mutableStateOf(false) }
+    LaunchedEffect(link, requester) {
+        val until = link.callExpires ?: return@LaunchedEffect
+        delay((until - System.currentTimeMillis()).coerceIn(0L, CALL_REQUEST_LIFETIME + 60_000L))
+        expired = true
+    }
+    val done = sent || expired || requester == link.owner || (direct == null && openDirect == null)
+    AlertDialog(onDismissRequest = { if (!sending) close() },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        title = { Text(if (forCall) "Request a three-person call" else "Group invitation request") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(link.owner, fontWeight = FontWeight.Bold)
             Text(when {
+                sent && forCall -> "Request sent. If the host approves, check Messages for a new group invitation. Confirm the host and the other caller before you join."
                 sent -> "Request sent. The admin can now send you a private group invitation."
+                expired -> "This call link has expired or the time is incorrect. Check your clock or ask the host for a fresh link."
                 state.userId == link.owner -> "You created this link. Share it with a contact."
+                direct == null && forCall -> "Open Messages and verify this host in a direct conversation. Reopen the link afterwards."
                 direct == null -> "First open a direct conversation with this admin and verify each other. Reopen the link afterwards to request an invitation."
+                forCall -> "Send this host an encrypted request for a new group with one other person. Check who else is invited with the host first. The server and group members can see your ID if the host invites you."
                 else -> "Check the admin’s ID. Requesting an invitation sends them an encrypted message. You decide whether to join if they approve."
             })
+            if (forCall && !expired && requester != link.owner) {
+                Text("You choose whether to join. Membership lasts until you leave. Everyone must verify each other before calling. Your microphone and camera stay off here.",
+                    style = MaterialTheme.typography.bodySmall)
+                if (!sent && direct != null && state.connection != MessengerConnection.Synced)
+                    Text("Reconnect before sending a request.")
+            }
+            if (failed) Text(state.error ?: "Could not send this request. Check the conversation.",
+                color = MaterialTheme.colorScheme.error)
         }
     }, confirmButton = {
-        TextButton(enabled = !sending && !state.busy, onClick = {
-            if (sent || state.userId == link.owner) close()
-            else if (direct == null) openDirect(link.owner)
+        TextButton(enabled = !sending && !state.busy &&
+            (done || direct == null || !forCall || state.connection == MessengerConnection.Synced), onClick = {
+            if (done) close()
+            else if (direct == null) openDirect?.invoke(link.owner)
             else {
                 sending = true
                 scope.launch {
-                    sent = repository.requestGroupInvite(link, direct.id)
+                    sent = repository.requestGroupInvite(link, direct.id, requester)
+                    failed = !sent
                     sending = false
                 }
             }
         }) { Text(when {
-            sent || state.userId == link.owner -> "Done"
+            done -> "Done"
             direct == null -> "Open conversation"
+            forCall -> if (sending) "Sending…" else "Request call group"
             else -> "Request invitation"
         }) }
-    }, dismissButton = { if (!sent) TextButton(onClick = close, enabled = !sending) { Text("Cancel") } })
+    }, dismissButton = { if (!done) TextButton(onClick = close, enabled = !sending) { Text("Cancel") } })
 }
 
 @Composable
@@ -398,13 +428,48 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
         scope.launch { review = repository.reviewGroupRequest(message.id); waiting = false }
     }) { Text("Review request") }
     val current = review ?: return
+    val companion = current.callCompanion
+    var expired by remember(current) { mutableStateOf(false) }
+    LaunchedEffect(current) {
+        if (companion != null) {
+            delay((current.link.expires - System.currentTimeMillis()).coerceIn(0L, CALL_REQUEST_LIFETIME))
+            expired = true
+        }
+    }
     fun decide(approve: Boolean) {
         waiting = true
         scope.launch {
-            if (repository.decideGroupRequest(current, approve)) notice = if (approve) "Invitation sent." else "Request declined."
+            if (repository.decideGroupRequest(current, approve)) notice = when {
+                !approve -> "Request declined."
+                companion != null -> "New group invitations sent. After both join and verify, open the group in Calls."
+                else -> "Invitation sent."
+            }
             review = null
             waiting = false
         }
+    }
+    if (companion != null) {
+        AlertDialog(onDismissRequest = { if (!waiting) review = null },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Create a call group?") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Requested by", style = MaterialTheme.typography.labelMedium)
+                Text(current.applicant, fontWeight = FontWeight.SemiBold)
+                Text("Also invite", style = MaterialTheme.typography.labelMedium)
+                Text(companion, fontWeight = FontWeight.SemiBold)
+                Text("Both people receive a new encrypted group invitation. They can each decline. Check they agree to share their IDs with each other and the server.")
+                Text("No earlier chat is shared. Membership continues after the call. Everyone must join and verify each other, then start the call separately.",
+                    style = MaterialTheme.typography.bodySmall)
+                Text(if (expired) "Link expired. Create another in Calls."
+                    else "Approving uses up this link even if delivery fails. Declining keeps the link active.",
+                    style = MaterialTheme.typography.bodySmall)
+            } },
+            confirmButton = { TextButton(enabled = !waiting && !expired && state.canSend &&
+                state.connection == MessengerConnection.Synced, onClick = { decide(true) }) { Text("Invite both") } },
+            dismissButton = { TextButton(enabled = !waiting, onClick = {
+                if (expired) review = null else decide(false)
+            }) { Text(if (expired) "Close" else "Decline request") } })
+        return
     }
     AlertDialog(onDismissRequest = { if (!waiting) review = null }, title = { Text("Review group request") },
         text = { Text("Invite ${current.applicant} to ${current.title}? New encrypted names are shared after joining and verification. Accepting reserves a place until they respond." +

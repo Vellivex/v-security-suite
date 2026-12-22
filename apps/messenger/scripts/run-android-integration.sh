@@ -278,8 +278,8 @@ if (( $# >= 3 )); then
 elif [[ $suite == standard-upgrade ]]; then
   upgrade_source=${MESSENGER_UPGRADE_SOURCE:-22}
   case "$upgrade_source" in
-    22|23|24|25|26|27|28|29|30|31|32|33|34|35) ;;
-    *) echo 'Choose an upgrade source from Alpha 22 through Alpha 35.' >&2; exit 2 ;;
+    22|23|24|25|26|27|28|29|30|31|32|33|34|35|36) ;;
+    *) echo 'Choose an upgrade source from Alpha 22 through Alpha 36.' >&2; exit 2 ;;
   esac
   previous_app_apk=$(realpath -e -- "${MESSENGER_PREVIOUS_DEBUG_APK:?Supply the source-built previous debug APK}")
   "${adb[@]}" install -t "$previous_app_apk"
@@ -408,6 +408,7 @@ case "$suite" in
     run_instrumentation MessengerConferenceTest
     run_instrumentation MessengerGroupUiTest
     run_instrumentation MessengerContactCodeReviewTest
+    run_instrumentation MessengerContactDirectoryUiTest
     run_instrumentation MessengerChatLayoutTest
     run_instrumentation MessengerSwipeReplyTest
     run_instrumentation MessengerInboxSelectionTest
@@ -442,9 +443,15 @@ case "$suite" in
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 36
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 37
     exit ;;
   everyday-groups)
+    start_synapse contacts
+    run_instrumentation MessengerContactDirectorySynapseTest -e messengerMailboxKey "$mailbox_key"
+    stop_synapse
+    start_synapse host-call
+    run_instrumentation MessengerHostCallSynapseTest -e messengerMailboxKey "$mailbox_key"
+    stop_synapse
     start_synapse groups --group-call-pilot
     run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key"
     exit ;;
@@ -569,6 +576,7 @@ if [[ $# == 1 ]]; then
   run_instrumentation MessengerConferenceTest || overall_status=1
   run_instrumentation MessengerGroupUiTest || overall_status=1
   run_instrumentation MessengerContactCodeReviewTest || overall_status=1
+  run_instrumentation MessengerContactDirectoryUiTest || overall_status=1
   run_instrumentation MessengerSavedSessionTest || overall_status=1
   run_instrumentation MessengerAppLockStoreTest || overall_status=1
   run_instrumentation MessengerAppLockFlowTest || overall_status=1

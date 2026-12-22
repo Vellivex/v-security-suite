@@ -56,7 +56,10 @@ internal fun renderContactCode(value: String): Bitmap {
     }, bits.width, bits.height, Bitmap.Config.ARGB_8888)
 }
 
-internal fun readContactQr(bitmap: Bitmap): String? {
+internal fun readContactQr(bitmap: Bitmap): String? = readContactQr(bitmap, 128)
+
+internal fun readContactQr(bitmap: Bitmap, maxLength: Int): String? {
+    require(maxLength in 1..448)
     val w = bitmap.width
     val h = bitmap.height
     require(w in 1..1920 && h in 1..1920)
@@ -73,7 +76,7 @@ internal fun readContactQr(bitmap: Bitmap): String? {
                 // Try the module grid directly. Contact validation still runs separately.
                 QRCodeReader().decode(image, mapOf(DecodeHintType.PURE_BARCODE to true))
             }
-            result.text?.takeIf { it.length <= 128 }
+            result.text?.takeIf { it.length <= maxLength }
         } finally { luminance.matrix.fill(0) }
     } catch (_: com.google.zxing.ReaderException) {
         null

@@ -169,6 +169,8 @@ def proxy_config(domain: str, mode: str) -> str:
         '    header Strict-Transport-Security "max-age=31536000"',
         "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify "
         "/_synapse/client/vellivex/devices/request /_synapse/client/vellivex/devices/confirm "
+        "/_synapse/client/vellivex/contacts/self /_synapse/client/vellivex/contacts/username "
+        "/_synapse/client/vellivex/contacts/link /_synapse/client/vellivex/contacts/resolve "
         "/_synapse/client/vellivex/erasure/request /_synapse/client/vellivex/erasure/confirm /_synapse/client/vellivex/erasure/status /_synapse/client/vellivex/erasure/execute "
         "/_synapse/client/vellivex/hardened/status /_synapse/client/vellivex/hardened/checkout /_synapse/client/vellivex/hardened/portal "
         "/_synapse/client/vellivex/call/create /_synapse/client/vellivex/call/send /_synapse/client/vellivex/call/poll /_synapse/client/vellivex/call/end /_synapse/client/vellivex/hardened/web-access /_synapse/client/vellivex/hardened/stripe-events /_synapse/client/vellivex/media/view-once",
@@ -389,8 +391,9 @@ def pack(source: Path, path: Path) -> None:
     with tarfile.open(path, "w") as archive:
         archive.add(source / "metadata.json", arcname="metadata.json")
         archive.add(source / "messenger.dump", arcname="messenger.dump")
-        if (source / "erasure-closures.json").is_file():
-            archive.add(source / "erasure-closures.json", arcname="erasure-closures.json")
+        for name in ("erasure-closures.json", "contact-names.json"):
+            if (source / name).is_file():
+                archive.add(source / name, arcname=name)
         for name in PILOT_DATABASES:
             if (source / name).is_file():
                 archive.add(source / name, arcname=name)
@@ -403,7 +406,7 @@ def unpack(path: Path, target: Path, *, selected: set[str] | None = None) -> Non
         files = set()
         for member in archive:
             p = PurePosixPath(member.name)
-            allowed = member.isfile() and member.name in {"metadata.json", "messenger.dump", "erasure-closures.json", *PILOT_DATABASES}
+            allowed = member.isfile() and member.name in {"metadata.json", "messenger.dump", "erasure-closures.json", "contact-names.json", *PILOT_DATABASES}
             if p.parts[0:2] == ("synapse", "media"):
                 allowed = True
             if len(p.parts) == 2 and p.parts[0] == "synapse" and p.parts[1] in STABLE_FILES:
@@ -448,9 +451,12 @@ def backup(stack: Stack, output: Path, recipient: str) -> None:
                         raise ValueError("Could not verify private database snapshot")
                 (temporary / name).chmod(0o600)
             write_config(temporary / "metadata.json", {"format": FORMAT, "domain": stack.meta["domain"],
-                         "erasure_closures": 1, "pilot_databases": databases})
-            closures = email_state(source_data).export_closures() if (source_data / "email.sqlite").exists() else []
+                         "erasure_closures": 1, "contact_names": 1, "pilot_databases": databases})
+            broker = email_state(source_data) if (source_data / "email.sqlite").exists() else None
+            closures = broker.export_closures() if broker else []
+            names = broker.contacts.export_names() if broker else {"profiles": [], "claims": []}
             atomic_write(temporary / "erasure-closures.json", json.dumps(closures))
+            atomic_write(temporary / "contact-names.json", json.dumps(names))
             (temporary / "synapse").symlink_to(stack.state / "synapse", target_is_directory=True)
             with (temporary / "messenger.dump").open("wb") as destination:
                 stack.compose("exec", "-T", "database", "pg_dump", "-U", "postgres", "-d", "messenger",
@@ -491,6 +497,16 @@ def verified_closure_rows(payload: Path, domain: str, previous: list, identity_k
     return rows
 
 
+def contact_snapshot(payload: Path) -> dict:
+    meta = json.loads((payload / "metadata.json").read_text())
+    path = payload / "contact-names.json"
+    if "contact_names" not in meta and not path.exists():
+        return {"profiles": [], "claims": []}  # A pre-username backup.
+    if type(meta.get("contact_names")) is not int or meta["contact_names"] != 1 or not path.is_file():
+        raise ValueError("Missing or unexpected contact snapshot")
+    return json.loads(path.read_text())
+
+
 def restore(stack: Stack, source: Path, identity: Path, closures_from: Path | None = None) -> None:
     if any(stack.service_states(service) - STOPPED_STATES for service in ("synapse", "proxy")):
         raise ValueError("Restore only into a freshly initialized and unpublished deployment")
@@ -513,6 +529,8 @@ def restore(stack: Stack, source: Path, identity: Path, closures_from: Path | No
         payload = temporary / "archive"
         source_meta = json.loads((payload / "metadata.json").read_text(encoding="utf-8"))
         has_closures = source_meta.pop("erasure_closures", None)
+        previous_names = contact_snapshot(payload)
+        source_meta.pop("contact_names", None)
         databases = source_meta.pop("pilot_databases", [])
         if databases != [name for name in PILOT_DATABASES if (payload / name).is_file()]:
             raise ValueError("Missing or unexpected private database snapshot")
@@ -538,11 +556,16 @@ def restore(stack: Stack, source: Path, identity: Path, closures_from: Path | No
             current_archive = temporary / "closure-backup.tar"
             subprocess.run(["age", "-d", "-i", str(identity), "-o", str(current_archive), str(closures_from)], check=True)
             current = temporary / "closure-backup"
-            unpack(current_archive, current, selected={"metadata.json", "erasure-closures.json", "synapse/identity-secret"})
+            unpack(current_archive, current, selected={"metadata.json", "erasure-closures.json", "contact-names.json", "synapse/identity-secret"})
         rows = verified_closure_rows(current, stack.meta["domain"], rows,
                                      (payload / "synapse" / "identity-secret").read_bytes())
-        if rows != []:
-            email_state(restored_data).import_closures(rows)
+        # The supplemental archive is checked for server identity above. Never reactivate
+        # usernames from an earlier dump or restore an old private-link capability.
+        current_names = contact_snapshot(current)
+        if rows or current_names != {"profiles": [], "claims": []} or previous_names != current_names:
+            broker = email_state(restored_data)
+            broker.import_closures(rows)
+            broker.contacts.restore_names(current_names, previous_names)
         shutil.rmtree(restored_data / "media")
         shutil.copytree(payload / "synapse" / "media", restored_data / "media")
         homeserver = json.loads(private_read(restored_data / "homeserver.yaml"))
@@ -613,7 +636,7 @@ def main() -> int:
     load = commands.add_parser("restore")
     load.add_argument("source", type=Path)
     load.add_argument("--identity", required=True, type=Path)
-    load.add_argument("--closures-from", type=Path, required=True, help="Trusted encrypted backup containing the current closure receipts")
+    load.add_argument("--closures-from", type=Path, required=True, help="Trusted encrypted backup containing current closure receipts and contact names")
     options = parser.parse_args()
     os.umask(0o077)
     state = options.state_dir.absolute()

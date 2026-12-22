@@ -1,6 +1,8 @@
 package com.vellivex.messenger
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
@@ -14,6 +16,7 @@ internal data class GroupCallLease(val binding:MessengerGroupCallBinding,val dev
 internal enum class CallServices(val trio: Boolean, val conference: Boolean) {
     Unreachable(false, false),
     Three(true, false),
+    Unconfirmed(true, false),
     Both(true, true);
 
     companion object {
@@ -25,6 +28,29 @@ internal enum class CallServices(val trio: Boolean, val conference: Boolean) {
     }
 }
 
+internal data class ConferenceTransport(val url: String?, val serviceUrl: String?)
+internal data class CheckedCallServices(val available: CallServices, val conference: ConferenceService? = null)
+
+// An optional conference advertisement can be ahead of the Matrix reverse proxy
+// during rollout. Never offer a conference link until the authenticated SDK sees
+// one matching URL-only transport. This check neither requests a seat nor opens media.
+internal suspend fun checkedCallServices(capabilities: JSONObject, origin: String, legacyFixture: Boolean = false,
+    transport: suspend () -> ConferenceTransport?): CheckedCallServices {
+    if (capabilities.opt("version") != 1 || capabilities.opt("maxMembers") != 3)
+        return CheckedCallServices(CallServices.Unreachable)
+    if (!capabilities.has("conference")) return CheckedCallServices(CallServices.Three)
+    val unconfirmed = CheckedCallServices(CallServices.Unconfirmed)
+    val advertised = capabilities.optJSONObject("conference") ?: return unconfirmed
+    val service = ConferenceService.parse(advertised, origin, legacyFixture) ?: return unconfirmed
+    val actual = try {
+        withTimeoutOrNull(7_500L) { transport() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) { null }
+    if (actual == null || actual.url != service.sfu || actual.serviceUrl != null) return unconfirmed
+    return CheckedCallServices(CallServices.Both, service)
+}
+
 internal enum class CallOption(val description: String, val mayShare: Boolean = false) {
     Offline("Connect to check this call."),
     Checking("Checking call options…"),
@@ -34,6 +60,7 @@ internal enum class CallOption(val description: String, val mayShare: Boolean = 
     NotAllowed("Check membership and posting permissions first."),
     NoService("Could not confirm group calling. Check services and try again."),
     NoConference("A private conference is unavailable on this server. A verified group of three can call separately."),
+    Unconfirmed("Could not confirm the conference address. Check call services again. Three-person calls use a separate service."),
     Unsupported("Update Android System WebView to use conferences."),
     RelayUnavailable("Relay unavailable. Relay-only calls stay disabled."),
 }
@@ -48,6 +75,7 @@ internal fun callOption(room: MessengerRoom, online: Boolean, services: CallServ
         if (services == null) return CallOption.Checking
         if (!services.trio) return CallOption.NoService
         if (!trio) return when {
+            services == CallServices.Unconfirmed -> CallOption.Unconfirmed
             !services.conference -> CallOption.NoConference
             !webConference -> CallOption.Unsupported
             else -> CallOption.Group

@@ -114,6 +114,43 @@ class MessengerCallLinksTest {
         assertEquals(CallServices.Unreachable, CallServices.advertised(response.put("maxMembers", "3"), origin))
     }
 
+    @Test fun theDirectoryUsesAuthenticatedMatrixDiscoveryBeforeOfferingAConference() = kotlinx.coroutines.runBlocking<Unit> {
+        val home = "https://messenger.example.test"
+        val sfu = "wss://conference.example.test:8443"
+        val result = JSONObject().put("version", 1).put("maxMembers", 3)
+        fun noLookup(): Nothing = throw AssertionError("Do not ask for a route without a valid advertisement")
+        assertEquals(CallServices.Three, checkedCallServices(result, home) { noLookup() }.available)
+        assertEquals(CallServices.Unreachable, checkedCallServices(JSONObject(), home) { noLookup() }.available)
+        val ad = JSONObject().put("protocol", "matrixrtc-volatile-v1").put("serviceUrl", home)
+            .put("maxParticipants", 20).put("sfuUrl", sfu)
+        result.put("conference", ad)
+        val confirmed = checkedCallServices(result, home) { ConferenceTransport(sfu, null) }
+        assertEquals(CallServices.Both, confirmed.available)
+        assertEquals(ConferenceService(home, sfu), confirmed.conference)
+        val larger = group.copy(members = members + MessengerGroupMember("@four:example.test",
+            MessengerMembership.Joined, true, "\$four"))
+        for (mismatch in listOf(null, ConferenceTransport(null, null), ConferenceTransport(sfu, home),
+            ConferenceTransport("wss://other.example.test", null), ConferenceTransport("wss://conference.example.test", null))) {
+            val checked = checkedCallServices(result, home) { mismatch }
+            assertEquals(CallServices.Unconfirmed, checked.available)
+            assertNull(checked.conference)
+            assertEquals(CallOption.Unconfirmed, callOption(larger, true, checked.available, true, false, null))
+            assertEquals(CallOption.Three, callOption(group, true, checked.available, true, false, null))
+            assertEquals(CallOption.RelayUnavailable, callOption(group, true, checked.available, true, true, false))
+        }
+        assertEquals(CallServices.Unconfirmed, checkedCallServices(result, home) { throw java.io.IOException() }.available)
+        try {
+            checkedCallServices(result, home) { throw kotlinx.coroutines.CancellationException("dismissed") }
+            fail("A cancelled disclosure check must stay cancelled")
+        } catch (_: kotlinx.coroutines.CancellationException) { }
+        for (bad in listOf("ws://other.example.test", "$sfu/elsewhere", "$sfu?a=b", "$sfu#token")) {
+            ad.put("sfuUrl", bad)
+            assertEquals(CallServices.Unconfirmed, checkedCallServices(result, home) { noLookup() }.available)
+        }
+        ad.put("sfuUrl", sfu).put("protocol", "matrixrtc")
+        assertEquals(CallServices.Unconfirmed, checkedCallServices(result, home) { noLookup() }.available)
+    }
+
     @Test fun conferenceRequiresVolatileProtocolAndCannotDowngradeOnRefresh() {
         val home = "https://messenger.example.test"
         val endpoint = "wss://conference.example.test"

@@ -15,7 +15,9 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,6 +42,43 @@ class MessengerGroupUiTest {
             MessengerGroupMember(alice, MessengerMembership.Joined, true),
             MessengerGroupMember(bob, MessengerMembership.Invited, false),
         ))
+
+    @Test
+    fun callRequestQrRequiresAnExplicitGestureAndLiveVerification() {
+        val host = "@" + "verified".repeat(6) + ":example.test"
+        val url = GroupLink(host, "R".repeat(32), System.currentTimeMillis() + CALL_REQUEST_LIFETIME).url()
+        val image = renderContactCode(url)
+        val link = try {
+            assertNull(readContactQr(image))
+            checkNotNull(parseGroupLink(checkNotNull(readContactQr(image, 448))))
+        } finally { image.recycle() }
+        assertEquals(url, link.url())
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = MatrixRepository(context, "call-request-ui")
+        val direct = contact(host).copy(contactKeyRevision = ContactKeyRevision("host"))
+        var current by mutableStateOf(MessengerState(userId = self, recovery = MessengerRecovery.Ready,
+            connection = MessengerConnection.Offline, rooms = listOf(direct)))
+        var closed = false
+        try {
+            compose.setContent { MaterialTheme {
+                GroupRequestDialog(link, current, repository, openDirect = null, close = { closed = true })
+            } }
+            compose.onNodeWithText("Request a three-person call").assertIsDisplayed()
+            compose.onNodeWithText("Request call group").assertIsNotEnabled()
+            compose.runOnIdle { current = current.copy(connection = MessengerConnection.Synced) }
+            compose.onNodeWithText("Request call group").assertIsEnabled()
+            compose.onNodeWithText("Join").assertDoesNotExist()
+            compose.runOnIdle {
+                assertNull(repository.state.value.error)
+                assertNull(repository.incomingCall.value)
+                assertNull(repository.incomingGroupCall.value)
+                current = current.copy(rooms = listOf(direct.copy(contactKeyChanged = true)))
+            }
+            compose.onNodeWithText("Request call group").assertDoesNotExist()
+            compose.onNodeWithText("Done").performClick()
+            compose.runOnIdle { assertEquals(true, closed) }
+        } finally { kotlinx.coroutines.runBlocking { repository.close() } }
+    }
 
     @Test
     fun createRequiresANameAndTwoDistinctCurrentlyVerifiedContacts() {

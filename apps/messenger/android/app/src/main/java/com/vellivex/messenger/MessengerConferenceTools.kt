@@ -48,8 +48,12 @@ internal fun ConferenceTools(
     val self = session.ownId
     var joinedAt by remember(session) { mutableStateOf<Long?>(null) }
     if (self !in state.participants) {
-        if (state.checkingSeat) Text(
-            if (joinedAt == null) "Joining the conference…" else "Checking who’s still in the call…",
+        if (state.checkingAdmission || state.checkingSeat) Text(
+            when {
+                state.checkingAdmission -> "Checking conference access…"
+                joinedAt == null -> "Joining the conference…"
+                else -> "Checking who’s still in the call…"
+            },
             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
         return

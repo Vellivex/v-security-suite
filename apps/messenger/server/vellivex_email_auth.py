@@ -361,6 +361,8 @@ class EmailCodeModule:
         api.register_web_resource(VERIFY_PATH, VerifyCode(self))
         from vellivex_erasure import AccountErasure
         self.erasure = AccountErasure(self)
+        from vellivex_contacts import ContactDirectory
+        self.contacts = ContactDirectory(self)
         api.register_web_resource("/_synapse/client/vellivex/devices/request", DeviceSignOut(self, confirm=False))
         api.register_web_resource("/_synapse/client/vellivex/devices/confirm", DeviceSignOut(self, confirm=True))
         api.register_web_resource("/_synapse/client/vellivex/media/view-once", ViewOnceResource(self))

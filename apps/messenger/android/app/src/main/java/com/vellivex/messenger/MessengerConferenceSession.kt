@@ -72,7 +72,7 @@ internal data class ConferenceService(val homeserver: String, val sfu: String, v
             require(advertised.getString("serviceUrl").removeSuffix("/") == origin)
             val sfu = URI(advertised.getString("sfuUrl"))
             require(sfu.scheme == "wss" && sfu.host != null && sfu.rawUserInfo == null && sfu.rawFragment == null &&
-                sfu.rawQuery == null && sfu.normalize() == sfu && '%' !in sfu.rawPath.orEmpty() &&
+                sfu.rawQuery == null && sfu.rawPath.orEmpty() in setOf("", "/") &&
                 sfu.port in -1..65535 && sfu.port != 0)
             ConferenceService(origin, sfu.toASCIIString(), volatileMembership = !legacyFixture)
                 .also { require(it.permittedForSession()) }
@@ -85,9 +85,14 @@ internal data class ConferenceService(val homeserver: String, val sfu: String, v
 internal val conferenceDeniedRoomEvents = setOf(CONFERENCE_MEDIA_KEY, CONFERENCE_GESTURE,
     "m.reaction", "io.element.call.reaction", "org.matrix.rageshake_request", "m.rtc.member", "org.matrix.msc4354.rtc.member")
 
+private const val CONFERENCE_TICKET = "org.matrix.msc4533.rtc_livekit_get_token"
+
+internal fun conferenceTicketReply(message: JSONObject, widgetId: String): Boolean =
+    message.opt("api") == "fromWidget" && message.opt("widgetId") == widgetId &&
+        message.opt("action") == CONFERENCE_TICKET && message.has("response")
+
 internal fun conferenceAdmitted(message: JSONObject, widgetId: String): Boolean {
-    if (message.opt("api") != "fromWidget" || message.opt("widgetId") != widgetId ||
-        message.opt("action") != "org.matrix.msc4533.rtc_livekit_get_token") return false
+    if (!conferenceTicketReply(message, widgetId)) return false
     val grant = message.optJSONObject("response") ?: return false
     return !grant.has("error") && !(grant.opt("jwt") as? String).isNullOrBlank()
 }
@@ -150,6 +155,7 @@ internal class MessengerConferenceSession private constructor(
     suspend fun run(send: suspend (String) -> Unit, hungUp: () -> Unit): Unit = coroutineScope {
         val stop = CompletableDeferred<Unit>()
         val keys = Channel<JSONObject>(CONFERENCE_LIMIT)
+        val requested = CompletableDeferred<Unit>()
         val issued = CompletableDeferred<Unit>()
         val projection = if (service.volatileMembership) MessengerVolatileConference(settings.widgetId, room.id(),
             ConferenceDevice(ownId, client.deviceId()), service.sfu) else null
@@ -188,16 +194,16 @@ internal class MessengerConferenceSession private constructor(
                     activity.update(seats)
                     when {
                         seats != null -> { wasAdmitted = true; misses = 0 }
-                        wasAdmitted && ++misses >= 4 -> error("Conference membership unavailable")
+                        wasAdmitted && ++misses >= 4 -> throw ConferenceRosterLost()
                     }
                     delay(if (seats == null) 900L else 1_500L)
                 }
             }
             launch {
-                issued.await()
-                activity.ticketIssued()
+                requested.await()
                 while (!end.isCompleted) {
-                    projection?.checkAlive()
+                    if (activity.admissionTimedOut()) throw ConferenceAdmissionTimeout()
+                    if (issued.isCompleted) projection?.checkAlive()
                     if (activity.joinTimedOut()) throw ConferenceJoinTimeout()
                     activity.tick()
                     delay(250)
@@ -241,7 +247,13 @@ internal class MessengerConferenceSession private constructor(
                 while (true) {
                     val raw = bridge.handle.recv() ?: break
                     val out = JSONObject(raw)
-                    if (conferenceAdmitted(out, settings.widgetId)) issued.complete(Unit)
+                    if (requested.isCompleted && !issued.isCompleted && !end.isCompleted &&
+                        conferenceTicketReply(out, settings.widgetId)) {
+                        if (activity.admissionTimedOut()) throw ConferenceAdmissionTimeout()
+                        if (!conferenceAdmitted(out, settings.widgetId)) throw ConferenceAdmissionDenied()
+                        activity.ticketIssued()
+                        issued.complete(Unit)
+                    }
                     if ((out.optString("action") == "send_to_device" ||
                             (projection != null && out.optString("action") == "send_event")) &&
                         out.optString("api") == "toWidget" && !out.has("response")) {
@@ -326,15 +338,20 @@ internal class MessengerConferenceSession private constructor(
                     }
                     val ok = when (action) {
                         "get_openid" -> false
-                        "org.matrix.msc4533.rtc_livekit_get_token", "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave" ->
+                        CONFERENCE_TICKET, "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave" ->
                             data.optString("url") == service.sfu && data.optString("room_id") == room.id() &&
                                 data.optString("slot_id") in setOf("m.call#ROOM", "m.call#room") &&
                                 (!data.has("server_name") || data.optString("server_name") == client.userIdServerName())
                         "send_event" -> data.optString("type") !in conferenceDeniedRoomEvents
                         else -> true
                     }
-                    if (ok) check(bridge.handle.send(if (projection == null) raw else event.toString()))
-                    else {
+                    if (ok) {
+                        if (action == CONFERENCE_TICKET && !requested.isCompleted) {
+                            activity.ticketRequested()
+                            requested.complete(Unit)
+                        }
+                        check(bridge.handle.send(if (projection == null) raw else event.toString()))
+                    } else {
                         val error = JSONObject().put("message", "This call operation is not authorised.")
                         send(event.put("response", JSONObject().put("error", error)).toString())
                     }

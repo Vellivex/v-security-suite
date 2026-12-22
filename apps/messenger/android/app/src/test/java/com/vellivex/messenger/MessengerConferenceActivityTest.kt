@@ -42,6 +42,41 @@ class MessengerConferenceActivityTest {
         }
     }
 
+    @Test fun theLobbyHasNoDeadlineButAnUnansweredTicketRequestIsBounded() {
+        panel().use { ui ->
+            time += 180_000
+            assertFalse(ui.admissionTimedOut())
+            assertFalse(ui.state.value.checkingAdmission)
+            ui.ticketRequested()
+            assertTrue(ui.state.value.checkingAdmission)
+            assertFalse(ui.state.value.checkingSeat)
+            assertFalse(ui.request("up"))
+            time += 19_999
+            ui.ticketRequested()
+            assertFalse(ui.admissionTimedOut())
+            time++
+            assertTrue(ui.admissionTimedOut())
+            ui.close()
+            assertFalse(ui.admissionTimedOut())
+            assertEquals(ConferenceAttendance(), ui.state.value)
+        }
+        panel().use { ui ->
+            ui.ticketRequested()
+            time += 18_000
+            ui.ticketIssued()
+            ui.ticketRequested()
+            assertFalse(ui.state.value.checkingAdmission)
+            assertTrue(ui.state.value.checkingSeat)
+            time += 29_999
+            assertFalse(ui.admissionTimedOut())
+            assertFalse(ui.joinTimedOut())
+            ui.update(seats)
+            time += 90_000
+            assertFalse(ui.admissionTimedOut())
+            assertFalse(ui.joinTimedOut())
+        }
+    }
+
     @Test fun onlyTheFirstTicketStartsAJoinDeadlineAndSuccessfulAdmissionClearsIt() {
         panel().use { ui ->
             time += 90_000
@@ -154,13 +189,17 @@ class MessengerConferenceActivityTest {
     @Test fun anInvitationAnErrorAndAnUnrelatedWidgetCannotOpenTheDeviceChannel() {
         val response = JSONObject().put("api", "fromWidget").put("widgetId", "active")
             .put("action", "org.matrix.msc4533.rtc_livekit_get_token")
+        assertFalse(conferenceTicketReply(response, "active"))
         assertFalse(conferenceAdmitted(response, "active"))
         response.put("response", JSONObject().put("error", JSONObject()))
+        assertTrue(conferenceTicketReply(response, "active"))
+        assertFalse(conferenceTicketReply(response, "other"))
         assertFalse(conferenceAdmitted(response, "active"))
         response.put("response", JSONObject().put("jwt", "synthetic-credential"))
         assertFalse(conferenceAdmitted(response, "other"))
         assertTrue(conferenceAdmitted(response, "active"))
         response.put("api", "toWidget")
+        assertFalse(conferenceTicketReply(response, "active"))
         assertFalse(conferenceAdmitted(response, "active"))
     }
 

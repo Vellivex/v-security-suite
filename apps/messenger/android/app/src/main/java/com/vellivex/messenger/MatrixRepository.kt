@@ -355,16 +355,72 @@ class MatrixRepository internal constructor(
             val c = requireConnection()
             val peer = matrixUserId(userId)?.takeIf { isOtherLocalUser(c, it) }
                 ?: fail("Enter another account ID on this messaging service.")
-            if (peer in c.safety.policy.blocked) fail("Unblock this contact in your profile before sending an invitation.")
-            c.client.getDmRoom(peer)?.use { prior ->
-                if (roomSnapshot(c, prior)?.let { !it.isGroup && it.encrypted && it.peerId == peer } == true) {
-                    refresh(c)
-                    return@operation prior.id()
-                }
+            createOrFindDirect(c, peer)
+        }
+
+    private suspend fun createOrFindDirect(c: Connection, peer: String): String {
+        if (peer in c.safety.policy.blocked) fail("Unblock this contact in your profile before sending an invitation.")
+        c.client.getDmRoom(peer)?.use { prior ->
+            if (roomSnapshot(c, prior)?.let { !it.isGroup && it.encrypted && it.peerId == peer } == true) {
+                refresh(c)
+                return prior.id()
             }
-            val id = createPrivateRoom(c, null, listOf(peer))
-            refresh(c)
-            id
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val id = createPrivateRoom(c, null, listOf(peer))
+        refresh(c)
+        return id
+    }
+
+    private suspend fun <T> directoryRequest(account: String,
+        action: suspend (Connection, MessengerContactDirectory) -> T): DirectoryResult<T> =
+        withContext(Dispatchers.IO) {
+            gate.withLock {
+                fun ready(): Boolean = !closed && erasure.permitsSessionAccess() && state.value.userId == account &&
+                    state.value.recovery == MessengerRecovery.Ready && state.value.connection == MessengerConnection.Synced
+                if (!ready()) return@withLock DirectoryResult.Failed(DirectoryProblem.Offline)
+                try {
+                    val c = safetySession(account)
+                    val directory = MessengerContactDirectory(c.client.session(), auth)
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    val result = action(c, directory)
+                    if (connection === c && ready()) DirectoryResult.Ready(result)
+                    else DirectoryResult.Failed(DirectoryProblem.Changed)
+                } catch (e: CancellationException) { throw e }
+                catch (e: DirectoryFailure) { DirectoryResult.Failed(e.reason) }
+                catch (_: Exception) { DirectoryResult.Failed(DirectoryProblem.Unconfirmed) }
+            }
+        }
+
+    internal suspend fun contactSettings(account: String, change: ContactChange? = null) =
+        directoryRequest(account) { _, directory -> directory.settings(change) }
+
+    internal suspend fun lookUpContact(account: String, query: ContactLookup) = directoryRequest(account) { c, directory ->
+        val peer = directory.resolve(query, checkSupport = true)
+        if (!isOtherLocalUser(c, peer)) throw DirectoryFailure(DirectoryProblem.Invalid)
+        if (peer in c.safety.policy.blocked) throw DirectoryFailure(DirectoryProblem.Blocked)
+        val existing = state.value.rooms.firstOrNull { !it.isGroup && it.encrypted && it.peerId == peer }
+        ReviewedContact(account, c.client.session().deviceId, query, peer, existing?.id)
+    }
+
+    // Resolve again under the session gate. Never join a room, grant trust, or turn an
+    // "open existing" confirmation into permission to send a new invitation.
+    internal suspend fun confirmContact(expected: ReviewedContact) =
+        directoryRequest(expected.owner) { c, directory ->
+            if (c.client.session().deviceId != expected.device || !isOtherLocalUser(c, expected.peer))
+                throw DirectoryFailure(DirectoryProblem.Changed)
+            if (expected.peer in c.safety.policy.blocked) throw DirectoryFailure(DirectoryProblem.Blocked)
+            val peer = directory.resolve(expected.query, checkSupport = false)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (peer != expected.peer || connection !== c || closed || !erasure.permitsSessionAccess() ||
+                state.value.connection != MessengerConnection.Synced) throw DirectoryFailure(DirectoryProblem.Changed)
+            val existing = expected.existingRoom
+            if (existing != null) {
+                val room = requireRoom(c, existing).use { roomSnapshot(c, it) }
+                if (room == null || room.isGroup || !room.encrypted || room.peerId != peer)
+                    throw DirectoryFailure(DirectoryProblem.Changed)
+                existing
+            } else createOrFindDirect(c, peer)
         }
 
     internal suspend fun readStickers(account: String): StickerBook? =
@@ -459,23 +515,28 @@ class MatrixRepository internal constructor(
 
     suspend fun createGroup(name: String, invitees: List<String>): String? =
         operation(null, "Could not create the encrypted group.") {
-            val c = requireConnection()
-            val title = normalizedGroupName(name)?.takeIf(::validPrivateGroupName) ?: fail("Enter a group name of up to $GROUP_MAX_NAME_LENGTH characters.")
-            if (!validGroupInvitees(c.client.userId(), invitees)) {
-                fail("Choose between 2 and ${GROUP_MAX_MEMBERS - 1} different verified contacts.")
-            }
-            for (id in invitees) requireVerifiedContact(c, id)
-            val pending = groupDrafts(c)
-            val id = createPrivateRoom(c, PRIVATE_GROUP_NAME, invitees)
-            c.pendingNames = pending + (id to title)
-            try { sessionStore.saveGroupDrafts(c.storeId, checkNotNull(c.pendingNames)) }
-            catch (_: Exception) {
-                // The room was already created. Never duplicate invitations on a local storage failure.
-                mutableState.update { it.copy(error = "Group created. Recheck the group name after someone joins.") }
-            }
-            refresh(c)
-            id
+            createVerifiedGroup(requireConnection(), name, invitees)
         }
+
+    private suspend fun createVerifiedGroup(c: Connection, name: String, invitees: List<String>,
+        beforeCreate: suspend () -> Unit = {}): String {
+        val title = normalizedGroupName(name)?.takeIf(::validPrivateGroupName) ?: fail("Enter a group name of up to $GROUP_MAX_NAME_LENGTH characters.")
+        if (!validGroupInvitees(c.client.userId(), invitees)) {
+            fail("Choose between 2 and ${GROUP_MAX_MEMBERS - 1} different verified contacts.")
+        }
+        for (id in invitees) requireVerifiedContact(c, id)
+        val pending = groupDrafts(c)
+        beforeCreate()
+        val id = createPrivateRoom(c, PRIVATE_GROUP_NAME, invitees)
+        c.pendingNames = pending + (id to title)
+        try { sessionStore.saveGroupDrafts(c.storeId, checkNotNull(c.pendingNames)) }
+        catch (_: Exception) {
+            // The room was already created. Never duplicate invitations on a local storage failure.
+            mutableState.update { it.copy(error = "Group created. Recheck the group name after someone joins.") }
+        }
+        refresh(c)
+        return id
+    }
 
     private suspend fun createPrivateRoom(c: Connection, groupName: String?, peers: List<String>): String {
         // The active device lease needs no Matrix power override. Creating a
@@ -678,9 +739,52 @@ class MatrixRepository internal constructor(
             GroupLinkStatus(url, link.expires, link.once)
         }
 
-    internal suspend fun requestGroupInvite(link: GroupLink, directId: String): Boolean =
+    // No existing group is used. The direct chat identifies the host's other
+    // verified guest. Neither their name nor their ID is put into the link.
+    private suspend fun checkedCallContact(c: Connection, selected: MessengerRoom): MessengerRoom {
+        val host = c.client.userId()
+        val binding = selected.callRequestBinding(host) ?: fail("Choose a verified direct contact.")
+        requireVerifiedContact(c, checkNotNull(selected.peerId))
+        return requireRoom(c, selected.id).use { room ->
+            val fresh = roomSnapshot(c, room)
+            if (fresh == null || fresh.callRequestBinding(host) != binding || !hasJoinedPair(room) ||
+                room.latestEncryptionState() != EncryptionState.ENCRYPTED)
+                fail("The conversation changed. Check the contact before inviting them.")
+            fresh
+        }
+    }
+
+    internal suspend fun callRequestStatus(host: String, action: GroupLinkAction,
+        selected: MessengerRoom? = null): GroupLinkStatus? =
+        operation(null, "Could not update this call request link.") {
+            val c = safetySession(host)
+            val links = sessionStore.groupLinks(c.storeId)
+            when (action) {
+                GroupLinkAction.Revoke -> {
+                    links.revokeCall(host)
+                    return@operation GroupLinkStatus()
+                }
+                GroupLinkAction.Create -> fail("Call requests allow one approval only.")
+                GroupLinkAction.CreateOnce -> {
+                    if (links.activeCall(host) != null) fail("Disable the active link before creating another.")
+                    val contact = checkedCallContact(c, checkNotNull(selected))
+                    if (state.value.connection != MessengerConnection.Synced) fail("Reconnect before creating a call link.")
+                    links.issueCall(host, checkNotNull(contact.callRequestBinding(host)))
+                }
+                GroupLinkAction.Read -> Unit
+            }
+            val link = links.activeCall(host) ?: return@operation GroupLinkStatus()
+            val room = state.value.rooms.singleOrNull { it.callRequestBinding(host) == link.binding }
+            val available = room?.peerId != null && room.peerId !in c.safety.policy.blocked &&
+                state.value.connection == MessengerConnection.Synced
+            val url = if (available) GroupLink(host, link.code, link.expires).url() else ""
+            GroupLinkStatus(url, link.expires, once = true, companionBinding = link.binding)
+        }
+
+    internal suspend fun requestGroupInvite(link: GroupLink, directId: String, requester: String? = null): Boolean =
         operation(false, "Open a verified conversation with the group admin and try again.") {
             val c = requireConnection()
+            if (requester != null && requester != c.client.userId()) fail("The signed-in account changed.")
             requireVerifiedContact(c, link.owner)
             if (state.value.connection != MessengerConnection.Synced) fail("Reconnect before requesting an invitation.")
             requireRoom(c, directId).use { direct ->
@@ -688,6 +792,9 @@ class MatrixRepository internal constructor(
                 if (contact == null || contact.isGroup || contact.peerId != link.owner)
                     fail("Check the group admin’s contact ID.")
                 checkCanSendTo(c, contact, requireJoinedPeer = true)
+                if (link.callExpires != null && (!link.current() || contact.callRequestBinding(c.client.userId()) == null ||
+                    state.value.connection != MessengerConnection.Synced))
+                    fail("Check the host and connection, or ask for a fresh call link.")
                 direct.sendRaw("m.room.message", link.request().toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
             }
             true
@@ -700,6 +807,16 @@ class MatrixRepository internal constructor(
         val proof = checkNotNull(message.groupRequest)
         val links = sessionStore.groupLinks(c.storeId)
         if (links.decided(eventId)) fail("This request has already been handled.")
+        if (proof.callExpires != null) {
+            val host = c.client.userId()
+            if (state.value.connection != MessengerConnection.Synced) fail("Reconnect to review this call request.")
+            val link = links.activeCall(host)?.takeIf { it.code == proof.code && it.expires == proof.callExpires }
+                ?: fail("Use the phone that created the link. It may have expired or been disabled.")
+            val companion = state.value.rooms.singleOrNull { it.callRequestBinding(host) == link.binding }
+                ?: fail("Check the contact you chose for this call and create a new link.")
+            return callGroupReview(host, checkedCallContact(c, direct), checkedCallContact(c, companion), eventId, proof, link)
+                ?: fail("The two guests must be different verified contacts.")
+        }
         requireVerifiedContact(c, applicant)
         checkCanSendTo(c, direct, requireJoinedPeer = true)
         val group = state.value.rooms.singleOrNull { it.isGroup && it.canInvite && links.current(it.id) == proof.code }
@@ -717,8 +834,20 @@ class MatrixRepository internal constructor(
     internal suspend fun decideGroupRequest(expected: GroupReview, approve: Boolean): Boolean =
         operation(false, "Could not finish this request. Check the membership list.") {
             val c = requireConnection()
-            if (expected != currentGroupRequest(c, expected.eventId)) fail("This request changed. Check the group before continuing.")
             val links = sessionStore.groupLinks(c.storeId)
+            if (approve && expected.callCompanion != null) {
+                createVerifiedGroup(c, CALL_GROUP_TITLE, listOf(expected.applicant, expected.callCompanion)) {
+                    // Check both contacts again at the point of approval and consume
+                    // the link before the SDK can send any group invitations.
+                    val current = currentGroupRequest(c, expected.eventId)
+                    if (current != expected || state.value.connection != MessengerConnection.Synced ||
+                        !links.claimCall(expected.actor, expected.link, current.link.binding))
+                        fail("The request expired or changed. Check the contacts and the link.")
+                    check(links.decide(expected.eventId))
+                }
+                return@operation true
+            }
+            if (expected != currentGroupRequest(c, expected.eventId)) fail("This request changed. Check the group before continuing.")
             if (approve) inviteVerified(c, expected.roomId, expected.applicant) { room ->
                 val binding = room.linkBinding(expected.roomId, expected.actor)
                 if (state.value.connection != MessengerConnection.Synced ||
@@ -1355,12 +1484,31 @@ class MatrixRepository internal constructor(
         }
     }
 
-    private suspend fun discoverConference(c: Connection, origin: String): ConferenceService? {
+    private suspend fun discoverCallServices(c: Connection, origin: String): CheckedCallServices {
         val http = MessengerCallHttp(appContext, c.client.userId(), sessionNamespace, group = true)
-        val advertised = http.post("capabilities", JSONObject()).optJSONObject("conference") ?: return null
-        val service = ConferenceService.parse(advertised, origin, legacyFixture = legacyConferenceFixture) ?: return null
-        val transport = c.client.discoverRtcTransports()?.singleOrNull() as? org.matrix.rustcomponents.sdk.RtcTransport.LiveKit
-        return service.takeIf { transport?.url == it.sfu && transport.serviceUrl == null }
+        return checkedCallServices(http.post("capabilities", JSONObject()), origin, legacyConferenceFixture) {
+            val route = c.client.discoverRtcTransports()?.singleOrNull() as? org.matrix.rustcomponents.sdk.RtcTransport.LiveKit
+            route?.let { ConferenceTransport(it.url, it.serviceUrl) }
+        }
+    }
+
+    private suspend fun discoverConference(c: Connection, origin: String) = discoverCallServices(c, origin).conference
+
+    // Use the same authenticated endpoint check in Calls, link review and the
+    // group itself. Do not hold the repository gate while waiting for discovery.
+    internal suspend fun callServices(owner: String): CallServices = withContext(Dispatchers.IO) {
+        fun sessionReady() = !closed && erasure.permitsSessionAccess() && state.value.userId == owner &&
+            state.value.recovery == MessengerRecovery.Ready && state.value.connection == MessengerConnection.Synced
+        val c = gate.withLock { connection?.takeIf { sessionReady() && it.client.userId() == owner } }
+            ?: return@withContext CallServices.Unreachable
+        val available = try {
+            discoverCallServices(c, auth.checkedBaseUrl(c.client.session().homeserverUrl)).available
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { CallServices.Unreachable }
+        gate.withLock {
+            if (connection === c && sessionReady()) available else CallServices.Unreachable
+        }
     }
 
     internal suspend fun conferenceAvailability(roomId: String): ConferenceAvailability? = withContext(Dispatchers.IO) {
@@ -3754,9 +3902,10 @@ class MatrixRepository internal constructor(
             if (original?.has(GROUP_REQUEST_FIELD) == true) {
                 if (slot.room.isGroup || !slot.room.peerVerified || type !is MessageType.Text || original.has(FORWARDED_FIELD) ||
                     !id.startsWith('$') || kind.content.isEdited || originalContent(event) == null) return null
-                val request = readGroupRequest(original) ?: return null
+                val request = readInvitationRequest(original) ?: return null
+                if (request.callExpires != null && original.opt("body") != type.content.body) return null
                 return TimelineEntry(MessengerMessage(id, event.sender, type.content.body, event.timestamp.toLong(), event.isOwn,
-                    delivery, groupRequest = MessengerGroupRequest(request)))
+                    delivery, groupRequest = request))
             }
             if (original?.has(MESSAGE_PIN_FIELD) == true) {
                 if (type !is MessageType.Text || kind.content.isEdited || originalContent(event) == null ||
