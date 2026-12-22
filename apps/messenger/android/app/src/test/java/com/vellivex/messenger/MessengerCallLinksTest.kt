@@ -70,17 +70,22 @@ class MessengerCallLinksTest {
     }
 
     @Test fun eachLinkFitsTheCameraLimitAndRoundTripsThroughTheQrCodec() {
-        for (duration in CallLinkDuration.entries) {
-            val url = MessengerCallLink.create(group, now, duration)
-            val bits = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 512, 512)
-            val pixels = IntArray(bits.width * bits.height) { i ->
-                if (bits[i % bits.width, i / bits.width]) 0xff000000.toInt() else 0xffffffff.toInt()
+        // Nonces change the module pattern. Check several real outputs for each duration.
+        repeat(8) {
+            for (duration in CallLinkDuration.entries) {
+                val url = MessengerCallLink.create(group, now, duration)
+                val bits = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 512, 512)
+                val pixels = IntArray(bits.width * bits.height) { i ->
+                    if (bits[i % bits.width, i / bits.width]) 0xff000000.toInt() else 0xffffffff.toInt()
+                }
+                val source = com.google.zxing.RGBLuminanceSource(bits.width, bits.height, pixels)
+                val bitmap = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+                val captured = requireNotNull(readContactQrImage(bitmap, 128))
+                assertTrue(captured.length <= 128)
+                assertEquals(url, captured)
+                assertEquals(group, MessengerCallLink.parse(captured)?.resolve(listOf(group), now))
+                assertNull(readContactQrImage(bitmap, captured.length - 1))
             }
-            val source = com.google.zxing.RGBLuminanceSource(bits.width, bits.height, pixels)
-            val bitmap = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
-            val captured = com.google.zxing.qrcode.QRCodeReader().decode(bitmap).text
-            assertTrue(captured.length <= 128)
-            assertEquals(group, MessengerCallLink.parse(captured)?.resolve(listOf(group), now))
         }
     }
 

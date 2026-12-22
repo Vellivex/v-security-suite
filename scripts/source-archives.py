@@ -41,6 +41,7 @@ messenger_text_files = {
     messenger_root + 'NOTICE',
     messenger_android + '.gitattributes',
     messenger_android + 'app/src/main/assets/messenger-call/index.html',
+    messenger_android + 'app/src/main/assets/messenger-check/index.html',
     messenger_android + 'app/src/main/assets/messenger-group-call/index.html',
     messenger_android + 'vguard/messenger-guard.patch',
     messenger_android + 'app/src/main/assets/messenger-hardened-issuer.spki.b64',

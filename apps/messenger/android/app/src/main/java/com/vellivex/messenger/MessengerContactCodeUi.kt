@@ -56,6 +56,18 @@ internal fun renderContactCode(value: String): Bitmap {
     }, bits.width, bits.height, Bitmap.Config.ARGB_8888)
 }
 
+// A fully aligned QR can confuse the perspective detector. Retry its module
+// grid only when detection fails. Contact and link validation remain separate.
+internal fun readContactQrImage(image: BinaryBitmap, maxLength: Int): String? {
+    require(maxLength in 1..448)
+    val result = try {
+        QRCodeReader().decode(image)
+    } catch (_: com.google.zxing.ReaderException) {
+        QRCodeReader().decode(image, mapOf(DecodeHintType.PURE_BARCODE to true))
+    }
+    return result.text?.takeIf { it.length <= maxLength }
+}
+
 internal fun readContactQr(bitmap: Bitmap): String? = readContactQr(bitmap, 128)
 
 internal fun readContactQr(bitmap: Bitmap, maxLength: Int): String? {
@@ -69,14 +81,7 @@ internal fun readContactQr(bitmap: Bitmap, maxLength: Int): String? {
         val luminance = RGBLuminanceSource(w, h, pixels)
         try {
             val image = BinaryBitmap(HybridBinarizer(luminance))
-            val result = try {
-                QRCodeReader().decode(image)
-            } catch (_: com.google.zxing.ReaderException) {
-                // An already aligned QR can confuse the perspective detector.
-                // Try the module grid directly. Contact validation still runs separately.
-                QRCodeReader().decode(image, mapOf(DecodeHintType.PURE_BARCODE to true))
-            }
-            result.text?.takeIf { it.length <= maxLength }
+            readContactQrImage(image, maxLength)
         } finally { luminance.matrix.fill(0) }
     } catch (_: com.google.zxing.ReaderException) {
         null
