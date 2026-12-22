@@ -1447,10 +1447,14 @@ class MatrixRepository internal constructor(
     private suspend fun sendRelatedContent(roomId: String, messageId: String, content: JSONObject) {
         val c = requireConnection()
         val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
-        if (!messageId.startsWith('$') || state.value.messages.none { it.id == messageId && it.delivery in
-                setOf(MessengerDelivery.Received, MessengerDelivery.Sent) }) fail("Choose a delivered message in this conversation.")
+        fun available() = state.value.messages.any {
+            it.id == messageId && it.isReplyTargetAt(System.currentTimeMillis()) &&
+                (it.delivery == MessengerDelivery.Received || it.delivery == MessengerDelivery.Sent)
+        }
+        if (!available()) fail("Choose a delivered message in this conversation.")
         requireMediaSend(c, slot)
         requireRoom(c, roomId).use { room ->
+            if (!available()) fail("This message is no longer available.")
             room.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
         }
     }
@@ -3158,6 +3162,13 @@ class MatrixRepository internal constructor(
         }
 
     internal suspend fun setIncomingTimer(account: String, roomId: String, choice: ChatTimerChoice): Boolean =
+        saveIncomingTimer(account, roomId, choice, null)
+
+    internal suspend fun setOpeningTimer(account: String, roomId: String, expected: ChatExpiry,
+        afterOpen: ChatTimerChoice): Boolean = saveIncomingTimer(account, roomId, ChatTimerChoice(expected), afterOpen)
+
+    private suspend fun saveIncomingTimer(account: String, roomId: String, choice: ChatTimerChoice,
+        afterOpen: ChatTimerChoice?): Boolean =
         operation(false, "Could not save the incoming text timer. Check your phone clock and conversation.") {
             val c = safetySession(account)
             val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
@@ -3166,22 +3177,108 @@ class MatrixRepository internal constructor(
             if (room.id != roomId || !slot.matches(room) || room.isGroup || room.selfNotes ||
                 room.peerId == null || !room.encrypted || !room.peerVerified || room.membership != MessengerMembership.Joined ||
                 policy.visibleRoom(room) == null) return@operation false
-            // A recent event can be slightly ahead of the phone. Never move an already
-            // displayed text into the new interval when its server timestamp is ahead.
-            val newest = synchronized(slot) {
-                slot.items.asSequence().filterNotNull().filter { it.visible && !it.message.own }
+            val sameLimit = choice.duration == policy.incomingTimers.active(roomId)
+            if (afterOpen == null && sameLimit) return@operation true
+            if (afterOpen != null && (!sameLimit || !c.blocksReady || state.value.verification != null ||
+                    !room.allowsPrivateOpening(account, room.peerId, slot.room.contactKeyRevision) ||
+                    !openingPair(c, roomId, account, room.peerId))) return@operation false
+            synchronized(slot) {
+                if (slot.closed || opened !== slot || state.value.selectedRoom != room ||
+                    c.safety.policy !== policy || !erasure.permitsSessionAccess()) return@operation false
+                // Never move an already displayed text into the new interval if its
+                // server timestamp is ahead. Exclude SDK updates until the rule is durable.
+                val newest = slot.items.asSequence().filterNotNull().filter { it.visible && !it.message.own }
                     .maxOfOrNull { it.message.timestampMillis } ?: 0L
-            }
-            val timers = policy.incomingTimers.change(roomId, choice.duration, System.currentTimeMillis(), newest)
-            if (timers != policy.incomingTimers) {
-                c.safety.save(policy.copy(incomingTimers = timers))
-                synchronized(slot) {
+                val timers = policy.incomingTimers.change(roomId, choice.duration, System.currentTimeMillis(), newest,
+                    afterOpen?.duration)
+                if (timers != policy.incomingTimers) {
+                    c.safety.save(policy.copy(incomingTimers = timers))
                     val rendered = visibleMessages(slot)
                     mutableState.update { if (it.selectedRoomId == roomId) it.copy(messages = rendered) else it }
                 }
             }
             true
         }
+
+    // Read only the SDK's synced membership. Avoid a network member lookup when opening.
+    private suspend fun openingPair(c: Connection, id: String, account: String, peer: String): Boolean =
+        requireRoom(c, id).use { room ->
+            val info = room.roomInfo()
+            try {
+                info.id == id && info.membership == Membership.JOINED && !info.isSpace && info.isPublic != true &&
+                    info.joinedMembersCount == 2uL && info.invitedMembersCount == 0uL &&
+                    info.activeServiceMembersCount == 0uL && info.encryptionState == EncryptionState.ENCRYPTED &&
+                    room.activeHumanMemberIdsNoSync().toSet() == setOf(account, peer)
+            } finally { info.destroy() }
+        }
+
+    private fun openingScreenActive(): Boolean =
+        appContext.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false &&
+            appContext.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
+
+    // Local only. The timeline is already authenticated by readMessage. Opening a text
+    // must never require a room request, peer acknowledgement or new read receipt.
+    internal suspend fun openIncomingText(account: String, expectedRoom: MessengerRoom, expected: MessengerMessage,
+        visible: () -> Boolean): OpenedLocalText? = operation(null, "Couldn’t open the text safely. Check the chat and phone storage.") {
+        val c = safetySession(account)
+        val slot = opened ?: return@operation null
+        val id = expectedRoom.id
+        fun eligible(): Boolean {
+            val screen = state.value
+            val room = screen.selectedRoom ?: return false
+            return visible() && !closed && connection === c && c.blocksReady && c.recoveryConfirmed &&
+                !slot.closed && opened === slot && slot.ownUserId == account && screen.userId == account &&
+                room.id == id && slot.matches(room) && screen.connection == MessengerConnection.Synced &&
+                screen.recovery == MessengerRecovery.Ready && screen.verification == null &&
+                room.allowsPrivateOpening(account, expected.sender, expectedRoom.contactKeyRevision) &&
+                slot.room.contactKeyRevision == room.contactKeyRevision && c.safety.policy.visibleRoom(room) != null &&
+                erasure.permitsSessionAccess() && openingScreenActive()
+        }
+        if (!eligible() || expected.openWindowMillis == 0L || expected.text.isNotEmpty() ||
+            !openingPair(c, id, account, expected.sender)) return@operation null
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val active = synchronized(slot) {
+            val policy = c.safety.policy
+            if (!eligible() || slot.activeOpening?.closed?.value == false ||
+                state.value.messages.singleOrNull { it.id == expected.id } != expected ||
+                !policy.allows(id, expected.sender, expected.id, expected.timestampMillis)) return@operation null
+            val index = slot.items.indices.singleOrNull { slot.items[it]?.message?.id == expected.id } ?: return@operation null
+            val source = slot.items[index]?.takeIf { it.fromServer && it.visible && it.file == null && it.ticket == null }
+                ?: return@operation null
+            val actual = policy.incomingTimers.applyDeadline(slot.room, source.message)
+            if (actual.withoutPrivateBody() != expected.withoutPrivateBody()) return@operation null
+            val viewer = OpenedLocalText.consume(account, expectedRoom, actual, System.currentTimeMillis(),
+                android.os.SystemClock.elapsedRealtime()) {
+                // The encrypted marker is durable before returning any plaintext. No new event or
+                // activity receipt is sent. Older releases also understand this hide marker.
+                saveDeletion(c, policy.hide(id, actual.id), slot)
+            } ?: return@operation null
+            if (!eligible() || !viewer.permitted(state.value) || slot.items[index] != null) {
+                viewer.close()
+                return@operation null
+            }
+            // A body-free marker lets later SDK edits, removals and resets close an active viewer.
+            val marker = TimelineEntry(expected.withoutPrivateBody())
+            slot.items[index] = marker
+            slot.openingMarker = marker
+            slot.activeOpening = viewer
+            viewer
+        }
+        mutableInboxChanges.tryEmit(id)
+        scope.launch {
+            try {
+                while (!active.closed.value) {
+                    val left = active.remaining(System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
+                    if (left == 0L || !visible() || !active.permitted(state.value) || !openingScreenActive()) break
+                    delay(minOf(250L, left))
+                }
+            } finally {
+                active.close()
+                synchronized(slot) { if (slot.activeOpening === active) slot.closeOpening() }
+            }
+        }
+        active
+    }
 
     internal suspend fun chatSharing(account: String, id: String) = withContext(Dispatchers.IO) {
         val audience = state.value.rooms.firstOrNull { it.id == id }?.groupDeliveryAudience(account)
@@ -3240,7 +3337,7 @@ class MatrixRepository internal constructor(
                     checkCanSend(c, slot, requireJoinedPeer = true)
                     // Typing or a membership lookup may have suspended while a message expired or was redacted.
                     val target = state.value.messages.firstOrNull { it.id == latestRead }
-                    if (visit.visible && target != null && !target.own && target.delivery == MessengerDelivery.Received &&
+                    if (visit.visible && target != null && target.openWindowMillis == 0L && !target.own && target.delivery == MessengerDelivery.Received &&
                         (target.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis() &&
                         c.safety.policy.allows(visit.roomId, target.sender, target.id, target.timestampMillis)) {
                         slot.timeline.sendReadReceipt(ReceiptType.READ, latestRead)
@@ -3387,35 +3484,46 @@ class MatrixRepository internal constructor(
                 withTimeoutOrNull(1_500L) { initial.await() } ?: return@withContext null
                 gate.withLock {
                     if (!current(c)) return@withContext null
-                    synchronized(slot) {
-                        slot.closed = true
-                        if (slot.historyFailed) return@withContext null
-                        val visible = visibleMessages(slot)
-                        val candidates = if (preview) visible.takeLast(1) else visible.takeLast(MAX_VISIBLE_MESSAGES)
-                        // A local echo may temporarily share a server event ID.
-                        // Suppress ambiguous rows until the remote event replaces it.
-                        val server = HashSet<String>()
-                        val local = HashSet<String>()
-                        for (entry in slot.items) if (entry != null && entry.visible) {
-                            if (entry.fromServer) server.add(entry.message.id) else local.add(entry.message.id)
-                        }
-                        candidates.mapNotNull { message ->
-                            ensureActive()
-                            if (message.id !in server || message.id in local) null
-                            else inboxProjection(owner, room, message, c.safety.policy, preview)
-                        }
-                    }
+                    inboxSnapshot(c, slot, owner, room, preview)
                 }
             } finally {
-                synchronized(slot) {
-                    slot.closed = true
-                    slot.items.clear()
-                }
-                try { slot.listener?.apply { cancel(); close() } }
-                finally { slot.timeline.close() }
+                closeInboxSnapshot(slot)
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { null }
+    }
+
+    // Keep monitor enter/exit outside the coroutine state machine. On Android a
+    // return across the inlined lock and cleanup can produce unverifiable DEX.
+    // The caller still holds the account gate and has rechecked the session.
+    private fun CoroutineScope.inboxSnapshot(
+        c: Connection, slot: OpenTimeline, owner: String, room: MessengerRoom, preview: Boolean,
+    ): List<MessengerMessage>? = synchronized(slot) {
+        slot.closed = true
+        if (slot.historyFailed) return@synchronized null
+        val visible = visibleMessages(slot)
+        val candidates = if (preview) visible.takeLast(1) else visible.takeLast(MAX_VISIBLE_MESSAGES)
+        // A local echo may temporarily share a server event ID.
+        // Suppress ambiguous rows until the remote event replaces it.
+        val server = HashSet<String>()
+        val local = HashSet<String>()
+        for (entry in slot.items) if (entry != null && entry.visible) {
+            if (entry.fromServer) server.add(entry.message.id) else local.add(entry.message.id)
+        }
+        candidates.mapNotNull { message ->
+            ensureActive()
+            if (message.id !in server || message.id in local) null
+            else inboxProjection(owner, room, message, c.safety.policy, preview)
+        }
+    }
+
+    private fun closeInboxSnapshot(slot: OpenTimeline) {
+        synchronized(slot) {
+            slot.closed = true
+            slot.items.clear()
+        }
+        try { slot.listener?.apply { cancel(); close() } }
+        finally { slot.timeline.close() }
     }
 
     internal fun historyAllowed(owner: String, line: HistoryLine): Boolean {
@@ -3734,6 +3842,7 @@ class MatrixRepository internal constructor(
                     slot.historyFailed = true
                     return
                 }
+                slot.closeOpening()
                 if (!slot.closed && state.value.selectedRoomId == slot.room.id) {
                     mutableState.update {
                         it.copy(messages = emptyList(), error = "Conversation updates could not load. Reopen the conversation.")
@@ -3748,16 +3857,20 @@ class MatrixRepository internal constructor(
     private fun visibleMessages(slot: OpenTimeline): List<MessengerMessage> {
         val now = System.currentTimeMillis()
         val policy = connection?.safety?.policy ?: return emptyList()
+        slot.activeOpening?.let { viewer ->
+            if (viewer.closed.value || !viewer.permitted(state.value) || slot.items.none { it === slot.openingMarker })
+                slot.closeOpening()
+        }
         // Also release expired plaintext outside the visible page. Keep SDK diff indices stable.
         var firstExpiry: Long? = null
         for (i in slot.items.indices) {
             val entry = slot.items[i] ?: continue
             if (policy.deleted(slot.room.id, entry.message.id, entry.message.timestampMillis)) {
-                slot.items[i] = null
+                if (entry !== slot.openingMarker) slot.items[i] = null
                 continue
             }
             if (entry.visible && !entry.message.own)
-                entry.message = policy.incomingTimers.applyTo(slot.room, entry.message)
+                entry.message = policy.incomingTimers.applyDeadline(slot.room, entry.message)
             val expiry = entry.message.expiresAt ?: continue
             if (expiry <= now) slot.items[i] = null else firstExpiry = minOf(firstExpiry ?: expiry, expiry)
         }
@@ -3781,6 +3894,7 @@ class MatrixRepository internal constructor(
         val messages = visible.filterIndexed { index, entry ->
             index >= visible.size - slot.visibleLimit || pins.contains(entry.message.id)
         }.map { entry ->
+            if (entry.message.openWindowMillis > 0L) return@map entry.message.withoutPrivateBody()
             val recipients = delivered[entry.message.id]
             if (recipients != null && entry.message.canShowDeviceDelivery())
                 return@map if (slot.room.isGroup) entry.message.copy(groupDeliveredTo = recipients)
@@ -4098,6 +4212,7 @@ class MatrixRepository internal constructor(
         if (old != null) {
             synchronized(old) {
                 old.closed = true
+                old.closeOpening()
                 old.expiryJob?.cancel()
                 old.items.clear()
             }
@@ -4632,6 +4747,13 @@ class MatrixRepository internal constructor(
         var reachedStart = false
         var expiryJob: Job? = null
         var nextExpiry: Long? = null
+        var activeOpening: OpenedLocalText? = null
+        var openingMarker: TimelineEntry? = null
+        fun closeOpening() {
+            activeOpening?.close()
+            activeOpening = null
+            openingMarker = null
+        }
         var typingListener: TaskHandle? = null
         @Volatile var typingUsers: Set<String> = emptySet()
         @Volatile var typingUntil = 0L

@@ -261,7 +261,8 @@ internal fun AccountTextTimerDialog(repository: MatrixRepository, account: Strin
 @Composable
 internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
     select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false, shared: Boolean = false, editable: Boolean = true,
-    sharedStatus: String? = null, forAccount: Boolean = false, personalStatus: String? = null) {
+    sharedStatus: String? = null, forAccount: Boolean = false, personalStatus: String? = null,
+    openingOptions: (@Composable () -> Unit)? = null) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
         title = { Text(when {
             shared -> "Shared text timer"
@@ -284,6 +285,7 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incoming) {
                 Text("Hide new texts and replies from this contact on this phone. Time starts when the server receives a text. The earlier timer wins. Changing this setting keeps previous deadlines.")
+                openingOptions?.invoke()
                 Text("Calls and attachments are unaffected. The other phone and encrypted history keep their copies. Signing out clears this rule and may restore hidden texts.")
             } else {
                 if (forAccount) {
@@ -348,10 +350,27 @@ internal fun SharedTimerDialog(repository: MatrixRepository, account: String, ro
 
 @Composable
 internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, room: String, close: () -> Unit) {
-    val current = repository.safetyPolicy(account)?.incomingTimers?.active(room)
+    val timers = repository.safetyPolicy(account)?.incomingTimers
+    val current = timers?.active(room)
+    val window = timers?.afterOpening(room)
+    var editingWindow by remember(account, room) { mutableStateOf(false) }
     var saving by remember(account, room) { mutableStateOf(false) }
     var error by remember(account, room) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    if (editingWindow && current != null) {
+        OpeningTimerDialog(current, window, saving, error, choose = { choice ->
+            if (!saving) {
+                saving = true
+                scope.launch {
+                    try {
+                        if (repository.setOpeningTimer(account, room, current, choice)) close()
+                        else error = "Couldn’t save the opening timer. Check the contact and incoming limit."
+                    } finally { saving = false }
+                }
+            }
+        }, close = { editingWindow = false; error = null })
+        return
+    }
     ChatExpiryDialog(current, true, saving, error, select = { choice ->
         if (!saving) {
             saving = true
@@ -362,5 +381,14 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
                 } finally { saving = false }
             }
         }
-    }, inherit = null, close = close, incoming = true)
+    }, inherit = null, close = close, incoming = true, editable = timers != null, openingOptions = {
+        if (current != null && current.millis > OPEN_TEXT_WINDOWS.first()) {
+            TextButton(enabled = !saving, onClick = { editingWindow = true; error = null }) {
+                Text("After opening · " + (window?.label ?: "Off"))
+            }
+            if (window != null) Text("Choosing a new incoming limit resets the opening timer for future texts.",
+                style = MaterialTheme.typography.bodySmall)
+        } else Text("Set an incoming limit longer than five seconds first to hide texts sooner after opening.",
+            style = MaterialTheme.typography.bodySmall)
+    })
 }

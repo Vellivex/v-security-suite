@@ -88,7 +88,9 @@ internal data class MessengerSafetyPolicy(
             }
             .put("groups", JSONArray(phoneGroups.toList())).put("times", times)
             .put("sharedTimers", packSharedTimers(sharedTimers))
-            .put("hidden", markers).put("incomingTimers", incomingTimers.encode()).toString().encodeToByteArray()
+            .put("hidden", markers).put("incomingTimers", incomingTimers.encode())
+            .apply { incomingTimers.openingRules().takeIf { it.length() > 0 }?.let { put("incomingOpenWindows", it) } }
+            .toString().encodeToByteArray()
     }
 
     companion object {

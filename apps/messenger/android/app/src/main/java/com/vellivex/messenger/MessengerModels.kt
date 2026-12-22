@@ -117,6 +117,7 @@ data class MessengerMessage(
     val pinOrder: Int = -1,
     val sitePreview: SitePreview? = null,
     val groupDeliveredTo: Set<String> = emptySet(),
+    val openWindowMillis: Long = 0L,
 ) {
     val messagePinned: Boolean get() = pinOrder >= 0
 }

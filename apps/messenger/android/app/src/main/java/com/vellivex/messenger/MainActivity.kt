@@ -1512,8 +1512,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     LaunchedEffect(highlight) {
         if (highlight != null) { kotlinx.coroutines.delay(4_000L); highlight = null }
     }
+    val localReader = rememberLocalTextReader(state)
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
-        jump == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
+        !localReader.active && jump == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
@@ -1796,7 +1797,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             }
                             val attachment = msg.attachment
                             val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
-                            if (msg.location != null) {
+                            if (msg.openWindowMillis > 0L) {
+                                PrivateTextButton(localReader, state, activityRepository, msg)
+                            } else if (msg.location != null) {
                                 MessengerLocationCard(msg.location)
                             } else if (msg.poll != null) {
                                 MessengerPollCard(msg.poll, enabled = polls != null && state.canSend && !state.busy &&

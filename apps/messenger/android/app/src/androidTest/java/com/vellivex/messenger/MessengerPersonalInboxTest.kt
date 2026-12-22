@@ -72,6 +72,13 @@ class MessengerPersonalInboxTest {
                         assertNull(hidden.line)
                         assertEquals(shown.time, hidden.time)
                         assertNull(client.localInboxMessages("@other:example.test", current, preview = true))
+                        // Exercise full search as well as the single-line preview on ART.
+                        val found = client.localInboxMessages(owner, current)
+                        if (found?.any { it.id == latest.id && it.text == latest.text } != true) {
+                            kotlinx.coroutines.delay(250)
+                            continue
+                        }
+                        assertNull(client.localInboxMessages("@other:example.test", current))
                         break
                     }
                     kotlinx.coroutines.delay(250)

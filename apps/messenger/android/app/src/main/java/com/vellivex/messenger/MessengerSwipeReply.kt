@@ -32,11 +32,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 internal fun MessengerState.allowsMessageActions(message: MessengerMessage) =
-    canSend && !busy && connection == MessengerConnection.Synced &&
+    canSend && !busy && message.openWindowMillis == 0L && connection == MessengerConnection.Synced &&
         (message.delivery == MessengerDelivery.Sent || message.delivery == MessengerDelivery.Received)
 
 // Related events require a server event ID. A timer can elapse while a finger or the menu is down.
-internal fun MessengerMessage.isReplyTargetAt(now: Long) = id.startsWith('$') && (expiresAt == null || expiresAt > now)
+internal fun MessengerMessage.isReplyTargetAt(now: Long) =
+    openWindowMillis == 0L && id.startsWith('$') && (expiresAt == null || expiresAt > now)
 
 /** Distances are measured from the original touch, positive towards the centre of the conversation. */
 internal class ReplyDrag(private val slop: Float, private val threshold: Float, private val longPressMillis: Long) {

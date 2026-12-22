@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
@@ -13,6 +14,77 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class MessengerIncomingTimerTest {
+    @Test fun localViewConsumesOnlyOneCoveredTextAndItsHideSurvivesRestart() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString().take(12)
+        val readerKey = "opener-$suffix"
+        val senderKey = "contact-$suffix"
+        var reader = MatrixRepository(context, readerKey)
+        val sender = MatrixRepository(context, senderKey)
+        try {
+            for ((client, name) in listOf(reader to readerKey, sender to senderKey)) {
+                fixture.signIn(client, "$name@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+            }
+            val id = directRoom(reader, sender)
+            verifyPair(reader, sender, id)
+            reader.cancelVerification()
+            reader.closeRoom()
+            assertTrue(reader.openRoom(id))
+            val account = requireNotNull(reader.state.value.userId)
+            val cap = ChatExpiry.Hour
+            val window = requireNotNull(ChatExpiry.fromMillis(5_000))
+            assertTrue(reader.setIncomingTimer(account, id, ChatTimerChoice(cap)))
+            delay(50)
+            assertFalse(reader.setOpeningTimer(account, id, ChatExpiry.Day, ChatTimerChoice(window)))
+            assertTrue(reader.setOpeningTimer(account, id, cap, ChatTimerChoice(window)))
+            delay(2_000)
+            val text = "Synthetic covered fixture"
+            assertTrue(sender.sendMessage(text))
+            val screen = withTimeout(45_000) {
+                reader.state.first { it.messages.any { m -> m.openWindowMillis > 0L } }
+            }
+            val room = requireNotNull(screen.selectedRoom)
+            val marker = screen.messages.single { it.openWindowMillis > 0L }
+            assertEquals(marker.timestampMillis + cap.millis, marker.expiresAt)
+            assertEquals(window.millis, marker.openWindowMillis)
+            assertEquals("", marker.text)
+            assertFalse(reader.setReaction(id, marker.id, MESSENGER_REACTIONS.first(), true))
+            assertNull(reader.openIncomingText(account, room, marker) { false })
+            assertNull(reader.openIncomingText(account, room, marker.copy(timestampMillis = 1L)) { true })
+            val viewer = requireNotNull(reader.openIncomingText(account, room, marker) { true })
+            assertEquals(text, viewer.read(System.currentTimeMillis(), SystemClock.elapsedRealtime()))
+            assertTrue(reader.state.value.messages.none { it.id == marker.id })
+            assertTrue(reader.safetyPolicy(account)?.deleted(id, marker.id, marker.timestampMillis) == true)
+            assertNull(reader.openIncomingText(account, room, marker) { true })
+            withTimeout(10_000) { viewer.closed.first { it } }
+            assertNull(viewer.read(System.currentTimeMillis(), SystemClock.elapsedRealtime()))
+            assertTrue(sender.state.value.messages.any { it.text == text && it.expiresAt == null })
+
+            assertTrue(reader.setIncomingTimer(account, id, ChatTimerChoice(null)))
+            delay(2_000)
+            assertTrue(sender.sendMessage("After the covered fixture"))
+            reader.close()
+            reader = MatrixRepository(context, readerKey)
+            assertTrue(reader.restore())
+            withTimeout(45_000) {
+                reader.state.first { it.recovery == MessengerRecovery.Ready && it.rooms.any { r -> r.id == id } }
+            }
+            assertTrue(reader.openRoom(id))
+            val restored = withTimeout(45_000) {
+                reader.state.first { it.messages.any { m -> m.text == "After the covered fixture" } }
+            }
+            assertTrue(reader.safetyPolicy(account)?.deleted(id, marker.id, marker.timestampMillis) == true)
+            assertTrue(restored.messages.none { it.id == marker.id || it.text == text })
+        } finally {
+            reader.close()
+            sender.close()
+            MessengerSessionStore(context, readerKey).clear()
+            MessengerSessionStore(context, senderKey).clear()
+        }
+    }
+
     @Test fun localExpirySurvivesDisablingAndReopeningAndNeverChangesTheSenderCopy() = runBlocking<Unit> {
         val fixture = localFixture()
         val context = InstrumentationRegistry.getInstrumentation().targetContext

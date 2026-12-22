@@ -59,5 +59,5 @@ internal fun MessengerRoom.activityPeers(account: String): Set<String> {
 }
 
 internal fun visibleReadTarget(messages: List<MessengerMessage>, visibleIds: Set<String>): String? =
-    messages.lastOrNull { !it.own && it.delivery == MessengerDelivery.Received &&
+    messages.lastOrNull { !it.own && it.delivery == MessengerDelivery.Received && it.openWindowMillis == 0L &&
         it.id.startsWith('$') && it.id in visibleIds }?.id
