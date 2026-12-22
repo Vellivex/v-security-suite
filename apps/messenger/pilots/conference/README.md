@@ -99,3 +99,37 @@ Run the admission, recovery and calculation checks without a network connection 
 cd apps/messenger/server
 PYTHONPATH=.:tests python3 -m unittest test_group_calls_conference -v
 ```
+
+## Stockholm trial staging
+
+This prepares a private candidate for one 20-person room on the existing host. Staging has no effect on the running stack. Keep the existing TURN allocation separate. The conference allowance is at most 1 GiB combined and ends before 23:59 UTC on 31 December 2026. An uninterrupted busy room at the illustrative rates above reaches that ceiling after about 429 seconds of audio or 214 seconds with one remote camera per listener. Real signalling, retransmissions, video layers and other overhead shorten the available time.
+
+From `apps/messenger/server/deploy`, use the pinned server Python environment. Use an owner-only snapshot containing the installed tunnel `Caddyfile` and JSON-formatted `homeserver.yaml`, both mode 0600. Choose a fresh destination under an owner-only directory. Supply the previously approved instance address and actual non-root Synapse UID.
+
+```sh
+python3 stage_conference.py "$snapshot" "$candidate" --public "$approved_ipv4" --synapse-uid "$synapse_uid"
+python3 check_conference_stage.py "$candidate" "$livekit_binary" "$caddy_binary"
+```
+
+The second command checks the Linux amd64 LiveKit 1.13.11 binary digest, parses its port list, runs Caddy 2.11.9 validation and checks Python dependencies. Use trusted local executables. Neither command starts a listener. The output omits secrets and contains only the necessary Synapse changes. Never replace the entire homeserver file with that fragment.
+
+Run the following checks from the repository root. The privileged test is for a disposable Linux CI machine with iproute2, nftables and systemd-socket-proxyd. It connects two new namespaces only to each other and removes them on exit.
+
+```sh
+PYTHONPATH=apps/messenger/server:apps/messenger/server/tests python3 -m unittest test_conference_stage test_group_calls_conference -v
+PYTHONPATH=apps/messenger/server:apps/messenger/server/tests python3 apps/messenger/pilots/conference/test_admission.py ConferenceMatrixIntegration -v
+sudo python3 -B apps/messenger/server/tests/test_conference_netns.py
+```
+
+### Rehearsal and release gates
+
+1. Rehearse backup, restoration, service isolation, grant exhaustion and removal on disposable infrastructure. Check target systemd support for network namespaces, credentials, socket proxying and resource limits. Verify the pinned Synapse image includes the updated conference module and API. Measure memory, CPU credits and traffic alongside normal workloads. The SFU limit is one CPU and 512 MiB with 32 MiB per bridge. These limits alone cannot establish capacity.
+2. Verify the tunnel supports WebSockets, that edge and application logs exclude tokens, query strings and room metadata, and that ingress allows only the reviewed routes. The public signalling origin is the existing Messenger WSS origin. The client appends the RTC path. Do not expose the control API, TCP 7880, a second DNS origin or any additional relay range.
+3. Rehearse `conference_network.py up --uplink "$interface" --private "$host_private_ipv4" --public "$approved_ipv4"` as administrator only on the intended host during an authorized window. It creates a closed namespace with a dedicated veth, destination NAT and two scoped Docker forwarding rules. It requires existing IPv4 forwarding and DOCKER-USER. No cloud ingress is changed. Verify the private host address, matching public association, spare UDP 7882 and subnet 10.203.0.0/30 first.
+4. The generated units expect the validated binary at `/usr/local/lib/vellivex-sfu/livekit-server`. Supply root-only `/etc/vellivex-sfu/livekit.yaml` and a keyed LiveKit mapping in `/etc/vellivex-sfu/conference-livekit-keys`. Provision a dedicated API key and strong secret locally. Mount those two values separately into Synapse at the paths in the candidate. Mount only `/run/vellivex-sfu/control` in Synapse and only `/run/vellivex-sfu/signal` in the root Caddy container, each read-only at `/run/vellivex-sfu`. Inspect resulting ownership and ensure neither container sees the other socket. Verify all five units, start the SFU and two sockets manually and leave automatic restart disabled.
+5. A single operator action `conference_gate.py grant --bytes "$reserved_bytes"` irreversibly reserves a positive amount up to 1073741824 bytes. The grant meters UDP in both directions and local signalling and control TCP in both directions. External TLS framing, Matrix API calls and traffic dropped before reaching the namespace are outside that counter. Leave headroom and verify an independent external allowance monitor and automatic withdrawal before opening. The kernel stops forwarding at exhaustion or shortly before expiry. A reboot, interrupted installation or early close forfeits unused bytes. Preserve the journal across rollback and recovery.
+6. Only after these checks, apply the reviewed changes to a copy of the installed configuration and verify the existing settings survive. Recreate the affected containers with their mounts. Restrict any authorized new ingress to UDP 7882. Verify anonymous denial, the exact authenticated transport, the advertised public IPv4 media candidate, private socket isolation and encrypted two-device media from different networks. The Android hostname policy may filter the separate EC2 STUN hostname. Check the resulting ICE path without relaxing that policy. Stop on any failure. Retain the existing admission, twenty-device encryption and over-capacity checks before promising twenty-person availability.
+
+### Withdrawal
+
+Close the gate first with `conference_gate.py close`. Withdraw the trial UDP rule and restore the exact saved Caddy and Synapse configuration and mounts. Recreate affected containers, stop both sockets, their proxy services and the SFU, then run `conference_network.py down`. Remove trial units and credentials, preserve the consumed-grant journal and verify anonymous and authenticated trial routes are withdrawn, normal chat and calls work and the separate TURN configuration is unchanged. Arrange withdrawal on exhaustion and before the deadline even if no one joins. The traffic gate does not remove discovery, cloud rules or files.

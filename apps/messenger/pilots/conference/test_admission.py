@@ -88,6 +88,39 @@ class ConferenceMatrixIntegration(unittest.TestCase):
                 finally:
                     process.terminate()
 
+    def test_unix_control_has_no_tcp_fallback(self):
+        from aiohttp import web
+
+        async def check(media, socket_path):
+            seen = []
+
+            async def rooms(request):
+                seen.append((request.path, request.headers.get("Authorization", "").startswith("Bearer ")))
+                return web.Response(body=b"", content_type="application/protobuf")
+
+            app = web.Application()
+            app.router.add_post("/twirp/livekit.RoomService/ListRooms", rooms)
+            server = web.AppRunner(app, access_log=None)
+            await server.setup()
+            try:
+                await web.UnixSite(server, str(socket_path)).start()
+                media.control_socket = str(socket_path)
+                self.assertEqual(await media._request("rooms"), set())
+                self.assertEqual(seen, [("/twirp/livekit.RoomService/ListRooms", True)])
+            finally:
+                await server.cleanup()
+            media.control_socket = str(socket_path) + ".absent"
+            with self.assertRaises(aiohttp.client_exceptions.UnixClientConnectorError):
+                await media._request("rooms")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = json.loads(prepare(Path(tmp) / "fixture").read_text())
+            config["control_socket"] = "/tmp/other.sock"
+            with self.assertRaises(ValueError):
+                MediaServer(config)
+            config["control_socket"] = "/run/vellivex-sfu/control.sock"
+            asyncio.run(check(MediaServer(config), Path(tmp) / "local.sock"))
+
     def test_lost_authority_retires_existing_media(self):
         authority = ConferenceAuthority.__new__(ConferenceAuthority)
         call = Conference()
@@ -194,6 +227,10 @@ class ConferenceMatrixIntegration(unittest.TestCase):
         self.assertEqual((status, response.get("failures")), (200, {}))
 
     def check_storage_policy(self, config):
+        for method, path in (("GET", "/_matrix/client/v1/rtc/transports"),
+                             ("POST", BASE + "devices"), ("POST", BASE + "token")):
+            status, _ = http(method, self.origin, path, {} if method == "POST" else None)
+            self.assertEqual(status, 401, path)
         owner = self.register()
         self.trusted(owner, self.upload_keys(owner))
         access = owner["access_token"]
@@ -201,6 +238,9 @@ class ConferenceMatrixIntegration(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(caps["conference"]["protocol"], "matrixrtc-volatile-v1")
         self.assertEqual(caps["conference"]["maxParticipants"], 20)
+        discovered = http("GET", self.origin, "/_matrix/client/v1/rtc/transports", bearer=access)
+        self.assertEqual(discovered, (200, {"transports": [{"type": "livekit", "url": config["sfu_url"]}]}))
+        self.assertEqual(caps["conference"]["sfuUrl"], config["sfu_url"])
         member = {"application": "m.call", "scope": "m.room", "call_id": "", "device_id": owner["device_id"],
                   "membershipID": owner["user_id"] + ":" + owner["device_id"],
                   "foci_preferred": [{"type": "livekit", "url": config["sfu_url"]}]}

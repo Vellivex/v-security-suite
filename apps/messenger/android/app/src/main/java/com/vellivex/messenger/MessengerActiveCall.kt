@@ -100,25 +100,48 @@ internal enum class DirectCallStage(val title: String, val detail: String? = nul
     Connecting("Connecting…", "Finding a connection between the phones.", 2),
     AwaitingReply("Connecting…", "Waiting for the other phone to respond.", 2),
     CheckingPair("Connecting…", "Testing a network route between the phones.", 2),
+    CheckingRelay("Connecting…", "Relay assigned. Testing the connection between the phones.", 2),
+    RelayBusy("Relay busy", "Wait a moment and try calling again."),
     CheckingLocal("Connecting…", "One phone offered only local network names. Guest Wi-Fi can block this route.", 2),
     CheckingAudio("Connecting…", "Network connected. Waiting for audio from the other phone.", 3),
+    CheckingReceiver("Connecting…", "Network connected. This phone is still checking incoming audio.", 3),
     Retrying("Reconnecting…", "Trying the audio connection again.", 2),
     RetryingSetup("Retrying call setup…", "Check that both phones are online.", 2),
     Reconnecting("Reconnecting…", "Give audio up to 25 seconds to return."),
     ServiceInterrupted("Reconnecting to call service…", "Audio can continue while the service reconnects."),
+    PlaybackPaused("Audio paused", "Incoming audio is paused on this phone."),
     Connected("Connected"),
+}
+
+// Playback state never establishes a call or replaces an interrupted network status.
+internal fun directCallDisplayStage(progress: DirectCallStage, retryingService: Boolean, established: Boolean,
+    playbackPaused: Boolean): DirectCallStage = when {
+    retryingService && progress == DirectCallStage.Connected -> DirectCallStage.ServiceInterrupted
+    retryingService && established -> DirectCallStage.Reconnecting
+    retryingService -> DirectCallStage.RetryingSetup
+    progress == DirectCallStage.Connected && playbackPaused -> DirectCallStage.PlaybackPaused
+    else -> progress
 }
 
 internal fun callRouteStage(value: String, relayOnly: Boolean): DirectCallStage? = when (value) {
     "audio" -> DirectCallStage.CheckingAudio
+    "stats" -> DirectCallStage.CheckingReceiver
+    "relay" -> if (relayOnly) DirectCallStage.CheckingRelay else null
+    "busy" -> if (relayOnly) DirectCallStage.RelayBusy else null
     "local" -> if (relayOnly) DirectCallStage.CheckingPair else DirectCallStage.CheckingLocal
     "pairing" -> DirectCallStage.CheckingPair
     else -> null
 }
 
 internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean, route: DirectCallStage? = null): String = when {
+    route == DirectCallStage.CheckingReceiver ->
+        "This phone couldn’t verify incoming audio. Update Android System WebView and try again."
     route == DirectCallStage.CheckingAudio ->
         "The network connected but audio didn’t arrive. Check microphone access on both phones."
+    relayOnly && route == DirectCallStage.RelayBusy ->
+        "The relay is busy. Wait a moment and try calling again. Direct calling stayed off."
+    relayOnly && route == DirectCallStage.CheckingRelay ->
+        "The relay was assigned but the phones couldn’t connect. Try another network. Direct calling stayed off."
     relayOnly -> "Relay unavailable. Check the relay in Calls and try again. Direct calling stayed off."
     route == DirectCallStage.CheckingLocal ->
         "Local names only on one phone. Try the same non-guest Wi-Fi or Help connect across networks on both phones."
@@ -139,12 +162,8 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private var progress by mutableStateOf(if (caller) DirectCallStage.Opening else DirectCallStage.Answering)
     private var route: DirectCallStage? = null
     private var retryingService by mutableStateOf(false)
-    val stage get() = when {
-        !retryingService -> progress
-        connected -> DirectCallStage.ServiceInterrupted
-        connectedAt != null -> DirectCallStage.Reconnecting
-        else -> DirectCallStage.RetryingSetup
-    }
+    private var playbackPaused by mutableStateOf(false)
+    val stage get() = directCallDisplayStage(progress, retryingService, connectedAt != null, playbackPaused)
     val output = CallAudioSelection()
     var connectedAt by mutableStateOf<Long?>(null)
         private set
@@ -199,6 +218,8 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             route = hint
             progress = hint
         }
+    }, onPlaybackPaused = { paused ->
+        if (!completed) playbackPaused = paused
     }, onCameraUnavailable = {
         camera = false
         cameraMessage = "Camera unavailable. Tap Camera on to try again."
@@ -296,6 +317,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     // duplicate gesture nor an old PendingIntent can turn the microphone on.
     @MainThread fun muteFromNotification() {
         if (!muted) toggleMute()
+    }
+
+    @MainThread fun resumeAudio() {
+        if (!completed && connected && playbackPaused && callScreenUnlocked(app)) browser.resumeAudio()
     }
 
     @MainThread fun toggleMute() {
@@ -429,9 +454,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     check(repository.checkCallPeer(invite.roomId, peer))
                     nextTrustCheck = now + 12_000
                 }
-                if (connected && now >= nextAudioCheck) {
+                if (answered && now >= nextAudioCheck) {
                     // Piggyback on the existing call loop, including when the
-                    // display is off. No new network request or periodic wakeup.
+                    // display is off. WebView events can be delayed even before
+                    // first audio. No new network request or periodic wakeup.
                     browser.checkAudio()
                     nextAudioCheck = SystemClock.elapsedRealtime() + 4_000
                 }

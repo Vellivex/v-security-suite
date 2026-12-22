@@ -232,7 +232,9 @@ class MessengerBackgroundSyncService : Service() {
                     (account != null && room != null && messenger.alertPreferences.isMuted(account, room))) {
                     notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
                     clearLastMessage()
-                } else if (account != null && (!messenger.alertPreferences.previews || messenger.emergency.lock.enabled)) {
+                } else if (account != null && (room == null || !messenger.alertPreferences.previews ||
+                        messenger.emergency.lock.enabled ||
+                        messenger.alertPreferences.alertDetails(account, room) != ChatAlertDetails.Inherit)) {
                     redactPostedPreview()
                 }
             }
@@ -378,11 +380,15 @@ class MessengerBackgroundSyncService : Service() {
         lastRoom = null
     }
 
-    private fun publishIncomingMessage(event: VerifiedMessageEvent) {
+    // Serialize the last privacy check and reply ticket creation with preference
+    // writes. A change can then revoke the ticket even before the collector runs.
+    private fun publishIncomingMessage(event: VerifiedMessageEvent): Unit = synchronized(messenger.alertPreferences) {
         replyExpiry?.cancel()
         MessengerQuickReply.invalidate()
+        // A chat can be hidden after decryption but before the notification is posted.
         val preview = if (MessengerQuickReply.unlocked(this) && event.preview != null)
-            messenger.alertPreferences.previewForVerifiedText(event.preview, messenger.emergency.lock.enabled) else null
+            messenger.alertPreferences.previewForVerifiedText(event.account, event.roomId, event.preview,
+                messenger.emergency.lock.enabled) else null
         val reply = event.reply?.takeIf { target ->
             preview != null && messenger.alertPreferences.quickReplies && target.account == event.account &&
                 target.room == event.roomId && target.sender == event.sender && target.event == event.id &&

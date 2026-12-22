@@ -148,6 +148,7 @@ internal fun callScreenUnlocked(context: Context): Boolean =
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
     val onFailure: (String) -> Unit, private val audioOnly: Boolean = false,
     private val onRouteHint: (DirectCallStage) -> Unit = {},
+    private val onPlaybackPaused: (Boolean) -> Unit = {},
     private val onCameraUnavailable: () -> Unit = {}) {
     val events = MessengerLiveCallEvents()
     val ready = CompletableDeferred<Unit>()
@@ -184,6 +185,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 setup?.status(value)
                 onStatus(value)
             }
+        } }
+        @JavascriptInterface fun playbackPaused(paused: Boolean) { handler.post {
+            if (!closed && started) onPlaybackPaused(paused)
         } }
         @JavascriptInterface fun routeHint(value: String) {
             if (value.length <= 7) handler.post {
@@ -304,6 +308,13 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     }
     fun checkAudio() {
         if (started && !closed) run("window.callCheckAudio?.()")
+    }
+    // Explicit local playback gesture only. Do not acquire capture or change routing.
+    @MainThread fun resumeAudio() {
+        val web = view ?: return
+        if (closed || !started || !web.isShown || !callScreenUnlocked(web.context)) return
+        try { web.evaluateJavascript("window.callResumeAudio?.()", null) }
+        catch (_: RuntimeException) { fail("media") }
     }
     fun mute(value: Boolean) = run("window.callMute($value)")
     fun switchCamera() {

@@ -41,6 +41,16 @@ internal sealed interface ChatSilence {
     }
 }
 
+// A conversation can restrict the device's settings, never grant extra access.
+internal enum class ChatAlertDetails {
+    Inherit, Hidden, Unavailable;
+
+    fun allowPreview(enabled: Boolean, appLocked: Boolean) = this == Inherit && enabled && !appLocked
+}
+
+private const val HIDDEN_CHATS = "hidden_message_alerts"
+private const val HIDDEN_PROOF = "hidden_message_alerts_proof"
+
 internal class MessengerAlertPreferences(context: Context, namespace: String = "primary",
     private val clock: () -> Long = System::currentTimeMillis) {
     init { require(namespace.matches(Regex("[A-Za-z0-9_-]{1,48}"))) }
@@ -181,8 +191,69 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         return !previewFailed
     }
 
-    fun previewForVerifiedText(text: String, appLocked: Boolean): String? {
-        if (!previews || appLocked) return null
+    private var hiddenWriteFailed = false
+
+    // The proof binds the complete set of opaque room tags to the existing device
+    // key. Losing the key or one of the tags must never make details visible.
+    private fun hiddenProof(ids: Set<String>) =
+        token("", "notification privacy " + ids.sorted().joinToString(" "), false)
+
+    private fun hiddenChats(): Set<String>? {
+        if (hiddenWriteFailed) return null
+        if (!store.contains(HIDDEN_CHATS) && !store.contains(HIDDEN_PROOF)) return emptySet()
+        val ids = store.getStringSet(HIDDEN_CHATS, null) ?: return null
+        if (ids.isEmpty() || ids.any { it.isBlank() }) return null
+        val proof = store.getString(HIDDEN_PROOF, null) ?: return null
+        return ids.takeIf { proof == hiddenProof(ids) }
+    }
+
+    @Synchronized fun alertDetails(account: String, room: String): ChatAlertDetails {
+        if (account.isBlank() || room.isBlank()) return ChatAlertDetails.Unavailable
+        return try {
+            val ids = hiddenChats() ?: return ChatAlertDetails.Unavailable
+            if (ids.isEmpty()) return ChatAlertDetails.Inherit
+            val id = token(account, room, false) ?: return ChatAlertDetails.Unavailable
+            if (id in ids) ChatAlertDetails.Hidden else ChatAlertDetails.Inherit
+        } catch (_: Exception) { ChatAlertDetails.Unavailable }
+    }
+
+    @Synchronized fun setDetailsHidden(account: String, room: String, hide: Boolean,
+        currentScope: () -> Boolean = { true }): Boolean {
+        if (account.isBlank() || room.isBlank() || !currentScope()) return false
+        return try {
+            val ids = hiddenChats() ?: return false
+            if (!hide && ids.isEmpty()) return true
+            val create = ids.isEmpty() && muted.isEmpty() && !store.contains("timer_key")
+            val id = token(account, room, create) ?: return false
+            if ((id in ids) == hide) return true
+            val updated = if (hide) ids + id else ids - id
+            val edit = store.edit()
+            if (updated.isEmpty()) edit.remove(HIDDEN_CHATS).remove(HIDDEN_PROOF)
+            else edit.putStringSet(HIDDEN_CHATS, updated)
+                .putString(HIDDEN_PROOF, hiddenProof(updated) ?: return false)
+            if (!currentScope()) return false
+            // A failed commit can already have changed the in-memory preferences.
+            hiddenWriteFailed = true
+            try {
+                hiddenWriteFailed = !edit.commit()
+                !hiddenWriteFailed
+            } finally {
+                changes.value++
+                if (primary && (hide || hiddenWriteFailed)) {
+                    // A running service redacts only the matching room. A previous
+                    // process may have left a private card without its in-memory scope.
+                    if (hiddenWriteFailed || !MessengerBackgroundSyncService.running.value) hideShownPreviewForAppLock()
+                    else MessengerQuickReply.invalidateFor(account, room)
+                }
+            }
+        } catch (_: Exception) { false }
+    }
+
+    fun quickRepliesAllowed(account: String, room: String): Boolean =
+        quickReplies && alertDetails(account, room) == ChatAlertDetails.Inherit
+
+    fun previewForVerifiedText(account: String, room: String, text: String, appLocked: Boolean): String? {
+        if (!alertDetails(account, room).allowPreview(previews, appLocked)) return null
         val clean = StringBuilder()
         for (character in text) {
             if (clean.length >= 140) break
@@ -299,9 +370,11 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     private fun token(account: String, room: String, create: Boolean): String? {
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val existing = keys.getKey(alias, null) as? SecretKey
-        val key = existing ?: if (create) KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN).setDigests(KeyProperties.DIGEST_SHA256).build())
-        }.generateKey() else return null
+        val key = existing ?: if (create && !store.contains(HIDDEN_CHATS) && !store.contains(HIDDEN_PROOF)) {
+            KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore").apply {
+                init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN).setDigests(KeyProperties.DIGEST_SHA256).build())
+            }.generateKey()
+        } else return null
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(key)
         mac.update(account.encodeToByteArray())
@@ -398,6 +471,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         requested.value = false
         changes.value++
         timerWriteFailed = true
+        hiddenWriteFailed = true
         if (!store.edit().clear().commit()) return false
         scheduleFailed = false
         previewFailed = false
@@ -405,6 +479,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         return try {
             KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
             timerWriteFailed = false
+            hiddenWriteFailed = false
             true
         } catch (_: Exception) { false }
     }

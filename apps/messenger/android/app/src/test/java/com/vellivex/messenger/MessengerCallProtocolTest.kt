@@ -225,10 +225,33 @@ class MessengerCallProtocolTest {
         assertEquals(DirectCallStage.CheckingPair, callRouteStage("local", true))
         assertEquals(DirectCallStage.CheckingLocal, callRouteStage("local", false))
         assertEquals(DirectCallStage.CheckingAudio, callRouteStage("audio", false))
+        assertNull(callRouteStage("relay", false))
+        assertNull(callRouteStage("busy", false))
+        assertEquals(DirectCallStage.RelayBusy, callRouteStage("busy", true))
+        assertTrue(directCallRouteHelp(true, false, DirectCallStage.RelayBusy).contains("busy"))
+        assertEquals(DirectCallStage.CheckingRelay, callRouteStage("relay", true))
+        assertEquals(DirectCallStage.CheckingReceiver, callRouteStage("stats", true))
+        assertTrue(directCallRouteHelp(true, false, DirectCallStage.CheckingRelay).contains("Direct calling stayed off"))
+        assertTrue(directCallRouteHelp(true, false, DirectCallStage.CheckingReceiver).contains("WebView"))
         assertTrue(directCallRouteHelp(true, false, DirectCallStage.CheckingLocal).contains("Direct calling stayed off"))
         assertTrue(directCallRouteHelp(false, false, DirectCallStage.CheckingLocal).contains("non-guest Wi-Fi"))
         assertTrue(directCallRouteHelp(false, true, DirectCallStage.CheckingAudio).contains("microphone access"))
         assertFalse(directCallRouteHelp(true, false, DirectCallStage.CheckingAudio).contains("Help connect"))
+    }
+
+    @Test fun pausedPlaybackDoesNotDeclareSuccessOrHideNetworkFailures() {
+        for (stage in DirectCallStage.entries) {
+            val displayed = directCallDisplayStage(stage, false, stage == DirectCallStage.Connected, true)
+            assertEquals(if (stage == DirectCallStage.Connected) DirectCallStage.PlaybackPaused else stage, displayed)
+            assertEquals(stage, directCallDisplayStage(stage, false, true, false))
+        }
+        assertEquals(DirectCallStage.ServiceInterrupted,
+            directCallDisplayStage(DirectCallStage.Connected, true, true, true))
+        assertEquals(DirectCallStage.RetryingSetup,
+            directCallDisplayStage(DirectCallStage.CheckingAudio, true, false, true))
+        assertEquals(DirectCallStage.Reconnecting,
+            directCallDisplayStage(DirectCallStage.Reconnecting, true, true, true))
+        assertNull(callRouteStage("paused", true))
     }
 
     @Test fun aTransientSetupReadCanRecoverWithoutExtendingTheInvitation() {

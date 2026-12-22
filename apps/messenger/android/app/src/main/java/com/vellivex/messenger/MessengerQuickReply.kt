@@ -95,6 +95,10 @@ internal class QuickReplyTickets {
     @Synchronized fun current(ticket: QuickReplyTicket) = active === ticket
     @Synchronized fun target() = active?.target
     @Synchronized fun invalidate() { active = null }
+    @Synchronized fun invalidateFor(account: String, room: String) {
+        val target = active?.target ?: return
+        if (target.account == account && target.room == room) active = null
+    }
 
     @Synchronized fun finish(ticket: QuickReplyTicket): Boolean {
         if (active !== ticket) return false
@@ -107,6 +111,7 @@ internal object MessengerQuickReply {
     private val tickets = QuickReplyTickets()
     private const val ID = MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID
     fun invalidate() = tickets.invalidate()
+    fun invalidateFor(account: String, room: String) = tickets.invalidateFor(account, room)
     fun target() = tickets.target()
 
     fun unlocked(context: Context): Boolean {
@@ -142,7 +147,8 @@ internal object MessengerQuickReply {
     }
 
     fun available(app: MessengerApplication, ticket: QuickReplyTicket): Boolean =
-        MessengerBackgroundSyncService.running.value && unlocked(app) && stillPosted(app, ticket) &&
+        MessengerBackgroundSyncService.running.value && unlocked(app) &&
+            app.alertPreferences.quickRepliesAllowed(ticket.target.account, ticket.target.room) && stillPosted(app, ticket) &&
             tickets.current(ticket) && ticket.current(System.currentTimeMillis(), SystemClock.elapsedRealtime())
 
     @SuppressLint("MissingPermission") // Recheck the posted action and notification permission immediately below.
@@ -150,7 +156,8 @@ internal object MessengerQuickReply {
         if (!tickets.finish(ticket) || !stillPosted(app, ticket)) return
         val manager = app.getSystemService(NotificationManager::class.java) ?: return
         if (!MessengerBackgroundSyncService.running.value || app.emergency.phase().blocksMessenger ||
-            !app.alertPreferences.quickReplies || !app.alertPreferences.messagesAllowedNow() ||
+            !app.alertPreferences.quickRepliesAllowed(ticket.target.account, ticket.target.room) ||
+            !app.alertPreferences.messagesAllowedNow() ||
             app.emergency.lock.enabled || !unlocked(app) || app.repository.state.value.userId != ticket.target.account) {
             manager.cancel(ID)
             return

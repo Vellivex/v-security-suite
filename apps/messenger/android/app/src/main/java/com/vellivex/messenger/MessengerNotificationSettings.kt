@@ -137,10 +137,12 @@ internal fun MessengerChatMuteOption(roomId: String) {
     val account = app.repository.state.value.userId ?: return
     val revision by prefs.revision.collectAsStateWithLifecycle()
     var status by remember(account, roomId) { mutableStateOf<ChatSilence?>(null) }
+    var details by remember(account, roomId) { mutableStateOf<ChatAlertDetails?>(null) }
     var saving by remember(account, roomId) { mutableStateOf(false) }
     var error by remember(account, roomId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(account, roomId, revision) {
+        details = withContext(Dispatchers.IO) { prefs.alertDetails(account, roomId) }
         while (true) {
             val latest = withContext(Dispatchers.IO) { prefs.silence(account, roomId) }
             status = latest
@@ -148,21 +150,36 @@ internal fun MessengerChatMuteOption(roomId: String) {
             kotlinx.coroutines.delay((latest.end - System.currentTimeMillis()).coerceIn(100L, 60_000L))
         }
     }
-    fun save(mute: Boolean, period: MutePeriod? = null) {
-        if (saving || status == null || status == ChatSilence.Unavailable) return
+    fun currentScope(): Boolean {
+        val state = app.repository.state.value
+        return state.userId == account && state.selectedRoomId == roomId
+    }
+    fun save(change: () -> Boolean) {
+        if (saving || !currentScope()) return
         saving = true
         scope.launch {
             try {
-                error = !withContext(Dispatchers.IO) {
-                    prefs.updateMute(account, roomId, mute, period) {
-                        val state = app.repository.state.value
-                        state.userId == account && state.selectedRoomId == roomId
-                    }
-                }
+                error = !withContext(Dispatchers.IO) { change() }
             } finally { saving = false }
         }
     }
+    fun mute(value: Boolean, period: MutePeriod? = null) {
+        if (status == null || status == ChatSilence.Unavailable) return
+        save { prefs.updateMute(account, roomId, value, period, ::currentScope) }
+    }
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        MessengerAlertSwitch("Hide notification details", details == ChatAlertDetails.Hidden || details == ChatAlertDetails.Unavailable,
+            !saving && details != null && details != ChatAlertDetails.Unavailable) { value ->
+            save { prefs.setDetailsHidden(account, roomId, value, ::currentScope) }
+        }
+        Text(when (details) {
+            null -> "Checking notification privacy…"
+            ChatAlertDetails.Unavailable -> "Details are hidden because the saved setting could not be checked."
+            ChatAlertDetails.Hidden -> "New message alerts show no name, text or reply button, even when this phone is unlocked."
+            ChatAlertDetails.Inherit -> "This chat follows your Messenger settings. Turn this on to hide names, message text and quick replies for this chat only."
+        }, color = VxMuted, style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        if (error) Text("Could not save this setting. Close and check again.")
+        androidx.compose.material3.HorizontalDivider()
         val ready = !saving && status != null && status != ChatSilence.Unavailable
         Text(when (val state = status) {
             null -> "Checking alerts…"
@@ -174,16 +191,15 @@ internal fun MessengerChatMuteOption(roomId: String) {
         })
         Text("Mute message and incoming call notifications for this chat on this phone. Timed mutes use the phone clock.")
         if (status != null && status != ChatSilence.Off && status != ChatSilence.Unavailable) {
-            OutlinedButton(onClick = { save(false) }, enabled = ready, modifier = Modifier.fillMaxWidth()) { Text("Unmute") }
+            OutlinedButton(onClick = { mute(false) }, enabled = ready, modifier = Modifier.fillMaxWidth()) { Text("Unmute") }
         }
         MutePeriod.entries.forEach { period ->
-            OutlinedButton(onClick = { save(true, period) }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { mute(true, period) }, enabled = ready, modifier = Modifier.fillMaxWidth()) {
                 Text("Mute for " + period.label)
             }
         }
-        OutlinedButton(onClick = { save(true) }, enabled = ready && status != ChatSilence.Permanent,
+        OutlinedButton(onClick = { mute(true) }, enabled = ready && status != ChatSilence.Permanent,
             modifier = Modifier.fillMaxWidth()) { Text("Mute until I turn it off") }
-        if (error) Text("Could not save this setting. Close and check again.")
     }
 }
 

@@ -16,6 +16,29 @@ class MessengerQuickReplyTest {
         QuickReplyTarget.from(owner, info, sender, id, sentAt, now)
     private val target = requireNotNull(issue())
 
+    @Test fun conversationPrivacyCanRestrictButNeverElevateThePreviewSetting() {
+        for (global in listOf(false, true)) for (locked in listOf(false, true)) {
+            assertEquals(global && !locked, ChatAlertDetails.Inherit.allowPreview(global, locked))
+            assertFalse(ChatAlertDetails.Hidden.allowPreview(global, locked))
+            assertFalse(ChatAlertDetails.Unavailable.allowPreview(global, locked))
+        }
+    }
+
+    @Test fun hidingOneConversationRevokesOnlyItsOwnOutstandingReply() {
+        val tickets = QuickReplyTickets()
+        val first = tickets.issue(target, 1_000)
+        tickets.invalidateFor(peer, target.room)
+        tickets.invalidateFor(owner, "!elsewhere:example.test")
+        assertTrue(tickets.current(first))
+        tickets.invalidateFor(owner, target.room)
+        assertNull(tickets.claim(first.action))
+        val second = tickets.issue(target, 1_001)
+        assertSame(second, tickets.claim(second.action))
+        tickets.invalidateFor(owner, target.room)
+        assertFalse(tickets.current(second))
+        assertFalse(tickets.finish(second))
+    }
+
     @Test fun onlyKnownDirectRecipientsWithUntimedMessagesAreEligible() {
         for (ineligible in listOf(direct.copy(id = ""), direct.copy(peerId = null), direct.copy(encrypted = false),
             direct.copy(peerVerified = false), direct.copy(canPost = false), direct.copy(contactKeyRevision = null),

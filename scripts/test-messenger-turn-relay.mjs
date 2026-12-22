@@ -9,6 +9,11 @@ import {setTimeout as sleep} from 'node:timers/promises';
 
 const work=await mkdtemp(join(tmpdir(),'vellivex-turn-'));
 const group=process.argv.includes('--group');
+// Repeat the direct-call cases with the trial's two transports and bounded
+// allocations. With --tcp-fallback coturn accepts TCP clients only.
+const tcpFallback=process.argv.includes('--tcp-fallback');
+const mixed=tcpFallback || process.argv.includes('--mixed');
+if(mixed && (group || process.argv.includes('--probe'))) throw Error('Transport checks require direct calls.');
 const secret=randomBytes(32).toString('hex');
 const probe=net.createServer();
 await new Promise((resolve,reject)=>probe.once('error',reject).listen(0,'127.0.0.1',resolve));
@@ -19,7 +24,9 @@ const config=join(work,'turn.conf');
 await writeFile(config,[
   'listening-ip=127.0.0.1','relay-ip=127.0.0.1','listening-port='+port,'min-port='+minPort,'max-port='+(minPort+24),
   'realm=messenger.test','use-auth-secret','static-auth-secret='+secret,'no-tls','no-dtls','no-cli','no-tcp-relay',
-  'no-multicast-peers','allow-loopback-peers','total-quota=12','user-quota=4','relay-threads=1',
+  'no-multicast-peers','allow-loopback-peers',mixed?'total-quota=8':'total-quota=12','user-quota=4','relay-threads=1',
+  ...(tcpFallback?['no-udp']:[]),
+  ...(mixed?['max-bps=256000','bps-capacity=1000000','max-allocate-lifetime=600']:[]),
   'pidfile='+join(work,'turn.pid'),'log-file='+join(work,'turn.log'),'simple-log',
 ].join('\n')+'\n',{mode:0o600});
 const child=spawn(process.env.TURN_EXECUTABLE||'turnserver',['-c',config],{stdio:'ignore'});
@@ -38,14 +45,16 @@ try {
   if(!ready)throw Error('Local coturn could not start.');
   const accounts=Array.from({length:group?3:2},()=>{
     const username=Math.floor(Date.now()/1000)+600+':'+randomBytes(8).toString('hex');
-    return {urls:['turn:127.0.0.1:'+port+'?transport=udp'],username,
+    const urls=['turn:127.0.0.1:'+port+'?transport=udp'];
+    if(mixed)urls.push('turn:127.0.0.1:'+port+'?transport=tcp');
+    return {urls,username,
       credential:createHmac('sha1',secret).update(username).digest('base64')};
   });
   const file=join(work,'local-credentials.json');
   await writeFile(file,JSON.stringify(accounts),{mode:0o600});
-  const script=group?'test-messenger-group-call.mjs':'test-messenger-call-webrtc.mjs';
+  const script=process.argv.includes('--probe')?'test-messenger-relay-probe.mjs':group?'test-messenger-group-call.mjs':'test-messenger-call-webrtc.mjs';
   const test=spawn(process.execPath,[new URL(script,import.meta.url).pathname],{
-    env:{...process.env,MESSENGER_LOCAL_TURN_FIXTURE:file},stdio:'inherit',
+    env:{...process.env,MESSENGER_LOCAL_TURN_FIXTURE:file,MESSENGER_TEST_TURN_TCP_ONLY:tcpFallback?'1':'0'},stdio:'inherit',
   });
   const code=await new Promise((resolve,reject)=>{test.once('error',reject);test.once('exit',resolve);});
   if(code!==0)throw Error('Relay-only browser media check failed.');

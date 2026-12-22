@@ -207,6 +207,7 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                         onClick = { refresh++ }) { Text("Check call services") }
                 }
                 if (checkingRelay) Text(relayCheckText(relay), style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                RelayAudioCheckButton(owner, online)
                 HorizontalDivider(color = CallColors.raised)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Remember calls while open", Modifier.weight(1f))

@@ -1028,7 +1028,8 @@ class MatrixRepository internal constructor(
                     target.matches(state.value) && target.fresh(System.currentTimeMillis()) &&
                     c.safety.policy.allows(target.room, target.sender, target.event, target.sentAt) &&
                     c.safety.policy.incomingTimers.deadline(target.room, target.sentAt) == null &&
-                    chatPrivacy.enabled.value && chatPrivacy.quickReplies && chatPrivacy.messagesAllowedNow() &&
+                    chatPrivacy.enabled.value && chatPrivacy.quickRepliesAllowed(target.account, target.room) &&
+                    chatPrivacy.messagesAllowedNow() &&
                     !chatPrivacy.isMuted(target.account, target.room) &&
                     chatPrivacy.textTimer(target.account, target.room) == ChatTimerChoice(null) && stillActive()
                 if (!validQuickReplyText(text) || !allowed()) return@withLock false
@@ -2703,10 +2704,10 @@ class MatrixRepository internal constructor(
                         ?: return@withLock
                     if (deadline <= now) return@withLock
                 }
-                val preview = if (textMessage && !content.has(PROFILE_SHARE_FIELD) && localExpiry == null && !text.contains("||") && !content.has(VIEW_ONCE_FIELD) && !content.has(EXPIRY_FIELD) && primarySession && !groupControl && !content.has("com.vellivex.call") &&
-                    messengerTransferName(text) == null) app.alertPreferences.previewForVerifiedText(text, app.emergency.lock.enabled)
-                else null
                 val account = c.client.userId()
+                val preview = if (textMessage && !content.has(PROFILE_SHARE_FIELD) && localExpiry == null && !text.contains("||") && !content.has(VIEW_ONCE_FIELD) && !content.has(EXPIRY_FIELD) && primarySession && !groupControl && !content.has("com.vellivex.call") &&
+                    messengerTransferName(text) == null) chatPrivacy.previewForVerifiedText(account, roomId, text, app.emergency.lock.enabled)
+                else null
                 val reply = if (preview != null && chatPrivacy.quickReplies && isOrdinaryDeliveryText(content) &&
                     !room.isGroup && chatPrivacy.textTimer(account, roomId) == ChatTimerChoice(null))
                     QuickReplyTarget.from(account, room, sender, eventId, event.timestamp.toLong()) else null

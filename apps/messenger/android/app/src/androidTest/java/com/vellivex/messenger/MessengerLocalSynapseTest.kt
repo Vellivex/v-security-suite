@@ -474,6 +474,33 @@ class MessengerLocalSynapseTest {
                     it.sender == receiverId && it.delivery == MessengerDelivery.Received }
             }
             assertEquals(otherRoomId, receiver.state.value.selectedRoomId)
+
+            // A saved per-chat restriction wins over both global switches. It
+            // also revokes an already captured action before any send.
+            assertTrue(prefs.setDetailsHidden(receiverId, roomId, true))
+            assertFalse(receiver.sendQuickReply(target, replyText) { true })
+            instrumentation.waitForIdleSync()
+            notifications.cancel(MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID)
+            checkNotNull(withTimeoutOrNull(5_000L) {
+                while (hasNotification(notifications, INCOMING_MESSAGES_CHANNEL)) delay(100)
+            })
+            val generic = coroutineScope {
+                val next = async(start = CoroutineStart.UNDISPATCHED) {
+                    checkNotNull(withTimeoutOrNull(60_000L) {
+                        receiver.backgroundMessageEvents.first { it.roomId == roomId && it.id != request.id && it.id != event.id }
+                    })
+                }
+                assertTrue(sender.sendMessage("$runId fictional hidden question"))
+                next.await()
+            }
+            assertNull(generic.preview)
+            assertNull(generic.reply)
+            val hiddenAlert = awaitNotification(notifications, INCOMING_MESSAGES_CHANNEL)
+            assertEquals(Notification.VISIBILITY_PRIVATE, hiddenAlert.visibility)
+            assertEquals("New Vellivex message", hiddenAlert.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+            assertTrue(hiddenAlert.actions.isNullOrEmpty())
+            assertPrivateNotification(hiddenAlert, privateValues + listOf(generic.id, target.label))
+            assertTrue(prefs.setDetailsHidden(receiverId, roomId, false))
             assertTrue(prefs.setQuickReplies(false))
             assertFalse(receiver.sendQuickReply(target, replyText) { true })
             assertTrue(prefs.setPreviews(false))

@@ -1,14 +1,16 @@
 'use strict';
 (() => {
   const remote = document.getElementById('remote');
+  const picture = document.getElementById('picture');
   const local = document.getElementById('local');
   const bridge = window.MessengerCall;
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
-  let watchdog, deadline, videoSender, mediaRelay, retryTimer, stopGathering;
+  let watchdog, deadline, videoSender, mediaRelay, backupRelay, retryTimer, stopGathering;
   let restartAllowed = false, restarted = false, established = false, localNamesOnly = false, lastRoute;
   let interrupted = false, audioOnly = false, handoffTimer, probe;
-  let requestRecovery, stall, controlReady = false, audioSample;
+  let requestRecovery, stall, controlReady = false, audioSample, output;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
+  let relayBusy = false;
   const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
@@ -24,8 +26,9 @@
     stopGathering?.();
     if (stream) stream.getTracks().forEach(track => track.stop());
     if (pc) pc.close();
-    mediaRelay = undefined;
-    local.srcObject = remote.srcObject = null;
+    mediaRelay = backupRelay = undefined;
+    detachOutput();
+    local.srcObject = null;
   }
   function fail(reason) {
     if (closed) return;
@@ -59,6 +62,82 @@
     const notify = cameraWanted && video && !closed;
     window.callCamera(false);
     if (notify) bridge.cameraUnavailable?.();
+  }
+  // The call can outlive the screen. Keep sound on its own audio element so
+  // suspending a hidden video, replacing a camera or receiving video first
+  // cannot pause or duplicate the remote microphone.
+  function detachOutput() {
+    clearTimeout(output?.retry);
+    if (output?.paused && !closed) bridge.playbackPaused?.(false);
+    output = undefined;
+    remote.onplaying = remote.onpause = null;
+    remote.srcObject = picture.srcObject = null;
+  }
+  function bindAudio(transport, track, receiver) {
+    if (output?.track === track && output.transport === transport) return;
+    clearTimeout(output?.retry);
+    const player = {transport, track, receiver, paused:output?.paused || false, pending:false};
+    output = player;
+    const current = () => !closed && transport === pc && player === output;
+    function state(paused) {
+      if (!current() || player.paused === paused) return;
+      player.paused = paused;
+      bridge.playbackPaused?.(paused);
+    }
+    remote.onpause = () => { if (remote.paused) state(true); };
+    const playing = () => {
+      if (!current() || remote.paused) return;
+      clearTimeout(player.retry);
+      player.started = true;
+      state(false);
+    };
+    remote.onplaying = playing;
+    player.play = async first => {
+      if (!current() || player.pending || track.readyState !== 'live') return;
+      player.pending = true;
+      try {
+        await remote.play();
+        if (!current()) return;
+        if (remote.paused) state(true);
+        else playing();
+      } catch (error) {
+        if (!current()) return;
+        // A start interrupted by attachment or sleep gets one local retry.
+        // Do not fight a deliberate pause or loop on an Android policy denial.
+        if (first && !player.started && !player.paused && error?.name === 'AbortError') {
+          player.retry = setTimeout(() => player.play(false), 300);
+        } else state(true);
+      } finally { player.pending = false; }
+    };
+    remote.srcObject = new MediaStream([track]);
+    track.onunmute = () => {
+      if (current() && (!established || interrupted)) {
+        reportRoute();
+        verifyAudio();
+      }
+    };
+    track.onmute = () => { if (current() && established) networkChanged(); };
+    player.play(true);
+  }
+  function findIncomingAudio() {
+    if (closed || output || !pc?.getTransceivers || stage !== 'negotiated') return;
+    // Some WebViews resume with an active receiver before dispatching ontrack.
+    // A reserved slot or send-only microphone is never a remote media source.
+    let slots;
+    try { slots = pc.getTransceivers(); } catch { return; }
+    const slot = slots.find(t => t.mid != null &&
+      (t.currentDirection === 'sendrecv' || t.currentDirection === 'recvonly') &&
+      t.receiver?.track?.kind === 'audio' && t.receiver.track.readyState === 'live');
+    if (slot) bindAudio(pc, slot.receiver.track, slot.receiver);
+  }
+  window.callResumeAudio = () => {
+    if (!closed && established && !interrupted && output?.paused) output.play(false);
+  };
+  function showPicture() {
+    if (!closed && picture.srcObject && picture.paused && !document.hidden) {
+      // A video renderer that is asleep must never tear down working audio.
+      picture.play().catch(() => {});
+    }
   }
   async function makePeer() {
     if (pc || closed) throw Error();
@@ -98,6 +177,11 @@
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
     const transport = pc;
     controlReady = false;
+    if (relayOnly) pc.onicecandidateerror = event => {
+      // A code on one interface is not a call failure. Report a busy
+      // relay only if the final generation also has no usable candidate.
+      if (!closed && transport === pc && event.errorCode === 486) relayBusy = true;
+    };
     requestRecovery = window.VellivexCallControls?.attach(pc, caller, 0, (seat,token) => {
         if (closed || transport !== pc) return;
         bridge.callActivity(seat,token);
@@ -118,17 +202,13 @@
       });
     pc.ontrack = event => {
       if (closed || transport !== pc || (event.track.kind === 'video' && !video)) return;
-      // A camera negotiated without a live track may arrive without a stream
-      // association. Never replace the microphone's player when video resumes.
-      if (!remote.srcObject) {
-        remote.srcObject = new MediaStream([event.track]);
-        remote.play().catch(() => { if (transport === pc) fail('media'); });
-      } else remote.srcObject.addTrack(event.track);
-      if (event.track.kind === 'audio') {
-        event.track.onunmute = checkConnection;
-        event.track.onmute = () => {
-          if (transport === pc && established) networkChanged();
-        };
+      if (event.track.kind === 'video') {
+        picture.muted = true;
+        picture.srcObject = new MediaStream([event.track]);
+        event.track.onunmute = () => { if (transport === pc) showPicture(); };
+        showPicture();
+      } else if (event.track.kind === 'audio') {
+        bindAudio(transport, event.track, event.receiver);
         checkConnection();
       }
     };
@@ -169,11 +249,12 @@
     return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
       (!pc.connectionState || pc.connectionState === 'connected');
   }
-  function reportRoute() {
+  function reportRoute(unreadable = false) {
     if (closed || established || stage !== 'negotiated') return;
     // Fixed labels only. No addresses, route names or session descriptions
     // enter the UI, and no hint can mark a call connected.
-    const route = transportReady() ? 'audio' : !relayOnly && localNamesOnly ? 'local' : 'pairing';
+    const route = transportReady() ? (unreadable ? 'stats' : 'audio') :
+      relayOnly ? 'relay' : localNamesOnly ? 'local' : 'pairing';
     if (route !== lastRoute) {
       lastRoute = route;
       bridge.routeHint?.(route);
@@ -194,18 +275,37 @@
     stall = null;
     audioSample = null;
   }
+  function audioPackets(stats) {
+    let packets = 0, found = false;
+    stats.forEach(row => {
+      if (row.type !== 'inbound-rtp' || (row.kind || row.mediaType) !== 'audio') return;
+      found = true;
+      if (!Number.isSafeInteger(row.packetsReceived) || row.packetsReceived < 0) packets = NaN;
+      else packets += row.packetsReceived;
+    });
+    // Distinguish "no inbound stream in this report" from invalid evidence.
+    if (!found) return undefined;
+    return Number.isSafeInteger(packets) ? packets : null;
+  }
   async function inboundAudio(transport) {
+    const player = output;
+    let missing = null;
     try {
       const stats = await transport.getStats();
-      if (stats.size === 0) return null;
-      let packets = 0;
-      stats.forEach(row => {
-        if (row.type !== 'inbound-rtp' || (row.kind || row.mediaType) !== 'audio') return;
-        if (!Number.isFinite(row.packetsReceived) || row.packetsReceived < 0) packets = NaN;
-        else packets += row.packetsReceived;
-      });
-      return Number.isFinite(packets) ? packets : null;
-    } catch { return null; }
+      const packets = audioPackets(stats);
+      if (closed || transport !== pc || player !== output) return null;
+      if (packets != null) return packets;
+      // No inbound stream yet is common on the first sample. An invalid
+      // counter is different and cannot prove a stall or a successful call.
+      if (stats.size && packets === undefined) missing = 0;
+    } catch { /* A WebView can expose only the selected receiver's counters. */ }
+    if (closed || !player || output !== player || player.transport !== transport ||
+        player.receiver?.track !== player.track || typeof player.receiver.getStats !== 'function') return missing;
+    try {
+      const packets = audioPackets(await player.receiver.getStats());
+      if (closed || player !== output || transport !== pc) return null;
+      return packets === undefined ? missing : packets;
+    } catch { return !closed && player === output && transport === pc ? missing : null; }
   }
   async function reportStall() {
     if (caller || !requestRecovery || restarted || stage !== 'negotiated') return;
@@ -215,6 +315,9 @@
     const current = () => !closed && stall === check && pc === transport && !restarted &&
       (starting ? controlReady && !established : interrupted) && stage === 'negotiated' && navigator.onLine !== false;
     const initial = await inboundAudio(transport);
+    // An empty first read during startup is inconclusive. Let the next
+    // native check obtain a baseline without inventing a zero or a stall.
+    if (starting && initial === null && stall === check) stall = null;
     if (!current() || (starting ? initial !== 0 : !(initial > 0))) return;
     // Recheck even if the track is now muted. Only the other endpoint may
     // restart ICE. No packet counts or network details leave this renderer.
@@ -236,7 +339,7 @@
     probe = check;
     async function sample() {
       if (closed || probe !== check || transport !== pc) return;
-      const canRead = typeof transport.getStats === 'function';
+      const canRead = typeof transport.getStats === 'function' || typeof output?.receiver?.getStats === 'function';
       const packets = canRead ? await inboundAudio(transport) : null;
       if (closed || probe !== check || transport !== pc) return;
       if (stage !== 'negotiated' || !playable()) {
@@ -248,6 +351,7 @@
       // WebViews without getStats still require a secure transport and
       // a live, unmuted remote track. A stale sample is never sufficient.
       if (canRead && !received) {
+        reportRoute(packets === null);
         if (packets !== null) check.previous = packets;
         check.timer = setTimeout(sample, 300);
         return;
@@ -303,9 +407,18 @@
   // loop. A missing counter or a single old sample is never a reason to
   // restart. The normal handoff probe must also confirm the interruption.
   window.callCheckAudio = async () => {
-    if (closed || !established || interrupted || !pc || stage !== 'negotiated' ||
-        probe || audioSample?.pending) return;
+    if (closed || !pc || stage !== 'negotiated' || probe || audioSample?.pending) return;
+    if (!established || interrupted) {
+      // Do not depend on a delayed track, unmute or connection event after
+      // screen-off. The existing packet checks and deadlines still apply.
+      findIncomingAudio();
+      reportRoute();
+      verifyAudio();
+      if (!established && !caller && controlReady) reportStall();
+      return;
+    }
     if (!playable()) return networkChanged();
+    if (remote.paused === true) remote.onpause?.();
     const transport = pc, previous = audioSample, sample = {pending:true};
     audioSample = sample;
     const packets = await inboundAudio(transport);
@@ -343,6 +456,7 @@
     });
   }
   async function gather(description) {
+    relayBusy = false;
     await pc.setLocalDescription(description);
     if (closed) return;
     // The previous offer can already have candidates and a completed
@@ -389,6 +503,18 @@
       // No address was published. Regather once on the same local capture,
       // preserving the user's original relay policy, mute and camera choices.
       bridge.status('reconnecting');
+      if (backupRelay) {
+        // The answerer replaces its unpublished peer below. A caller keeps
+        // its peer and starts a new ICE generation with the same relay over TCP.
+        mediaRelay = backupRelay;
+        backupRelay = undefined;
+        if (caller) {
+          try {
+            pc.setConfiguration({...pc.getConfiguration(),iceServers:[mediaRelay],iceTransportPolicy:'relay'});
+            if (pc.getConfiguration().iceTransportPolicy !== 'relay') return fail('route');
+          } catch { return fail('route'); }
+        }
+      }
       if (caller) {
         await gather(await pc.createOffer({iceRestart:true}));
       } else {
@@ -397,7 +523,7 @@
         const previous = pc;
         pc = null;
         previous.close();
-        remote.srcObject = null;
+        detachOutput();
         videoSender = null;
         buildTransport();
         if (closed) return;
@@ -412,7 +538,10 @@
       return fail('negotiation');
     // Regathering on the answerer replaces the transport. Its new ICE pair
     // can be viable even when the original transport never found a route.
-    if (!pairedAnswer() && !desc.sdp.includes('a=candidate:')) return fail(relayOnly ? 'route' : 'network');
+    if (!pairedAnswer() && !desc.sdp.includes('a=candidate:')) {
+      if (relayOnly && relayBusy && !established) bridge.routeHint?.('busy');
+      return fail(relayOnly ? 'route' : 'network');
+    }
     if (relayOnly && (pc.getConfiguration?.().iceTransportPolicy !== 'relay' ||
         !window.VellivexCallControls?.relayDescription(desc.sdp))) return fail('route');
     localNamesOnly ||= onlyLocalNames(desc.sdp);
@@ -440,6 +569,18 @@
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
     relayOnly = requireRelay === true;
     mediaRelay = useStun || relayOnly ? relay : undefined;
+    // Gathering UDP and TCP simultaneously can exhaust the per-user TURN
+    // allocations before the sole restart. Split only an exact, approved
+    // pair on the same server. Do not add endpoints or change TLS choices.
+    if (relayOnly && Array.isArray(relay?.urls) && relay.urls.length === 2) {
+      const udp = relay.urls.find(url => typeof url === 'string' &&
+        url.startsWith('turn:') && url.endsWith('?transport=udp'));
+      const tcp = relay.urls.find(url => udp && url === udp.slice(0,-3)+'tcp');
+      if (tcp) {
+        mediaRelay = {...relay,urls:[udp]};
+        backupRelay = {...relay,urls:[tcp]};
+      }
+    }
     if (relayOnly && !mediaRelay) return fail('route');
     // Answering a video call without a camera is a permanent local choice
     // for this call. A later offer, foreground event or camera command cannot
@@ -447,7 +588,7 @@
     audioOnly = !caller && video && answerWithoutCamera === true;
     cameraWanted = cameraWanted && video && enableCamera === true && !audioOnly;
     local.hidden = !cameraWanted;
-    remote.hidden = !video;
+    picture.hidden = !video;
     if (!caller) {
       stage = 'awaitOffer';
       bridge.send(JSON.stringify({type:'accept'}));
@@ -480,6 +621,7 @@
     if (offer) await sendDescription(await pc.createAnswer(), event);
     if (closed) return;
     stage = 'negotiated';
+    findIncomingAudio();
     reportRoute();
     if (answer && !retry && event.allowRestart === true) {
       restartAllowed = true;
@@ -547,6 +689,7 @@
   window.callStop = stop;
   document.addEventListener?.('visibilitychange', () => {
     if (document.hidden && ready && video) pauseVideo();
+    else if (!document.hidden && ready && video) showPicture();
   });
   window.addEventListener('pagehide', stop);
   bridge.ready();

@@ -2331,6 +2331,7 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
                         Text("Enable background alerts to ring for incoming calls while Messenger is in the background.", fontSize = 13.sp)
                         OutlinedButton(onClick = toggleAlerts) { Text(if (alertsRequested) "Stop background alerts" else "Enable background alerts") }
                         MessengerNotificationOptions()
+                        MessengerAlertReadiness(alertsRequested, alertsRunning)
                     }
                     MessengerUpdateCard(updateCheck)
                 }

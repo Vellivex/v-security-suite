@@ -538,7 +538,7 @@ private fun CallConnection(stage: DirectCallStage, relayOnly: Boolean) {
     val accent = when (stage) {
         DirectCallStage.Connected -> CallColors.blue
         DirectCallStage.Reconnecting, DirectCallStage.Retrying, DirectCallStage.RetryingSetup,
-        DirectCallStage.ServiceInterrupted -> Color(0xFFFFCD89)
+        DirectCallStage.ServiceInterrupted, DirectCallStage.PlaybackPaused -> Color(0xFFFFCD89)
         else -> CallColors.sky
     }
     val shape = RoundedCornerShape(20.dp)
@@ -599,6 +599,11 @@ private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) 
         Text(if (restricted) "Chats stay locked" else call.peer, style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         CallConnection(call.stage, call.relayOnly)
+        if (call.stage == DirectCallStage.PlaybackPaused) {
+            Text(if (call.muted) "Your microphone is muted." else "Your microphone is still on.",
+                color = CallColors.white, style = MaterialTheme.typography.bodyMedium)
+            Button(onClick = call::resumeAudio) { Text("Resume audio") }
+        }
         if (call.withoutCamera) Text("Your camera stays off for this call.", style = MaterialTheme.typography.bodySmall)
         call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },

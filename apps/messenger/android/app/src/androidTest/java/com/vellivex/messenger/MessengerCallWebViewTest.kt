@@ -40,11 +40,34 @@ class MessengerCallWebViewTest {
 
     @Test fun recipientOnlyAudioLossRecoversWithMuteAndCameraFreeAnswerIntact() = exerciseCall(true)
 
+    @Test fun relayCheckRunsFromPackagedAssetsAndReleasesTheRenderer() {
+        val host = AtomicReference<android.widget.FrameLayout>()
+        compose.setContent {
+            AndroidView(factory = { android.widget.FrameLayout(it).also { frame -> host.set(frame) } },
+                modifier = Modifier.fillMaxWidth().height(20.dp))
+        }
+        compose.waitForIdle()
+        // An empty fixture cannot send any traffic or request media permissions.
+        val frame = checkNotNull(host.get())
+        val failed = kotlinx.coroutines.runBlocking {
+            withTimeout(12_000) { runRelayAudioCheck(frame, JSONObject(), { true }, { }) }
+        }
+        assertEquals(RelayCheck.NoRelay, failed)
+        compose.runOnIdle { assertEquals(0, frame.childCount) }
+        val stopped = kotlinx.coroutines.runBlocking {
+            runRelayAudioCheck(frame, JSONObject(), { false }, { })
+        }
+        assertEquals(RelayCheck.Stopped, stopped)
+        compose.runOnIdle { assertEquals(0, frame.childCount) }
+    }
+
     private fun exerciseCall(recover: Boolean) {
         val problem = AtomicReference<String?>(null)
         val stages = List(2) { CopyOnWriteArrayList<String>() }
+        val playback = List(2) { AtomicReference(false) }
         val clients = List(2) { index -> MessengerCallWebView(video = recover,
             onStatus = { stages[index].add(it) },
+            onPlaybackPaused = { playback[index].set(it) },
             onFailure = { reason -> problem.compareAndSet(null, "peer $index: $reason") },
             audioOnly = recover && index == 1) }
         val views = arrayOfNulls<WebView>(2)
@@ -115,13 +138,39 @@ class MessengerCallWebViewTest {
                                     if (window.testConnection) window.testConnection.getStats().then(stats => {
                                       window.receivedAudio = Array.from(stats.values()).some(r =>
                                         r.type === 'inbound-rtp' && r.kind === 'audio' && r.bytesReceived > 0 && r.packetsReceived > 0);
-                                    }); Boolean(window.receivedAudio)
+                                    });
+                                    (() => {
+                                        const audio = document.getElementById('remote');
+                                        const picture = document.getElementById('picture');
+                                        return Boolean(window.receivedAudio && audio.tagName === 'AUDIO' &&
+                                            !audio.paused && !audio.muted && audio.srcObject?.getTracks().length === 1 &&
+                                            audio.srcObject.getAudioTracks()[0]?.readyState === 'live' &&
+                                            picture.muted && !picture.srcObject?.getAudioTracks().length);
+                                    })()
                                 """.trimIndent()) == "true"
                             }) break
                         delay(150)
                     }
                 }
                 if (recover) exerciseRecipientRecovery(clients, ciphers, views.map { requireNotNull(it) }, stages, problem)
+                else withTimeout(12_000) {
+                    while (stages.any { it.lastOrNull() != "connected" }) delay(100)
+                    val receiver = requireNotNull(views[1])
+                    clients[1].mute(true)
+                    js(receiver, """
+                        window.beforePlayback = document.getElementById('remote').srcObject;
+                        document.getElementById('remote').pause()
+                    """.trimIndent())
+                    while (!playback[1].get()) delay(100)
+                    withContext(Dispatchers.Main) { clients[1].resumeAudio() }
+                    while (playback[1].get()) delay(100)
+                    assertEquals("true", js(receiver, """
+                        !document.getElementById('remote').paused &&
+                        document.getElementById('remote').srcObject === window.beforePlayback &&
+                        window.testTracks.find(track => track.kind === 'audio').enabled === false &&
+                        window.captures === 1
+                    """.trimIndent()))
+                }
             }
             for (view in views) {
                 val web = requireNotNull(view)

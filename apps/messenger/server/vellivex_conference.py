@@ -2,6 +2,7 @@
 """Opt-in local MatrixRTC admission and lease authority for a dedicated LiveKit server."""
 import asyncio
 import base64
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
 import hashlib
@@ -70,6 +71,10 @@ class MediaServer:
                 or control.query):
             raise ValueError("The dedicated conference control service must use loopback")
         self.url = config["control_url"].rstrip("/")
+        self.control_socket = config.get("control_socket")
+        if self.control_socket is not None and (self.control_socket != "/run/vellivex-sfu/control.sock"
+                                                 or self.url != "http://127.0.0.1:7880"):
+            raise ValueError("Use the private conference control socket and loopback origin")
         self.key = Path(config["key_file"]).read_text().strip()
         self.secret = Path(config["secret_file"]).read_text().strip()
         if not self.key or len(self.secret) < 32:
@@ -77,8 +82,16 @@ class MediaServer:
 
     async def _request(self, operation, **fields):
         import aiohttp
-        async with self.api.LiveKitAPI(self.url, self.key, self.secret,
-                                       timeout=aiohttp.ClientTimeout(total=4)) as client:
+        async with AsyncExitStack() as stack:
+            timeout = aiohttp.ClientTimeout(total=4)
+            session = None
+            if self.control_socket:
+                # Only the local service can access this mount. No TCP or proxy fallback on failure.
+                connector = aiohttp.UnixConnector(path=self.control_socket)
+                session = await stack.enter_async_context(aiohttp.ClientSession(
+                    connector=connector, timeout=timeout, trust_env=False))
+            client = await stack.enter_async_context(self.api.LiveKitAPI(
+                self.url, self.key, self.secret, session=session, timeout=timeout, failover=False))
             if operation == "create":
                 room = await client.room.create_room(self.api.CreateRoomRequest(
                     name=fields["name"], max_participants=PARTICIPANTS, empty_timeout=60, departure_timeout=10))
