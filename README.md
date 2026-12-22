@@ -6,19 +6,21 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 33 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha33/Vellivex-Messenger-0.1.0-alpha33-universal.apk)**
+**[Download Vellivex Messenger Alpha 34 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha34/Vellivex-Messenger-0.1.0-alpha34-universal.apk)**
 
-Alpha 33 is an Android test release. Pinned conversations have their own section. Use the bottom bar to open calls, start nearby text or write a message. Tap your initials for your QR code, App Lock, media settings and backups.
+Alpha 34 is an Android test release. The original Vellivex blue is back. Hold a chat to select several, then archive them or mark them read or unread. Swipe a message towards the centre of the screen to reply.
 
-Messages are grouped by sender and day. From the conversation menu, choose **Notifications** to mute message and call alerts on this phone for one hour, eight hours, a day or a week. Use **Unmute** to bring alerts back sooner.
+Switch chats to leave a draft in memory for up to 30 minutes. Only ordinary text in eligible conversations is retained. Drafts clear when the screen switches off or Messenger locks.
+
+Update both phones to try the call setup changes. You can see when Messenger is waiting for the other phone or for audio. If only the caller hears sound, the answering phone can request one retry over a working control channel.
 
 Under **Calls**, the optional **Help connect across networks** setting lets Cloudflare see your IP address for network discovery. It starts off. Direct calls can reveal your IP address to the other person. Keep **Always relay private calls** on if you need to hide it. This requires a working relay. Live calls support up to three people.
 
 Use a test account on a supported 64-bit device running Android 8 or later. Check your chat backup and keep the recovery key safe. Open the APK and choose **Update** on both phones. Stop if asked to uninstall or clear storage. Calls and updates still need checks on physical phones, including GrapheneOS.
 
-**SHA-256** `aceacb29145e1f57d068881f8d60ec4ccd01a414b90f7232ccc02f3e5e490364`
+**SHA-256** `2bac58086b7c47522e0e09d782fcefe7c9791539dcee905d41d7171af4a76c93`
 
-Previous release · [Download Vellivex Messenger Alpha 32 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha32/Vellivex-Messenger-0.1.0-alpha32-universal.apk) · [Alpha 32 release notes](https://www.vellivex.com/blog/messenger-alpha32-android-download)
+Previous release · [Download Vellivex Messenger Alpha 33 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha33/Vellivex-Messenger-0.1.0-alpha33-universal.apk) · [Alpha 33 release notes](https://www.vellivex.com/blog/messenger-alpha33-android-download)
 
 ## Other tools
 
