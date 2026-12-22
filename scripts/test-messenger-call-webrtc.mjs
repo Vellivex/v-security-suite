@@ -37,6 +37,7 @@ const origin = 'http://127.0.0.1:' + server.address().port;
 const turnFixture=process.env.MESSENGER_LOCAL_TURN_FIXTURE
   ? JSON.parse(await readFile(process.env.MESSENGER_LOCAL_TURN_FIXTURE,'utf8')) : null;
 const tcpFallback=process.env.MESSENGER_TEST_TURN_TCP_ONLY === '1';
+const turnCase=turnFixture && process.env.MESSENGER_TEST_TURN_CASE;
 try {
   for (let i = 0; i < 2; i++) browsers.push(await chromium.launch({
     executablePath: process.env.CHROME_EXECUTABLE || undefined, headless: true,
@@ -45,8 +46,16 @@ try {
       // runner can also opt in when there is no non-loopback interface.
       ...(turnFixture || process.env.MESSENGER_TEST_LOOPBACK === '1' ? ['--allow-loopback-in-peer-connection'] : [])],
   }));
-  const cases=turnFixture?[[false,[true,true]],[true,[true,true]]]:[[false,[false,false]],[true,[true,false]],[false,[false,true]]];
-  if (!turnFixture) cases.push(
+  const relayCases = new Map([
+    ['voice',[false,[true,true]]],['video',[true,[true,true]]],
+    ['caller',[true,[true,true],[null,'audioOnly'],false,-1,'caller']],
+    ['recipient',[true,[true,true],[null,'audioOnly'],false,-1,'recipient']],
+    ['pair',[false,[true,true],[null,null],true]],
+    ['both-silent',[false,[true,true]]],['caller-silent',[false,[true,true]]],['recipient-silent',[false,[true,true]]],
+  ]);
+  if (turnCase) assert.ok(relayCases.has(turnCase),'Unknown TURN fixture case');
+  const cases=turnFixture ? (turnCase?[relayCases.get(turnCase)]:[...relayCases.values()].slice(0,4)) : [
+    [false,[false,false]],[true,[true,false]],[false,[false,true]],
     [true,[false,false],['ringing',null]],
     [true,[false,false],[null,'awaitOffer']],
     [true,[false,false],['prestart','prestart']],
@@ -54,15 +63,14 @@ try {
     [false,[false,false],[null,null],true],
     [false,[false,false],[null,null],false,0],
     [true,[false,false],[null,null],false,1],
-  );
-  for (const endpoint of ['caller','recipient']) {
-    cases.push([true,[Boolean(turnFixture),Boolean(turnFixture)],[null,'audioOnly'],false,-1,endpoint]);
-  }
-  for (const [caseNumber,[video, consent, pauses = [null,null], loseRoutes = false, hideCandidates = -1, handoff = false]] of cases.entries()) {
-    // The mixed fixture reuses the same bounded accounts and server for
-    // independent calls. Allow coturn to retire the prior allocations after
-    // teardown, outside each scenario's setup and recovery timeouts.
-    if (caseNumber && turnFixture?.[0].urls.length === 2) await new Promise(resolve=>setTimeout(resolve,2500));
+    ...['caller','recipient'].map(side=>[true,[false,false],[null,'audioOnly'],false,-1,side]),
+  ];
+  for (const [video, consent, pauses = [null,null], loseRoutes = false, hideCandidates = -1, handoff = false] of cases) {
+    // The named side receives no initial packets. Stop only the opposite
+    // sender, preserving a real authenticated ICE pair and data channel.
+    const silent=['caller','recipient'].map(side=>turnCase==='both-silent'||turnCase===side+'-silent');
+    const noAudio=silent.some(Boolean);
+    const expectTcp=silent.map(stalled=>tcpFallback || Boolean(turnFixture && loseRoutes) || stalled);
     const previousRequests = stunRequests;
     const contexts = await Promise.all(browsers.map(browser => browser.newContext({permissions:['camera','microphone']})));
     try {
@@ -74,13 +82,14 @@ try {
           signals[i].push(event.type + (event.restart ? '-restart' : ''));
           if (loseRoutes && event.sdp && !event.restart) {
             // Simulate a Wi-Fi path that vanishes after answer. The original
-            // descriptions have no usable path. The retry uses real host ICE.
+            // descriptions have no usable path. The retry uses real ICE.
+            if (turnFixture) assert.match(event.sdp,/ typ relay /);
             event.sdp = event.sdp.replace(/^a=candidate:.*\r?\n/gm,'');
           }
           await pages[1-i].evaluate(data => window.callReceive(data),event);
         });
         await page.exposeFunction('testFailure', reason => failures.push(reason));
-        await page.addInitScript(({stunPort,turn,pause,hide,tcpFallback}) => {
+        await page.addInitScript(({stunPort,turn,pause,hide,expectTcp,holdSender}) => {
           window.testTracks = [];
           window.testStates = [];
           window.testForeground = pause !== 'prestart';
@@ -104,7 +113,7 @@ try {
           window.requestedRelays = [];
           function checkRelay(config) {
             const index = window.requestedRelays.length;
-            if (config.iceTransportPolicy !== 'relay' || index > (tcpFallback ? 1 : 0))
+            if (config.iceTransportPolicy !== 'relay' || index > (expectTcp ? 1 : 0))
               throw Error('Unexpected relay policy or extra allocation attempt');
             const expected = turn.urls.length === 2 ? {...turn,urls:[turn.urls[index]]} : turn;
             if (JSON.stringify(config.iceServers) !== JSON.stringify([expected]))
@@ -121,6 +130,12 @@ try {
             async setLocalDescription(description) {
               this.hide = hide;
               hide = false;
+              if (holdSender && !this.held) {
+                this.held = true;
+                window.heldSender = this.getSenders().find(sender=>sender.track?.kind==='audio');
+                window.heldMic = window.heldSender.track;
+                await window.heldSender.replaceTrack(null);
+              }
               return super.setLocalDescription(description);
             }
             get localDescription() {
@@ -139,7 +154,10 @@ try {
                 }
                 config={...config,iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]};
               }
+              if (turn && window.testPeer && window.testPeer.signalingState !== 'closed')
+                throw Error('Parallel relay transports');
               super(config);
+              if (!window.firstPeer) window.firstPeer=this;
               window.testPeer = this;
             }
           };
@@ -149,7 +167,8 @@ try {
             canCaptureCamera:()=>window.testForeground, cameraUnavailable:()=>{},
             playbackPaused:paused=>window.playbackStates.push(paused),
             send:window.testSend,failure:window.testFailure,status(status){window.testStatus=status;window.testStates.push(status);}};
-        }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i],hide:hideCandidates===i,tcpFallback});
+        }, {stunPort:stun.address().port,turn:turnFixture?.[i],pause:pauses[i],hide:hideCandidates===i,
+          expectTcp:expectTcp[i],holdSender:silent[1-i]});
         await page.goto(origin);
       }
       const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause]) => {
@@ -161,18 +180,33 @@ try {
       assert.equal(stunRequests,previousRequests,'no STUN before acceptance');
       await start(1);
       const deadline = Date.now() + 45_000;
-      let endpoints;
+      let endpoints, restored=false, sawInitial=false;
       do {
         assert.deepEqual(failures,[]);
         endpoints = await Promise.all(pages.map(page => page.evaluate(async () => {
-          const inbound = window.testPeer ? [...(await window.testPeer.getStats()).values()]
+          const stats = window.testPeer && await window.testPeer.getStats();
+          const inbound = stats ? [...stats.values()]
             .filter(report => report.type === 'inbound-rtp' && report.bytesReceived > 0 && report.packetsReceived > 0)
             .map(report => report.kind) : [];
-          return {status:window.testStatus ?? 'waiting', inbound};
+          const transport=stats && [...stats.values()].find(s=>s.type==='transport' && s.selectedCandidatePairId);
+          const pair=stats?.get(transport?.selectedCandidatePairId);
+          return {status:window.testStatus ?? 'waiting', inbound,
+            protocol:stats?.get(pair?.localCandidateId)?.relayProtocol};
         })));
         // WebRTC can recover audio before the async bridge callback for
         // the second SDP arrives. Require both signals and live media.
-        const replied = !loseRoutes || (signals[0].includes('offer-restart') && signals[1].includes('answer-restart'));
+        const replied = !(loseRoutes || noAudio) || (signals[0].includes('offer-restart') && signals[1].includes('answer-restart'));
+        if (noAudio && !restored) {
+          if (!signals[0].includes('offer-restart') && endpoints.every((endpoint,i)=>
+            endpoint.protocol==='udp' && endpoint.inbound.includes('audio')===!silent[i])) sawInitial=true;
+          if (replied && endpoints.every((endpoint,i)=>endpoint.protocol===(expectTcp[i]?'tcp':'udp'))) {
+            assert.ok(sawInitial,'the initial UDP pair must have the injected audio loss');
+            for(const [i,page] of pages.entries())if(silent[1-i]){
+              await page.evaluate(()=>window.heldSender.replaceTrack(window.heldMic));
+            }
+            restored=true;
+          }
+        }
         if (replied && endpoints.every((endpoint,i) => endpoint.status === 'connected' && endpoint.inbound.includes('audio') &&
             (!video || pauses[1-i] || endpoint.inbound.includes('video')))) break;
         if (Date.now() >= deadline) assert.fail('No bidirectional media before timeout: '+JSON.stringify(endpoints));
@@ -210,7 +244,8 @@ try {
         assert.equal(await pages[hideCandidates].evaluate(()=>window.maskedRoute),true);
         for (const page of pages) assert.deepEqual(await page.evaluate(()=>window.testCaptures),[video]);
       }
-      if (loseRoutes) {
+      if (loseRoutes || noAudio) {
+        if(noAudio)assert.ok(restored);
         assert.deepEqual(signals,[['offer','offer-restart'],['accept','answer','answer-restart']]);
         for (const page of pages) assert.deepEqual(await page.evaluate(()=>window.testCaptures),[false]);
       }
@@ -314,7 +349,9 @@ try {
         window.receivedGestures.some(([s,v])=>s===0&&v===token),i===0?'clap':'up',{timeout:6000});
       for (const [i,page] of pages.entries()) {
         if(turnFixture) {
-          assert.deepEqual(await page.evaluate(()=>window.requestedRelays),tcpFallback ? ['udp','tcp'] : ['udp']);
+          assert.deepEqual(await page.evaluate(()=>window.requestedRelays),expectTcp[i] ? ['udp','tcp'] : ['udp']);
+          assert.equal(endpoints[i].protocol,expectTcp[i]?'tcp':'udp','unexpected transport to the TURN server');
+          if(noAudio || loseRoutes)assert.equal(await page.evaluate(()=>window.testPeer!==window.firstPeer),expectTcp[i]);
           assert.deepEqual(await page.evaluate(()=>window.testCaptures),[video && pauses[i]!=='audioOnly']);
           const types=await page.evaluate(async()=>{
             const stats=await window.testPeer.getStats();
@@ -361,6 +398,7 @@ try {
         pauses.some(Boolean)?' Camera pauses '+JSON.stringify(pauses)+' and explicit resume.':'')+
         (hideCandidates>=0?' Recovered after temporarily hiding local candidates on endpoint '+hideCandidates+'.':'')+
         (loseRoutes?' Recovered from initial route loss with one ICE restart and no new capture.':'')+
+        (noAudio?' Recovered '+turnCase+' on the existing capture with one ICE restart.':'')+
         (turnFixture?' Both selected ICE candidates were authenticated TURN allocations.':''));
     } finally { await Promise.all(contexts.map(context=>context.close())); }
   }

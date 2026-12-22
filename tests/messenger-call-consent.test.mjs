@@ -427,8 +427,8 @@ test('a proven direct ICE pair survives a late WebView address list, while a rel
   }
 });
 
-async function establishedRoute(caller=true, allowRestart=true, channel) {
-  const p=routeEndpoint({channel});
+async function establishedRoute(caller=true, allowRestart=true, channel, relay=false) {
+  const p=routeEndpoint({channel,relay,validRelay:Boolean(relay)});
   await p.start(caller);
   if(caller) p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart});
   await settle();
@@ -569,6 +569,104 @@ const udp='turn:example.test:3478?transport=udp';
 const tcp='turn:example.test:3478?transport=tcp';
 const mixedRelay=Object.freeze({urls:Object.freeze([udp,tcp]),username:'temporary-fixture',credential:'synthetic-only'});
 
+function assertRelayAttempts(p, expected) {
+  assert.deepEqual(p.configurations.map(cfg=>{
+    assert.equal(cfg.iceTransportPolicy,'relay');
+    assert.equal(cfg.iceServers.length,1);
+    assert.equal(cfg.iceServers[0].urls.length,1);
+    assert.equal(cfg.iceServers[0].username,mixedRelay.username);
+    assert.equal(cfg.iceServers[0].credential,mixedRelay.credential);
+    return cfg.iceServers[0].urls[0];
+  }),expected);
+  assert.equal(p.captures.length,1);
+  assert.ok(p.sent.every(event=>!event.sdp || event.sdp.includes(' typ relay ')));
+  assert.ok(!JSON.stringify(p.sent).includes('synthetic-only'));
+}
+
+async function relayPair() {
+  const pair=[true,false].map(()=>routeEndpoint({relay:mixedRelay,validRelay:true}));
+  const [a,b]=pair;
+  await a.start(true);
+  b.window.callStart(false,false,false,mixedRelay,true);
+  b.window.callReceive(a.sent[0]);await settle();
+  a.window.callReceive(b.sent[1]);await settle();
+  for(const p of pair){
+    assertRelayAttempts(p,[udp]);
+    p.peer=p.peers[0];
+    p.deadline=[...p.timers].find(([,ms])=>ms===35000)[0];
+    p.window.callMute(true);
+  }
+  return pair;
+}
+
+test('allocated UDP without a working pair or first audio retries both ends over TCP exactly once',async()=>{
+  for (const fault of ['failed pair','zero packets','late route']){
+    const [a,b]=await relayPair();
+    if(fault==='failed pair'){a.peer.fail();await settle();}
+    else{
+      if(fault==='zero packets')for(const p of [a,b])p.peer.receive(0);
+      await settle();
+      await a.tick(6500);
+    }
+    assert.equal(a.sent[1].restart,true);
+    b.window.callReceive(a.sent[1]);await settle();
+    assert.equal(b.sent[2].restart,true);
+    a.window.callReceive(b.sent[2]);await settle();
+    for(const p of [a,b]){
+      assertRelayAttempts(p,[udp,tcp]);
+      assert.equal(p.peers.length,2);
+      assert.equal(p.peer.closed,true);
+      p.peer=p.peers[1];
+      assert.equal(p.timers.get(p.deadline),35000);
+      assert.equal(p.audio.enabled,false);
+      assert.ok(!p.statuses.includes('connected'));
+      p.peer.receive(5);await settle();
+      assert.equal(p.statuses.at(-1),'connected');
+      assert.equal(p.players.remote.starts,fault==='zero packets'?2:1);
+      assert.equal(p.players.remote.srcObject.getAudioTracks().length,1);
+      assert.equal(p.timers.size,0);
+      p.peer.fail();await settle();
+      assertRelayAttempts(p,[udp,tcp]);
+      assert.deepEqual([...p.timers.values()],[25000]);
+      p.window.callStop();
+    }
+    assert.deepEqual(a.sent.map(e=>e.type),['offer','offer']);
+    assert.deepEqual(b.sent.map(e=>e.type),['accept','answer','answer']);
+  }
+});
+
+test('a failed initial UDP pair cannot restart with a refused or downgraded TCP configuration',async()=>{
+  for(const side of [0,1])for(const change of ['throws','downgrade']){
+    const pair=await relayPair(),[a,b]=pair,failed=pair[side];
+    Object.getPrototypeOf(failed.peer).setConfiguration=function(config){
+      if(change==='throws')throw Error('unsupported');
+      this.config={...config,iceTransportPolicy:'all'};
+    };
+    a.peer.fail();await settle();
+    if(side===1){b.window.callReceive(a.sent[1]);await settle();}
+    assert.deepEqual(failed.failures,['route']);
+    assert.equal(failed.sent.filter(x=>x.restart).length,0);
+    assert.equal(failed.captures.length,1);
+    assert.equal(failed.timers.size,0);
+    a.window.callStop();b.window.callStop();
+  }
+});
+
+test('a TCP fallback already used for allocation cannot rotate back to UDP on retry',async()=>{
+  for(const caller of [true,false]){
+    const p=routeEndpoint({relay:mixedRelay,validRelay:true,empty:1});
+    await p.start(caller);await p.tick(5000);
+    if(caller){
+      p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart:true});await settle();
+      await p.tick(6500);
+    }else{p.window.callReceive({type:'offer',sdp:p.sdp,restart:true});await settle();}
+    assertRelayAttempts(p,[udp,tcp]);
+    assert.equal(p.sent.filter(x=>x.restart).length,1);
+    p.window.callStop();
+    assert.equal(p.timers.size,0);
+  }
+});
+
 test('a single relay allocation path is kept on success and a blocked UDP path gets one TCP attempt',async()=>{
   for(const caller of [false,true])for(const empty of [0,1,2]){
     const p=routeEndpoint({relay:mixedRelay,validRelay:true,empty});
@@ -650,6 +748,10 @@ test('relay staging preserves different hosts, TLS and single-transport options 
     const relay={...mixedRelay,urls};
     const p=routeEndpoint({relay,validRelay:true});
     await p.start(true);
+    p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart:true});await settle();
+    await p.tick(6500);
+    assert.equal(p.sent[1].restart,true);
+    assert.equal(p.configurations.length,1);
     assert.equal(p.configurations[0].iceServers[0],relay);
     assert.equal(p.configurations[0].iceTransportPolicy,'relay');
     p.window.callStop();
@@ -1041,13 +1143,15 @@ test('a failed or delayed audio sample cannot revive a closed call',async()=>{
 
 // Two direct endpoints, with the actual v1 control protocol and a manually
 // delivered wire so that we can inject delays, old messages and concurrency.
-async function linkedRoute(caller, {ready=true,allowRestart=true,awaitingAudio=false}={}) {
+async function linkedRoute(caller, {ready=true,allowRestart=true,awaitingAudio=false,relay=false}={}) {
   const wire=[];
   const channel={label:'vellivex-call-events-v1',readyState:'connecting',bufferedAmount:0,
     send:value=>wire.push(value),close(){this.readyState='closed';this.onclose();}};
-  const p=awaitingAudio ? routeEndpoint({channel}) : await establishedRoute(caller,allowRestart,channel);
+  const p=awaitingAudio ? routeEndpoint({channel,relay,validRelay:Boolean(relay)}) :
+    await establishedRoute(caller,allowRestart,channel,relay);
   if(awaitingAudio){
-    await p.start(false);
+    await p.start(caller);
+    if(caller){p.window.callReceive({type:'answer',sdp:p.sdp,allowRestart});await settle();}
     p.peer=p.peers[0];
     p.incoming.muted=true;
     p.peer.receive(0);
@@ -1065,6 +1169,85 @@ async function linkedRoute(caller, {ready=true,allowRestart=true,awaitingAudio=f
   }
   return {...p,wire,channel,receive};
 }
+
+test('one-way first audio loss changes only the unverified relay endpoint, in either direction',async()=>{
+  for(const callerHears of [true,false]){
+    const a=await linkedRoute(true,{awaitingAudio:!callerHears,relay:mixedRelay});
+    const b=await linkedRoute(false,{awaitingAudio:callerHears,relay:mixedRelay});
+    const silent=callerHears?b:a, working=callerHears?a:b;
+    const oldOutput=working.players.remote.srcObject;
+    silent.window.callMute(true);
+    await silent.tick(6500);
+    if(callerHears){
+      assert.deepEqual(b.wire,['stall']);
+      a.receive(b.wire[0]);
+      b.receive(a.wire[0]);await settle();
+      assert.deepEqual(b.wire,['stall','still']);
+      a.receive(b.wire[1]);await settle();
+    }
+    const from=(p,message)=>p===working?message:
+      {...message,sdp:message.sdp.replace('synthetic','replacement')};
+    assert.equal(a.sent[1].restart,true);
+    b.window.callReceive(from(a,a.sent[1]));await settle();
+    assert.equal(b.sent[2].restart,true);
+    a.window.callReceive(from(b,b.sent[2]));await settle();
+    assertRelayAttempts(working,[udp]);
+    assertRelayAttempts(silent,[udp,tcp]);
+    assert.equal(working.peers.length,1);
+    assert.equal(working.players.remote.srcObject,oldOutput);
+    assert.equal(working.activities.at(-1)[1],'left','retire stale gestures on a changed peer');
+    assert.equal(silent.peer.closed,true);
+    assert.equal(silent.peers.length,2);
+    assert.equal(silent.players.remote.srcObject,null);
+    silent.peer.receive(99);await settle();
+    assert.ok(!silent.statuses.includes('connected'),'stale transport cannot verify the retry');
+    silent.incoming.muted=false;
+    silent.peers[1].receive(5);await settle();
+    working.peer.packets++;
+    await working.tick(300);
+    assert.equal(silent.audio.enabled,false);
+    for(const p of [a,b]){
+      assert.equal(p.statuses.at(-1),'connected');
+      assert.deepEqual(p.failures,[]);
+      assert.equal(p.timers.size,0);
+      assert.equal(p.sent.filter(e=>e.restart).length,1);
+      p.window.callStop();
+    }
+  }
+});
+
+test('an unmute before the first stats result cannot suppress the confirmed startup stall check',async()=>{
+  const b=await linkedRoute(false,{awaitingAudio:true,ready:false,relay:mixedRelay});
+  const stats=b.peer.getStats;
+  b.peer.getStats=async()=>new Map();
+  b.incoming.muted=false;
+  b.incoming.onunmute();
+  b.channel.readyState='open';b.receive('hello');await settle();
+  assert.ok([...b.timers.values()].includes(300),'media verification is pending');
+  assert.deepEqual(b.wire,['hello']);
+  b.peer.getStats=stats;
+  await b.window.callCheckAudio();await settle();
+  await b.tick(6500);
+  assert.deepEqual(b.wire,['hello','stall']);
+  b.receive('check');await settle();
+  assert.deepEqual(b.wire,['hello','stall','still']);
+  assert.ok(!b.statuses.includes('connected'));
+  b.window.callStop();
+});
+
+test('both established relay peers keep their existing transport during a later handoff',async()=>{
+  const a=await linkedRoute(true,{relay:mixedRelay}),b=await linkedRoute(false,{relay:mixedRelay});
+  a.peer.fail();await a.tick(1800);
+  b.window.callReceive(a.sent[1]);await settle();
+  a.window.callReceive(b.sent[2]);await settle();
+  for(const p of [a,b]){
+    assert.equal(p.peers.length,1);
+    assertRelayAttempts(p,[udp]);
+    assert.equal(p.sent.filter(e=>e.restart).length,1);
+    assert.deepEqual(p.activities,[[0,'ready']]);
+    p.window.callStop();
+  }
+});
 
 test('a recipient with working controls but no first audio packet can request the shared setup restart',async()=>{
   const a=await linkedRoute(true),b=await linkedRoute(false,{awaitingAudio:true});

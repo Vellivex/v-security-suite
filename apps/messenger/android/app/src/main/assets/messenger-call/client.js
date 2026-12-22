@@ -170,19 +170,9 @@
     deadline = setTimeout(() => fail(stage !== 'negotiated' ? 'negotiation' : routeFailure()), 35000);
     buildTransport();
   }
-  function buildTransport() {
-    const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
-    if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
-    pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
-    if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
-    const transport = pc;
+  function attachControls(transport) {
     controlReady = false;
-    if (relayOnly) pc.onicecandidateerror = event => {
-      // A code on one interface is not a call failure. Report a busy
-      // relay only if the final generation also has no usable candidate.
-      if (!closed && transport === pc && event.errorCode === 486) relayBusy = true;
-    };
-    requestRecovery = window.VellivexCallControls?.attach(pc, caller, 0, (seat,token) => {
+    requestRecovery = window.VellivexCallControls?.attach(transport, caller, 0, (seat,token) => {
         if (closed || transport !== pc) return;
         bridge.callActivity(seat,token);
         // A slow signal delivery can put the greeting well after the answer.
@@ -200,6 +190,19 @@
           restart();
         }
       });
+  }
+  function buildTransport() {
+    const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
+    if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
+    pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
+    if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
+    const transport = pc;
+    if (relayOnly) pc.onicecandidateerror = event => {
+      // A code on one interface is not a call failure. Report a busy
+      // relay only if the final generation also has no usable candidate.
+      if (!closed && transport === pc && event.errorCode === 486) relayBusy = true;
+    };
+    attachControls(transport);
     pc.ontrack = event => {
       if (closed || transport !== pc || (event.track.kind === 'video' && !video)) return;
       if (event.track.kind === 'video') {
@@ -243,7 +246,7 @@
       // Camera on can then replace the null track without a second offer.
       videoSender = pc.addTransceiver('video', {direction:'sendrecv', streams:[stream]}).sender;
     }
-    bridge.status('connecting');
+    if (!restarted) bridge.status('connecting');
   }
   function transportReady() {
     return (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') &&
@@ -407,14 +410,17 @@
   // loop. A missing counter or a single old sample is never a reason to
   // restart. The normal handoff probe must also confirm the interruption.
   window.callCheckAudio = async () => {
-    if (closed || !pc || stage !== 'negotiated' || probe || audioSample?.pending) return;
+    if (closed || !pc || stage !== 'negotiated' || audioSample?.pending) return;
+    // A first unmute may precede readable stats. The pending playback probe
+    // must not prevent a fresh baseline for a confirmed one-way setup stall.
+    if (!established && !caller && controlReady && !stall) reportStall();
+    if (probe) return;
     if (!established || interrupted) {
       // Do not depend on a delayed track, unmute or connection event after
       // screen-off. The existing packet checks and deadlines still apply.
       findIncomingAudio();
       reportRoute();
       verifyAudio();
-      if (!established && !caller && controlReady) reportStall();
       return;
     }
     if (!playable()) return networkChanged();
@@ -441,6 +447,36 @@
   function routeFailure() {
     return !relayOnly && localNamesOnly ? 'network' : 'route';
   }
+  function replaceTransport() {
+    // Retire the old connection before creating another. WebView can keep
+    // choosing a working UDP control path with no audio after setConfiguration.
+    // Preserve the actual capture tracks, their mute state and the setup timer.
+    const previous = pc;
+    pc = null;
+    previous.close();
+    detachOutput();
+    videoSender = null;
+    buildTransport();
+  }
+  function tryBackupRelay(replacingPeer = false) {
+    // Each side decides independently using only its own verified media.
+    // A working leg keeps its transport, even if its peer reports a stall.
+    // The alternative is the same validated endpoint, never a new address.
+    if (!relayOnly || !backupRelay || established) return true;
+    mediaRelay = backupRelay;
+    backupRelay = undefined;
+    if (replacingPeer) return true;
+    try {
+      if (restarted) {
+        replaceTransport();
+        return !closed;
+      }
+      pc.setConfiguration({...pc.getConfiguration(),iceServers:[mediaRelay],iceTransportPolicy:'relay'});
+      if (pc.getConfiguration().iceTransportPolicy === 'relay') return true;
+    } catch { /* Never fall back to a direct route. */ }
+    fail('route');
+    return false;
+  }
   function restart() {
     queue(async () => {
       // Only the caller can restart. One attempt fits the encrypted service's
@@ -452,6 +488,9 @@
       localNamesOnly = false;
       cancelProbe();
       if (!interrupted) bridge.status('reconnecting');
+      // UDP can allocate a relay yet never deliver the first audio packet.
+      // Reuse the sole negotiated ICE restart to try TCP in that case.
+      if (!tryBackupRelay()) return;
       await sendDescription(await pc.createOffer({iceRestart:true}));
     });
   }
@@ -503,29 +542,13 @@
       // No address was published. Regather once on the same local capture,
       // preserving the user's original relay policy, mute and camera choices.
       bridge.status('reconnecting');
-      if (backupRelay) {
-        // The answerer replaces its unpublished peer below. A caller keeps
-        // its peer and starts a new ICE generation with the same relay over TCP.
-        mediaRelay = backupRelay;
-        backupRelay = undefined;
-        if (caller) {
-          try {
-            pc.setConfiguration({...pc.getConfiguration(),iceServers:[mediaRelay],iceTransportPolicy:'relay'});
-            if (pc.getConfiguration().iceTransportPolicy !== 'relay') return fail('route');
-          } catch { return fail('route'); }
-        }
-      }
+      if (!tryBackupRelay(!caller)) return;
       if (caller) {
         await gather(await pc.createOffer({iceRestart:true}));
       } else {
         // An answerer cannot initiate an ICE restart. Replace only its
         // unannounced transport and apply the same authenticated offer.
-        const previous = pc;
-        pc = null;
-        previous.close();
-        detachOutput();
-        videoSender = null;
-        buildTransport();
+        replaceTransport();
         if (closed) return;
         await applyRemote(remoteOffer);
         if (closed) return;
@@ -615,9 +638,19 @@
     if (offer && retry) {
       lastRoute = undefined;
       localNamesOnly = false;
+      if (!tryBackupRelay()) return;
     }
+    // The other side can replace an unproven transport while this side has
+    // already received audio. Rebind the optional channel for its new peer.
+    // Use only the authenticated descriptions, unchanged, and let WebRTC
+    // validate both fingerprints and handle the media association.
+    const fingerprint = sdp => sdp?.match(/^a=fingerprint:sha-256 [^\r\n]+/m)?.[0];
+    const previous = retry && established && fingerprint(pc.remoteDescription?.sdp);
+    const changedPeer = previous && previous !== fingerprint(event.sdp);
+    if (changedPeer && !caller) attachControls(pc);
     await applyRemote(event);
     if (closed) return;
+    if (changedPeer && caller) attachControls(pc);
     if (offer) await sendDescription(await pc.createAnswer(), event);
     if (closed) return;
     stage = 'negotiated';

@@ -9,6 +9,16 @@
   function attach(pc, offerer, seat, notify, recovery) {
     // The direct call alone opts in. These three fixed messages never reach
     // native gestures, group calls, SDP or a signalling server.
+    if (recovery && seat === 0) {
+      // A direct peer may have been replaced before first audio. Its old
+      // channel can outlive the peer and must never occupy the new seat.
+      const previous = channels.get(seat);
+      if (previous) {
+        channels.delete(seat);
+        try { previous.channel.close(); } catch { /* Already gone. */ }
+        if (previous.ready) notify(seat,'left');
+      }
+    }
     let direct, requested = false;
     function bind(channel) {
       if (channel.label !== label || channels.has(seat)) { channel.close(); return; }

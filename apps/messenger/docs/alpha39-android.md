@@ -19,7 +19,7 @@ The check sends two short streams of generated sound through the relay and looks
 | Connected without audio | A route was selected but audio packets did not arrive in both directions. |
 | Relay busy during a call | Give earlier calls time to release their connections before trying again. |
 
-On a matching UDP and TCP relay pair, private calls try UDP first and can retry over TCP if no relay candidate arrives. This reduces the number of simultaneous relay connections. Audio playback now has a separate player, with a recovery check after screen sleep. These are test changes. A phone-to-phone call still needs to be verified.
+With Always relay enabled, private calls try UDP first when the service offers matching UDP and TCP routes. If a phone cannot reach the relay or does not receive the first audio packets, it can use TCP on the same relay for the retry. A phone already receiving audio can keep its working connection. Audio playback now has a separate player, with a recovery check after screen sleep. These are test changes. A phone-to-phone call still needs to be verified.
 
 ## Check alerts
 
