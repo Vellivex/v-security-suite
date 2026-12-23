@@ -478,13 +478,36 @@ class MatrixRepository internal constructor(
 
     private suspend fun ensurePersonalNotes(c: Connection): String {
         refresh(c)
-        state.value.rooms.firstOrNull { it.selfNotes }?.id?.let { return it }
-        if (state.value.connection != MessengerConnection.Synced) fail("Connect to set up Note to Self.")
-        val id = createPrivateRoom(c, SELF_ROOM_TITLE, emptyList())
-        refresh(c)
-        if (state.value.rooms.none { it.id == id && it.selfNotes }) {
-            fail("Notes are syncing. Refresh Messages before trying again.")
+        state.value.rooms.firstOrNull { it.selfNotes }?.id?.let {
+            c.pendingNotesId = null
+            return it
         }
+        if (state.value.connection != MessengerConnection.Synced) fail("Connect to set up Note to Self.")
+        // createRoom can finish before sliding sync has the creation and membership
+        // events. Keep one pending ID per session, including across a second tap.
+        // The repository gate is held here, so read the SDK instead of waiting for
+        // a state collector which itself needs the gate. Never trust the ID alone.
+        val id = c.pendingNotesId ?: createPrivateRoom(c, SELF_ROOM_TITLE, emptyList())
+            .also { c.pendingNotesId = it }
+        val ready = withTimeoutOrNull(10_000L) {
+            var waitMillis = 100L
+            while (true) {
+                if (closed || connection !== c || !erasure.permitsSessionAccess() ||
+                    state.value.recovery != MessengerRecovery.Ready) return@withTimeoutOrNull false
+                val safe = try {
+                    c.client.getRoom(id)?.use { roomSnapshot(c, it)?.selfNotes } == true
+                } catch (_: ClientException) { false }
+                if (safe) {
+                    refresh(c)
+                    if (state.value.rooms.any { it.id == id && it.selfNotes }) break
+                }
+                delay(waitMillis)
+                waitMillis = minOf(waitMillis * 2, 1_000L)
+            }
+            true
+        }
+        if (ready != true) fail("Notes are syncing. Refresh Messages before trying again.")
+        c.pendingNotesId = null
         return id
     }
 
@@ -5668,6 +5691,7 @@ class MatrixRepository internal constructor(
         val conversationStart: Long,
     ) {
         val currentRooms = mutableSetOf<String>()
+        var pendingNotesId: String? = null
         var pendingRecoveryKey: SecretStorageKey? = null
         val backgroundSubscriptions = mutableMapOf<String, TaskHandle>()
         val inboxRedactions = mutableMapOf<String, TaskHandle>()

@@ -335,12 +335,28 @@ class MessengerOnboardingRestartTest {
             compose.onNodeWithText(PEER_REPLY).assertDoesNotExist()
             compose.onNodeWithText(UI_MESSAGE).assertDoesNotExist()
             if (upgradeFromVersion == 44L) {
-                val notes = runBlocking { checkNotNull(device.personalNotesRoom()) { "New notes unavailable after update" } }
+                val notes = runBlocking {
+                    checkNotNull(device.personalNotesRoom()) {
+                        "New notes unavailable after update: ${device.state.value.connection}, " +
+                            "rooms=${device.state.value.rooms.size}, recovery=${device.state.value.recovery}"
+                    }
+                }
                 compose.waitUntil(30_000L) {
                     device.state.value.rooms.singleOrNull()?.let { it.id == notes && it.selfNotes } == true
                 }
                 assertTrue(device.state.value.messages.isEmpty())
-                reportUiStage("Confirmed the fresh inbox accepts a new encrypted notes room")
+                val text = "Synthetic note after the update"
+                runBlocking {
+                    assertEquals("A repeat tap created a duplicate notes room", notes, device.personalNotesRoom())
+                    assertTrue(device.openRoom(notes))
+                    val opened = device.state.value
+                    assertTrue(opened.canSend && opened.selectedRoom?.let { it.encrypted && it.selfNotes } == true)
+                    assertTrue(device.sendMessage(text))
+                }
+                compose.waitUntil(30_000L) { device.state.value.messages.any { it.text == text } }
+                assertTrue(device.state.value.rooms.single().id == notes)
+                runBlocking { device.closeRoom() }
+                reportUiStage("Confirmed one fresh encrypted notes room, repeat opening and first message")
             }
             compose.onNodeWithContentDescription("New conversation").assertIsEnabled().assertHasClickAction()
             compose.signOutThroughUi()
