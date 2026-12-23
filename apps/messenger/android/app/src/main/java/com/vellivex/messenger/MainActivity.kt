@@ -41,6 +41,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -274,6 +275,7 @@ class MainActivity : FragmentActivity() {
     private var locked by mutableStateOf(true)
     private var biometricMessage by mutableStateOf<String?>(null)
     private var gateGeneration by mutableLongStateOf(0L)
+    private var entranceGeneration by mutableStateOf<Long?>(null)
     private var activeTextDrafts: MessengerTextDrafts? = null
     internal val callGesture get() = ViewModelProvider(this)[MessengerCallAnswerGesture::class.java]
     private val pickerState get() = ViewModelProvider(this)[MessengerPickerState::class.java]
@@ -322,6 +324,7 @@ class MainActivity : FragmentActivity() {
         (application as MessengerApplication).calls.recents.clear()
         if (!locked || lockNote == null) lockNote = reason
 
+        entranceGeneration = null
         recheckOnReturn = true
         gateGeneration++
         biometric.cancel()
@@ -336,6 +339,12 @@ class MainActivity : FragmentActivity() {
         if (erasurePhase.blocksMessenger || generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed) return
         if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
             getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) return
+        val app = application as MessengerApplication
+        entranceGeneration = generation.takeIf {
+            playUnlockMotion(resumed, android.animation.ValueAnimator.areAnimatorsEnabled(),
+                app.repository.incomingCall.value != null, app.calls.current != null,
+                callGesture.id != null || callGesture.link != null)
+        }
         biometricMessage = null
         locked = false
         lockNote = null
@@ -408,6 +417,7 @@ class MainActivity : FragmentActivity() {
     private fun readErasurePhase() {
         val next = coordinator.phase()
         if (next.blocksMessenger) {
+            entranceGeneration = null
             if (!clearedForErasure) {
                 (application as MessengerApplication).calls.end()
                 clearedForErasure = true
@@ -489,6 +499,7 @@ class MainActivity : FragmentActivity() {
     override fun onPause() {
         (application as MessengerApplication).calls.leaveScreen()
         coverChat()
+        entranceGeneration = null
         resumed = false
         MessengerBackgroundSyncService.setAppVisible(false)
         super.onPause()
@@ -582,14 +593,31 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                     } else {
-                        MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
-                            registerDrafts = { activeTextDrafts = it },
-                            callForeground = resumed, answerCallId = callGesture.id, clearAnswer = { callGesture.id = null },
-                            appLock = appLock, biometric = biometric, mediaPickers = mediaPickers, pickerState = pickerState,
-                            onAppLockChanged = {
-                                if (appLock.enabled) (application as MessengerApplication).alertPreferences.hideShownPreviewForAppLock()
-                                if (!resumed || recheckOnReturn) lockWhenAway()
-                            })
+                        val entrance = entranceGeneration
+                        val show = entrance != null && entrance == gateGeneration &&
+                            playUnlockMotion(resumed, android.animation.ValueAnimator.areAnimatorsEnabled(),
+                                incoming != null, current != null, callGesture.id != null || callGesture.link != null)
+                        // A call or pause cancels the effect permanently for this unlock.
+                        if (!show && entrance != null) SideEffect {
+                            if (entranceGeneration == entrance) entranceGeneration = null
+                        }
+                        Box(Modifier.fillMaxSize()) {
+                            Box(if (show) Modifier.clearAndSetSemantics { } else Modifier) {
+                                MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
+                                    registerDrafts = { activeTextDrafts = it },
+                                    callForeground = resumed, answerCallId = callGesture.id, clearAnswer = { callGesture.id = null },
+                                    appLock = appLock, biometric = biometric, mediaPickers = mediaPickers, pickerState = pickerState,
+                                    onAppLockChanged = {
+                                        if (appLock.enabled) (application as MessengerApplication).alertPreferences.hideShownPreviewForAppLock()
+                                        if (!resumed || recheckOnReturn) lockWhenAway()
+                                    })
+                            }
+                            if (show) key(entrance) {
+                                MessengerUnlockEntrance {
+                                    if (entranceGeneration == entrance) entranceGeneration = null
+                                }
+                            }
+                        }
                     }
                 }
             }

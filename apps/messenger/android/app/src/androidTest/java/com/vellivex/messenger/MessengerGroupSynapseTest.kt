@@ -346,9 +346,21 @@ class MessengerGroupSynapseTest {
         carol.cancelVerification()
         val cap = requireNotNull(ChatExpiry.fromMillis(600_000L))
         val shorter = requireNotNull(ChatExpiry.fromMillis(300_000L))
+        // Both controls share the text policy history. Its last start can be one
+        // millisecond past the newest visible server event, ahead of this emulator.
+        // Wait for a distinct timestamp. Never retry a rejected group update.
+        suspend fun nextTextChange(label: String, save: suspend () -> Boolean) {
+            val rules = checkNotNull(carol.safetyPolicy(carol.userId)).incomingTimers.encode().getJSONArray(group)
+            val lastStart = rules.getJSONArray(rules.length() - 1).getLong(0)
+            checkNotNull(withTimeoutOrNull(31_000L) {
+                while (System.currentTimeMillis() <= lastStart) delay(10L)
+            }) { "Phone clock did not pass the prior text timer boundary" }
+            val saved = save()
+            assertTrue("$label failed (operation error present = ${carol.state.value.error != null})", saved)
+        }
         assertTrue(carol.setIncomingTimer(carol.userId, group, ChatTimerChoice(cap)))
         assertFalse(carol.setOpeningTimer(carol.userId, group, cap, ChatTimerChoice(shorter)))
-        assertTrue(carol.setReadingTimer(carol.userId, group, cap, ChatTimerChoice(shorter)))
+        nextTextChange("Enable read countdown") { carol.setReadingTimer(carol.userId, group, cap, ChatTimerChoice(shorter)) }
         assertTrue(carol.setIncomingMediaTimer(carol.userId, group, ChatTimerChoice(shorter)))
         delay(2_000)
         val ephemeral = "Expiring $run"
@@ -384,8 +396,8 @@ class MessengerGroupSynapseTest {
         assertEquals(ephemeral, read.text)
         assertTrue(requireNotNull(read.expiresAt) in (first + shorter.millis)..(System.currentTimeMillis() + shorter.millis))
         assertFalse(read.eligibleForHistory() || read.canForward())
-        assertTrue(carol.setReadingTimer(carol.userId, group, cap, ChatTimerChoice(null)))
-        assertTrue(carol.setIncomingTimer(carol.userId, group, ChatTimerChoice(null)))
+        nextTextChange("Disable read countdown") { carol.setReadingTimer(carol.userId, group, cap, ChatTimerChoice(null)) }
+        nextTextChange("Disable fixed timer") { carol.setIncomingTimer(carol.userId, group, ChatTimerChoice(null)) }
         assertTrue(carol.setIncomingMediaTimer(carol.userId, group, ChatTimerChoice(null)))
         assertEquals(read.expiresAt, carol.state.value.messages.single { it.id == timed.id }.expiresAt)
         assertEquals(limited.expiresAt, carol.state.value.messages.single { it.id == file.id }.expiresAt)

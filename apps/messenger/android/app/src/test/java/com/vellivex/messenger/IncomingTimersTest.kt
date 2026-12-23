@@ -12,6 +12,21 @@ class IncomingTimersTest {
     private val timer = checkNotNull(ChatExpiry.fromMillis(5_000))
     private val active = IncomingTimers().change(room.id, timer, 1_000)
 
+    @Test fun adjacentReadAndFixedChangesNeedDistinctBoundariesWhenTheServerClockLeads() {
+        val reading = active.change(room.id, timer, 1_010L, afterReading = timer)
+        val fixed = reading.change(room.id, timer, 1_050L, newestSeen = 1_100L)
+        assertNull(fixed.afterReading(room.id))
+        for (now in listOf(1_050L, 1_078L, 1_101L)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                fixed.change(room.id, null, now, newestSeen = 1_100L)
+            }
+        }
+        val disabled = fixed.change(room.id, null, 1_102L, newestSeen = 1_100L)
+        assertEquals(6_100L, disabled.deadline(room.id, 1_100L))
+        assertEquals(6_101L, disabled.deadline(room.id, 1_101L))
+        assertNull(disabled.deadline(room.id, 1_102L))
+    }
+
     @Test fun rulesAreProspectiveAndTurningOffKeepsOlderDeadlinesAfterRestore() {
         val changes = active.change(room.id, ChatExpiry.Day, 2_000).change(room.id, null, 3_000)
         assertNull(changes.active(room.id))
