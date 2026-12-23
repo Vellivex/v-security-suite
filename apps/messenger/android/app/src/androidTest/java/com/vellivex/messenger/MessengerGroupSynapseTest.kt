@@ -315,10 +315,17 @@ class MessengerGroupSynapseTest {
             }
             return requireNotNull(row) { "Private reply missing from verified local timeline" }
         }
+        // The creator just sent a file, a call event, a list and a group profile
+        // through this account. Keep the fixture within the normal Synapse limit.
+        paceSynapseWrites(SystemClock.elapsedRealtime(), 2)
         val start = SystemClock.elapsedRealtime()
-        for (target in audience) {
-            assertTrue("Private group copy failed", alice.sendThreadCopy(alice.userId, audience, target,
-                original, copy, ChatExpiry.Hour, null) { true })
+        for ((index, target) in audience.withIndex()) {
+            val submitted = alice.sendThreadCopy(alice.userId, audience, target,
+                original, copy, ChatExpiry.Hour, null) { true }
+            val live = alice.state.value
+            assertTrue("Private group copy $index failed (ready=" + live.privateListReady(alice.userId, audience) +
+                ", timers=" + audience.any { alice.timerRefreshPending(it.id) } + ", error=" +
+                (live.error != null) + ")", submitted)
         }
         val anchor = read(bob, ab, original)
         assertEquals(copy, anchor.text)

@@ -159,7 +159,7 @@ internal fun PrivateGroupsDialog(state: MessengerState, owner: String, repositor
                             Text(title, color = VxBlue)
                             Text(body, color = VxWhite)
                             Text("Every recipient gets the full member list including your ID. The service sees the individual connections and timing. It can infer who is in the group.", color = VxMuted)
-                            Text("Separate encrypted copies last up to " + expiry.label + ". Shorter chat timers apply. People can save copies. A failed send can leave some people out.", color = VxMuted)
+                            Text("Separate encrypted copies last up to " + expiry.label + ". Shorter chat timers apply. People can save copies. Keep this screen open. Large groups can take several minutes. A failed send can leave some people out.", color = VxMuted)
                             Text("Sending as " + owner, color = VxBlue)
                             if (!ready) Text("A contact, timer or group changed. Reopen the group and review again.", color = VxCoral)
                         }

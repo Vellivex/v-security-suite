@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -103,5 +104,45 @@ class MessengerPrivateGroupsTest {
         }
         assertNull(inboxProjection(owner, room, r.message, policy, false, 2_000L))
         assertFalse(r.message.eligibleForHistory())
+    }
+
+    @Test fun explicitWriteLimitsWaitOutsideTheGateAndStopOnAnUnknownResult() = runBlocking<Unit> {
+        var submitted = 0
+        val waits = mutableListOf<Long>()
+        assertTrue(sendWithCopyLimit({ true }, { waits.add(it) }) { refused ->
+            submitted++
+            when (submitted) {
+                1 -> { refused(25uL); false }
+                2 -> { refused(7_100uL); false }
+                else -> true
+            }
+        })
+        assertEquals(listOf(5_200L, 7_300L), waits)
+        assertEquals(3, submitted)
+        submitted = 0
+        assertFalse(sendWithCopyLimit({ true }, { fail("No retry after an ambiguous result") }) { submitted++; false })
+        assertEquals(1, submitted)
+        assertFalse(sendWithCopyLimit({ true }, { fail("Never truncate a long retry requirement") }) { refused ->
+            refused(ULong.MAX_VALUE)
+            false
+        })
+    }
+
+    @Test fun closingTheBatchOrChangingIdentityDuringBackoffPreventsTheNextSend() = runBlocking<Unit> {
+        var active = true
+        var count = 0
+        assertFalse(sendWithCopyLimit({ active }, { active = false }) { refused ->
+            count++
+            refused(null)
+            false
+        })
+        assertEquals(1, count)
+        count = 0
+        assertFalse(sendWithCopyLimit({ true }, { }) { refused ->
+            count++
+            refused(0uL)
+            false
+        })
+        assertEquals(3, count)
     }
 }

@@ -14,7 +14,7 @@ New consent starts after the latest visible incoming event, even if the service 
 
 ## Send to a private list
 
-From the inbox menu, choose **Private list**. Select 2–99 verified direct contacts, set a maximum lifetime, review the exact IDs and send. Each recipient receives a separate encrypted text and replies privately. Leaving the screen clears the selection. Check individual chats after an interruption because some copies may have arrived.
+From the inbox menu, choose **Private list**. Select 2–99 verified direct contacts, set a maximum lifetime, review the exact IDs and send. Each recipient receives a separate encrypted text and replies privately. Leaving the screen clears the selection. Keep the screen open for large lists and private groups. The service can slow delivery. This phone waits for an explicit rate limit before trying the refused copy again. An uncertain response stops the batch. Check individual chats after an interruption because some copies may have arrived.
 
 This action creates no shared group or shared roster. The service sees the individual connections and timing. Ordinary interactive groups still send membership to the service. This phone rechecks contact keys for each copy and compares the saved code with the service for manually compared contacts. Group actions also check the verified member identities when comparing the roster. A changed or unavailable key can stop an action. Compare keys independently before resuming.
 

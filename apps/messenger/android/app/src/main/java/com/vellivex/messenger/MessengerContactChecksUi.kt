@@ -114,7 +114,7 @@ internal fun PrivateListDialog(state: MessengerState, owner: String, repository:
                     item {
                         Text(message, color = VxWhite)
                         Text("Each copy lasts up to ${expiry.label}. Shorter chat timers still apply. Recipients can save copies.", color = VxMuted)
-                        Text("Each reply goes to your direct chat. The service can see the individual connections and timing. For manually saved codes, it will also receive a fresh key check.", color = VxMuted)
+                        Text("Each reply goes to your direct chat. Keep this screen open. Sending a long list can take several minutes. The service can see the individual connections and timing. For manually saved codes, it will also receive a fresh key check.", color = VxMuted)
                         if (!valid) Text("A contact or connection changed. Go back and check the list.", color = VxCoral)
                     }
                     items(selected, key = { it.id }) { Text(it.peerId.orEmpty(), color = VxWhite) }

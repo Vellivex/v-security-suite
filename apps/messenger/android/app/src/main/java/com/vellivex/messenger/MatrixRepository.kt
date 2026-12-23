@@ -1059,35 +1059,48 @@ class MatrixRepository internal constructor(
     }
 
     private suspend fun sendReviewedCopy(owner: String, reviewed: MessengerRoom, body: String,
-        maxAge: ChatExpiry, thread: PrivateThreadPost?, stillOpen: () -> Boolean): Boolean =
-        operation(false, "Could not send this copy. Check the chat and contact before trying again.") {
-            val c = safetySession(owner)
-            val peer = checkNotNull(reviewed.peerId)
-            fun allowed(): Boolean = connection === c && !closed && erasure.permitsSessionAccess() &&
-                stillOpen() && state.value.matchesPrivateCopy(owner, reviewed) &&
-                c.safety.policy.visibleRoom(reviewed) == reviewed
-            if (!allowed() || !privateCopyTextAllowed(body) || !isOtherLocalUser(c, peer)) return@operation false
-            checkCanSendTo(c, reviewed, requireJoinedPeer = true)
-            // A previously compared code already has a saved baseline. Never grant fresh
-            // trust, submit the other recipients, or enrol locally checked keys in a lookup.
-            if (reviewed.contactComparison == ContactComparison.Same) {
-                if (comparisons(c)?.permitsDirectoryRefresh(peer) != true || queryContactCode(c, peer) == null) {
-                    refreshStoredRooms(c)
-                    return@operation false
+        maxAge: ChatExpiry, thread: PrivateThreadPost?, stillOpen: () -> Boolean): Boolean {
+        val original = connection ?: return false
+        var ageLimit = maxAge
+        return sendWithCopyLimit(current = { connection === original && !closed && stillOpen() }) { refused ->
+            operation(false, "Could not send this copy. Check the chat and contact before trying again.") {
+                val c = safetySession(owner)
+                if (c !== original) return@operation false
+                val peer = checkNotNull(reviewed.peerId)
+                fun allowed(): Boolean = connection === c && !closed && erasure.permitsSessionAccess() &&
+                    stillOpen() && state.value.matchesPrivateCopy(owner, reviewed) &&
+                    c.safety.policy.visibleRoom(reviewed) == reviewed
+                if (!allowed() || !privateCopyTextAllowed(body) || !isOtherLocalUser(c, peer)) return@operation false
+                checkCanSendTo(c, reviewed, requireJoinedPeer = true)
+                // A previously compared code already has a saved baseline. Never grant fresh
+                // trust, submit the other recipients, or enrol locally checked keys in a lookup.
+                if (reviewed.contactComparison == ContactComparison.Same) {
+                    if (comparisons(c)?.permitsDirectoryRefresh(peer) != true || queryContactCode(c, peer) == null) {
+                        refreshStoredRooms(c)
+                        return@operation false
+                    }
                 }
-            }
-            if (!allowed()) return@operation false
-            val duration = earlierTextTimer(maxAge, outgoingTextTimer(c, reviewed)) ?: return@operation false
-            val content = if (thread == null) timedTextContent(body, duration).toString()
-                else thread.content(owner, peer, body, duration)?.toString() ?: return@operation false
-            checkCanSendTo(c, reviewed, requireJoinedPeer = true)
-            requireRoom(c, reviewed.id).use { room ->
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!allowed()) return@operation false
-                room.sendRaw("m.room.message", content, RequestConfigOverride(retryLimit = 0uL, timeout = null))
+                val duration = earlierTextTimer(ageLimit, outgoingTextTimer(c, reviewed)) ?: return@operation false
+                ageLimit = duration
+                val content = if (thread == null) timedTextContent(body, duration).toString()
+                    else thread.content(owner, peer, body, duration)?.toString() ?: return@operation false
+                checkCanSendTo(c, reviewed, requireJoinedPeer = true)
+                requireRoom(c, reviewed.id).use { room ->
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!allowed()) return@operation false
+                    try {
+                        room.sendRaw("m.room.message", content, RequestConfigOverride(retryLimit = 0uL, timeout = null))
+                    } catch (error: ClientException.MatrixApi) {
+                        val rate = error.kind as? ErrorKind.LimitExceeded ?: throw error
+                        refused(rate.retryAfterMs)
+                        return@operation false
+                    }
+                }
+                true
             }
-            true
         }
+    }
 
     internal suspend fun sendProfileUpdate(owner: String, audience: MessengerRoom, copy: ProfileCopy): Boolean =
         mediaTransfer(false, "Could not share your profile. Check your connection and verified contact.") {

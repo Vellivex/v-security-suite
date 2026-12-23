@@ -113,3 +113,26 @@ internal fun MessengerState.threadRecipients(owner: String, thread: PrivateThrea
     val matches = contactChecks(owner).filter { matchesPrivateCopy(owner, it) }.groupBy { it.peerId }
     return thread.members.filterNot { it == owner }.map { matches[it]?.singleOrNull() ?: return null }
 }
+
+// Only a typed rate refusal of the room write can request another attempt.
+// A lost response, cancelled operation or unknown send state ends this batch.
+// Keep the wait outside the repository gate so App Lock and trust changes win.
+internal suspend fun sendWithCopyLimit(
+    current: () -> Boolean,
+    waitForLimit: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    submit: suspend (refused: (ULong?) -> Unit) -> Boolean,
+): Boolean {
+    repeat(3) { attempt ->
+        if (!current()) return false
+        var pause: Long? = null
+        val accepted = submit { after ->
+            val requested = after ?: 5_000uL
+            if (requested <= 30_000uL) pause = maxOf(5_000L, requested.toLong()) + 200L
+        }
+        if (accepted) return true
+        val delayMillis = pause ?: return false
+        if (attempt == 2 || !current()) return false
+        waitForLimit(delayMillis)
+    }
+    return false
+}
