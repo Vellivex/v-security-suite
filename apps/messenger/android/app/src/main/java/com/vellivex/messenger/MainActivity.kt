@@ -1456,6 +1456,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val draft = editor.text
     var showFormatting by remember(editor) { mutableStateOf(false) }
     var showSchedule by remember(editor) { mutableStateOf(false) }
+    var together by remember(editor, room?.members, room?.contactKeyChanged, state.verification?.userId) {
+        mutableStateOf<TogetherSession?>(null)
+    }
     var showPoll by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showMembers by remember(state.selectedRoomId) { mutableStateOf(false) }
     var confirmExit by remember(state.selectedRoomId, state.selectedRoom?.membership) { mutableStateOf<MessengerMembership?>(null) }
@@ -1585,7 +1588,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val localReader = rememberLocalTextReader(state)
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
-        !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
+        together == null && !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
             LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
@@ -1637,6 +1640,40 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         if (privateContact && room.canUsePrivateContact()) PrivateContactDialog(inbox, room) { privateContact = false }
         if (coloursOpen) ChatColours(inbox, room.id) { coloursOpen = false }
         if (shareProfile && room.peerId != null && state.canSend) ShareProfileDialog(inbox, room) { shareProfile = false }
+    }
+    val canUseTogether = state.canSend && account != null && room != null && !room.selfNotes &&
+        !room.contactKeyChanged && state.verification == null && !localReader.active &&
+        media?.openedId == null && media?.shares?.routed == null && packageDraft == null &&
+        sharedPage == null && replyTo == null && messengerTransferName(draft) == null
+    val threads = remember(canUseTogether, state.messages) {
+        if (canUseTogether) togetherThreads(state.messages) else emptyList()
+    }
+    fun startTogether(thread: TogetherThread? = null) {
+        if (canUseTogether && !state.busy && editor.text == draft)
+            together = TogetherSession(editor.revision, draft).also { if (thread != null) it.open(thread) }
+    }
+    if (!canUseTogether && together != null) SideEffect { together = null }
+    if (canUseTogether) together?.let { active ->
+        val ready = editor.revision === active.revision && editor.text == active.original &&
+            !state.busy && media?.transferring != true && effectiveTimer != null && session == drafts?.generation
+        TogetherDialog(active, threads, state.messages, ready, effectiveTimer?.duration != null,
+            close = { together = null }, jump = { event ->
+                val position = state.messages.indexOfFirst { it.id == event && it.togetherVisible() }
+                together = null
+                if (position >= 0) {
+                    searchAnchor = event to latestMessage?.id
+                    goToPinnedMessage(position)
+                }
+            }, place = { text ->
+                if (ready && active === together && active.revision === editor.revision && editor.text == active.original &&
+                    session == drafts?.generation && (active.replaces || editor.text.isEmpty()) &&
+                    text.isNotBlank() && text.encodeToByteArray().size <= 4096 && messengerTransferName(text) == null &&
+                    (effectiveTimer?.duration == null || togetherCard(text) == null)) {
+                    editor.text = text
+                    lastEditAt = 0L
+                    together = null
+                }
+            })
     }
     val pattern = if (inbox?.value?.wallpapers?.get(roomId) == null) Modifier.conversationBackdrop() else Modifier
     val display = androidx.compose.ui.platform.LocalConfiguration.current
@@ -1704,6 +1741,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Conversation options") }
                 DropdownMenu(expanded = options, onDismissRequest = { options = false },
                     shape = RoundedCornerShape(20.dp), containerColor = VxRaised) {
+                    if (canUseTogether) DropdownMenuItem(colors = vxMenuItemColors(),
+                        text = { Text("Together · play & plan") },
+                        leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) },
+                        enabled = !state.busy, onClick = { options = false; startTogether() })
                     if (actions != null) {
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
                             leadingIcon = { Icon(Icons.Outlined.Star, null, tint = Accent) },
@@ -1950,6 +1991,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 Text(transfer, fontWeight = FontWeight.SemiBold)
                                 TextButton(onClick = { openPackage(msg.text) }) { Text("Open in Hardened tools") }
                             } else StyledChatText(msg.text)
+                            if (canUseTogether && !searching && msg.togetherVisible() && "\nVX1 " in msg.text)
+                                threads.firstOrNull { it.contains(msg.id) }?.let { thread ->
+                                    TogetherBubble(thread) { startTogether(thread) }
+                                }
                             if (attachment == null && transfer == null && msg.location == null && msg.poll == null &&
                                 !msg.callRecord && msg.expiresAt == null && !msg.text.contains("||")) MessengerSiteCard(msg.text, msg.sitePreview)
                             if (!msg.own && msg.groupRequest != null && activityRepository != null)
