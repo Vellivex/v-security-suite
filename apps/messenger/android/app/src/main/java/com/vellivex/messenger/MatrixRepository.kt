@@ -2665,6 +2665,12 @@ class MatrixRepository internal constructor(
                     }
                     c.verification.setDelegate(verificationDelegate(c))
                     // SDK notifications can be cached or out of order. They only trigger an authoritative read.
+                    c.setupObserver = client.subscribeToCustomToDeviceMessages(listOf(AUTOMATIC_SETUP_REPLY),
+                        object : org.matrix.rustcomponents.sdk.ToDeviceMessageListener {
+                            override fun onMessage(message: org.matrix.rustcomponents.sdk.ToDeviceMessage) {
+                                receiveSetupReply(c,message)
+                            }
+                        })
                     c.ignoreObserver = client.subscribeToIgnoredUsers(object : org.matrix.rustcomponents.sdk.IgnoredUsersListener {
                         override fun call(ignoredUserIds: List<String>) { c.nextBlockRead = 0L }
                     })
@@ -3060,7 +3066,7 @@ class MatrixRepository internal constructor(
             val before = c.automatic[id]?.checked
             val after = eligible[id]
             if (after == null || (before != null &&
-                    (!sameRoomRoster(before,after) || before.contactKeyRevision != after.contactKeyRevision))) {
+                    (!sameRoomRoster(before,after) || before.canPost != after.canPost || before.contactKeyRevision != after.contactKeyRevision))) {
                 c.automatic.remove(id)?.close()
             }
         }
@@ -3341,6 +3347,43 @@ class MatrixRepository internal constructor(
     private fun channels(c: Connection, info: MessengerRoom) =
         c.automatic.computeIfAbsent(info.id) { AutomaticChannels(c.client.userId(),it) }
 
+    // A read-only member can acknowledge a joined sender's setup over Olm.
+    // This check is never used as authorisation to post to a room.
+    private suspend fun checkSetupMembership(c: Connection, info: MessengerRoom) {
+        if (info.canPost) return checkCanSendTo(c,info,!info.selfNotes)
+        check(info.isGroup && info.canReadHistory && isNotificationRoom(info))
+        requireRoom(c,info.id).use { room ->
+            val current = checkNotNull(roomSnapshot(c,room))
+            check(!current.canPost && isNotificationRoom(current) &&
+                sameRoomRoster(info,current) && current.contactKeyRevision == info.contactKeyRevision &&
+                room.latestEncryptionState() == EncryptionState.ENCRYPTED)
+        }
+    }
+
+    private fun receiveSetupReply(c: Connection, message: org.matrix.rustcomponents.sdk.ToDeviceMessage) {
+        if (connection !== c || message.eventType != AUTOMATIC_SETUP_REPLY) return
+        val from = attestedConferenceSender(message) { it.user in c.firstContacts } ?: return
+        val (room,packet) = readSetupReply(message.content,from.user,c.client.userId()) ?: return
+        val channel = c.automatic[room] ?: return
+        scope.launch {
+            try {
+                if (!automaticActive(c) || c.automatic[room] !== channel || from.user in c.safety.policy.blocked) return@launch
+                val info = state.value.rooms.singleOrNull { it.id == room } ?: return@launch
+                val checked = channel.checked ?: return@launch
+                if (!info.isGroup || !info.canPost || !isNotificationRoom(info) ||
+                    !sameRoomRoster(checked,info) || checked.contactKeyRevision != info.contactKeyRevision ||
+                    from.user !in info.automaticPeers(channel.owner)) return@launch
+                // Validate the SDK-attested device against this room's signed
+                // and pinned directory. Never create a conversation from a reply.
+                val received = channel.change { sessions ->
+                    sessions[from.user]?.acceptSetupReply(packet,from.user,from.device,System.currentTimeMillis()) == true
+                }
+                if (received) scheduleAutomatic(c,info,from.user)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { /* Invalid or expired setup cannot authorise delivery. */ }
+        }
+    }
+
     private suspend fun bindAutomatic(c: Connection, info: MessengerRoom, peers: Set<String>,
         fresh: Boolean): AutomaticChannels {
         check(automaticActive(c) && isNotificationRoom(info))
@@ -3352,7 +3395,7 @@ class MatrixRepository internal constructor(
         if (!fresh && checked != null && sameRoomRoster(checked,info) &&
             checked.contactKeyRevision == info.contactKeyRevision &&
             (if (info.selfNotes) channel.ready(emptySet()) else peers.all(channel::has))) return channel
-        checkCanSendTo(c,info,!info.selfNotes)
+        checkSetupMembership(c,info)
         val api = MessengerSafetyHttp(auth,c.client.session())
         if (info.selfNotes) {
             suspend fun own(): String = c.client.encryption().use { enc ->
@@ -3373,7 +3416,7 @@ class MatrixRepository internal constructor(
             }
             for ((peer,code) in codes) check(sdkContactCode(c,peer,false)?.qr == code.qr)
             check(automaticActive(c))
-            checkCanSendTo(c,info,true)
+            checkSetupMembership(c,info)
             for ((peer,pair) in pairs) {
                 try { sessionStore.protectedStore(c.storeId,automaticTrustRoom(peer)).pinAutomaticTrust(pair) }
                 catch (failure: Exception) {
@@ -3437,8 +3480,23 @@ class MatrixRepository internal constructor(
     private suspend fun advanceAutomatic(c: Connection, info: MessengerRoom, room: Room,
         channel: AutomaticChannels, peers: Set<String>) {
         repeat(3) {
-            val outgoing = channel.controls(peers,System.currentTimeMillis())
+            val outgoing = channel.controls(peers,System.currentTimeMillis(),repliesOnly = !info.canPost)
             if (outgoing.isEmpty()) return
+            if (!info.canPost) {
+                check(info.isGroup)
+                checkSetupMembership(c,info)
+                for (packet in outgoing) {
+                    val peer = packet.recipient
+                    val device = channel.change { it.getValue(peer).pair.other }
+                    check(automaticActive(c) && channel === c.automatic[info.id] &&
+                        peer !in c.safety.policy.blocked && device.isNotBlank() && device != "*")
+                    val reply = c.client.sendEncryptedToDeviceMessage(AUTOMATIC_SETUP_REPLY,
+                        mapOf(peer to listOf(device)),packet.setupReply(info.id))
+                    check(reply.failures.isEmpty())
+                    channel.sent(listOf(packet))
+                }
+                return@repeat
+            }
             for ((json,packets) in automaticBatches(outgoing)) {
                 checkCanSendTo(c,info,true)
                 check(automaticActive(c) && channel === c.automatic[info.id])
@@ -3452,7 +3510,7 @@ class MatrixRepository internal constructor(
     // second set of keys. Neither waiting nor retrying posts any chat content.
     private fun scheduleAutomatic(c: Connection, info: MessengerRoom, peer: String? = null,
         incoming: AutomaticEvent? = null, device: String? = null) {
-        if (!automaticActive(c) || !isNotificationRoom(info) || !info.canPost) return
+        if (!automaticActive(c) || !isNotificationRoom(info) || (!info.canPost && !info.isGroup)) return
         val channel = channels(c,info)
         val now = android.os.SystemClock.elapsedRealtime()
         if (peer == null && (now < channel.nextCheck || !channel.work.compareAndSet(false,true))) return
@@ -5932,6 +5990,7 @@ class MatrixRepository internal constructor(
             old.historyRoomObserver?.apply { cancel(); close() }
             old.syncObserver?.apply { cancel(); close() }
             old.authObserver?.apply { cancel(); close() }
+            old.setupObserver?.apply { cancel(); close() }
             old.backgroundSubscriptions.values.forEach { it.cancel(); it.close() }
             old.backgroundSubscriptions.clear()
             old.inboxRedactions.values.forEach { it.cancel(); it.close() }
@@ -6424,6 +6483,7 @@ class MatrixRepository internal constructor(
         var syncObserver: TaskHandle? = null
         var historyRoomObserver: TaskHandle? = null
         val historyRoomsReady = MutableStateFlow(false)
+        var setupObserver: TaskHandle? = null
         var ignoreObserver: TaskHandle? = null
         var blockWatch: Job? = null
         var blocksReady = false

@@ -10,6 +10,8 @@ The new format requires one current, signed device per account. Extra devices, s
 
 New text, replies, edits, polls, reactions, locations, attachment details and call invitations use the automatic session. The old manual setup screen is retired. An eligible untimed first text can wait on the sender's phone for the other phone to finish connecting. Review or cancel it in **Scheduled messages**. The queue checks the audience and timers again. A pending message older than 24 hours is held. A send with an unknown outcome needs review. Calls, previews, timed messages and files require the recipients' sessions to be ready when sent.
 
+In a group where only admins can post, readers reply to setup requests through encrypted device messages. Those replies cannot carry chat content. Change the text size under **Chat appearance**. The app asks Android keyboards to skip personalised learning in its own text fields. Keyboards decide whether to honour this request. Android notification replies use a separate system field.
+
 ## What to test
 
 1. Start a direct chat with no code comparison. Exchange text both ways, reply, edit, react, send a timed message, then close and reopen both apps. Confirm there is no setup message in the conversation.

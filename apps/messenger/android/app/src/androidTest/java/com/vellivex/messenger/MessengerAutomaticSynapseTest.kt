@@ -97,6 +97,70 @@ class MessengerAutomaticSynapseTest {
         }
     }
 
+    @Test fun restrictedGroupExchangesKeysWithoutGivingReadersPostingRights() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val run = UUID.randomUUID().toString().take(12)
+        val names = listOf("writer","reader1","reader2").map { "restricted-$run-$it" }
+        val clients = names.map { MatrixRepository(context,sessionNamespace = it) }
+        val owner = clients.first()
+        val readers = clients.drop(1)
+        try {
+            for ((index,client) in clients.withIndex()) {
+                fixture.signIn(client,names[index] + "@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+                withTimeout(60_000) {
+                    client.state.first { it.recovery == MessengerRecovery.Ready &&
+                        it.connection == MessengerConnection.Synced }
+                }
+            }
+            val actor = checkNotNull(owner.state.value.userId)
+            for (reader in readers) {
+                val contact = directRoom(owner,reader)
+                assertTrue(owner.openRoom(contact))
+                awaitAutomaticContact(owner,contact)
+            }
+            val group = checkNotNull(owner.createGroup("Read only $run",readers.map { checkNotNull(it.state.value.userId) }))
+            withTimeout(60_000) { owner.state.first { view -> view.rooms.any { it.id == group && it.members.size == 3 } } }
+            assertTrue(owner.openRoom(group))
+            val permissions = checkNotNull(owner.groupDetails(group))
+            assertTrue(owner.editGroup(permissions,GroupChange(GroupEdit.AdminPosting)))
+            withTimeout(60_000) {
+                while (owner.groupDetails(group)?.roles?.restricted != true) delay(300L)
+            }
+            for (reader in readers) {
+                withTimeout(60_000) { reader.state.first { view ->
+                    view.rooms.any { it.id == group && it.membership == MessengerMembership.Invited }
+                } }
+                assertTrue(reader.joinRoom(group))
+                assertTrue(reader.openRoom(group))
+                withTimeout(60_000) { reader.state.first {
+                    it.selectedRoom?.let { room -> room.id == group && !room.canPost &&
+                        room.membership == MessengerMembership.Joined } == true
+                } }
+            }
+            withTimeout(90_000) { owner.state.first { view ->
+                view.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined } == 3
+            } }
+            awaitAutomaticContact(owner,group)
+            val body = "Protected announcement $run"
+            assertTrue(owner.sendMessage(body))
+            for (reader in readers) {
+                expectProtected(reader,actor,body)
+                assertFalse(reader.state.value.canSend)
+                assertFalse(reader.sendMessage("reader post $run"))
+                assertNull(reader.state.value.verification)
+            }
+            assertFalse(owner.state.value.messages.any { it.text == "reader post $run" })
+        } finally {
+            clients.forEach { it.close() }
+            for (namespace in names) {
+                MessengerSessionStore(context,namespace).clear()
+                MessengerAlertPreferences(context,namespace).clearForSignOut()
+            }
+        }
+    }
+
     private suspend fun expectProtected(client: MatrixRepository, sender: String, text: String): MessengerMessage {
         val view = withTimeout(60_000) {
             client.state.first { state ->

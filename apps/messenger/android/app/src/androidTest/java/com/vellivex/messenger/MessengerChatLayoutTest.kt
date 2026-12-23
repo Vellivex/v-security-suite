@@ -1,5 +1,13 @@
 package com.vellivex.messenger
 
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.awaitCancellation
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
 import java.util.UUID
 
 import kotlinx.coroutines.runBlocking
@@ -13,6 +21,9 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
@@ -21,8 +32,10 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -31,8 +44,11 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -45,6 +61,91 @@ import org.junit.runner.RunWith
 class MessengerChatLayoutTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test fun privateKeyboardRequestPreservesMessageCompositionAndPinOptions() {
+        val active = AtomicReference<Pair<EditorInfo, InputConnection>?>()
+        // Act as the keyboard so this works regardless of the emulator's installed IME.
+        val keyboard = PlatformTextInputInterceptor { request, _ ->
+            val info = EditorInfo()
+            val connection = request.createInputConnection(info)
+            active.set(info to connection)
+            try { awaitCancellation() } finally { connection.closeConnection() }
+        }
+        var showPin by mutableStateOf(false)
+        val fixture = conversation(emptyList())
+        compose.setContent {
+            InterceptPlatformTextInput(keyboard) {
+                VxTheme {
+                    if (showPin) PinField("PIN", "", {}, true, onDone = {})
+                    else Chat(state = fixture, back = {}, send = { _, _ -> }, retry = {}, verify = {}, join = {})
+                }
+            }
+        }
+        compose.onNode(hasSetTextAction()).performClick()
+        compose.waitUntil(5_000) { active.get() != null }
+        val (chat, connection) = checkNotNull(active.get())
+        assertTrue(chat.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+        assertEquals(InputType.TYPE_CLASS_TEXT, chat.inputType and InputType.TYPE_MASK_CLASS)
+        compose.runOnIdle { connection.setComposingText("あ", 1) }
+        compose.runOnIdle { connection.commitText("ありがとう", 1) }
+        compose.onNodeWithText("ありがとう").assertIsDisplayed()
+
+        compose.runOnIdle { showPin = true }
+        compose.onNode(hasSetTextAction()).performClick()
+        compose.waitUntil(5_000) { active.get()?.first?.let { it !== chat } == true }
+        val pin = checkNotNull(active.get()).first
+        assertTrue(pin.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0)
+        assertEquals(InputType.TYPE_CLASS_NUMBER, pin.inputType and InputType.TYPE_MASK_CLASS)
+        assertEquals(InputType.TYPE_NUMBER_VARIATION_PASSWORD, pin.inputType and InputType.TYPE_MASK_VARIATION)
+        assertEquals(EditorInfo.IME_ACTION_DONE, pin.imeOptions and EditorInfo.IME_MASK_ACTION)
+    }
+
+    @Test fun messageTextSizesKeepPlainAndFormattedBodiesWrapping() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = MatrixRepository(context, "appearance-" + UUID.randomUUID())
+        var inbox by mutableStateOf<InboxController?>(null)
+        var formatted by mutableStateOf(true)
+        var picker by mutableStateOf(false)
+        val body = "Words wrap across several lines."
+        fun layout(): TextLayoutResult {
+            val results = mutableListOf<TextLayoutResult>()
+            val visible = if (formatted) body else "**$body**"
+            compose.onNodeWithText(visible).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
+            return results.single()
+        }
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalInbox provides inbox) {
+                    Box(Modifier.width(140.dp).verticalScroll(rememberScrollState())) {
+                        StyledChatText("**$body**", formatted)
+                    }
+                    if (picker) ChatColours(checkNotNull(inbox), "!room:example.test") { picker = false }
+                }
+            }
+            val baseline = layout().layoutInput.style
+            assertEquals(16.sp, baseline.fontSize)
+            assertEquals(23.sp, baseline.lineHeight)
+            for (size in MessageTextSize.entries) {
+                compose.runOnIdle {
+                    inbox = InboxController("@local:example.test", repository, PersonalInbox(messageTextSize = size)) {
+                        error("Rendering should never write settings")
+                    }
+                }
+                for (markup in listOf(true, false)) {
+                    compose.runOnIdle { formatted = markup }
+                    val result = layout()
+                    assertEquals(size.fontSp.sp, result.layoutInput.style.fontSize)
+                    assertEquals(size.lineSp.sp, result.layoutInput.style.lineHeight)
+                    assertEquals(baseline.color, result.layoutInput.style.color)
+                    assertTrue(result.lineCount > 1 && !result.hasVisualOverflow)
+                }
+                compose.runOnIdle { picker = true }
+                compose.onNodeWithText(size.label).performScrollTo().assertIsSelected().performClick()
+                compose.onNodeWithText("Chat appearance").assertDoesNotExist()
+            }
+        } finally { runBlocking { repository.close() } }
+    }
 
     @Test fun automaticProtectionDistinguishesSetupReadinessAndEarlierMessages() {
         val earlier = message(1)

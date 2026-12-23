@@ -31,7 +31,7 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
     val errors = CompletableDeferred<String>()
     val browsers = users.indices.map { index -> MessengerGroupCallWebView(false, {}, { errors.complete("media at seat $index") }) }
     val views = mutableListOf<WebView>()
-    val counts = IntArray(3)
+    val counts = IntArray(3) { -1 }
     val sessions = mutableListOf<Job>()
     var hangingUp = false
     val activity = ActivityScenario.launch(ComponentActivity::class.java)
@@ -84,13 +84,18 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
             val state = withTimeout(30_000) { clients[index].state.first { current(it) != null } }
             return requireNotNull(current(state))
         }
-        join(1, invitation(1))
+        val pendingCall = invitation(1)
+        join(1, pendingCall)
         withTimeout(35_000) {
-            while (withContext(Dispatchers.Main) { counts[1] < 2 }) {
+            while (withContext(Dispatchers.Main) { counts[0] < 0 || counts[1] < 0 }) {
                 if (errors.isCompleted) error(errors.await())
                 delay(90)
             }
         }
+        check(withContext(Dispatchers.Main) { counts[0] == 0 && counts[1] == 0 })
+        check(clients.none { client -> client.state.value.messages.any { message ->
+            message.groupCallEvent?.let { !it.isInvitation && it.call == pendingCall.call } == true
+        } }) { "An acceptance was published before the last phone registered" }
         for (view in views) check(groupJs(view, "window.testStreams.length===0 && window.testLinks.length===0") == "true") {
             "The microphone or a peer connection opened before all three people accepted"
         }
@@ -111,6 +116,9 @@ internal suspend fun exerciseVerifiedGroupVoiceMedia(context: Context, clients: 
                 if (media.all { it == "true" }) break
                 delay(120)
             }
+        }
+        check(withContext(Dispatchers.Main) { counts.all { it == 3 } }) {
+            "Media started without three authenticated device echoes on each phone"
         }
         // Check both outgoing audio senders. The other two participants must still be unmuted.
         for ((index, view) in views.withIndex()) {

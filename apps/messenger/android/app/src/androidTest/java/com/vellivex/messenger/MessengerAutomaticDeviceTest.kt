@@ -50,6 +50,46 @@ internal fun pairedAutomaticSessions(owner: String, peer: String, room: String):
 }
 
 class MessengerAutomaticDeviceTest {
+    @Test fun readOnlyGroupSetupAcceptsOnlyAddressedControlsFromTheCurrentMemberDevice() {
+        for (reverse in listOf(false,true)) {
+            val (a,b) = newSessions()
+            val (admin,reader) = if (reverse) b to a else a to b
+            assertFalse(reader.hasPeerOffer)
+            repeat(4) {
+                admin.next(CLOCK)?.let { control ->
+                    admin.delivered(control)
+                    reader.ingest(listOf(control.event()),CLOCK)
+                }
+                assertTrue(reader.hasPeerOffer)
+                reader.next(CLOCK)?.let { control ->
+                    val from = reader.pair.owner
+                    val to = admin.pair.owner
+                    val wire = control.setupReply(ROOM)
+                    val (room,packet) = requireNotNull(readSetupReply(wire,from,to))
+                    assertEquals(ROOM,room)
+                    assertNull(readSetupReply(wire,to,from))
+                    assertNull(readSetupReply(wire,from,"@else:test"))
+                    assertNull(readSetupReply(JSONObject(wire).put("message","forbidden").toString(),from,to))
+                    assertFalse(admin.acceptSetupReply(packet,from,"different",CLOCK))
+                    assertFalse(admin.acceptSetupReply(packet,to,reader.pair.mine,CLOCK))
+                    assertTrue(admin.acceptSetupReply(packet,from,reader.pair.mine,CLOCK))
+                    reader.delivered(control)
+                }
+            }
+            assertTrue(admin.ready && reader.ready)
+            val post = admin.seal(JSONObject().put("body","admin message"),CLOCK,Long.MAX_VALUE)
+            admin.delivered(post)
+            val event = post.event()
+            reader.ingest(listOf(event),CLOCK)
+            assertEquals("admin message",reader.clear(event,CLOCK)?.get("body"))
+            val forbidden = reader.seal(JSONObject().put("body","not setup"),CLOCK,Long.MAX_VALUE)
+            assertTrue(runCatching { forbidden.setupReply(ROOM) }.isFailure)
+            assertFalse(admin.acceptSetupReply(forbidden,reader.pair.owner,reader.pair.mine,CLOCK))
+            assertNull(readSetupReply(JSONObject().put("room",ROOM).put("setup",JSONObject(forbidden.content()))
+                .toString(),reader.pair.owner,admin.pair.owner))
+        }
+    }
+
     @Test fun simultaneousOffersThenAlternatingSendsSurviveStateReloads() {
         var (a,b) = pairedAutomaticSessions(BOB,ANNE,ROOM)
         for (i in 1..24) {

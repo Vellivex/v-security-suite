@@ -7,6 +7,7 @@ internal fun MessengerRoom.automaticStatus(connected: Boolean): String? {
     if (!encrypted || !peerVerified || contactKeyChanged || contactComparison.requiresCheck ||
         membership != MessengerMembership.Joined) return null
     return when {
+        isGroup && !canPost -> "Only admins can post"
         !automaticReady && !connected -> "Waiting for connection"
         !automaticReady -> "Setting up encryption…"
         selfNotes -> "Encrypted on this phone"
@@ -20,6 +21,7 @@ internal fun MessengerRoom.protectionExplanation(connected: Boolean): String = w
     contactComparison.requiresCheck || contactKeyChanged -> "Sending is paused. Review the contact security code."
     !peerVerified && isGroup -> "Encryption is paused. Check the group members."
     !peerVerified -> "Encryption is paused. Review this contact’s keys."
+    isGroup && !canPost -> "Your phone exchanges keys with each sender automatically. You can read protected announcements. Only admins can post."
     !automaticReady && !connected -> "Reconnect to finish setting up encryption."
     !automaticReady && selfNotes -> "This phone is preparing the local encryption key for your notes."
     !automaticReady && isGroup -> "Encryption starts automatically when each joined member’s phone connects with a compatible version. Messages wait for every key."

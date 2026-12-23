@@ -43,6 +43,7 @@ internal suspend fun runMessengerGroupCall(
             }
         }
         val call = invitation.call
+        val identities = room.members.associate { it.userId to it.contactRevision }
         // The invitation identifies the call type. The WebView's own grant controls local capture.
         val consent = JSONObject().put("microphone", true).put("camera", browser.video)
             .put("receiveOnly", video && !browser.video).put("muted", startMuted).put("stun", allowStun && !relayOnly)
@@ -51,9 +52,13 @@ internal suspend fun runMessengerGroupCall(
             .put("mediaRelay", mediaRelay).put("relayOnly", relayOnly))
         val contribution = withTimeout(10_000) { browser.contribution.await() }
         val own = checkedGroupCallContribution(call, self, device, contribution)
+        check(call.current())
         withContext(Dispatchers.IO) { relay.accept(own) }
-        check(repository.sendGroupCallEvent(own))
-
+        // A phone waking to a cached invitation must receive all three acceptances live.
+        // Register public seats first. The lease only schedules the send, never authenticates
+        // an acceptance or supplies a media key. Keep every observed seat fixed for this call.
+        var registered = emptyMap<String, GroupCallDevice>()
+        var published = false
         val accepted = mutableMapOf<String, GroupCallDevice>()
         val media = mutableMapOf<String, String>()
         val received = mutableSetOf<String>()
@@ -62,13 +67,26 @@ internal suspend fun runMessengerGroupCall(
             currentCoroutineContext().ensureActive()
             val freshRoom = requireNotNull(repository.checkedGroupCallRoom(roomId))
             require(repository.state.value.selectedRoomId == roomId && call.binding.matches(freshRoom))
+            require(freshRoom.members.all { it.contactRevision == identities[it.userId] })
             val snapshot = call.binding.snapshot(freshRoom)
             val lease = withContext(Dispatchers.IO) { relay.lease(call) }
             require(lease.devices[self] == GroupCallDevice(self, device, requireNotNull(own.publicKey)))
-            require(accepted.all { (user, seat) -> lease.devices[user] == seat })
+            require(registered.all { (user, seat) -> lease.devices[user] == seat })
+            registered = lease.devices
             browser.command("lease", JSONObject().put("room", snapshot))
             if (!started) {
                 check(call.current())
+                if (!published) {
+                    if (registered.size < 3) {
+                        onAccepted(0)
+                        delay(1400L)
+                    } else {
+                        // Recheck membership and lease after sending, before processing SDK echoes.
+                        check(repository.sendGroupCallEvent(own))
+                        published = true
+                    }
+                    continue
+                }
                 for (message in repository.state.value.messages) {
                     val event = message.groupCallEvent ?: continue
                     if (event.isInvitation || event.call != call) continue

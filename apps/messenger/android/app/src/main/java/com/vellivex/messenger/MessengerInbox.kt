@@ -44,6 +44,13 @@ private fun JSONArray.strings() = List(length()) { get(it) as String }
 internal const val WALLPAPER_BYTES = 96 * 1024
 private const val WALLPAPER_BUDGET = 640 * 1024
 
+// Only message bodies change. Compose applies Android font scaling to both dimensions.
+internal enum class MessageTextSize(val key: String, val label: String, val fontSp: Int, val lineSp: Int) {
+    Smaller("small", "Smaller", 14, 20),
+    SystemDefault("system", "System default", 16, 23),
+    Larger("large", "Larger", 20, 29),
+}
+
 internal data class PersonalInbox(
     val folders: Map<String, Set<String>> = emptyMap(),
     val colours: Map<String, Int> = emptyMap(),
@@ -57,6 +64,7 @@ internal data class PersonalInbox(
     val folderOrder: List<String> = folders.keys.toList(),
     val folderRules: Map<String, FolderRules> = emptyMap(),
     val hideInboxPreviews: Boolean = false,
+    val messageTextSize: MessageTextSize = MessageTextSize.SystemDefault,
 ) {
     init {
         require(folders.size <= 30 && folderOrder.size == folders.size && folderOrder.toSet() == folders.keys)
@@ -117,6 +125,7 @@ internal data class PersonalInbox(
             .apply {
                 if (separateRequests) put("separateRequests", true)
                 if (hideInboxPreviews) put("hideInboxPreviews", true)
+                if (messageTextSize != MessageTextSize.SystemDefault) put("messageTextSize", messageTextSize.key)
             }
             .put("wallpapers", JSONObject(wallpapers)).toString().encodeToByteArray()
             .also { require(it.size <= 1024 * 1024) }
@@ -141,7 +150,9 @@ internal data class PersonalInbox(
                 if (data.has("contacts")) PrivateContact.read(data.getJSONObject("contacts")) else emptyMap(),
                 order, rules.keys().asSequence().associateWith { key -> FolderRules.parse(rules.getJSONObject(key)) },
                 if (data.has("hideInboxPreviews")) data.opt("hideInboxPreviews") as? Boolean
-                    ?: error("Invalid inbox preview preference") else false)
+                    ?: error("Invalid inbox preview preference") else false,
+                MessageTextSize.entries.firstOrNull { it.key == data.opt("messageTextSize") }
+                    ?: MessageTextSize.SystemDefault)
         }
     }
 }

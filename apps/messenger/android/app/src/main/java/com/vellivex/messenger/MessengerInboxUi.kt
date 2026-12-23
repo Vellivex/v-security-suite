@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +33,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -419,8 +422,25 @@ internal fun RoomInboxMenu(room: MessengerRoom, inbox: InboxController) {
 @Composable
 internal fun ChatColours(inbox: InboxController, id: String, close: () -> Unit) {
     val value = inbox.value ?: return
-    AlertDialog(onDismissRequest = close, title = { Text("Chat colours and wallpaper") },
+    AlertDialog(onDismissRequest = close, title = { Text("Chat appearance") },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (inbox.failure) Text("Could not save these settings.")
+            Text("Message text size", style = MaterialTheme.typography.titleMedium)
+            Text("Applies to all chats on this phone. Each size follows your Android font settings.")
+            Column(Modifier.selectableGroup()) {
+                for (size in MessageTextSize.entries) {
+                    val selected = value.messageTextSize == size
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .selectable(selected, enabled = !inbox.writing, role = Role.RadioButton) {
+                            if (selected) close() else inbox.save(value.copy(messageTextSize = size), close)
+                        }.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected, onClick = null, enabled = !inbox.writing)
+                        Text(size.label, Modifier.padding(start = 12.dp), fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp)
+                    }
+                }
+            }
+            HorizontalDivider(Modifier.padding(vertical = 12.dp))
+            Text("Colours and wallpaper", style = MaterialTheme.typography.titleMedium)
             Text("Wallpaper stays on this phone and is erased on sign-out.")
             TextButton(enabled = !inbox.writing && inbox.wallpaperPicker != null,
                 onClick = { close(); inbox.wallpaperPicker?.invoke() }) {
@@ -429,7 +449,6 @@ internal fun ChatColours(inbox: InboxController, id: String, close: () -> Unit) 
             if (id in value.wallpapers) TextButton(enabled = !inbox.writing, onClick = {
                 inbox.save(value.withWallpaper(id, null), close)
             }) { Text("Remove wallpaper") }
-            if (inbox.failure) Text("Could not save these settings.")
             Text("Choose the background colour and sent bubble colour for this chat.")
             palettes.forEachIndexed { i, palette ->
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp).background(palette.backdrop)

@@ -114,6 +114,7 @@ internal class AutomaticConversation private constructor(
     private val remote get() = ProtectedOffer(row.text("remote"),bound,pair.peer)
     private val cache get() = row.getJSONObject("cache")
     private val known get() = row.has("remote")
+    val hasPeerOffer get() = known
     private val session get() = row.has("session")
     val ready get() = row.opt("active") == true
     val pending get() = row.has("pending")
@@ -422,6 +423,17 @@ internal class AutomaticConversation private constructor(
                 if (expires > now) remember(packet,body,expires,false,e.id,e.toDevice,e.time)
             }
         }
+    }
+
+    // Device-addressed responses carry only the same setup protocol as the
+    // room. Never accept a content packet here or give a control a timeline ID.
+    fun acceptSetupReply(packet: AutomaticPacket, user: String, device: String, now: Long): Boolean {
+        if (now <= 0L || packet.kind !in setOf("offer","start","ack") ||
+            user != pair.peer || device != pair.other || packet.sender != user ||
+            packet.recipient != pair.owner || packet.tag != pair.tag) return false
+        trim(now)
+        receive(AutomaticEvent(packet,packet.reference,now,Long.MAX_VALUE,false),now)
+        return true
     }
 
     fun ingest(events: List<AutomaticEvent>, now: Long) {

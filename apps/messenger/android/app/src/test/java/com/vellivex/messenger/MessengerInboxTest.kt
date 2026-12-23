@@ -197,6 +197,27 @@ class MessengerInboxTest {
         assertFalse(prefs.toString().contains("Private"))
     }
 
+    @Test fun textSizeIsOptInAndDoesNotChangeOtherLocalSettings() {
+        val old = PersonalInbox(colours = mapOf(a.id to 2), hideInboxPreviews = true, separateRequests = true)
+        val data = org.json.JSONObject(old.serialize().decodeToString())
+        assertFalse(data.has("messageTextSize"))
+        assertEquals(MessageTextSize.SystemDefault, PersonalInbox.parse(old.serialize()).messageTextSize)
+        assertEquals(listOf(14, 16, 20), MessageTextSize.entries.map { it.fontSp })
+        assertEquals(listOf(20, 23, 29), MessageTextSize.entries.map { it.lineSp })
+        for (size in MessageTextSize.entries) {
+            val updated = old.copy(messageTextSize = size)
+            val restored = PersonalInbox.parse(updated.serialize())
+            assertEquals(updated, restored)
+            val reset = restored.copy(messageTextSize = MessageTextSize.SystemDefault).serialize()
+            assertFalse(org.json.JSONObject(reset.decodeToString()).has("messageTextSize"))
+            assertEquals(old, PersonalInbox.parse(reset))
+        }
+        for (bad in listOf("unknown", -1, true, org.json.JSONObject.NULL)) {
+            data.put("messageTextSize", bad)
+            assertEquals(old, PersonalInbox.parse(data.toString().encodeToByteArray()))
+        }
+    }
+
     @Test fun privateWallpapersRoundTripAndCanBeRemovedIndividually() {
         val legacy = """{"version":1,"folders":{},"colours":{},"name":"","about":"","avatar":""}"""
         val initial = PersonalInbox.parse(legacy.encodeToByteArray())

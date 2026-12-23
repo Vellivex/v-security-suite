@@ -263,7 +263,11 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
             lifecycle.withResumed {}
             runMessengerGroupCall(self, room.id, consent.request.invitation, video, consent.allowStun,
                 repository, relay, browser, consent.relayOnly, consent.startMuted) {
-                stage = if (it < 3) "Waiting for answers · $it of 3 ready" else "Connecting the three phones…"
+                stage = when (it) {
+                    0 -> "Waiting for all three phones to join…"
+                    3 -> "Connecting the three phones…"
+                    else -> "Checking devices · $it of 3 ready"
+                }
             }
         } catch (_: MissingGroupRelay) {
             finish("The private relay is unavailable. Direct calling stayed disabled.")

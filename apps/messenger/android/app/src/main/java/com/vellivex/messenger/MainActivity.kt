@@ -1796,7 +1796,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     }
                     if (actions != null) HorizontalDivider(color = Muted.copy(alpha = 0.18f))
                     if (inbox?.value != null) {
-                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat colours and wallpaper") },
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat appearance") },
                             leadingIcon = { Icon(Icons.Outlined.Settings, null, tint = Accent) }, onClick = { options = false; coloursOpen = true })
                         if (state.canSend && room.peerId != null)
                             DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Share my profile") },
@@ -1967,7 +1967,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             } else if (attachment != null) {
                                 Text(safeMediaName(attachment.name), fontWeight = FontWeight.SemiBold)
                                 Text(mediaDetails(attachment), color = Muted, fontSize = 12.sp)
-                                if (msg.text.isNotBlank()) Text(msg.text, fontSize = 16.sp, lineHeight = 23.sp)
+                                if (msg.text.isNotBlank()) StyledChatText(msg.text, formatted = false)
                                 if (media != null && room.allowsMediaRead() && msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)) {
                                     if (media.openedId == msg.id) {
                                         media.reader(msg)

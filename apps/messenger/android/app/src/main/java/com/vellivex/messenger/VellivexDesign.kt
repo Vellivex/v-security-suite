@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -21,6 +23,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
@@ -40,6 +45,18 @@ internal val VxMuted = Color(0xFFC4D6E1)
 internal val VxDisabled = Color(0xFF9BB1BF)
 internal val VxCoral = Color(0xFFFF868D)
 
+// Keep the interceptor stable so recomposition cannot restart an active keyboard session.
+// Android keyboards decide whether to honour this request to skip personalised learning.
+@OptIn(ExperimentalComposeUiApi::class)
+private val messengerKeyboard = PlatformTextInputInterceptor { request, next ->
+    next.startInputMethod(PlatformTextInputMethodRequest { info ->
+        val connection = request.createInputConnection(info)
+        info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        connection
+    })
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun VxTheme(content: @Composable () -> Unit) {
     MaterialTheme(
@@ -61,7 +78,10 @@ internal fun VxTheme(content: @Composable () -> Unit) {
         // MaterialTheme does not set LocalContentColor. Dialogs and settings
         // drawn outside a Surface must never inherit the platform black default.
         androidx.compose.runtime.CompositionLocalProvider(
-            LocalContentColor provides MaterialTheme.colorScheme.onBackground, content = content)
+            LocalContentColor provides MaterialTheme.colorScheme.onBackground,
+        ) {
+            InterceptPlatformTextInput(interceptor = messengerKeyboard, content = content)
+        }
     }
 }
 

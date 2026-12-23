@@ -6,6 +6,25 @@ import org.json.JSONObject
 
 private const val CONTROL_FIELD = "com.vellivex.setup.v1"
 private const val CONTROL_LIMIT = 41000
+internal const val AUTOMATIC_SETUP_REPLY = "com.vellivex.group.setup.v1"
+
+internal fun AutomaticPacket.setupReply(room: String): String {
+    require(kind != "data" && room.startsWith('!') && room.length in 2..255)
+    return JSONObject().put("room",room).put("setup",JSONObject(content())).toString()
+        .also { require(it.encodeToByteArray().size < CONTROL_LIMIT) }
+}
+
+internal fun readSetupReply(raw: String, from: String, to: String): Pair<String,AutomaticPacket>? {
+    if (raw.length >= CONTROL_LIMIT || raw.encodeToByteArray().size >= CONTROL_LIMIT) return null
+    return try {
+        val obj = JSONObject(raw)
+        val id = obj.get("room") as String
+        require(obj.length() == 2 && id.startsWith('!') && id.length in 2..255)
+        val packet = requireNotNull(AutomaticPacket.read(obj.getJSONObject("setup")))
+        require(packet.kind != "data" && packet.sender == from && packet.recipient == to)
+        id to packet
+    } catch (_: Exception) { null }
+}
 
 internal fun JSONObject.automaticEnvelope() = has(AUTOMATIC_FIELD) || has(CONTROL_FIELD) ||
     has(AUTOMATIC_GROUP_FIELD) || has(AUTOMATIC_NOTE_FIELD) || opt("body") == AUTOMATIC_NOTICE
@@ -140,8 +159,10 @@ internal class AutomaticChannels(val owner: String, val room: String) {
 
     @Synchronized fun readNote(body: JSONObject, now: Long) = notes?.open(body, now)
 
-    fun controls(peers: Set<String>, now: Long): List<AutomaticPacket> = change { all ->
-        peers.sorted().mapNotNull { peer -> all[peer]?.next(now)?.takeIf { it.kind != "data" } }
+    fun controls(peers: Set<String>, now: Long, repliesOnly: Boolean = false): List<AutomaticPacket> = change { all ->
+        peers.sorted().mapNotNull { peer ->
+            all[peer]?.takeIf { !repliesOnly || it.hasPeerOffer }?.next(now)?.takeIf { it.kind != "data" }
+        }
     }
 
     fun sent(packets: List<AutomaticPacket>) = change { all ->

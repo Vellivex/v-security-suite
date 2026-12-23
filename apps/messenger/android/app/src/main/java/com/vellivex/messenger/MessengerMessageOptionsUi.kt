@@ -31,11 +31,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 
 @Composable
-internal fun StyledChatText(raw: String) {
+internal fun StyledChatText(raw: String, formatted: Boolean = true) {
+    val size = LocalInbox.current?.value?.messageTextSize ?: MessageTextSize.SystemDefault
     var reveal by remember(raw) { mutableStateOf(false) }
-    val display = remember(raw, reveal) { parseChatDisplay(raw, reveal) }
+    val display = remember(raw, reveal, formatted) {
+        if (formatted) parseChatDisplay(raw, reveal) else ChatDisplay(raw, emptyList())
+    }
     if (display.spans.isEmpty()) {
-        Text(raw, fontSize = 16.sp, lineHeight = 23.sp)
+        Text(display.text, fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp)
         return
     }
     val accent = MaterialTheme.colorScheme.primary
@@ -51,7 +54,7 @@ internal fun StyledChatText(raw: String) {
             }
             addStyle(style, span.start, span.end)
         }
-    }, fontSize = 16.sp, lineHeight = 23.sp)
+    }, fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp)
     if (display.spans.any { it.style == ChatStyle.Spoiler })
         TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "Hide spoilers" else "Reveal spoilers") }
 }
