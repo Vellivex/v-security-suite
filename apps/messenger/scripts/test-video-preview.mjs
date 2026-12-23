@@ -2,9 +2,11 @@
 // No service or real devices. Route only the APK's pages, use Chromium's synthetic
 // camera/mic and exchange WebRTC descriptions in memory between browser contexts.
 import assert from 'node:assert/strict';
+import {randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 import {chromium} from 'playwright';
+import {library,media} from '../../../scripts/messenger-call-worker.mjs';
 import {groupInvitation} from '../android/app/src/main/assets/messenger-group-call/protocol.mjs';
 import {bound,envelope,knownRoom,users} from '../../../tests/fixtures/group-call/fixture.mjs';
 
@@ -27,6 +29,9 @@ async function phone(group) {
   await page.route('**/*', async route => {
     const url = new URL(route.request().url()), path = url.pathname;
     if (url.origin !== origin) return route.abort();
+    if (path === '/media-library.js' || path === '/media.js') {
+      return route.fulfill({contentType:'text/javascript',body:path === '/media-library.js' ? library : media});
+    }
     const file = path === '/' ? dir+'index.html' : path === '/controls.js' ? 'messenger-call/controls.js' :
       scripts.includes(path) ? dir+path.slice(1) : undefined;
     if (!file) return route.abort();
@@ -45,7 +50,7 @@ async function phone(group) {
       toggleVideoControls(){window.taps++;},
       contribution(raw){window.offer=JSON.parse(raw);},verified(){window.verified=true;},
       linksReady(){window.started=true;},send(raw){window.signals.push(JSON.parse(raw));},
-      failed(){window.failed=true;},failure(){window.failed=true;},
+      failed(){window.failed=true;},failure(){window.failed=true;},protectionFailure(){window.failed=true;},
     };
   });
   await page.goto(origin);
@@ -55,6 +60,7 @@ async function phone(group) {
 
 const command = (page, message) => page.evaluate(m=>window.groupCommand(JSON.stringify(m)), message);
 async function connect(pages,group,saving) {
+  const keys=pages.map(()=>randomBytes(32).toString('base64url'));
   if (group) {
     const room = knownRoom();
     const invite = envelope(users[0],room,groupInvitation(room,users[0],true));
@@ -65,14 +71,16 @@ async function connect(pages,group,saving) {
       return envelope(users[i],room,await p.evaluate(()=>window.offer));
     }));
     await Promise.all(pages.map(async p => {
-      for (const event of events) await command(p,{op:'event',event,room,device:bound(event.sender,event.content)});
+      for (const event of events) await command(p,{op:'event',event,room,device:bound(event.sender,event.content),
+        media:keys[users.indexOf(event.sender)]});
       await p.waitForFunction(()=>window.verified);
       await p.evaluate(room=>setInterval(()=>window.groupCommand(JSON.stringify({op:'lease',room})),750),room);
       await command(p,{op:'start',reduceVideo:saving});
       await p.waitForFunction(()=>window.started);
     }));
   } else {
-    for (const [i,p] of pages.entries()) await p.evaluate(([caller,save])=>window.callStart(caller,true,false,null,false,true,false,false,save),[i===0,saving]);
+    for (const [i,p] of pages.entries()) await p.evaluate(([caller,save,mediaKeys])=>
+      window.callStart(caller,true,false,null,false,true,false,false,save,mediaKeys),[i===0,saving,[keys[i],keys[1-i]]]);
   }
   // Three offers plus three answers, or accept/offer/answer for one-to-one.
   let delivered=0;

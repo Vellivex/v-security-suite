@@ -91,6 +91,10 @@ class MessengerAutomaticGroupDeviceTest {
             if (it.userId == first) it.copy(membershipEvent = "$" + "rejoined") else it
         })
         assertNull(read(JSONObject(wire), rejoined))
+        val ownChange = requireNotNull(AutomaticGroup.read(JSONObject(wire), rejoined, first, owner, "test",
+            previousLabels = setOf("$" + "join-$first")))
+        assertTrue(ownChange.historical)
+        assertFalse(ownChange.onlySenderMembershipChanged)
         val departed = room.copy(members = room.members.filter { it.userId != owner })
         val cached = requireNotNull(read(JSONObject(wire), departed))
         assertTrue(cached.historical)
@@ -99,6 +103,8 @@ class MessengerAutomaticGroupDeviceTest {
             if (it.userId == owner) it.copy(membershipEvent = "$" + "changed-label") else it
         })
         assertTrue(requireNotNull(read(JSONObject(wire), editedProfile)).historical)
+        assertTrue(requireNotNull(read(JSONObject(wire), editedProfile)).onlySenderMembershipChanged)
+        assertFalse(cached.onlySenderMembershipChanged)
         val history = requireNotNull(read(JSONObject(wire), room(first)))
         assertTrue(history.historical)
         assertNotNull(history.open(event, clear))

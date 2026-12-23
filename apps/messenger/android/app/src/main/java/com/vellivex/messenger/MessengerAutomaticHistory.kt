@@ -64,6 +64,34 @@ internal class AutomaticHistoryReceipts(
 ) {
     private val prefix = opaque(store + "\n" + room) + "."
     private val base = File(directory,DIRECTORY)
+    private val labelRecord = "automatic-labels-" + opaque(prefix)
+    private var labelChain: List<String>? = null
+
+    // Edits to our own member label replace a Matrix membership event. Retain
+    // only transitions confirmed on this installation. A new join never matches
+    // the head, even if an earlier group has exactly the same participants.
+    fun previousLabels(current: String): Set<String> = synchronized(automaticReceiptLock) {
+        val values = try {
+            labelChain ?: load(labelRecord)?.getJSONArray("events")?.let { events ->
+                require(events.length() in 2..65)
+                List(events.length()) { events.getString(it) }
+            }.orEmpty().also { labelChain = it }
+        } catch (_: Exception) { emptyList<String>() }
+        if (values.firstOrNull() == current) values.drop(1).toSet() else emptySet()
+    }
+
+    fun ownLabelChanged(before: String, after: String) = synchronized(automaticReceiptLock) {
+        require(before != after && listOf(before,after).all { it.startsWith('$') && it.length in 2..255 })
+        val events = (listOf(after,before) + previousLabels(before)).distinct().take(65)
+        val bytes = JSONObject().put("events",JSONArray(events)).toString().encodeToByteArray()
+        try { write(labelRecord,bytes); labelChain = events } finally { bytes.fill(0) }
+    }
+
+    fun leftRoom() = synchronized(automaticReceiptLock) {
+        labelChain = emptyList()
+        delete(labelRecord)
+    }
+
     private fun path(id: String): String {
         val tag = protectedDigest(prefix + id)
         val bucket = (Base64.getDecoder().decode(tag)[0].toInt() and 255).toString(16).padStart(2,'0')

@@ -125,8 +125,16 @@ class MessengerLocalSynapseTest {
 
             compareSas(alice, bob, "first attempt")
             val rejected = checkNotNull(alice.state.value.verification)
-            // Model one participant reporting a mismatch after reaching the actual SDK comparison state.
-            bob.rejectVerification()
+            // Alice approved and is now waiting for the remote MAC. Bob can
+            // still report a mismatch and both devices must persist the hold.
+            coroutineScope {
+                val approving = async { alice.confirmVerification(rejected) }
+                awaitState(alice, "Alice waiting after approval") {
+                    it.verification?.stage == MessengerVerificationStage.Waiting
+                }
+                bob.rejectVerification()
+                approving.await()
+            }
             awaitState(alice, "Alice's rejected comparison") {
                 it.verification?.stage == MessengerVerificationStage.Failed
             }
@@ -135,6 +143,12 @@ class MessengerLocalSynapseTest {
                     !it.canSend && it.selectedRoom?.peerVerified == false &&
                         it.selectedRoom?.contactComparison == ContactComparison.Disagreement
                 }
+                val store = MessengerSessionStore(context, if (client === alice) aliceNamespace else bobNamespace)
+                val saved = checkNotNull(store.read())
+                saved.storeKey.fill(0)
+                val contact = if (client === alice) bobUserId else aliceUserId
+                val code = if (client === alice) leftCode else rightCode
+                assertEquals(ContactComparison.Disagreement,store.loadComparisons(saved.storeId).compare(contact,code))
             }
             val refusedAfterMismatch = "refused after rejected comparison $runId"
             assertFalse("Alice can send after a rejected SAS", alice.sendMessage(refusedAfterMismatch))

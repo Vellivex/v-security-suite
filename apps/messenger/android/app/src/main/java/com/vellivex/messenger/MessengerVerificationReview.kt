@@ -31,6 +31,9 @@ internal class MessengerVerificationReview private constructor(
     private val pair: MessengerContactCode,
 ) {
     private var shown: MessengerVerification? = null
+    // Approval moves the dialog back to Waiting. The partner can still reject
+    // that comparison until the SDK completes this particular request.
+    val challengeShown: Boolean get() = shown != null
     var approved = false
         private set
 

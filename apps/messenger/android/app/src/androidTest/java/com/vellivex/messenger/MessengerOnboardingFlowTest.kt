@@ -211,9 +211,17 @@ class MessengerOnboardingFlowTest {
                     compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertIsDisplayed()
                     requireUnavailableOriginalEvents(device, setOf(sent.id, reply.id))
                     compose.assertOriginalRecoveryHistoryHidden(device)
-                    assertFalse("A replacement device silently reused an earlier session", device.sendMessage("Replacement handset $runId"))
-                    assertFalse("The peer silently accepted the replacement device", peer.sendMessage("Changed device $runId"))
-                    assertTrue(device.state.value.messages.none { it.text.contains(runId) })
+                    // A fresh installation can queue ordinary text while waiting for the peer.
+                    // A timed message must fail here, with no deferred attempt on either side.
+                    val replacement = "Replacement handset $runId"
+                    val changed = "Changed device $runId"
+                    assertFalse("A replacement device silently reused an earlier session",
+                        device.sendTimedText(roomId, replacement, ChatExpiry.Hour))
+                    assertFalse("The peer silently accepted the replacement device", peer.sendMessage(changed))
+                    assertTrue(requireNotNull(device.scheduledTexts(returned.userId)).isEmpty())
+                    assertTrue(requireNotNull(peer.scheduledTexts(requireNotNull(peer.state.value.userId))).isEmpty())
+                    for (client in listOf(device, peer))
+                        assertTrue(client.state.value.messages.none { it.text == changed || it.text == replacement })
                     compose.assertOriginalRecoveryHistoryHidden(device)
                 } catch (error: AssertionError) {
                     reportRestoredHistoryDiagnostics(device, activePeerEvent = reply.id, signedOutDeviceEvent = sent.id)
@@ -234,6 +242,13 @@ class MessengerOnboardingFlowTest {
                     val freshId = directRoom(device, fresh)
                     assertTrue(device.openRoom(freshId))
                     assertTrue(fresh.openRoom(freshId))
+                    compose.waitUntil(60_000L) {
+                        listOf(device, fresh).all { client ->
+                            val current = client.state.value
+                            current.selectedRoomId == freshId && current.selectedRoom?.automaticReady == true &&
+                                current.selectedRoom?.firstContact == true && current.verification == null && !current.busy
+                        }
+                    }
                     compose.waitForText("Write a message")
                     compose.field("Write a message").performTextReplacement(RECOVERED_MESSAGE)
                     compose.onNodeWithContentDescription("Send message").assertIsEnabled().performClick()
@@ -243,6 +258,7 @@ class MessengerOnboardingFlowTest {
                     assertTrue(fresh.sendMessage(RECOVERED_REPLY))
                     compose.waitForDisplayedText(RECOVERED_REPLY, compose.activity)
                     assertTrue(device.state.value.messages.single { it.text == RECOVERED_REPLY }.automaticProtected)
+                    assertTrue(requireNotNull(device.scheduledTexts(returned.userId)).isEmpty())
                     recoveredRoomFile().writeText(freshId)
                     compose.onNodeWithContentDescription("Back to messages").performClick()
                     compose.waitForText("Messages")

@@ -66,6 +66,20 @@ class MessengerAutomaticHistoryTest {
         assertFalse(history.save(message,body,Long.MAX_VALUE))
     }
 
+    @Test fun ownLabelContinuityIsLocalToThisJoinAndSurvivesRestart() {
+        val join = "$" + "joined"
+        val a = "$" + "change1"
+        val b = "$" + "change2"
+        open().ownLabelChanged(join,a)
+        open().ownLabelChanged(a,b)
+        assertEquals(setOf(join,a),open().previousLabels(b))
+        assertTrue(open().previousLabels("$" + "rejoined").isEmpty())
+        assertTrue(open("!other:test").previousLabels(b).isEmpty())
+        assertTrue(open(store = "different").previousLabels(b).isEmpty())
+        open().leftRoom()
+        assertTrue(open().previousLabels(b).isEmpty())
+    }
+
     @Test fun excludesFiniteLifetimesViewOnceCallsCommandsAndUnverifiedGroupWraps() {
         val history = open()
         val key = JSONObject().put("com.vellivex.automatic.group-key.v1",

@@ -18,6 +18,20 @@ class MessengerVerificationReviewTest {
 
     private fun start() = checkNotNull(MessengerVerificationReview.start(owner, peer, room, code))
 
+    @Test fun aFailureAfterLocalApprovalStillBelongsToTheDisplayedChallenge() {
+        val review = start()
+        assertFalse(review.challengeShown)
+        assertEquals(ChallengeUpdate.Reject, review.observe(challenge.copy(userId = owner)))
+        assertFalse(review.challengeShown)
+        assertEquals(ChallengeUpdate.Display, review.observe(challenge))
+        assertTrue(review.challengeShown)
+        assertTrue(review.approve(challenge, challenge))
+        assertTrue(review.challengeShown)
+        assertEquals(ChallengeUpdate.Repeat, review.observe(challenge.copy()))
+        assertTrue(review.challengeShown)
+        assertFalse(start().challengeShown)
+    }
+
     @Test fun callbackMustBelongToTheDisplayedRequestAndCanOnlyBeUsedOnce() {
         val review = start()
         assertEquals(ChallengeUpdate.Display, review.observe(challenge))

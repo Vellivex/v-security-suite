@@ -101,6 +101,7 @@ internal class AutomaticGroup private constructor(
     val packets: List<AutomaticPacket>,
     val historical: Boolean,
     private val wire: String,
+    val onlySenderMembershipChanged: Boolean = false,
 ) {
     override fun toString() = "AutomaticGroup(private)"
 
@@ -195,7 +196,7 @@ internal class AutomaticGroup private constructor(
         }
 
         fun read(content: JSONObject, room: MessengerRoom, owner: String, sender: String, server: String,
-            downloaded: ByteArray? = null): AutomaticGroup? {
+            downloaded: ByteArray? = null, previousLabels: Set<String> = emptySet()): AutomaticGroup? {
             return try {
                 val current = room.joinedGroup(owner)
                 require(owner.substringAfter(':') == server)
@@ -212,7 +213,8 @@ internal class AutomaticGroup private constructor(
                 // Only cached keys are usable for historical rosters, including a member
                 // leaving or changing their profile. A new member or a local leave/rejoin
                 // never gains access to an earlier roster's keys.
-                require(members[owner] == current[owner] && sender in members)
+                require(sender in members && (members[owner] == current[owner] ||
+                    members.getValue(owner) in previousLabels))
                 val peers = members.keys - sender
                 val cipher = body.get("ciphertext") as String
                 groupBytes(cipher, 30, AUTOMATIC_MAX_CONTENT + 28)
@@ -224,7 +226,8 @@ internal class AutomaticGroup private constructor(
                     packet
                 }
                 AutomaticGroup(owner, sender, groupBinding(room.id, sender, members), cipher, packets,
-                    members != current, wire)
+                    members != current, wire, members != current && owner != sender && sender in current &&
+                        members - sender == current - sender)
             } catch (_: Exception) { null }
         }
     }
