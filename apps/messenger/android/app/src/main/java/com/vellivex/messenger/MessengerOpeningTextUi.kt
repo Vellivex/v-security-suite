@@ -144,7 +144,7 @@ internal fun PrivateTextButton(reader: LocalTextReader, state: MessengerState, r
 }
 
 @Composable
-internal fun ReadingTimerDialog(limit: ChatExpiry?, selected: ChatExpiry?, saving: Boolean, error: String?,
+internal fun ReadingTimerDialog(limit: ChatExpiry?, selected: ChatExpiry?, saving: Boolean, error: String?, group: Boolean = false,
     choose: (ChatTimerChoice) -> Unit, close: () -> Unit) {
     AlertDialog(onDismissRequest = { if (!saving) close() }, title = { Text("After reading") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -152,7 +152,8 @@ internal fun ReadingTimerDialog(limit: ChatExpiry?, selected: ChatExpiry?, savin
             Text(if (limit == null) "Unread texts wait unless the sender set an earlier deadline."
                 else "Your ${limit.label} limit still runs from delivery to the server, even while unread. Earlier sender deadlines also apply.",
                 style = MaterialTheme.typography.bodyMedium)
-            Text("Only on this phone. Reconnect and verify this contact to start reading. Your read receipt setting is separate. Other devices and older apps may keep copies. Signing out clears local timers.",
+            Text(if (group) "Only on this phone. Reconnect and verify the group to start reading. Texts from members who have left stay covered. Your read receipt setting is separate. Signing out clears local timers."
+                else "Only on this phone. Reconnect and verify this contact to start reading. Your read receipt setting is separate. Other devices and older apps may keep copies. Signing out clears local timers.",
                 style = MaterialTheme.typography.bodySmall)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Text("After reading · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
@@ -170,12 +171,13 @@ internal fun ReadingTimerDialog(limit: ChatExpiry?, selected: ChatExpiry?, savin
 }
 
 @Composable
-internal fun WaitingTimedText(id: String, attempt: Int, retry: () -> Unit) {
+internal fun WaitingTimedText(id: String, attempt: Int, group: Boolean = false, retry: () -> Unit) {
     var delayed by remember(id, attempt) { mutableStateOf(false) }
     LaunchedEffect(id, attempt) { delay(2_000L); delayed = true }
     Text("Timed text", color = VxSky, style = MaterialTheme.typography.labelLarge)
     if (delayed) {
-        Text("Keep this text in view. Check your connection, verified contact and phone storage.",
+        Text(if (group) "Keep this text in view. Check your connection, group verification and phone storage. The sender must still be a member."
+            else "Keep this text in view. Check your connection, verified contact and phone storage.",
             style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = retry) { Text("Try reading again") }
     }

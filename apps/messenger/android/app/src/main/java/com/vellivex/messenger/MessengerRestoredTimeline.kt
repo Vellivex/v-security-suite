@@ -23,7 +23,7 @@ internal fun MessengerRoom.historyTrustCurrent(owner: String, verifying: String?
 
 /** Apply the same room and sender checks to the archive browser, local combination and chat rows. */
 internal class RestoredRoomAccess private constructor(
-    private val room: MessengerRoom, private val senders: Set<String>, private val policy: MessengerSafetyPolicy,
+    private val owner: String, private val room: MessengerRoom, private val senders: Set<String>, private val policy: MessengerSafetyPolicy,
 ) {
     fun allows(row: HistoryLine) =
         row.room == room.id && row.attachment?.viewOnce != true && messengerTransferName(row.body) == null &&
@@ -31,7 +31,7 @@ internal class RestoredRoomAccess private constructor(
 
     fun allows(sender: String, event: String, time: Long, media: Boolean): Boolean {
         if (sender !in senders || !policy.allows(room.id, sender, event, time)) return false
-        return sender != room.peerId || !policy.incomingTimers.protectedAt(room.id, time, media)
+        return !room.timerIncoming(owner, sender) || !policy.incomingTimers.protectedAt(room.id, time, media)
     }
 
     companion object {
@@ -46,7 +46,7 @@ internal class RestoredRoomAccess private constructor(
                 room.peerId != null -> setOf(owner, room.peerId)
                 else -> return null
             }
-            return RestoredRoomAccess(room, senders, policy)
+            return RestoredRoomAccess(owner, room, senders, policy)
         }
     }
 }
@@ -64,27 +64,111 @@ internal fun HistoryIndex.chatRows(
     }.sortedBy { it.time }
 }
 
-/** Preserve server order, including pending deliveries. The archived side is chronological. */
-internal fun chatTimeline(
-    live: List<MessengerMessage>, restored: List<HistoryLine>, seenLive: Set<String> = emptySet(),
-): List<ChatTimelineItem> {
-    if (restored.isEmpty()) return live.map { ChatTimelineItem.Live(it) }
-    val current = live.mapTo(hashSetOf()) { it.id }
-    return buildList {
-        var n = 0
-        fun appendBefore(time: Long) {
-            while (n < restored.size && restored[n].time <= time) {
-                val line = restored[n++]
-                if (line.id !in current && line.id !in seenLive) add(ChatTimelineItem.Restored(line))
+/**
+ * Build this index once off the main thread. The lazy list can then address the
+ * first or last of 50,000 archived rows without rebuilding 50,000 bubbles for each
+ * receipt, edit or live reply. A live timeline is never reordered, even if the
+ * timestamp on a pending send is earlier than its predecessor.
+ */
+internal class RestoredTimelineRows(
+    private val sorted: List<HistoryLine>, checkActive: () -> Unit = {},
+) {
+    private val positions = hashMapOf<String, Int>()
+    private val copies = ArrayList<ChatTimelineItem.Restored>(sorted.size)
+    init {
+        for ((i, row) in sorted.withIndex()) {
+            checkActive()
+            // readHistoryIndex rejects repeated event IDs in the same room.
+            // Also reject ambiguous input here, before it can become a lazy-list key.
+            if (positions.put(row.id, i) != null || (i > 0 && sorted[i - 1].time > row.time)) {
+                positions.clear()
+                break
+            }
+            copies.add(ChatTimelineItem.Restored(row))
+        }
+    }
+
+    fun merge(live: List<MessengerMessage>, seen: Set<String> = emptySet()): List<ChatTimelineItem> {
+        if (positions.isEmpty()) return live.map { ChatTimelineItem.Live(it) }
+        val suppressed = hashSetOf<Int>()
+        fun suppress(id: String) {
+            positions[id]?.let { suppressed.add(it) }
+            if (id.startsWith("restored:")) positions[id.removePrefix("restored:")]?.let { suppressed.add(it) }
+        }
+        seen.forEach(::suppress)
+        live.forEach { suppress(it.id) }
+        val hidden = suppressed.toIntArray().apply { sort() }
+        val messages = live.map { ChatTimelineItem.Live(it) }
+        val insertions = IntArray(live.size)
+        var reached = 0
+        var skipped = 0
+        for ((i, message) in live.withIndex()) {
+            var end = sorted.size
+            while (reached < end) {
+                val mid = (reached + end) ushr 1
+                if (sorted[mid].time <= message.timestampMillis) reached = mid + 1 else end = mid
+            }
+            while (skipped < hidden.size && hidden[skipped] < reached) skipped++
+            insertions[i] = i + reached - skipped
+        }
+        // Translate each suppressed position to the number of *visible* copies
+        // before it. Runs of consecutive live duplicates have the same rank.
+        for (i in hidden.indices) hidden[i] -= i
+        return object : AbstractList<ChatTimelineItem>(), IndexedChatTimeline {
+            override val size = live.size + sorted.size - hidden.size
+            override fun positionOf(id: String): Int {
+                val active = live.indexOfFirst { it.id == id }
+                if (active >= 0) return insertions[active]
+                if (!id.startsWith("restored:")) return -1
+                val original = positions[id.removePrefix("restored:")] ?: return -1
+                var visible = original
+                for (i in hidden.indices) {
+                    val skippedIndex = hidden[i] + i
+                    if (skippedIndex > original) break
+                    if (skippedIndex == original) return -1
+                    visible--
+                }
+                for (position in insertions) {
+                    if (position > visible) break
+                    visible++
+                }
+                return visible
+            }
+            override fun get(index: Int): ChatTimelineItem {
+                if (index !in indices) throw IndexOutOfBoundsException()
+                val found = insertions.binarySearch(index)
+                if (found >= 0) return messages[found]
+                val copy = index - found.inv()
+                var before = 0
+                var end = hidden.size
+                while (before < end) {
+                    val mid = (before + end) ushr 1
+                    if (hidden[mid] <= copy) before = mid + 1 else end = mid
+                }
+                return copies[copy + before]
             }
         }
-        for (item in live) {
-            appendBefore(item.timestampMillis)
-            add(ChatTimelineItem.Live(item))
-        }
-        appendBefore(Long.MAX_VALUE)
     }
 }
+
+private interface IndexedChatTimeline {
+    fun positionOf(id: String): Int
+}
+
+internal fun List<ChatTimelineItem>.chatPosition(id: String): Int =
+    (this as? IndexedChatTimeline)?.positionOf(id) ?: indexOfFirst { it.id == id }
+
+// Only the validated, duplicate-free merge can take this shortcut. Other
+// timelines still require the full duplicate and exact-row check.
+internal fun List<ChatTimelineItem>.indexedCopyPosition(line: HistoryLine): Int? {
+    if (this !is IndexedChatTimeline) return null
+    val position = positionOf("restored:" + line.id)
+    return if ((getOrNull(position) as? ChatTimelineItem.Restored)?.line === line) position else -1
+}
+
+internal fun chatTimeline(
+    live: List<MessengerMessage>, restored: List<HistoryLine>, seenLive: Set<String> = emptySet(),
+): List<ChatTimelineItem> = RestoredTimelineRows(restored).merge(live, seenLive)
 
 internal fun HistoryLine.matchesHistory(query: String): Boolean =
     query.isEmpty() || sender.contains(query, true) || attachment?.name?.contains(query, true) == true ||

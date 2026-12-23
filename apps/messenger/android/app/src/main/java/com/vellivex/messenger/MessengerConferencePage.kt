@@ -112,6 +112,10 @@ internal class MessengerConferencePage(
                 }
             }
             WebViewCompat.addDocumentStartJavaScript(browser, conferenceIcePolicy(service), setOf(CONFERENCE_ORIGIN))
+            if (video && (context.applicationContext as? MessengerApplication)?.alertPreferences?.reduceCallVideo == true) {
+                val limits = context.assets.open("messenger-call/conference-data.js").bufferedReader().use { it.readText() }
+                WebViewCompat.addDocumentStartJavaScript(browser, limits, setOf(CONFERENCE_ORIGIN))
+            }
             WebViewCompat.addDocumentStartJavaScript(browser, """
                 addEventListener('message', event => {
                     if (event.origin !== location.origin || event.source !== window) return;

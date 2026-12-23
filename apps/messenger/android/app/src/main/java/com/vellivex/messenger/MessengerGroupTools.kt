@@ -101,7 +101,7 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
         labelEdit = false
         renaming = false
         newName = current?.title.orEmpty()
-        memberLabel = current?.members?.firstOrNull { it.userId == state.userId }?.label.orEmpty()
+        memberLabel = current?.editableLabel.orEmpty()
         description = current?.description.orEmpty()
         details = current
     }
@@ -129,7 +129,12 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
             GroupEdit.HideOldName -> "Replace the old server-visible name with “Vellivex group”? The encrypted details stay unchanged. Earlier names can remain in server history."
             GroupEdit.Title, GroupEdit.Description -> when {
                 current.unavailable -> "The old details are unavailable. Save this new name and clear the previous description for the group? Earlier copies may remain in members’ history."
-                current.profile?.legacy == true -> "Move the name and description to encrypted group messages? Earlier names and descriptions may remain in the server’s history."
+                current.profile?.legacy == true -> {
+                    val name = if (change.action == GroupEdit.Title) change.text else current.title
+                    val about = if (change.action == GroupEdit.Description) change.text else current.description
+                    "Share these details with verified members? The server can still see membership and may retain earlier details.\n\n" +
+                        "Name · $name\nDescription · " + about.ifBlank { "None" }
+                }
                 else -> "Share the updated name and description with verified group members? Future verified joins also receive the latest details."
             }
         }
@@ -176,13 +181,17 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                     }
                 }
                 if (paused) Text("Group updates are paused. Admins can still remove members and revoke admin permissions.")
-                if (!paused && room.canReadHistory && current.description.isNotBlank()) Text(current.description)
+                if (!paused && room.canReadHistory && current.profile?.legacy != true && current.description.isNotBlank())
+                    Text(current.description)
                 if (!paused && current.members.all { it.verified }) {
+                    if (current.ownLegacyLabel != null && !labelEdit)
+                        Text("This phone hides your old label. The service can still see it. Edit your label to encrypt or clear it.",
+                            style = MaterialTheme.typography.bodySmall)
                     if (labelEdit) {
                         OutlinedTextField(memberLabel, { memberLabel = it.take(32) }, label = { Text("My group label") },
                             isError = !safeGroupLabel(memberLabel.trim()), modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        val previous = current.members.single { it.userId == actor }.label
-                        val legacy = previous != null && current.ownLabelReference == null
+                        val previous = current.editableLabel
+                        val legacy = current.ownLegacyLabel != null
                         val candidate = GroupChange(GroupEdit.Label, actor, memberLabel.trim())
                         val canClear = previous != null || current.ownLabelReference != null
                         Text(when {
@@ -211,7 +220,7 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                         TextButton(onClick = { pending = repair }, enabled = !state.busy) { Text("Hide old group name") }
                     }
                 }
-                if (source?.legacy == true) Text("This older group has server-visible details. The creator can encrypt new updates.",
+                if (source?.legacy == true) Text("This phone hides the old group name and description. The service can still see them. The creator can review and encrypt them.",
                     style = MaterialTheme.typography.bodySmall)
                 if (!paused && source?.writable == true && roles.isOwner(actor) &&
                     (current.title.isNotBlank() || source.initial || current.unavailable)) {
@@ -227,8 +236,14 @@ internal fun GroupSettingsDialog(room: MessengerRoom, state: MessengerState, rep
                             Text(if (source.legacy) "Encrypt group details" else "Save name")
                         }
                     } else TextButton(onClick = { renaming = true }) {
-                        Text(if (current.unavailable) "Replace unavailable details" else "Edit group name")
+                        Text(when {
+                            source.legacy -> "Review old group details"
+                            current.unavailable -> "Replace unavailable details"
+                            else -> "Edit group name"
+                        })
                     }
+                    if (renaming && source.legacy && current.description.isNotBlank())
+                        Text("Old description · ${current.description}", style = MaterialTheme.typography.bodySmall)
                     if (editing) {
                         OutlinedTextField(description, { description = it.take(240) }, label = { Text("Group description") },
                             isError = !safeGroupDescription(description), modifier = Modifier.fillMaxWidth(), singleLine = true)

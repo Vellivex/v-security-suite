@@ -235,4 +235,25 @@ class MessengerInboxSearchTest {
         job.cancelAndJoin()
         assertEquals(1, reads)
     }
+
+    @Test fun incomingGroupTimersRevokeExistingSearchHitsAndConcealFileNamesAndText() = runBlocking {
+        val body = row(10)
+        val file = row(12).copy(attachment = MessengerAttachment(MessengerAttachmentKind.Image,
+            "message.jpg", "image/jpeg", 100L))
+        val own = row(13, mine = true)
+        val rows = listOf(body, file, own)
+        val before = search(listOf(group)) { rows }
+        assertEquals(3, before.total)
+        val safety = policy.copy(incomingTimers = IncomingTimers()
+            .change(group.id, null, time, afterReading = ChatExpiry.Hour)
+            .changeMedia(group.id, ChatExpiry.Hour, time))
+        val allowed = before.hits.filter { it.current(owner, group, safety, null) }
+        assertEquals(own.id, allowed.single().target.event)
+        assertEquals(own.id, search(listOf(group), safety = safety) { rows }.hits.single().target.event)
+        assertEquals("", requireNotNull(inboxProjection(owner, group, body, safety, true, time + 30L)).text)
+        val stub = requireNotNull(inboxProjection(owner, group, file, safety, true, time + 30L))
+        assertEquals("", stub.text)
+        assertEquals("", stub.attachment?.name)
+        assertNull(inboxProjection(owner, group, file, safety, true, time + 12L + ChatExpiry.Hour.millis))
+    }
 }

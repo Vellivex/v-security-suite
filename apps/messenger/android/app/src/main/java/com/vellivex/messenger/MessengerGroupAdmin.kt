@@ -103,7 +103,10 @@ internal data class GroupDetails(val roomId: String, val actor: String, val role
     val revision: String, val description: String, val members: List<MessengerGroupMember>,
     val profile: GroupProfileSource? = null, val title: String = "",
     val ownLabelReference: String? = null, val ownMembership: String? = null,
-    val hasLocalLink: Boolean = false) {
+    val hasLocalLink: Boolean = false, val ownLegacyLabel: String? = null) {
+    val editableLabel get() = members.singleOrNull { it.userId == actor && it.membership == MessengerMembership.Joined }
+        ?.takeIf { members.all { member -> member.verified } }
+        ?.let { it.label ?: ownLegacyLabel?.takeIf { ownLabelReference == null && ownMembership != null } }
     val unavailable get() = title.isEmpty() && profile?.reference != null
 
     // A creator with a new membership must explicitly supply a replacement. Never

@@ -46,9 +46,10 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
     val lifecycle by owner.lifecycle.currentStateAsState()
     val account = state.userId ?: return ChatActivityStatus()
     val roomId = state.selectedRoomId ?: return ChatActivityStatus()
-    val waiting = !state.busy && state.verification == null && state.messages.any { it.waitingForRead }
-    if (repository == null || !exposed || !focused || !view.hasWindowFocus() || lifecycle != Lifecycle.State.RESUMED || !state.canSend ||
-        state.connection != MessengerConnection.Synced || (!sharing.read && !sharing.typing && !waiting)) return ChatActivityStatus()
+    val waiting = state.messages.any { it.waitingForRead } && state.canStartIncomingReading()
+    val shareActivity = state.canSend && (sharing.read || sharing.typing)
+    if (repository == null || !exposed || !focused || !view.hasWindowFocus() || lifecycle != Lifecycle.State.RESUMED ||
+        state.connection != MessengerConnection.Synced || (!shareActivity && !waiting)) return ChatActivityStatus()
 
     var coverageRevision by remember { mutableIntStateOf(0) }
     val visit = remember(repository, account, roomId, state.selectedRoom?.members, state.selectedRoom?.contactKeyRevision, sharing, coverageRevision) {
@@ -102,7 +103,7 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
             }
         }
     }
-    if (!sharing.read && !sharing.typing) return status
+    if (!shareActivity) return status
     LaunchedEffect(visit) {
         try {
             while (visit.visible) {

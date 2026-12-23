@@ -12,7 +12,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 
-internal class MessengerGroupCallWebView(val video:Boolean,private val stateChanged:(String)->Unit,private val failed:()->Unit) {
+internal class MessengerGroupCallWebView(val video:Boolean,private val stateChanged:(String)->Unit,private val failed:()->Unit,
+    private val reduceVideo: Boolean = false) {
     val events = MessengerLiveCallEvents()
     var speaker by mutableIntStateOf(-1)
         private set
@@ -62,7 +63,7 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
     fun allowCapture() {
         check(!closed && !captureAllowed && verified.isCompleted)
         captureAllowed=true
-        command("start")
+        command("start", JSONObject().put("reduceVideo", video && reduceVideo))
     }
     fun close() {
         if(closed)return

@@ -79,7 +79,7 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
     val hits = matches.orEmpty()
     val current = if (hits.isEmpty()) -1 else hits.indexOfFirst { it.id == selectedId }.coerceAtLeast(0)
     val target = hits.getOrNull(current)?.id
-    val index = if (target == null) -1 else messages.indexOfFirst { it.id == target }
+    val index = if (target == null) -1 else messages.chatPosition(target)
     LaunchedEffect(target, index, viewport, revision) {
         if (index >= 0 && viewport.height > 0) {
             selectedId = target
@@ -174,7 +174,7 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
                         Column(Modifier.fillMaxWidth()) {
                             val sender = when (msg) {
                                 is ChatTimelineItem.Live -> if (msg.message.own) "You" else msg.message.sender
-                                is ChatTimelineItem.Restored -> "Restored · " + msg.line.sender
+                                is ChatTimelineItem.Restored -> "Local backup · " + msg.line.sender
                             }
                             Text(sender + " · " + date.format(Date(msg.timestampMillis)), maxLines = 1,
                                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)

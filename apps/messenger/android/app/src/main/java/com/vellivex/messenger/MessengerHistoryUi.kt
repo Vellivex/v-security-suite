@@ -41,12 +41,10 @@ internal fun MessengerHistoryEntry(
     val returned = documents.result
     val owner = state.userId
     val access = LocalChatArchive.current
-    var selection by remember(owner, state.recovery) { mutableStateOf<HistorySelection?>(null) }
-    LaunchedEffect(access, access?.requested) {
-        if (owner != null && access?.requested == true) {
-            access.requested = false
-            selection = HistorySelection(owner, HistoryAction.Reopen)
-        }
+    var selection by remember(owner, state.recovery, access) { mutableStateOf<HistorySelection?>(null) }
+    val chat = access?.requestedChat
+    val active = if (chat == null) selection else remember(chat) {
+        HistorySelection(chat.owner, HistoryAction.Reopen, store = chat.store)
     }
     LaunchedEffect(returned, owner, state.recovery) {
         if (owner == null && !state.hasSavedSession) {
@@ -59,9 +57,10 @@ internal fun MessengerHistoryEntry(
                 returned.store == repository.historyStoreId(owner)) selection = returned
         }
     }
-    if (owner != null && state.recovery == MessengerRecovery.Ready && (requested || selection != null)) {
-        key(owner, selection, access) {
-            EncryptedHistoryPanel(owner, state, repository, picker, selection,
+    if (owner != null && state.recovery == MessengerRecovery.Ready && (requested || active != null) &&
+        (chat == null || repository.consentCurrent(chat))) {
+        key(owner, active, access) {
+            EncryptedHistoryPanel(owner, state, repository, picker, active, chat,
                 openLocal = { selection = HistorySelection(owner, HistoryAction.Reopen) },
                 openDaily = { selection = it },
                 sendToPhone = { include ->
@@ -71,7 +70,7 @@ internal fun MessengerHistoryEntry(
                     }
                 },
                 finishedShare = { selection = null },
-                close = { selection = null; onClose() })
+                close = { access?.requestedChat = null; selection = null; onClose() })
         }
     }
 }
@@ -79,7 +78,7 @@ internal fun MessengerHistoryEntry(
 @Composable
 private fun EncryptedHistoryPanel(
     owner: String, state: MessengerState, repository: MatrixRepository, picker: HistoryPicker,
-    selection: HistorySelection?, openLocal: () -> Unit, openDaily: (HistorySelection) -> Unit,
+    selection: HistorySelection?, chat: RestoredChatScope?, openLocal: () -> Unit, openDaily: (HistorySelection) -> Unit,
     sendToPhone: (Boolean) -> Unit,
     finishedShare: () -> Unit, close: () -> Unit,
 ) {
@@ -127,7 +126,7 @@ private fun EncryptedHistoryPanel(
         // Discard the generated code and offer. A sent file has a separate stop control.
         finishedShare()
     }
-    if (selection?.action == HistoryAction.Import) androidx.lifecycle.compose.LifecycleResumeEffect(selection) {
+    if (selection?.action == HistoryAction.Import || chat != null) androidx.lifecycle.compose.LifecycleResumeEffect(selection) {
         // Picker URIs can survive rotation. Verified results and the source code cannot.
         onPauseOrDispose {
             transferJob?.cancel()
@@ -160,6 +159,10 @@ private fun EncryptedHistoryPanel(
     fun transfer(request: HistorySelection, chosen: HistoryChoice? = null, combineCode: String? = null) {
         if (busy || !valid || (chosen != null && copies?.contains(chosen) != true)) return
         if (combineCode != null && (chosen == null || !local || toPhone || !complete(combineCode))) return
+        fun allowed() = chat?.onlyRoom != null && request.action == HistoryAction.Reopen && request.valid() &&
+            access?.requestedChat === chat && lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+            repository.consentCurrent(chat)
+        if (chat != null && !allowed()) { close(); return }
         busy = true
         error = null
         progress = "Preparing encrypted history…"
@@ -177,6 +180,24 @@ private fun EncryptedHistoryPanel(
                     localCode = combineCode ?: if (combining || includeRestored) archiveKey else null, choice = chosen,
                     confirmMissingMedia = ::confirmOmissions) { message ->
                     scope.launch { progress = message }
+                }
+                if (chat != null) {
+                    // This route must never fall through to the multi-chat browser.
+                    if (!allowed() || access == null) { close(); return@launch }
+                    val unlock = UnlockedHistory.prepare(repository, chat, checkNotNull(outcome.history), key)
+                    ensureActive()
+                    if (!allowed()) { close(); return@launch }
+                    if (unlock == null) {
+                        error = "No restored messages are available for this verified chat."
+                        return@launch
+                    }
+                    if (!unlock.hasAdditionalCopies(checkNotNull(chat.onlyRoom))) {
+                        error = "All available copies already have live messages in this chat."
+                        return@launch
+                    }
+                    access.unlocked = unlock
+                    close()
+                    return@launch
                 }
                 if (request.toPhone) {
                     val file = checkNotNull(outcome.phoneFile)
@@ -238,7 +259,7 @@ private fun EncryptedHistoryPanel(
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Chat backups", style = MaterialTheme.typography.titleLarge)
+                    Text(if (chat == null) "Chat backups" else "Restored messages", style = MaterialTheme.typography.titleLarge)
                     TextButton(onClick = close) { Text(if (busy) "Cancel" else "Close") }
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -325,13 +346,6 @@ private fun EncryptedHistoryPanel(
                         if (selection.action == HistoryAction.Import && !combinedChoice)
                             Text("Restored on this phone. Live chats stay unchanged. Check your messages and open a few attachments before retiring the old phone.")
                         if (combining || combinedChoice) Text("Histories combined. Use the original code for this phone’s local archive to open it again.")
-                        if (access != null && history.owner == owner && history.storeId == repository.historyStoreId(owner)) {
-                            Text("Show local copies alongside live messages until you leave the app. Sender details come from the backup. Opening a chat uses its usual read receipt settings.")
-                            Button(onClick = {
-                                access.unlocked = UnlockedHistory(history, archiveKey)
-                                close()
-                            }) { Text("Show in verified chats") }
-                        }
                     }
                     result != null -> {
                         if (exporting) {
@@ -374,7 +388,8 @@ private fun EncryptedHistoryPanel(
                             if (combining) {
                                 Text("Enter both 64-character codes. The combined copy stays on this phone under the existing local code. For duplicate messages, this phone’s copy wins. Both external files stay unchanged.")
                                 Text("All chats must still be verified and accessible. Combining needs space for the incoming file and the combined copy.")
-                            } else Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
+                            } else if (chat != null) RestoredChatNotice()
+                            else Text("Enter the 64-character code from the original backup. Keep the file and code separate.")
                             if (selection.action == HistoryAction.Import) {
                                 if (toPhone) Text("Send a saved backup", style = MaterialTheme.typography.titleMedium)
                                 if (daily != null) Text("Daily backups · newest first. Use this schedule’s code. Each file must match the copy recorded when it was saved.")
@@ -406,7 +421,7 @@ private fun EncryptedHistoryPanel(
                                 HistoryAction.Import -> "Check backups"
                                 HistoryAction.Combine -> "Verify and combine"
                                 HistoryAction.SaveAttachment -> "Save decrypted copy"
-                                HistoryAction.Reopen -> "Read history"
+                                HistoryAction.Reopen -> if (chat != null) "Show in this chat only" else "Read history"
                             })
                         }
                         if (confirmFullCode) TextButton(onClick = {
@@ -420,6 +435,13 @@ private fun EncryptedHistoryPanel(
             }
         }
     }
+}
+
+@Composable
+internal fun RestoredChatNotice() {
+    Text("Enter the 64-character backup code to see local copies in date order alongside this chat.")
+    Text("Copies are read only. Sender details come from the backup. Live messages take priority. " +
+        "Leaving this chat or switching apps hides the copies.")
 }
 
 // Entry feedback is based only on what the user typed. Existing code checks still govern every action.
@@ -608,6 +630,30 @@ private fun ColumnScope.HistoryBrowser(
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     var opening by remember(history) { mutableStateOf(false) }
     var unavailable by remember(history) { mutableStateOf(false) }
+    fun showVerifiedChats() {
+        if (opening || access == null || lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) return
+        val consent = RestoredChatScope.verifiedChats(repository.state.value, repository.historyStoreId(owner),
+            repository.safetyPolicy(owner), repository.blockSync.value.current)
+        if (consent == null) { unavailable = true; return }
+        val window = access.window
+        opening = true
+        unavailable = false
+        scope.launch {
+            try {
+                val unlock = UnlockedHistory.prepare(repository, consent, history, code)
+                ensureActive()
+                if (unlock != null && access.window === window &&
+                    lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED) {
+                    access.unlocked = unlock
+                    close()
+                } else unavailable = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                unavailable = true
+            } finally { opening = false }
+        }
+    }
     fun openChat(message: HistoryLine) {
         if (opening || access == null) return
         val now = repository.state.value
@@ -620,17 +666,23 @@ private fun ColumnScope.HistoryBrowser(
         opening = true
         unavailable = false
         scope.launch {
-            val unlock = UnlockedHistory(history, code, target)
             var opened = false
             fun current() = lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
                 repository.restoredTargetCurrent(target) && repository.historyAllowed(owner, message)
             try {
                 if (!current()) return@launch
-                access.unlocked = unlock
+                access.opening = target
+                access.unlocked = null
                 if (now.selectedRoomId == null && !repository.openRestoredChat(target)) return@launch
                 ensureActive()
-                if (access.unlocked !== unlock || repository.state.value.selectedRoomId != target.room ||
+                if (access.opening !== target || repository.state.value.selectedRoomId != target.room ||
                     !current()) return@launch
+                val consent = RestoredChatScope.active(repository.state.value, repository.historyStoreId(owner),
+                    repository.safetyPolicy(owner), repository.blockSync.value.current) ?: return@launch
+                val unlock = UnlockedHistory.prepare(repository, consent, history, code, message) ?: return@launch
+                ensureActive()
+                if (access.opening !== target || !current()) return@launch
+                access.unlocked = unlock
                 opened = true
                 close()
             } catch (cancelled: CancellationException) {
@@ -638,7 +690,7 @@ private fun ColumnScope.HistoryBrowser(
             } catch (_: Exception) {
                 // Do not expose account or room identifiers in error messages.
             } finally {
-                if (!opened && access.unlocked === unlock) access.unlocked = null
+                if (access.opening === target) access.opening = null
                 unavailable = !opened
                 opening = false
             }
@@ -678,6 +730,15 @@ private fun ColumnScope.HistoryBrowser(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     available?.let { HistoryAvailabilityPanel(history.counts, it) }
                     actions()
+                    if (access != null && history.owner == owner && history.storeId == store) {
+                        Text("Open one result to show read-only copies in that chat until you leave it. " +
+                            "Sender details come from the backup. Live chats use your usual read receipt settings.")
+                        Text("To show local copies in all currently verified chats until you leave the app, choose below.")
+                        Button(onClick = ::showVerifiedChats, enabled = status.current &&
+                            state.connection == MessengerConnection.Synced && !state.busy) {
+                            Text("Show in verified chats")
+                        }
+                    }
                 }
             }
             item("search") {

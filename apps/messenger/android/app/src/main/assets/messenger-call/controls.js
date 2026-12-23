@@ -1,4 +1,26 @@
 'use strict';
+
+// Best effort, separate from admission quotas. Never change a call's audio or ICE policy.
+// Wait for negotiation so the sender has its final encoding list. Reapply on ICE restart.
+window.VellivexReduceVideo = (peer, bits) => {
+  const apply = async () => {
+    if (peer.connectionState !== 'connected' || peer.signalingState !== 'stable') return;
+    for (const sender of peer.getSenders()) {
+      if (sender.track?.kind !== 'video' || sender.track.readyState !== 'live') continue;
+      try {
+        const params = sender.getParameters();
+        if (params.encodings?.length !== 1) continue;
+        const layer = params.encodings[0];
+        layer.maxBitrate = Math.min(layer.maxBitrate ?? bits, bits);
+        layer.maxFramerate = Math.min(layer.maxFramerate ?? 10, 10);
+        await sender.setParameters(params);
+      } catch { /* Some WebViews support only the lower camera constraints. */ }
+    }
+  };
+  peer.addEventListener('connectionstatechange', apply);
+  peer.addEventListener('signalingstatechange', apply);
+  return apply;
+};
 // This channel shares the verified media transport. No call activity is added to the chat,
 // signaling service or disk. The native UI maps seats to its already-verified roster.
 (() => {

@@ -128,4 +128,86 @@ class IncomingReadingTimerTest {
         }
         assertTrue(runCatching { IncomingTimers.decode(altered().apply { remove("incomingReadWindows") }) }.isFailure)
     }
+
+    private fun verifiedGroup() = room.copy(peerId = null, contactKeyRevision = null, isGroup = true,
+        canReadHistory = true, canPost = false, members = (listOf(owner, peer) +
+            (3..GROUP_MAX_MEMBERS).map { "@reader$it:example.test" }).map {
+            MessengerGroupMember(it, MessengerMembership.Joined, true, "joined-$it")
+        })
+
+    @Test fun verifiedGroupReadersCanReadLocallyWithoutAuthorityToPostOrShareActivity() {
+        val group = verifiedGroup()
+        val state = MessengerState(userId = owner, selectedRoomId = group.id, rooms = listOf(group),
+            recovery = MessengerRecovery.Ready, connection = MessengerConnection.Synced)
+        assertEquals(100, group.members.size)
+        assertTrue(state.canStartIncomingReading())
+        assertFalse(state.canSend)
+        assertFalse(state.copy(busy = true).canStartIncomingReading())
+        assertFalse(state.copy(userId = "@other:example.test").canStartIncomingReading())
+        assertFalse(state.copy(connection = MessengerConnection.SignedOut).canStartIncomingReading())
+        assertFalse(state.copy(recovery = MessengerRecovery.Checking).canStartIncomingReading())
+        val me = group.members.first()
+        val invalid = listOf(group.copy(members = group.members + me.copy(userId = "@extra:example.test")),
+            group.copy(members = listOf(me, me)), group.copy(members = group.members.drop(1)),
+            group.copy(members = listOf(me.copy(membership = MessengerMembership.Invited), group.members.last())),
+            group.copy(members = listOf(me, group.members.last().copy(verified = false))),
+            group.copy(membership = MessengerMembership.Invited), group.copy(encrypted = false),
+            group.copy(peerVerified = false), group.copy(canReadHistory = false), group.copy(selfNotes = true))
+        for (bad in invalid) assertFalse(state.copy(rooms = listOf(bad)).canStartIncomingReading())
+    }
+
+    @Test fun groupTextTimersFollowOriginalEventsAcrossReadsEditsSettingsAndRosterChanges() {
+        val group = verifiedGroup()
+        val second = other.copy(sender = group.members.last().userId, expiresAt = 2_000L)
+        val mine = last.copy(own = true, sender = owner, delivery = MessengerDelivery.Sent)
+        val rows = listOf(text, second, mine)
+        val before = rows.map { timers.applyTo(group, it, 900L) }
+        assertEquals(listOf("", "", mine.text), before.map { it.text })
+        assertSame(mine, before.last())
+        assertSame(text, IncomingTimers().applyTo(group, text))
+        assertSame(text, timers.applyTo(group.copy(id = "!unrelated:example.test"), text))
+        val started = timers.startReading(group, rows, 1_000L)
+        val disabled = started.change(group.id, null, 1_500L)
+        val saved = MessengerSafetyPolicy(incomingTimers = disabled)
+        val restored = MessengerSafetyPolicy.decode(saved.encode()).incomingTimers
+        assertFalse(restored.applyTo(group, text, 1_600L).waitingForRead)
+        assertEquals(6_000L, restored.applyTo(group, text.copy(edited = true), 1_600L).expiresAt)
+        assertEquals(2_000L, restored.applyTo(group, second, 1_600L).expiresAt)
+        assertEquals(0L, restored.applyTo(group, text, 999L).expiresAt)
+        assertNull(restored.applyTo(group, last.copy(timestampMillis = 1_501L), 1_600L).expiresAt)
+        val left = group.copy(members = group.members.filter { it.userId != peer })
+        val covered = restored.applyTo(left, text, 1_600L)
+        assertEquals("", covered.text)
+        assertTrue(covered.waitingForRead)
+        assertEquals(6_000L, covered.expiresAt)
+        assertSame(timers, timers.startReading(left, listOf(text), 1_000L))
+        val invited = left.copy(members = left.members +
+            MessengerGroupMember(peer, MessengerMembership.Invited, true))
+        assertSame(timers, timers.startReading(invited, listOf(text), 1_000L))
+    }
+
+    @Test fun independentGroupFileAndTextLimitsNeverExtendOrReplaceSenderLimits() {
+        val group = verifiedGroup()
+        val cap = requireNotNull(ChatExpiry.fromMillis(10_000L))
+        val config = IncomingTimers().change(group.id, cap, 110L, afterReading = window)
+            .changeMedia(group.id, window, 125L).changeMedia(group.id, null, 300L)
+        assertEquals(10_200L, config.applyTo(group, text, 5_000L).expiresAt)
+        val file = text.copy(text = "", attachment = MessengerAttachment(MessengerAttachmentKind.File,
+            "private.bin", "application/octet-stream", 99L))
+        assertNull(config.applyTo(group, file.copy(timestampMillis = 124L)).expiresAt)
+        assertNull(config.applyTo(group, file.copy(timestampMillis = 301L)).expiresAt)
+        assertNull(config.applyTo(group, file.copy(own = true, sender = owner)).expiresAt)
+        for (kind in MessengerAttachmentKind.entries) {
+            val row = file.copy(attachment = requireNotNull(file.attachment).copy(kind = kind))
+            val capped = config.applyTo(group, row, 1_000L)
+            assertEquals(5_200L, capped.expiresAt)
+            assertFalse(capped.canExportAttachment() || capped.canForward() || capped.eligibleForHistory() || capped.waitingForRead)
+            assertFalse(capped.liveAttachment(5_200L))
+            assertEquals(1_200L, config.applyTo(group, row.copy(expiresAt = 1_200L), 1_000L).expiresAt)
+        }
+        val privateFile = config.applyTo(group, file, 1_000L)
+        assertFalse(privateFile.canPreviewTimedFile())
+        assertFalse(group.timerIncoming(owner, owner))
+        assertTrue(group.timerIncoming(owner, peer))
+    }
 }

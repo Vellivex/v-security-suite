@@ -14,7 +14,8 @@
   const statsWait = 1000;
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   let relayBusy = false, pairedRoute = false, icePaired = false;
-  const videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
+  let reduceVideo = false, refreshVideoRate;
+  let videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
 
   // A native check can arrive before an overdue WebView timer after sleep.
@@ -227,6 +228,7 @@
     const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
     if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
     pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
+    if (reduceVideo) refreshVideoRate = window.VellivexReduceVideo?.(pc, 240000);
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
     const transport = pc;
     if (relayOnly) pc.onicecandidateerror = event => {
@@ -737,7 +739,7 @@
       videoSender.setStreams?.(stream);
     }
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false, saveData = false) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
     relayOnly = requireRelay === true;
@@ -760,6 +762,8 @@
     // for this call. A later offer, foreground event or camera command cannot
     // turn a receive-only track into a local capture.
     audioOnly = !caller && video && answerWithoutCamera === true;
+    reduceVideo = video && !audioOnly && saveData === true;
+    if (reduceVideo) videoConstraints = {facingMode:'user',width:{ideal:320,max:384},height:{ideal:240,max:288},frameRate:{ideal:10,max:12}};
     cameraWanted = cameraWanted && video && enableCamera === true && !audioOnly;
     picture.hidden = !video;
     if (!caller) {
@@ -859,6 +863,7 @@
         await videoSender.replaceTrack(track);
         if (!closed && change === cameraChange) {
           if (!foregroundCamera()) { pauseVideo(); return; }
+          refreshVideoRate?.();
           local.hidden = false;
           if (local.style) local.style.transform = rear ? 'none' : 'scaleX(-1)';
           watchCamera(track);

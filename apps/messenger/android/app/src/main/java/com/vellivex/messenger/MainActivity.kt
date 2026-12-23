@@ -246,12 +246,12 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
     var creatingGroup by mutableStateOf(false)
         private set
 
-    fun createGroup(name: String, invitees: List<String>, created: () -> Unit) {
+    internal fun createGroup(name: String, invitees: List<GroupInviteContact>, created: () -> Unit) {
         if (creatingGroup) return
         creatingGroup = true
         viewModelScope.launch {
             try {
-                repository.createGroup(name, invitees)?.let { id ->
+                repository.createReviewedGroup(name, invitees)?.let { id ->
                     created()
                     repository.openRoom(id)
                 }
@@ -774,7 +774,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     join = { state.selectedRoomId?.let { id -> model.run { joinRoom(id) } } },
                     leaveGroup = { id -> model.run { leaveGroup(id) } },
                     declineInvitation = { id -> model.run { declineInvitation(id) } },
-                    inviteMember = { roomId, userId, complete -> model.run { complete(inviteGroupMember(roomId, userId)) } },
+                    inviteMember = { roomId, contact, complete -> model.run { complete(inviteReviewedMember(roomId, contact)) } },
                     openDirect = { userId ->
                         val existing = state.rooms.firstOrNull { !it.isGroup && it.encrypted && it.peerId == userId }
                         model.run {
@@ -1382,7 +1382,7 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
 @Composable
 internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> Unit) -> Unit, retry: (String) -> Unit,
     verify: () -> Unit, join: () -> Unit, leaveGroup: (String) -> Unit = {}, openDirect: (String) -> Unit = {},
-    inviteMember: (String, String, (Boolean) -> Unit) -> Unit = { _, _, complete -> complete(false) },
+    inviteMember: (String, GroupInviteContact, (Boolean) -> Unit) -> Unit = { _, _, complete -> complete(false) },
     media: ChatMediaActions? = null, openPackage: (String) -> Unit = {}, packageDraft: String? = null,
     consumedDraft: () -> Unit = {}, callControls: @Composable () -> Unit = {}, actions: MessengerChatActions? = null,
     declineInvitation: (String) -> Unit = {}, activityRepository: MatrixRepository? = null,
@@ -1425,7 +1425,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var nextTimer by remember(editor) { mutableStateOf<ChatTimerChoice?>(null) }
     var showDefaultTimer by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
     var showSharedTimer by remember(state.userId, state.selectedRoomId, room?.peerVerified) { mutableStateOf(false) }
-    var showIncomingTimer by remember(state.userId, state.selectedRoomId, room?.peerVerified) { mutableStateOf(false) }
+    var showIncomingTimer by remember(state.userId, state.selectedRoomId, room?.peerVerified, room?.members, state.verification) { mutableStateOf(false) }
     var personalTimers by remember(state.userId, state.selectedRoomId, activityRepository) {
         mutableStateOf(if (activityRepository == null) PersonalTextTimers(ChatTimerChoice(null), null) else null)
     }
@@ -1537,7 +1537,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val localReader = rememberLocalTextReader(state)
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
-        !localReader.active && jump == null && LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
+        !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
+            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
@@ -1548,7 +1549,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val latestMessage = state.messages.lastOrNull()
     fun goToPinnedMessage(index: Int) {
         val id = state.messages.getOrNull(index)?.id ?: return
-        val position = timeline.indexOfFirst { it.id == id }
+        val position = timeline.chatPosition(id)
         if (position >= 0) chatScope.launch { list.scrollToItem(position + 1) }
     }
     // Follow new replies even at the visible-message limit and after the keyboard resizes the list.
@@ -1577,7 +1578,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 jump = null
             }
             val anchor = searchAnchor?.takeIf { it.second == latestMessage?.id }?.first
-            val index = if (anchor != null) timeline.indexOfFirst { it.id == anchor } else -1
+            val index = if (anchor != null) timeline.chatPosition(anchor) else -1
             if (index >= 0) list.scrollToItem(index + 1) else {
                 searchAnchor = null
                 list.animateScrollToItem(timeline.size)
@@ -1671,14 +1672,37 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         }, leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) }, onClick = {
                             options = false
                             val first = timeline.indexOfFirst { it is ChatTimelineItem.Restored }
-                            if (first >= 0) chatScope.launch { list.scrollToItem(first + 1) }
+                            if (first >= 0) {
+                                searchAnchor = timeline[first].id to latestMessage?.id
+                                chatScope.launch { list.scrollToItem(first + 1) }
+                            }
                         })
-                        if (archiveAccess?.available == true) DropdownMenuItem(colors = vxMenuItemColors(), text = {
-                            Text(if (unlockedHistory == null) "Open restored history" else "Hide restored messages in all chats")
-                        }, leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) }, onClick = {
-                            options = false
-                            if (unlockedHistory == null) archiveAccess.requested = true else archiveAccess.unlocked = null
-                        })
+                        if (timeline.size > state.messages.size && latestMessage != null)
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Latest live message") },
+                                leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) }, onClick = {
+                                    options = false
+                                    searchAnchor = null
+                                    val latest = timeline.chatPosition(latestMessage.id)
+                                    if (latest >= 0) chatScope.launch { list.scrollToItem(latest + 1) }
+                                })
+                        if (archiveAccess?.available == true && activityRepository != null && account != null) {
+                            val blocks by activityRepository.blockSync.collectAsStateWithLifecycle()
+                            val consent = if (unlockedHistory == null) RestoredChatScope.active(state,
+                                activityRepository.historyStoreId(account), activityRepository.safetyPolicy(account),
+                                blocks.current) else null
+                            if (unlockedHistory != null || consent != null) DropdownMenuItem(colors = vxMenuItemColors(),
+                                text = { Text(when {
+                                    unlockedHistory == null -> "Show restored messages here"
+                                    unlockedHistory.consent.onlyRoom != null -> "Hide restored messages"
+                                    else -> "Hide restored messages in all chats"
+                                }) }, leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
+                                enabled = unlockedHistory != null || !state.busy, onClick = {
+                                    options = false
+                                    if (unlockedHistory != null) archiveAccess.lock()
+                                    else if (consent != null && activityRepository.consentCurrent(consent))
+                                        archiveAccess.requestedChat = consent
+                                })
+                        }
                         if (actions.pinMessage != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Pinned messages") },
                             leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) },
                             onClick = { options = false; showPins = true })
@@ -1694,8 +1718,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 onClick = { options = false; showSharedTimer = true })
                         if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Default timer for my texts") },
                             onClick = { options = false; showDefaultTimer = true })
-                        if (activityRepository != null && account != null && room.peerId != null && !room.isGroup &&
-                            !room.selfNotes && room.peerVerified && room.encrypted)
+                        if (activityRepository != null && account != null && room.allowsIncomingTimers(account))
                             DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timers for incoming messages") },
                                 onClick = { options = false; showIncomingTimer = true })
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Timer for next text") }, enabled = timerReview != null,
@@ -1844,7 +1867,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             val attachment = msg.attachment
                             val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
                             if (msg.waitingForRead) {
-                                WaitingTimedText(msg.id, readingAttempt) { readingAttempt++ }
+                                WaitingTimedText(msg.id, readingAttempt, group = room?.isGroup == true) { readingAttempt++ }
                             } else if (msg.openWindowMillis > 0L) {
                                 PrivateTextButton(localReader, state, activityRepository, msg)
                             } else if (msg.location != null) {
@@ -2099,9 +2122,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     if (showSharedTimer && activityRepository != null && account != null && room?.peerVerified == true &&
         room.encrypted && !room.selfNotes && room.membership == MessengerMembership.Joined)
         SharedTimerDialog(activityRepository, account, room) { showSharedTimer = false }
-    if (showIncomingTimer && activityRepository != null && account != null && room?.peerId != null &&
-        room.peerVerified && !room.isGroup && !room.selfNotes && room.membership == MessengerMembership.Joined)
-        IncomingTimerDialog(activityRepository, account, room.id) { showIncomingTimer = false }
+    if (showIncomingTimer && activityRepository != null && account != null && room != null && room.allowsIncomingTimers(account))
+        IncomingTimerDialog(activityRepository, account, room.id, group = room.isGroup) { showIncomingTimer = false }
     if (showDefaultTimer && activityRepository != null && account != null && roomId != null) {
         val settings = personalTimers
         val status = settings?.let {
@@ -2133,7 +2155,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     if (room?.isGroup == true && showMembers) GroupMembersDialog(room, state, repository = activityRepository,
         close = { showMembers = false }, direct = { id -> showMembers = false; openDirect(id) },
         leave = { showMembers = false; confirmExit = MessengerMembership.Joined },
-        invite = { id, complete -> inviteMember(room.id, id, complete) })
+        invite = { contact, complete -> inviteMember(room.id, contact, complete) })
     if (room != null && confirmExit == room.membership && (room.isGroup || room.membership == MessengerMembership.Invited)) {
         val invited = room.membership == MessengerMembership.Invited
         AlertDialog(onDismissRequest = { confirmExit = null },

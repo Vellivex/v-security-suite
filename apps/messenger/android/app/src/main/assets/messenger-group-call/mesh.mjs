@@ -64,12 +64,14 @@ export class GroupCallMesh {
   #lease; #startTimer; #started=false; #renewing=false; #unsubscribe;
   #mediaRelay; #relayOnly; #onActivity; #rear = false; #changing = false; #camera = true; #muted = false;
   #speakerTimer; #onSpeaker;
-  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,onActivity=()=>{},onSpeaker}) {
+  #reduceVideo;
+  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,reduceVideo=false,onActivity=()=>{},onSpeaker}) {
     if (!seat.ready) fail('All three verified seats must consent first');
     this.#seat=seat; this.#authority=authority; this.#send=send; this.#remote=onRemote; this.#localView=onLocal; this.#state=onState;
     this.#scope=seat.signal;
     this.#muted=seat.mediaConsent.muted;
     this.#camera=seat.mediaConsent.video;
+    this.#reduceVideo=seat.mediaConsent.video && reduceVideo===true;
     this.#onSpeaker=onSpeaker;
     this.#mediaRelay=mediaRelay;
     this.#relayOnly=relayOnly===true; this.#onActivity=onActivity;
@@ -132,9 +134,11 @@ export class GroupCallMesh {
       },2_000);
       const consent=this.#seat.mediaConsent;
       const capture=navigator.mediaDevices.getUserMedia({
-        audio:{echoCancellation:true,noiseSuppression:true},video:consent.video?{
+        audio:{echoCancellation:true,noiseSuppression:true},video:!consent.video?false:this.#reduceVideo?{
+          facingMode:'user',width:{ideal:320,max:384},height:{ideal:240,max:288},frameRate:{ideal:10,max:12},
+        }:{
           facingMode:'user',width:{ideal:480,max:640},height:{ideal:360,max:480},frameRate:{ideal:12,max:18},
-        }:false,
+        },
       }).then(stream=>{
         if(this.#scope.aborted){stream.getTracks().forEach(t=>t.stop());fail('Call ended');}
         return stream;
@@ -168,6 +172,7 @@ export class GroupCallMesh {
           }else if(state==='connected'||state==='completed') clearTimeout(link.timer);
         };
         for(const track of this.#local.getTracks()) pc.addTrack(track,this.#local);
+        if(this.#reduceVideo) window.VellivexReduceVideo?.(pc, 140000);
         // The offering side must request a video section even when it publishes no camera.
         // An answer automatically receives the existing offer's video section.
         if(consent.receiveOnly && link.stage==='offer') pc.addTransceiver('video',{direction:'recvonly'});

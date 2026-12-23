@@ -122,6 +122,7 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
     val settings = app.alertPreferences
     val recents = app.calls.recents
     var relayOnly by remember { mutableStateOf(settings.relayOnly) }
+    var reduceVideo by remember(owner) { mutableStateOf(settings.reduceCallVideo) }
     var discover by remember { mutableStateOf(settings.discoverNetworks) }
     var warning by remember { mutableStateOf<String?>(null) }
     var pasting by remember { mutableStateOf(false) }
@@ -208,6 +209,19 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                 }
                 if (checkingRelay) Text(relayCheckText(relay), style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                 RelayAudioCheckButton(owner, online)
+                Text("The Stockholm test relay shares 1 GiB across accounts. The separate 20-person room shares 512 MiB. Both trials end by 31 December 2026 and can run out earlier.",
+                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                HorizontalDivider(color = CallColors.raised)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Use less data for video", Modifier.weight(1f))
+                    Switch(checked = reduceVideo, onCheckedChange = { next ->
+                        val saved = settings.setReduceCallVideo(next)
+                        reduceVideo = settings.reduceCallVideo
+                        warning = if (saved) null else "Could not save video quality. Check this setting after restarting."
+                    }, modifier = Modifier.semantics { contentDescription = "Use less data for video" })
+                }
+                Text("Request a smaller picture and fewer frames from your camera on future calls. Incoming video still uses data. Audio and relay preferences stay the same.",
+                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                 HorizontalDivider(color = CallColors.raised)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Remember calls while open", Modifier.weight(1f))

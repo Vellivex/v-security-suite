@@ -263,7 +263,7 @@ internal fun AccountTextTimerDialog(repository: MatrixRepository, account: Strin
 internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, saving: Boolean, error: String?,
     select: (ChatTimerChoice) -> Unit, inherit: (() -> Unit)?, close: () -> Unit, incoming: Boolean = false, shared: Boolean = false, editable: Boolean = true,
     sharedStatus: String? = null, forAccount: Boolean = false, personalStatus: String? = null,
-    incomingMedia: Boolean = false, openingOptions: (@Composable () -> Unit)? = null) {
+    incomingMedia: Boolean = false, group: Boolean = false, openingOptions: (@Composable () -> Unit)? = null) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
         title = { Text(when {
             shared -> "Shared text timer"
@@ -286,12 +286,14 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
                 Text("The timer starts when the server receives a text. Each updated phone hides it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incomingMedia) {
-                Text("Hide new photos, videos, voice notes and files from this contact on this phone. Timing starts when the server receives the attachment, even if unopened. An earlier sender deadline still wins.")
+                val source = if (group) "other members of this group" else "this contact"
+                Text("Hide new photos, videos, voice notes and files from $source on this phone. Timing starts when the server receives the attachment, even if unopened. An earlier sender deadline still wins.")
                 Text("You can’t save or forward these files. Files without a private preview won’t open. View-once items still open only once.", style = MaterialTheme.typography.bodySmall)
                 Text("Turning this off leaves earlier deadlines in place. Other phones and encrypted history keep their copies. Signing out clears this rule and can restore hidden attachments.", style = MaterialTheme.typography.bodySmall)
                 Text("Attachment limit · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
             } else if (incoming) {
-                Text("Hide new messages from this contact on this phone. Texts and attachments have separate timers. Earlier deadlines always win.")
+                Text(if (group) "Hide new messages from other members on this phone only. This keeps your own messages and group settings unchanged. Texts and attachments have separate timers. Earlier deadlines always win."
+                    else "Hide new messages from this contact on this phone. Texts and attachments have separate timers. Earlier deadlines always win.")
                 openingOptions?.invoke()
                 Text("Calls are unaffected. Other phones and encrypted history keep their copies. Signing out clears these rules and can restore hidden messages.", style = MaterialTheme.typography.bodySmall)
                 Text("Fixed text limit · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
@@ -359,7 +361,7 @@ internal fun SharedTimerDialog(repository: MatrixRepository, account: String, ro
 }
 
 @Composable
-internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, room: String, close: () -> Unit) {
+internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, room: String, group: Boolean = false, close: () -> Unit) {
     val timers = repository.safetyPolicy(account)?.incomingTimers
     val current = timers?.active(room)
     val window = timers?.afterOpening(room)
@@ -382,24 +384,25 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
                     } finally { saving = false }
                 }
             }
-        }, inherit = null, close = { editingMedia = false; error = null }, incomingMedia = true, editable = timers != null)
+        }, inherit = null, close = { editingMedia = false; error = null }, incomingMedia = true, group = group, editable = timers != null)
         return
     }
     if (editingRead) {
-        ReadingTimerDialog(current, read, saving, error, choose = { choice ->
+        ReadingTimerDialog(current, read, saving, error, group = group, choose = { choice ->
             if (!saving) {
                 saving = true
                 scope.launch {
                     try {
                         if (repository.setReadingTimer(account, room, current, choice)) close()
-                        else error = "Couldn’t save the reading timer. Check the contact and incoming limit."
+                        else error = if (group) "Reconnect and check group verification and the incoming limit."
+                            else "Couldn’t save the reading timer. Check the contact and incoming limit."
                     } finally { saving = false }
                 }
             }
         }, close = { editingRead = false; error = null })
         return
     }
-    if (editingWindow && current != null) {
+    if (!group && editingWindow && current != null) {
         OpeningTimerDialog(current, window, saving, error, choose = { choice ->
             if (!saving) {
                 saving = true
@@ -423,7 +426,7 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
                 } finally { saving = false }
             }
         }
-    }, inherit = null, close = close, incoming = true, editable = timers != null, openingOptions = {
+    }, inherit = null, close = close, incoming = true, group = group, editable = timers != null, openingOptions = {
         TextButton(enabled = timers != null && !saving, onClick = { editingMedia = true; error = null }) {
             Text("Incoming attachments · " + (media?.label ?: "Off"))
         }
@@ -432,15 +435,17 @@ internal fun IncomingTimerDialog(repository: MatrixRepository, account: String, 
             onClick = { editingRead = true; error = null }) {
             Text("After reading · " + (read?.label ?: "Off"))
         }
-        if (window != null) Text("Turn off After opening to use automatic reading.", style = MaterialTheme.typography.bodySmall)
-        if (read != null) Text("Turn off After reading to use the one-time viewer.", style = MaterialTheme.typography.bodySmall)
-        else if (current != null && current.millis > OPEN_TEXT_WINDOWS.first()) {
-            TextButton(enabled = !saving, onClick = { editingWindow = true; error = null }) {
-                Text("After opening · " + (window?.label ?: "Off"))
-            }
-            if (window != null) Text("Choosing a new incoming limit resets the opening timer for future texts.",
+        if (!group) {
+            if (window != null) Text("Turn off After opening to use automatic reading.", style = MaterialTheme.typography.bodySmall)
+            if (read != null) Text("Turn off After reading to use the one-time viewer.", style = MaterialTheme.typography.bodySmall)
+            else if (current != null && current.millis > OPEN_TEXT_WINDOWS.first()) {
+                TextButton(enabled = !saving, onClick = { editingWindow = true; error = null }) {
+                    Text("After opening · " + (window?.label ?: "Off"))
+                }
+                if (window != null) Text("Choosing a new incoming limit resets the opening timer for future texts.",
+                    style = MaterialTheme.typography.bodySmall)
+            } else Text("Set an incoming limit longer than five seconds first to hide texts sooner after opening.",
                 style = MaterialTheme.typography.bodySmall)
-        } else Text("Set an incoming limit longer than five seconds first to hide texts sooner after opening.",
-            style = MaterialTheme.typography.bodySmall)
+        }
     })
 }

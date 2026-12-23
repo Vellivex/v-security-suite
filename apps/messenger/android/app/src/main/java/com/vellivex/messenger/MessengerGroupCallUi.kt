@@ -218,7 +218,9 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
 private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCallConsent,
     repository: MatrixRepository, relay: MessengerGroupCallTransport, onFinish: (String) -> Unit) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val recents = (LocalContext.current.applicationContext as MessengerApplication).calls.recents
+    val application = LocalContext.current.applicationContext as MessengerApplication
+    val recents = application.calls.recents
+    val reduceVideo = remember(consent) { consent.publishCamera && application.alertPreferences.reduceCallVideo }
     val video = consent.request.video
     var stage by remember(consent) { mutableStateOf("Checking the three verified members…") }
     var completed by remember(consent) { mutableStateOf(false) }
@@ -242,7 +244,7 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
         started = true
         connected = connection == "connected"
         stage = if (connected) "Connected to both members" else "Connecting the three phones…"
-    }, { finish("The group call ended. Check the phone permissions and try the same Wi-Fi network.") }) }
+    }, { finish("The group call ended. Check the phone permissions and try the same Wi-Fi network.") }, reduceVideo) }
     DisposableEffect(browser) { onDispose { browser.close() } }
     LifecycleResumeEffect(browser) { onPauseOrDispose { browser.close(); finish("Group call ended.") } }
     LaunchedEffect(browser) {

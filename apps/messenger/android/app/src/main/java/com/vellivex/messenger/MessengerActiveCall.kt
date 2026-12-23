@@ -239,6 +239,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
     private val finished: (MessengerActiveCall, String) -> Unit) {
     val ticket = UUID.randomUUID().toString()
     val relayOnly = app.alertPreferences.relayOnly
+    private val reduceVideo = invite.video && app.alertPreferences.reduceCallVideo
     private val caller = invite.caller == self
     val peer = if (caller) invite.callee else invite.caller
     private val repository get() = app.repository
@@ -529,7 +530,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             if (!canAnswer()) return expired()
             if (relayOnly) initialRelayNetwork = app.calls.defaultNetwork()
             val preferTcp = relayOnly && app.calls.relayRoutes.preferTcp(initialRelayNetwork, SystemClock.elapsedRealtime())
-            browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly, preferTcp)
+            browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly, preferTcp, reduceVideo)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
                 check(JSONObject(accept).getString("type") == "accept")

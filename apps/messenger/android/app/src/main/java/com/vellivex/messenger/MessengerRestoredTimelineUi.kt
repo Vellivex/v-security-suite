@@ -20,16 +20,63 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-internal class UnlockedHistory(val index: HistoryIndex, val code: String, focus: RestoredChatTarget? = null) {
+internal class UnlockedHistory private constructor(
+    val index: HistoryIndex, val code: String, val consent: RestoredChatScope, focus: RestoredChatTarget?,
+) {
     var pending by mutableStateOf(focus)
-    // Once the live timeline has superseded a row, do not bring it back on pagination or deletion.
+    // Bound remembered live IDs to archived events. A live edit, pagination or
+    // observed deletion must never uncover the older local copy in this unlock.
+    private val ids = index.rows.groupBy { it.room }.mapValues { (_, rows) -> rows.mapTo(hashSetOf()) { it.id } }
     val seen = mutableMapOf<String, MutableSet<String>>()
+
+    fun observe(room: String, live: List<MessengerMessage>) {
+        val eligible = ids[room] ?: return
+        val observed = seen.getOrPut(room) { hashSetOf() }
+        for (message in live) if (message.id in eligible) observed.add(message.id)
+    }
+
+    fun hasAdditionalCopies(room: String) = ids[room].orEmpty().size > seen[room].orEmpty().size
+
+    companion object {
+        suspend fun prepare(repository: MatrixRepository, consent: RestoredChatScope, history: HistoryIndex,
+            code: String, focus: HistoryLine? = null): UnlockedHistory? {
+            val state = repository.state.value
+            val policy = repository.safetyPolicy(consent.owner) ?: return null
+            val blocks = repository.blockSync.value.current
+            if (!consent.current(state, repository.historyStoreId(consent.owner), policy, blocks) ||
+                (focus != null && focus.room != consent.onlyRoom)) return null
+            val opened = withContext(Dispatchers.Default) {
+                val index = consent.project(history, policy) { ensureActive() } ?: return@withContext null
+                val target = if (focus == null) null else {
+                    RestoredChatTarget.from(index, focus, state, consent.store, policy, blocks) ?: return@withContext null
+                }
+                UnlockedHistory(index, code, consent, target).also {
+                    state.selectedRoomId?.let { room -> it.observe(room, state.messages) }
+                }
+            } ?: return null
+            return opened.takeIf { repository.safetyPolicy(consent.owner) === policy &&
+                repository.consentCurrent(consent) && (it.pending?.let(repository::restoredTargetCurrent) != false) }
+        }
+    }
 }
+
+internal fun MatrixRepository.consentCurrent(consent: RestoredChatScope) =
+    consent.current(state.value, historyStoreId(consent.owner), safetyPolicy(consent.owner), blockSync.value.current)
 
 internal class ChatArchiveAccess {
     var available by mutableStateOf(false)
-    var requested by mutableStateOf(false)
+    var requestedChat by mutableStateOf<RestoredChatScope?>(null)
+    var opening by mutableStateOf<RestoredChatTarget?>(null)
     var unlocked by mutableStateOf<UnlockedHistory?>(null)
+    var window = Any()
+        private set
+
+    fun lock() {
+        window = Any()
+        requestedChat = null
+        opening = null
+        unlocked = null
+    }
 }
 
 internal val LocalChatArchive = staticCompositionLocalOf<ChatArchiveAccess?> { null }
@@ -37,9 +84,18 @@ internal val LocalChatArchive = staticCompositionLocalOf<ChatArchiveAccess?> { n
 @Composable
 internal fun rememberChatArchive(repository: MatrixRepository, owner: String?): ChatArchiveAccess {
     val store = owner?.let { repository.historyStoreId(it) }
-    val access = remember(repository, owner, store) { ChatArchiveAccess() }
+    val revision by MessengerErasure.revision.collectAsState()
+    val access = remember(repository, owner, store, revision) { ChatArchiveAccess() }
     LifecycleResumeEffect(access) {
-        onPauseOrDispose { access.unlocked = null }
+        onPauseOrDispose { access.lock() }
+    }
+    val consent = access.requestedChat ?: access.unlocked?.consent
+    if (consent != null) {
+        val state by repository.state.collectAsState()
+        val status by repository.blockSync.collectAsState()
+        val allowed = remember(consent, state.rooms, state.selectedRoomId, state.userId, state.connection,
+            state.recovery, state.verification, status) { repository.consentCurrent(consent) }
+        if (!allowed) SideEffect { access.lock() }
     }
     LaunchedEffect(access) {
         if (owner != null && store != null) {
@@ -58,25 +114,36 @@ internal fun rememberChatTimeline(
     val room = state.selectedRoom
     val owner = state.userId
     val live = state.messages
+    if (room != null && archive?.consent?.onlyRoom == room.id) {
+        val access = LocalChatArchive.current
+        DisposableEffect(archive, room.id) {
+            onDispose { if (access != null && access.unlocked === archive) access.lock() }
+        }
+    }
     if (archive == null || repository == null || room == null || owner == null ||
         state.recovery != MessengerRecovery.Ready || state.connection != MessengerConnection.Synced)
         return remember(live) { chatTimeline(live, emptyList()) }
     val status by repository.blockSync.collectAsState()
     val policy = repository.safetyPolicy(owner)
     val store = repository.historyStoreId(owner)
-    if (!status.current || policy == null || archive.index.owner != owner || archive.index.storeId != store)
+    if (!status.current || policy == null || archive.index.owner != owner || archive.index.storeId != store ||
+        !archive.consent.includes(room.id) ||
+        !remember(archive, state.rooms, room.id, owner, store, policy, status, state.verification) {
+            archive.consent.current(state, store, policy, status.current)
+        })
         return remember(live) { chatTimeline(live, emptyList()) }
     // Reset the prior projection synchronously on any permission or account change.
     val verifying = state.verification?.userId
-    var rows by remember(archive, owner, store, room, policy, status, verifying) { mutableStateOf(emptyList<HistoryLine>()) }
+    var rows by remember(archive, owner, store, room, policy, status, verifying) { mutableStateOf<RestoredTimelineRows?>(null) }
     LaunchedEffect(archive, owner, store, room, policy, status, verifying) {
         rows = withContext(Dispatchers.Default) {
-            archive.index.chatRows(owner, store, room, policy, verifying) { ensureActive() }
+            val lines = archive.index.chatRows(owner, store, room, policy, verifying) { ensureActive() }
+            RestoredTimelineRows(lines) { ensureActive() }
         }
     }
     val seen = remember(archive, room.id) { archive.seen.getOrPut(room.id) { hashSetOf() } }
-    SideEffect { live.forEach { seen += it.id } }
-    return remember(live, rows, archive, room.id) { chatTimeline(live, rows, seen) }
+    SideEffect { archive.observe(room.id, live) }
+    return remember(live, rows, archive, room.id) { rows?.merge(live, seen) ?: chatTimeline(live, emptyList()) }
 }
 
 @Composable
@@ -85,13 +152,16 @@ internal fun RestoredChatBubble(
 ) {
     val owner = archive.index.owner
     val status by repository.blockSync.collectAsState()
-    if (!status.current || !repository.historyAllowed(owner, line)) return
+    fun mayRead() = repository.state.value.selectedRoomId == line.room &&
+        archive.consent.includes(line.room) && repository.consentCurrent(archive.consent) &&
+        repository.historyAllowed(owner, line)
+    if (!status.current || !mayRead()) return
     val date = remember(line) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(line.time)) }
     val highlight = if (focused) Modifier.testTag("focused_search_result")
         .border(2.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.medium) else Modifier
     OutlinedCard(Modifier.fillMaxWidth().then(highlight)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text("Restored copy · " + date, style = MaterialTheme.typography.labelMedium)
+            Text("Local backup · Read only · " + date, style = MaterialTheme.typography.labelMedium)
             Text("Sender in backup · " + line.sender, style = MaterialTheme.typography.labelSmall)
             if (line.body.isNotBlank()) StyledChatText(line.body)
             line.attachment?.let { attachment ->
@@ -103,7 +173,11 @@ internal fun RestoredChatBubble(
                     var failed by remember(archive, line) { mutableStateOf(false) }
                     DisposableEffect(archive, line) { onDispose { bytes?.fill(0) } }
                     LaunchedEffect(archive, line) {
-                        try { bytes = repository.historyPreview(owner, archive.code, line) }
+                        try {
+                            if (!mayRead()) { open = false; return@LaunchedEffect }
+                            val data = repository.historyPreview(owner, archive.code, line)
+                            if (mayRead()) bytes = data else { data.fill(0); open = false }
+                        }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { failed = true }
                     }

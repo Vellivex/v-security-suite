@@ -31,6 +31,7 @@ internal class RestoredChatTarget private constructor(
         val line = index.rows.getOrNull(position) ?: return -1
         if (line.room != room || line.id != event || line.sender != sender || line.time != time ||
             (line.attachment != null) != media || line.attachment?.viewOnce == true) return -1
+        timeline.indexedCopyPosition(line)?.let { return it }
         var found = -1
         for ((i, item) in timeline.withIndex()) {
             when (item) {

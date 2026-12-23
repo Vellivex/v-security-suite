@@ -97,6 +97,23 @@ class MessengerInboxRecentTest {
         assertNull(recent(item.copy(sender = "@other:example.test"), group))
     }
 
+    @Test fun cachedGroupPreviewsAreInvalidatedByLocalLimitsAndFirstReads() {
+        val file = item.copy(attachment = MessengerAttachment(MessengerAttachmentKind.Image, "photo.jpg", "image/jpeg", 8L))
+        val mine = item.copy(sender = owner, own = true, delivery = MessengerDelivery.Sent)
+        val rules = IncomingTimers().change(group.id, null, now - 6_000L, afterReading = ChatExpiry.Hour)
+            .changeMedia(group.id, ChatExpiry.Day, now - 6_000L)
+        val restricted = policy.copy(incomingTimers = rules)
+        assertFalse(requireNotNull(recent(item, group)).current(owner, group, restricted, null, now))
+        assertFalse(requireNotNull(recent(file, group)).current(owner, group, restricted, null, now))
+        assertTrue(requireNotNull(recent(mine, group)).current(owner, group, restricted, null, now))
+        val waiting = requireNotNull(recent(item, group, restricted))
+        assertEquals("Disappearing message", waiting.line)
+        val started = policy.copy(incomingTimers = rules.startReading(group, listOf(item), now))
+        assertFalse(waiting.current(owner, group, started, null, now))
+        val read = requireNotNull(recent(item, group, started))
+        assertFalse(read.current(owner, group, started, null, now + ChatExpiry.Hour.millis))
+    }
+
     @Test fun pinnedChatsStayFirstAndTimeOrdersTheRestEvenWithHiddenText() {
         val pin = room.copy(id = "pin", pinned = true)
         val later = room.copy(id = "later")

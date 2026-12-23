@@ -3,6 +3,27 @@ package com.vellivex.messenger
 import org.json.JSONArray
 import org.json.JSONObject
 
+// One policy per encrypted room. Reading a verified group is independent of
+// posting there. This check never grants permission to send activity or receipts.
+internal fun MessengerRoom.allowsIncomingTimers(owner: String): Boolean =
+    !selfNotes && inboxReadable(owner)
+
+internal fun MessengerState.canStartIncomingReading(): Boolean {
+    val owner = userId ?: return false
+    val room = selectedRoom ?: return false
+    return recovery == MessengerRecovery.Ready && connection == MessengerConnection.Synced &&
+        !busy && verification == null && room.allowsIncomingTimers(owner) && (room.isGroup || canSend)
+}
+
+// Archive rows have no own flag. Always distinguish the account's copies from
+// incoming group messages, including messages seen before a membership change.
+internal fun MessengerRoom.timerIncoming(owner: String, sender: String): Boolean =
+    sender != owner && !selfNotes && (isGroup || peerId == sender)
+
+private fun MessengerRoom.verifiedTimerAuthor(sender: String): Boolean =
+    canReadHistory && encrypted && peerVerified && membership == MessengerMembership.Joined &&
+        members.any { it.userId == sender && it.verified && it.membership == MessengerMembership.Joined }
+
 /** A transition only affects new messages. A send-time limit can coexist with either a
  * one-shot viewer or a normal in-chat countdown. No message bodies are stored here. */
 internal data class IncomingTimerChange(val since: Long, val duration: Long, val afterOpen: Long = 0L,
@@ -108,7 +129,8 @@ internal data class IncomingTimers(
         val existing = starts[room.id].orEmpty()
         val additions = mutableMapOf<String, IncomingReadStart>()
         for (row in rows) {
-            if (row.id in existing || !validPollEventId(row.id)) continue
+            if (row.id in existing || !validPollEventId(row.id) ||
+                (room.isGroup && !room.verifiedTimerAuthor(row.sender))) continue
             val actual = applyDeadline(room, row, now)
             if (!actual.waitingForRead || (actual.expiresAt ?: 0L) <= now || actual.text.isBlank()) continue
             additions[actual.id] = IncomingReadStart(actual.timestampMillis, now)
@@ -121,7 +143,10 @@ internal data class IncomingTimers(
 
     // Only the repository’s private timeline can hold an unopened body. Never publish it in UI state.
     fun applyDeadline(room: MessengerRoom, message: MessengerMessage, now: Long = System.currentTimeMillis()): MessengerMessage {
-        if (room.isGroup || room.selfNotes || room.peerId != message.sender || message.own ||
+        // Apply the limit even to historical group events from someone who
+        // has since left. Losing membership must never remove an old deadline.
+        val fromRoom = if (room.isGroup) room.peerId == null else room.peerId == message.sender
+        if (room.selfNotes || !fromRoom || message.own ||
             message.delivery != MessengerDelivery.Received || message.callRecord || message.callInvite != null ||
             message.groupCallEvent != null || message.groupRequest != null || message.location != null ||
             message.poll != null) return message
@@ -137,7 +162,8 @@ internal data class IncomingTimers(
         if (messengerTransferName(message.text) != null) return message
         val end = minOf(message.expiresAt ?: expiry, expiry)
         val change = rule(room.id, message.timestampMillis) ?: return message
-        val waiting = change.afterRead > 0L && starts[room.id]?.containsKey(message.id) != true
+        val waiting = change.afterRead > 0L && (starts[room.id]?.containsKey(message.id) != true ||
+            (room.isGroup && !room.verifiedTimerAuthor(message.sender)))
         if (message.expiresAt == end && message.openWindowMillis == change.afterOpen && message.waitingForRead == waiting) return message
         // Include replies, forwards and edits. An edit keeps the original event timestamp.
         return message.copy(expiresAt = end, openWindowMillis = change.afterOpen, waitingForRead = waiting)

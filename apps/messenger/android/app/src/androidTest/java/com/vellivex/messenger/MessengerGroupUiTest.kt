@@ -35,7 +35,7 @@ class MessengerGroupUiTest {
 
     private fun contact(id: String, verified: Boolean = true) = MessengerRoom(
         "!dm-${id.substringBefore(':').drop(1)}:example.test", id.substringBefore(':').drop(1), id,
-        MessengerMembership.Joined, encrypted = true, peerVerified = verified,
+        MessengerMembership.Joined, encrypted = true, peerVerified = verified, contactKeyRevision = ContactKeyRevision("key-$id"),
     )
 
     private val group get() = MessengerRoom("!group:example.test", "Fixture group", null, MessengerMembership.Joined,
@@ -89,7 +89,7 @@ class MessengerGroupUiTest {
         var submission: Pair<String, List<String>>? = null
         compose.setContent { MaterialTheme {
             NewGroupDialog(MessengerState(userId = self, rooms = contacts), creating = false, close = {},
-                create = { name, invitees -> submission = name to invitees })
+                create = { name, invitees -> submission = name to invitees.map { it.id } })
         } }
         compose.onNodeWithText(cara).assertDoesNotExist()
         compose.onNodeWithText(self).assertDoesNotExist()
@@ -173,7 +173,11 @@ class MessengerGroupUiTest {
             contact(cara).copy(contactKeyRevision = ContactKeyRevision("original")), contact("@unverified:example.test", false))))
         var invited: String? = null
         compose.setContent { MaterialTheme {
-            GroupMembersDialog(room, state, close = {}, direct = {}, leave = {}, invite = { id, complete -> invited = id; complete(true) })
+            GroupMembersDialog(room, state, close = {}, direct = {}, leave = {}, invite = { selected, complete ->
+                assertEquals(groupInviteContacts(state).single(), selected)
+                invited = selected.id
+                complete(true)
+            })
         } }
         compose.onNodeWithText("Add member").performClick()
         compose.onNodeWithText("Send invitation").assertIsNotEnabled()

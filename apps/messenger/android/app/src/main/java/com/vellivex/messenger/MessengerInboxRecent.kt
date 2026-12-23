@@ -52,11 +52,17 @@ private fun MessengerMessage.inboxBody(): String = when {
     else -> inboxLine(parseChatDisplay(text).text, 120).ifEmpty { "Message" }
 }
 
+// A preview can outlive a rule change or the first read in an open group.
+// Recheck its local limit before reusing even its author and timestamp.
+private fun IncomingTimers.previewLimit(room: String, event: String, time: Long, media: Boolean, now: Long) =
+    if (media) mediaDeadline(room, time) else deadline(room, time, event, now)
+
 // In-memory only. Discard full messages, attachments and locations before
 // composition. With previews off, keep only ordering and revalidation fields.
 internal class InboxRecent private constructor(
     private val account: String, private val source: MessengerRoom, private val sender: String,
     private val event: String, val time: Long, val expiresAt: Long?, val author: String?, val line: String?,
+    private val media: Boolean, private val localLimit: Long?,
 ) {
     override fun toString() = "InboxRecent(private)"
 
@@ -67,7 +73,8 @@ internal class InboxRecent private constructor(
             room.peerId == source.peerId && room.contactKeyRevision == source.contactKeyRevision &&
             room.contactComparison == source.contactComparison && room.members == source.members &&
             policy.visibleRoom(room)?.inboxReadable(owner, verifying) == true &&
-            policy.allows(room.id, sender, event, time) && (expiresAt == null || now < expiresAt)
+            policy.allows(room.id, sender, event, time) && (expiresAt == null || now < expiresAt) &&
+            (sender == owner || localLimit == policy.incomingTimers.previewLimit(room.id, event, time, media, now))
 
     companion object {
         fun from(owner: String, room: MessengerRoom, row: MessengerMessage, policy: MessengerSafetyPolicy,
@@ -86,8 +93,10 @@ internal class InboxRecent private constructor(
                 message.own && !room.selfNotes -> "You"
                 else -> member?.label?.let { inboxLine(it, 24) }?.takeIf { it.isNotEmpty() }
             }
+            val media = row.attachment != null
+            val local = if (row.own) null else policy.incomingTimers.previewLimit(room.id, row.id, row.timestampMillis, media, now)
             return InboxRecent(owner, room, message.sender, message.id, message.timestampMillis,
-                message.expiresAt, author, if (showText) message.inboxBody() else null)
+                message.expiresAt, author, if (showText) message.inboxBody() else null, media, local)
                 .takeIf { it.current(owner, room, policy, null, now) }
         }
     }

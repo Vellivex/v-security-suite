@@ -117,6 +117,17 @@ class MessengerHistoryIntegrationTest {
             assertEquals(1, searchChatTimeline(restored, owner, "sample.txt", ChatSearchFilter.Files).size)
             assertArrayEquals(attachment, target.historyPreview(owner, historyCode, rows.single { it.attachment != null }))
             assertNull(target.state.value.selectedRoomId)
+            // The explicit all-chats option can prepare read-only rows without
+            // opening an SDK room, selecting a conversation or generating events.
+            val grant = requireNotNull(RestoredChatScope.verifiedChats(target.state.value,
+                target.historyStoreId(owner), policy, target.blockSync.value.current))
+            val unlocked = requireNotNull(UnlockedHistory.prepare(target, grant, localIndex, historyCode))
+            assertTrue(unlocked.hasAdditionalCopies(room))
+            assertEquals(eligible, unlocked.index.chatRows(owner, target.historyStoreId(owner), chat, policy))
+            assertNull(unlocked.pending)
+            assertNull(target.state.value.selectedRoomId)
+            assertNull(RestoredChatScope.active(target.state.value, target.historyStoreId(owner), policy,
+                target.blockSync.value.current))
 
             // Exercise the same resolver, staged verification and atomic swap used by the picker.
             // The private fixture file never leaves this process or enters an Android intent.
@@ -146,6 +157,8 @@ class MessengerHistoryIntegrationTest {
                 assertNull(target.state.value.selectedRoomId)
             } finally { incoming.delete() }
             target.signOut()
+            assertFalse(target.consentCurrent(grant))
+            assertNull(UnlockedHistory.prepare(target, grant, localIndex, historyCode))
             assertTrue(localIndex.chatRows(owner, target.historyStoreId(owner), chat, policy).isEmpty())
             assertFalse(local.exists())
             assertTrue(saved.exists())

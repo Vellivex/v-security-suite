@@ -89,7 +89,11 @@ class MessengerGroupSynapseTest {
             val groupName = "Test group $run"
             assertNull("Creator cannot include an unverified contact", alice.createGroup(groupName, invitees))
             verifyPair(alice, carol, aliceCarol)
-            val group = checkNotNull(alice.createGroup(groupName, invitees)) { "Group creation failed" }
+            val choices = groupInviteContacts(alice.state.value).filter { it.id in invitees }
+            assertEquals(invitees.toSet(), choices.map { it.id }.toSet())
+            val stale = choices.map { if (it.id == bob.userId) it.copy(revision = ContactKeyRevision("obsolete")) else it }
+            assertNull("Queued invitation followed a different key", alice.createReviewedGroup(groupName, stale))
+            val group = checkNotNull(alice.createReviewedGroup(groupName, choices)) { "Group creation failed" }
 
             for (member in listOf(bob, carol)) {
                 member.await("group invitation") { state ->
@@ -109,6 +113,8 @@ class MessengerGroupSynapseTest {
             }
             assertEquals(PRIVATE_GROUP_NAME, bob.state.value.selectedRoom?.title)
             assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
+            assertFalse(bob.setIncomingMediaTimer(bob.userId, group, ChatTimerChoice(ChatExpiry.Hour)))
+            assertFalse(bob.setReadingTimer(bob.userId, group, null, ChatTimerChoice(ChatExpiry.Hour)))
             assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
             val fictionalFix = checkNotNull(locationFix(12.34567, -23.45678, 10f, false, android.os.SystemClock.elapsedRealtime()))
             assertNull(bob.sendLocation(bob.userId, checkNotNull(bob.state.value.selectedRoom), fictionalFix))
@@ -335,6 +341,16 @@ class MessengerGroupSynapseTest {
         assertArrayEquals(large, bob.readAttachment(aliceBob, forwardedFile.id))
         large.fill(0)
         assertTrue(bob.openRoom(group))
+        // Only Carol opts in. Reuse Bob's next two sends to exercise sender/local precedence
+        // without changing the other members' settings or generating additional group events.
+        carol.cancelVerification()
+        val cap = requireNotNull(ChatExpiry.fromMillis(600_000L))
+        val shorter = requireNotNull(ChatExpiry.fromMillis(300_000L))
+        assertTrue(carol.setIncomingTimer(carol.userId, group, ChatTimerChoice(cap)))
+        assertFalse(carol.setOpeningTimer(carol.userId, group, cap, ChatTimerChoice(shorter)))
+        assertTrue(carol.setReadingTimer(carol.userId, group, cap, ChatTimerChoice(shorter)))
+        assertTrue(carol.setIncomingMediaTimer(carol.userId, group, ChatTimerChoice(shorter)))
+        delay(2_000)
         val ephemeral = "Expiring $run"
         assertTrue(bob.sendTimedText(group, ephemeral, ChatExpiry.Hour))
         val timed = alice.await("timed group text") { it.messages.any { item -> item.text == ephemeral && item.expiresAt != null } }
@@ -351,6 +367,28 @@ class MessengerGroupSynapseTest {
         assertFalse(alice.forwardMessage(group, file.id, aliceBob))
         val opened = requireNotNull(alice.readAttachment(group, file.id))
         try { assertArrayEquals(temporary, opened) } finally { opened.fill(0) }
+        val privateRows = carol.await("independent group timers") { state ->
+            state.messages.any { it.id == timed.id && it.waitingForRead } && state.messages.any { it.id == file.id }
+        }.messages
+        val marker = privateRows.single { it.id == timed.id }
+        assertEquals("", marker.text)
+        assertEquals(timed.timestampMillis + cap.millis, marker.expiresAt)
+        val limited = privateRows.single { it.id == file.id }
+        assertEquals(file.timestampMillis + shorter.millis, limited.expiresAt)
+        assertFalse(limited.canExportAttachment() || limited.eligibleForHistory())
+        carol.startVisibleTextTimers(ChatVisit(carol.userId, group).apply { visible = false }, listOf(marker))
+        assertTrue(carol.state.value.messages.single { it.id == timed.id }.waitingForRead)
+        val first = System.currentTimeMillis()
+        carol.startVisibleTextTimers(ChatVisit(carol.userId, group), listOf(marker))
+        val read = carol.state.value.messages.single { it.id == timed.id }
+        assertEquals(ephemeral, read.text)
+        assertTrue(requireNotNull(read.expiresAt) in (first + shorter.millis)..(System.currentTimeMillis() + shorter.millis))
+        assertFalse(read.eligibleForHistory() || read.canForward())
+        assertTrue(carol.setReadingTimer(carol.userId, group, cap, ChatTimerChoice(null)))
+        assertTrue(carol.setIncomingTimer(carol.userId, group, ChatTimerChoice(null)))
+        assertTrue(carol.setIncomingMediaTimer(carol.userId, group, ChatTimerChoice(null)))
+        assertEquals(read.expiresAt, carol.state.value.messages.single { it.id == timed.id }.expiresAt)
+        assertEquals(limited.expiresAt, carol.state.value.messages.single { it.id == file.id }.expiresAt)
     }
 
     private suspend fun checkGroupLeaveAndRejoin(
@@ -419,7 +457,9 @@ class MessengerGroupSynapseTest {
         assertTrue(alice.state.value.messages.any { it.id == carolHistory.id })
         assertFalse("An ordinary member could invite contacts", bob.inviteGroupMember(group, carol.userId))
         val oldReference = checkNotNull(alice.groupDetails(group)?.profile?.reference)
-        assertTrue("The creator could not reinvite a verified contact", alice.inviteGroupMember(group, carol.userId))
+        val choice = groupInviteContacts(alice.state.value).single { it.id == carol.userId }
+        assertFalse(alice.inviteReviewedMember(group, choice.copy(revision = ContactKeyRevision("obsolete"))))
+        assertTrue("The creator could not reinvite a verified contact", alice.inviteReviewedMember(group, choice))
         carol.await("new group invitation") { it.rooms.any { room ->
             room.id == group && room.isGroup && room.membership == MessengerMembership.Invited &&
                 room.title == PRIVATE_GROUP_NAME

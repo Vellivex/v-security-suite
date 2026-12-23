@@ -3,6 +3,7 @@
 // camera/mic and exchange WebRTC descriptions in memory between browser contexts.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {runInNewContext} from 'node:vm';
 import {chromium} from 'playwright';
 import {groupInvitation} from '../android/app/src/main/assets/messenger-group-call/protocol.mjs';
 import {bound,envelope,knownRoom,users} from '../../../tests/fixtures/group-call/fixture.mjs';
@@ -34,6 +35,10 @@ async function phone(group) {
   });
   await page.addInitScript(() => {
     window.signals = [];
+    window.peers = [];
+    window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(...args) {super(...args); window.peers.push(this);}
+    };
     window.taps = 0;
     window.MessengerCall = window.MessengerGroupCall = {
       ready(){},canCaptureCamera:()=>true,callActivity(){},activeSpeaker(){},status(){},
@@ -49,7 +54,7 @@ async function phone(group) {
 }
 
 const command = (page, message) => page.evaluate(m=>window.groupCommand(JSON.stringify(m)), message);
-async function connect(pages,group) {
+async function connect(pages,group,saving) {
   if (group) {
     const room = knownRoom();
     const invite = envelope(users[0],room,groupInvitation(room,users[0],true));
@@ -63,11 +68,11 @@ async function connect(pages,group) {
       for (const event of events) await command(p,{op:'event',event,room,device:bound(event.sender,event.content)});
       await p.waitForFunction(()=>window.verified);
       await p.evaluate(room=>setInterval(()=>window.groupCommand(JSON.stringify({op:'lease',room})),750),room);
-      await command(p,{op:'start'});
+      await command(p,{op:'start',reduceVideo:saving});
       await p.waitForFunction(()=>window.started);
     }));
   } else {
-    for (const [i,p] of pages.entries()) await p.evaluate(caller=>window.callStart(caller,true,false),i===0);
+    for (const [i,p] of pages.entries()) await p.evaluate(([caller,save])=>window.callStart(caller,true,false,null,false,true,false,false,save),[i===0,saving]);
   }
   // Three offers plus three answers, or accept/offer/answer for one-to-one.
   let delivered=0;
@@ -88,6 +93,18 @@ async function connect(pages,group) {
       const players = [...document.querySelectorAll(group?'figure video':'#picture')];
       return players.length === (group?2:1) && players.every(v=>v.currentTime>0) && players.some(v=>v.videoWidth>0);
     },group);
+    if (!group || i!==1) {
+      await p.waitForFunction(([group,saving])=>{
+        const senders = window.peers.flatMap(pc=>pc.getSenders());
+        const video = senders.filter(s=>s.track?.kind==='video');
+        return video.length===(group?2:1) && video.every(s=>{
+          const e = s.getParameters().encodings[0], c = s.track.getConstraints();
+          return saving ? e.maxBitrate===(group?140000:240000) && e.maxFramerate===10 &&
+            c.frameRate.max===12 && c.width.max===384 && c.height.max===288 :
+            e.maxBitrate==null && c.width?.max!==384;
+        }) && senders.every(s=>s.track?.kind!=='audio' || s.getParameters().encodings[0].maxBitrate==null);
+      },[group,saving]);
+    } else assert.equal(await p.evaluate(()=>window.peers.some(pc=>pc.getSenders().some(s=>s.track?.kind==='video'))),false);
     assert.equal(await p.locator('#self-view').isVisible(),!group || i!==1,'No self view for a camera-free answer');
   }));
 }
@@ -208,12 +225,28 @@ async function check(pages,group) {
   assert.deepEqual(errors,[]);
 }
 try {
-  for (const group of [false,true]) {
+  const code = await readFile(new URL('messenger-call/conference-data.js',assets),'utf8');
+  const captured = [];
+  const mediaDevices = {getUserMedia(request){assert.equal(this,mediaDevices);captured.push(request);return request;}};
+  runInNewContext(code,{navigator:{mediaDevices}});
+  assert.equal(captured.length,0);
+  const audioOnly={audio:true,video:false};
+  assert.equal(mediaDevices.getUserMedia(audioOnly),audioOnly);
+  const audio={echoCancellation:true}, deviceId={exact:'local'};
+  const sample = mediaDevices.getUserMedia({audio,video:{deviceId,frameRate:{max:6}}});
+  assert.equal(sample.video.deviceId,deviceId);
+  assert.equal(sample.audio,audio);
+  assert.equal(sample.video.frameRate.max,6);
+  assert.equal(sample.video.width.max,384);
+  assert.equal(mediaDevices.getUserMedia({video:true}).video.height.max,288);
+  assert.equal(mediaDevices.getUserMedia({video:{width:{exact:640}}}).video.width.exact,640);
+  assert.equal(mediaDevices.getUserMedia({video:{height:{min:480}}}).video.height.min,480);
+  for (const group of [false,true]) for (const saving of [false,true]) {
     const pages=await Promise.all(Array.from({length:group?3:2},()=>phone(group)));
-    await connect(pages,group);
+    await connect(pages,group,saving);
     await check(pages,group);
     await Promise.all(pages.map(p=>p.close()));
-    console.log('Passed '+(group?'three-way':'one-to-one')+' video on the packaged page. Full-screen, touch drag, minimise, remote frames while minimised, restore, keyboard, rotation, insets, capture continuity, camera off and hang-up.');
+    console.log('Passed '+(group?'three-way':'one-to-one')+(saving?' reduced-data':' default')+' video on the packaged page. Full-screen, touch drag, minimise, remote frames while minimised, restore, keyboard, rotation, insets, capture continuity, camera off and hang-up.');
   }
 } finally {
   await browser.close();

@@ -126,8 +126,8 @@ internal suspend fun searchInboxMessages(
                     if (access.expiresAt != null || !seen.add(row.id)) continue
                     total++
                     val target = InboxJump(room.id, row.id, row.sender, row.timestampMillis, depth, access,
-                        incomingText = room.peerId == row.sender && row.attachment == null && row.poll == null,
-                        incomingMedia = room.peerId == row.sender && row.attachment != null)
+                        incomingText = room.timerIncoming(owner, row.sender) && row.attachment == null && row.poll == null,
+                        incomingMedia = room.timerIncoming(owner, row.sender) && row.attachment != null)
                     val hit = InboxMessageHit(target, text)
                     if (after != null && pageOrder.compare(hit.cursor, after) <= 0) continue
                     remaining++

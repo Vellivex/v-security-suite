@@ -44,24 +44,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 
-// Only keep the identity the user saw. A new room, key or display name invalidates the choice.
-// Do not retain contact details in saved state or log them via the generated data class string.
-internal data class GroupInviteContact(val id: String, val title: String, private val room: String,
-    private val revision: ContactKeyRevision?) {
-    override fun toString() = "GroupInviteContact"
-}
-
-internal fun groupInviteContacts(state: MessengerState): List<GroupInviteContact> {
-    val owner = state.userId ?: return emptyList()
-    return state.rooms.mapNotNull { room ->
-        val id = room.peerId ?: return@mapNotNull null
-        if (id == owner || room.isGroup || room.selfNotes || !room.encrypted || !room.peerVerified ||
-            room.membership != MessengerMembership.Joined || room.contactKeyChanged || room.contactComparison.requiresCheck)
-            return@mapNotNull null
-        GroupInviteContact(id, room.title, room.id, room.contactKeyRevision)
-    }.distinctBy { it.id }.sortedWith(compareBy({ it.title.lowercase() }, { it.id }))
-}
-
 internal fun groupContactMatches(room: MessengerRoom, search: String): Boolean =
     groupContactMatches(room.title, room.peerId, search)
 
@@ -177,7 +159,7 @@ private fun GroupContactIdentity(contact: GroupInviteContact) {
 }
 
 @Composable
-internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () -> Unit, create: (String, List<String>) -> Unit) {
+internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () -> Unit, create: (String, List<GroupInviteContact>) -> Unit) {
     var name by remember(state.userId) { mutableStateOf("") }
     var search by remember(state.userId) { mutableStateOf("") }
     var selected by remember(state.userId) { mutableStateOf(emptySet<GroupInviteContact>()) }
@@ -210,7 +192,7 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
                     state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
             },
-            confirmButton = { TextButton(onClick = { create(validName, invitees) }, enabled = !creating && !state.busy) {
+            confirmButton = { TextButton(onClick = { create(validName, recipients) }, enabled = !creating && !state.busy) {
                 Text(if (creating) "Creating…" else "Create group")
             } },
             dismissButton = { TextButton(onClick = { reviewing = false }, enabled = !creating) { Text("Edit group") } })
@@ -263,7 +245,7 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
 
 @Composable
 internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, close: () -> Unit,
-    direct: (String) -> Unit, leave: () -> Unit, invite: (String, (Boolean) -> Unit) -> Unit,
+    direct: (String) -> Unit, leave: () -> Unit, invite: (GroupInviteContact, (Boolean) -> Unit) -> Unit,
     repository: MatrixRepository? = null) {
     val joined = room.membership == MessengerMembership.Joined
     var settings by remember(room.id, state.userId) { mutableStateOf(false) }
@@ -282,9 +264,9 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
             val existing = members.mapTo(mutableSetOf()) { it.userId }
             groupInviteContacts(state).filter { it.id !in existing }
         }
-        GroupInviteDialog(candidates, state.busy, cancel = { adding = false }, invite = { id, complete ->
-            invite(id) { sent ->
-                if (sent) { adding = false; lastInvite = id }
+        GroupInviteDialog(candidates, state.busy, cancel = { adding = false }, invite = { contact, complete ->
+            invite(contact) { sent ->
+                if (sent) { adding = false; lastInvite = contact.id }
                 complete(sent)
             }
         })
@@ -333,7 +315,7 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
 
 @Composable
 private fun GroupInviteDialog(contacts: List<GroupInviteContact>, busy: Boolean, cancel: () -> Unit,
-    invite: (String, (Boolean) -> Unit) -> Unit) {
+    invite: (GroupInviteContact, (Boolean) -> Unit) -> Unit) {
     var chosen by remember { mutableStateOf<GroupInviteContact?>(null) }
     var changed by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
@@ -369,7 +351,7 @@ private fun GroupInviteDialog(contacts: List<GroupInviteContact>, busy: Boolean,
             TextButton(enabled = selected != null && !busy && !sending, onClick = {
                 if (!sending && selected != null) {
                     sending = true
-                    invite(selected.id) { sent -> sending = false; failed = !sent }
+                    invite(selected) { sent -> sending = false; failed = !sent }
                 }
             }) { Text(if (sending) "Inviting…" else "Send invitation") }
         }, dismissButton = { TextButton(onClick = cancel, enabled = !sending) { Text("Cancel") } })

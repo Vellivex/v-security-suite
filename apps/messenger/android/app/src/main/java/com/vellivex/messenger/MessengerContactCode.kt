@@ -112,7 +112,7 @@ internal fun MessengerRoom.sameVerifiedContact(current: MessengerRoom): Boolean 
         matchesVerifiedDirect(id, peer) && current.matchesVerifiedDirect(id, peer)
 }
 
-private fun MessengerRoom.matchesVerifiedDirect(room: String, peer: String): Boolean =
+internal fun MessengerRoom.matchesVerifiedDirect(room: String, peer: String): Boolean =
     id == room && !isGroup && !selfNotes && peerId == peer && membership == MessengerMembership.Joined &&
         encrypted && peerVerified && !contactKeyChanged && !contactComparison.requiresCheck
 
@@ -177,11 +177,15 @@ internal class ComparedContactCodes private constructor(private val records: Map
     // A confirmed problem always requires a new manual check, regardless of enrolment.
     // An offline lookup is recoverable. A conflicting result must survive a return to
     // the old key, a subsequent matching lookup and a restart until explicit comparison.
-    fun flag(peer: String, problem: ContactComparison): ComparedContactCodes {
+    fun flag(peer: String, problem: ContactComparison) = flagAll(setOf(peer), problem)
+
+    fun flagAll(peers: Set<String>, problem: ContactComparison): ComparedContactCodes {
         require(problem == ContactComparison.Changed || problem == ContactComparison.Disagreement)
-        val saved = records[peer] ?: return this
-        if (saved.warning != null) return this
-        return ComparedContactCodes(records + (peer to saved.copy(warning = problem, automatic = false)))
+        val changes = peers.mapNotNull { peer ->
+            val saved = records[peer]?.takeIf { it.warning == null } ?: return@mapNotNull null
+            peer to saved.copy(warning = problem, automatic = false)
+        }
+        return if (changes.isEmpty()) this else ComparedContactCodes(records + changes)
     }
 
     fun remember(peer: String, displayed: MessengerContactCode, checked: MessengerContactCode?): ComparedContactCodes {

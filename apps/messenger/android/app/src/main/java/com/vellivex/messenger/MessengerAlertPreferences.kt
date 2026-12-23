@@ -81,6 +81,17 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     } catch (_: Exception) { false }
 
     // Device preference only. No caller, room, address or call history is stored.
+    val reduceCallVideo: Boolean get() = try {
+        store.getBoolean("reduce_call_video", false)
+    } catch (_: Exception) { false }
+
+    @Synchronized fun setReduceCallVideo(value: Boolean): Boolean {
+        val saved = try { store.edit().putBoolean("reduce_call_video", value).commit() }
+            catch (_: Exception) { false }
+        changes.value++
+        return saved
+    }
+
     @Volatile private var relaySaveFailed = false
     val relayOnly: Boolean get() = relaySaveFailed || try {
         store.getBoolean("calls_relay_only", false)

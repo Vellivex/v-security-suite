@@ -70,7 +70,7 @@ async function handle(cmd){
     }
     case 'start': {
       if(!seat.ready||mesh)throw Error();
-      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,onSpeaker:index=>host.activeSpeaker(index),
+      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,reduceVideo:cmd.reduceVideo===true,onSpeaker:index=>host.activeSpeaker(index),
         onActivity:(index,token)=>host.callActivity(index,token),authority:{
         read:async()=>{if(stopped || performance.now()-updated>4200)throw Error();return snapshot;},
         subscribe:()=>()=>{},

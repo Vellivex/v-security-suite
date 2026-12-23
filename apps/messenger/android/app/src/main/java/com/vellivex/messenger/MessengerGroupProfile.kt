@@ -19,11 +19,6 @@ internal fun groupProfileTopic(eventId: String): String {
 internal fun groupProfileReference(topic: String): String? =
     topic.takeIf { it.startsWith(REFERENCE_PREFIX) }?.removePrefix(REFERENCE_PREFIX)?.takeIf(profileEventId::matches)
 
-// Do not render a stale plaintext name as the encrypted title while the SDK
-// is loading the referenced profile, or when the profile cannot be verified.
-internal fun groupTitleBeforeDecryption(serverName: String, topic: String?): String =
-    if (groupProfileReference(topic.orEmpty()) != null) PRIVATE_GROUP_NAME else serverName
-
 internal fun validPrivateGroupName(name: String): Boolean =
     normalizedGroupName(name) == name && name != SELF_ROOM_TITLE && name != PRIVATE_GROUP_NAME &&
         name.encodeToByteArray().decodeToString() == name
@@ -61,6 +56,14 @@ internal data class GroupProfileSource(
         joins.values.toSet().size == joins.size && joins.values.all(profileEventId::matches)
     val writable get() = eligible && self == creator && canPublish && joins.size > 1
     val initial get() = serverName == PRIVATE_GROUP_NAME && topic.isEmpty()
+
+    // Legacy state is an untrusted suggestion only in the creator's migration editor. A stale
+    // public name must never be used to fill in missing encrypted details or an invitation.
+    fun legacyForEditing(): GroupProfileText? {
+        if (!legacy || !writable || !validPrivateGroupName(serverName)) return null
+        val description = topic.takeIf { safeGroupDescription(it) && it.encodeToByteArray().decodeToString() == it }.orEmpty()
+        return GroupProfileText(serverName, description)
+    }
 
     fun canRead(profile: GroupProfile): Boolean = eligible && joins[self] in profile.joins
 

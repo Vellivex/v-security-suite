@@ -42,6 +42,8 @@ import org.matrix.rustcomponents.sdk.Encryption
 import org.matrix.rustcomponents.sdk.ErrorKind
 import org.matrix.rustcomponents.sdk.EventOrTransactionId
 import org.matrix.rustcomponents.sdk.EventSendState
+import org.matrix.rustcomponents.sdk.IdentityStatusChange
+import org.matrix.rustcomponents.sdk.IdentityStatusChangeListener
 import org.matrix.rustcomponents.sdk.LatestEventValue
 import org.matrix.rustcomponents.sdk.JoinRule
 import org.matrix.rustcomponents.sdk.Membership
@@ -88,6 +90,7 @@ import uniffi.matrix_sdk_base.EncryptionState
 import uniffi.matrix_sdk_common.BackgroundTaskFailureReason
 import uniffi.matrix_sdk_crypto.CollectStrategy
 import uniffi.matrix_sdk_crypto.DecryptionSettings
+import uniffi.matrix_sdk_crypto.IdentityState
 import uniffi.matrix_sdk_crypto.TrustRequirement
 import uniffi.matrix_sdk_crypto.UtdCause
 import uniffi.ruma_events.StateEventType
@@ -519,13 +522,18 @@ class MatrixRepository internal constructor(
             createVerifiedGroup(requireConnection(), name, invitees)
         }
 
+    internal suspend fun createReviewedGroup(name: String, contacts: List<GroupInviteContact>): String? =
+        operation(null, "Could not create the encrypted group.") {
+            createVerifiedGroup(requireConnection(), name, contacts.map { it.id }, contacts)
+        }
+
     private suspend fun createVerifiedGroup(c: Connection, name: String, invitees: List<String>,
-        beforeCreate: suspend () -> Unit = {}): String {
+        reviewed: List<GroupInviteContact>? = null, beforeCreate: suspend () -> Unit = {}): String {
         val title = normalizedGroupName(name)?.takeIf(::validPrivateGroupName) ?: fail("Enter a group name of up to $GROUP_MAX_NAME_LENGTH characters.")
         if (!validGroupInvitees(c.client.userId(), invitees)) {
             fail("Choose between 2 and ${GROUP_MAX_MEMBERS - 1} different verified contacts.")
         }
-        for (id in invitees) requireVerifiedContact(c, id)
+        for ((index, id) in invitees.withIndex()) requireVerifiedContact(c, id, reviewed?.get(index))
         val pending = groupDrafts(c)
         beforeCreate()
         val id = createPrivateRoom(c, PRIVATE_GROUP_NAME, invitees)
@@ -569,12 +577,20 @@ class MatrixRepository internal constructor(
         ))
     }
 
-    private suspend fun requireVerifiedContact(c: Connection, id: String) {
+    private suspend fun requireVerifiedContact(c: Connection, id: String, reviewed: GroupInviteContact? = null) {
+        val owner = c.client.userId()
         val contact = state.value.rooms.firstOrNull {
-            it.peerId == id && !it.isGroup && it.membership == MessengerMembership.Joined && it.encrypted
+            it.peerId == id && it.groupInviteContact(owner) != null && (reviewed == null || reviewed.matches(owner, it))
         }
-        if (id in c.safety.policy.blocked || contact == null || !isOtherLocalUser(c, id) || !isVerifiedIdentity(c, id)) {
+        if (id in c.safety.policy.blocked || contact == null || !isOtherLocalUser(c, id))
             fail("Choose a verified direct contact on this messaging service.")
+        // Never let a queued invitation follow a replacement identity, even after a new verification.
+        requireRoom(c, contact.id).use { direct ->
+            val fresh = roomSnapshot(c, direct)
+            if (fresh == null || !contact.sameVerifiedContact(fresh) ||
+                reviewed != null && !reviewed.matches(owner, fresh) || !hasJoinedPair(direct) ||
+                direct.latestEncryptionState() != EncryptionState.ENCRYPTED)
+                fail("The contact changed. Check their identity and review the invitation again.")
         }
     }
 
@@ -586,14 +602,23 @@ class MatrixRepository internal constructor(
             true
         }
 
-    private suspend fun inviteVerified(c: Connection, roomId: String, userId: String, beforeInvite: suspend (Room) -> Unit = {}) {
-        requireVerifiedContact(c, userId)
+    internal suspend fun inviteReviewedMember(roomId: String, contact: GroupInviteContact): Boolean =
+        operation(false, "Could not invite that contact to the group.") {
+            val c = requireConnection()
+            inviteVerified(c, roomId, contact.id, contact)
+            refresh(c)
+            true
+        }
+
+    private suspend fun inviteVerified(c: Connection, roomId: String, userId: String,
+        reviewed: GroupInviteContact? = null, beforeInvite: suspend (Room) -> Unit = {}) {
         requireRoom(c, roomId).use { room ->
             val info = roomSnapshot(c, room)
             if (info?.canInvite != true || !info.isGroup || info.members.any { it.userId == userId } ||
                 room.latestEncryptionState() != EncryptionState.ENCRYPTED) {
                 fail("Choose a group you administer with space for another verified contact.")
             }
+            requireVerifiedContact(c, userId, reviewed)
             beforeInvite(room)
             room.inviteUserById(userId)
         }
@@ -616,13 +641,14 @@ class MatrixRepository internal constructor(
                 val roles = GroupPermissions(json, info.creators.orEmpty().toSet() + creator)
                 val source = room.profileSource(snapshot, user, editing = true)
                 val privateText = source?.let { c.profiles.visible(it, initialGroupName(c, it)) }
-                val legacy = snapshot.title != PRIVATE_GROUP_NAME && groupProfileReference(info.topic.orEmpty()) == null
-                val oldTopic = info.topic.orEmpty().takeIf { legacy && safeGroupDescription(it) }.orEmpty()
+                val editable = privateText ?: source?.legacyForEditing()
                 val own = room.stateEvents(StateEventType.RoomMember).singleOrNull { it.stateKey == user && it.sender == user }
-                val label = own?.let { groupLabelReference(JSONObject(it.contentJson).optString("displayname")) }
-                GroupDetails(roomId, user, roles, checkNotNull(power.eventId), privateText?.description ?: oldTopic,
-                    snapshot.members, source, privateText?.name ?: snapshot.title.takeIf { legacy }.orEmpty(),
-                    label, own?.eventId, sessionStore.groupLinks(c.storeId).current(roomId) != null) to json
+                val display = own?.let { JSONObject(it.contentJson) }?.takeIf { it.opt("membership") == "join" }
+                    ?.opt("displayname") as? String
+                val oldLabel = if (snapshot.canReadHistory) groupLabelFromDisplay(display) else null
+                GroupDetails(roomId, user, roles, checkNotNull(power.eventId), editable?.description.orEmpty(),
+                    snapshot.members, source, editable?.name.orEmpty(), groupLabelReference(display), own?.eventId,
+                    sessionStore.groupLinks(c.storeId).current(roomId) != null, oldLabel) to json
             } finally { info.destroy() }
         }
     }
@@ -674,9 +700,9 @@ class MatrixRepository internal constructor(
             } else if (change.action == GroupEdit.Label) {
                 requireRoom(c, current.roomId).use { room ->
                     check(current.ownMembership != null && current.ownMembership == expected.ownMembership &&
-                        current.ownLabelReference == expected.ownLabelReference)
+                        current.ownLabelReference == expected.ownLabelReference && current.ownLegacyLabel == expected.ownLegacyLabel)
                     if (change.text.isEmpty()) {
-                        check(current.ownLabelReference != null || current.members.single { it.userId == current.actor }.label != null)
+                        check(current.ownLabelReference != null || current.editableLabel != null)
                         room.setOwnMemberDisplayName(null)
                     } else {
                         val snapshot = checkNotNull(roomSnapshot(c, room))
@@ -818,7 +844,8 @@ class MatrixRepository internal constructor(
             return callGroupReview(host, checkedCallContact(c, direct), checkedCallContact(c, companion), eventId, proof, link)
                 ?: fail("The two guests must be different verified contacts.")
         }
-        requireVerifiedContact(c, applicant)
+        val contact = direct.groupInviteContact(c.client.userId()) ?: fail("Verify this contact again.")
+        requireVerifiedContact(c, applicant, contact)
         checkCanSendTo(c, direct, requireJoinedPeer = true)
         val group = state.value.rooms.singleOrNull { it.isGroup && it.canInvite && links.current(it.id) == proof.code }
             ?: fail("Use the phone that created this link. Check it is active and the group has space.")
@@ -826,7 +853,7 @@ class MatrixRepository internal constructor(
         val binding = requireRoom(c, group.id).use { it.linkBinding(group.id, c.client.userId()) }
         val link = links.active(group.id)?.takeIf { it.code == proof.code && it.binding == binding }
             ?: fail("The link or group permissions changed. Create a new link.")
-        return GroupReview(group.id, group.title, applicant, eventId, c.client.userId(), link)
+        return GroupReview(group.id, group.title, applicant, eventId, c.client.userId(), link, contact = contact)
     }
 
     internal suspend fun reviewGroupRequest(eventId: String): GroupReview? =
@@ -849,7 +876,7 @@ class MatrixRepository internal constructor(
                 return@operation true
             }
             if (expected != currentGroupRequest(c, expected.eventId)) fail("This request changed. Check the group before continuing.")
-            if (approve) inviteVerified(c, expected.roomId, expected.applicant) { room ->
+            if (approve) inviteVerified(c, expected.roomId, expected.applicant, checkNotNull(expected.contact)) { room ->
                 val binding = room.linkBinding(expected.roomId, expected.actor)
                 if (state.value.connection != MessengerConnection.Synced ||
                     !links.claim(expected.roomId, expected.link, binding)) fail("This link has expired or changed.")
@@ -1908,9 +1935,12 @@ class MatrixRepository internal constructor(
 
     // Under gate. Apply the hold in memory first, even if the encrypted record cannot
     // be written. Retry failed writes at a bounded rate on subsequent comparisons.
-    private fun flagContact(c: Connection, peer: String, reason: ContactComparison) {
+    private fun flagContact(c: Connection, peer: String, reason: ContactComparison) =
+        flagContacts(c, setOf(peer), reason)
+
+    private fun flagContacts(c: Connection, peers: Set<String>, reason: ContactComparison) {
         val before = comparisons(c) ?: return
-        val flagged = before.flag(peer, reason)
+        val flagged = before.flagAll(peers, reason)
         if (flagged === before && c.comparisonWriteRetryAt == 0L) return
         c.comparisons = flagged
         val now = android.os.SystemClock.elapsedRealtime()
@@ -2870,7 +2900,7 @@ class MatrixRepository internal constructor(
                     content.optJSONObject(EXPIRY_FIELD)?.has("media") == true
                 val timers = c.safety.policy.incomingTimers
                 val localExpiry = when {
-                    room.peerId != sender || room.isGroup || room.selfNotes -> null
+                    !room.timerIncoming(c.client.userId(), sender) -> null
                     attachment -> timers.mediaDeadline(roomId, sentAt)
                     textMessage && !content.has(GROUP_REQUEST_FIELD) && messengerTransferName(text) == null ->
                         timers.deadline(roomId, sentAt, eventId, now)
@@ -3050,7 +3080,9 @@ class MatrixRepository internal constructor(
             return MessengerRoom(info.id, "Note to Self", null, membership, encrypted = true, peerVerified = true,
                 selfNotes = true, canReadHistory = true)
         }
-        val base = MessengerRoom(info.id, groupTitleBeforeDecryption(title, info.topic), null, membership,
+        // Only withGroupTitle may replace this placeholder after checking the encrypted profile
+        // or finding the creator's own local draft. Never propagate a raw room name to previews.
+        val base = MessengerRoom(info.id, PRIVATE_GROUP_NAME, null, membership,
             encrypted = true, peerVerified = false, isGroup = true)
         if (membership == MessengerMembership.Invited) {
             // Invite state is stripped. Only the inviter is known until the full joined roster arrives.
@@ -3093,8 +3125,7 @@ class MatrixRepository internal constructor(
                     if (status == MessengerMembership.Joined) groupLabelReference(member.displayName)?.let {
                         labelKeys[member.userId] = GroupLabelKey(base.id, member.userId, it)
                     }
-                    roster += MessengerGroupMember(member.userId, status, member.userId == ownId || isVerifiedIdentity(c, member.userId),
-                        label = groupLabelFromDisplay(member.displayName))
+                    roster += MessengerGroupMember(member.userId, status, member.userId == ownId || isVerifiedIdentity(c, member.userId))
                 }
             }
         }
@@ -3110,7 +3141,7 @@ class MatrixRepository internal constructor(
         return base.copy(
             members = roster.sortedBy { it.userId }.map {
                 it.copy(membershipEvent = revisions[it.userId],
-                    label = if (allowLabels) labelKeys[it.userId]?.let(c.labels::known) ?: it.label else null)
+                    label = if (allowLabels) labelKeys[it.userId]?.let(c.labels::known) else null)
             },
             peerVerified = trusted && joinedCount >= 2,
             canReadHistory = trusted,
@@ -3362,9 +3393,13 @@ class MatrixRepository internal constructor(
             val slot = opened?.takeIf { it.room.id == roomId } ?: return@operation false
             val room = state.value.selectedRoom ?: return@operation false
             val policy = c.safety.policy
-            if (room.id != roomId || !slot.matches(room) || room.isGroup || room.selfNotes ||
-                room.peerId == null || !room.encrypted || !room.peerVerified || room.membership != MessengerMembership.Joined ||
-                policy.visibleRoom(room) == null) return@operation false
+            if (room.id != roomId || !slot.matches(room) || !room.allowsIncomingTimers(account) ||
+                policy.visibleRoom(room) != room) return@operation false
+            // Group rules are local and opt-in. Never enable the direct-only single-view
+            // text reader or carry a choice across a stale, blocked or unverified roster.
+            if (room.isGroup && (afterOpen != null || !c.blocksReady || !c.recoveryConfirmed ||
+                    state.value.connection != MessengerConnection.Synced || state.value.verification != null ||
+                    !currentTimerGroup(c, slot))) return@operation false
             val sameLimit = choice.duration == if (media) policy.incomingTimers.activeMedia(roomId)
                 else policy.incomingTimers.active(roomId)
             if (afterOpen == null && afterRead == null && sameLimit) return@operation true
@@ -3373,12 +3408,20 @@ class MatrixRepository internal constructor(
             val currentRead = policy.incomingTimers.afterReading(roomId)
             if (afterOpen != null && currentRead != null ||
                 afterRead != null && policy.incomingTimers.afterOpening(roomId) != null) return@operation false
-            if ((afterOpen != null || afterRead != null) && (!sameLimit || !c.blocksReady || state.value.verification != null ||
-                    !room.allowsPrivateOpening(account, room.peerId, slot.room.contactKeyRevision) ||
-                    !openingPair(c, roomId, account, room.peerId))) return@operation false
+            if (afterOpen != null || afterRead != null) {
+                if (!sameLimit || !c.blocksReady || state.value.verification != null) return@operation false
+                if (!room.isGroup) {
+                    val peer = room.peerId ?: return@operation false
+                    if (!room.allowsPrivateOpening(account, peer, slot.room.contactKeyRevision) ||
+                        !openingPair(c, roomId, account, peer)) return@operation false
+                }
+            }
             synchronized(slot) {
-                if (slot.closed || opened !== slot || state.value.selectedRoom != room ||
-                    c.safety.policy !== policy || !erasure.permitsSessionAccess()) return@operation false
+                val live = state.value
+                if (slot.closed || opened !== slot || connection !== c || live.userId != account ||
+                    live.selectedRoom != room || c.safety.policy !== policy || !erasure.permitsSessionAccess()) return@operation false
+                if (room.isGroup && (!c.blocksReady || !c.recoveryConfirmed || live.verification != null ||
+                    live.connection != MessengerConnection.Synced)) return@operation false
                 // Never move an already displayed message into the new interval if its
                 // server timestamp is ahead. Exclude SDK updates until the rule is durable.
                 val newest = slot.items.asSequence().filterNotNull().filter { it.visible && !it.message.own }
@@ -3394,6 +3437,14 @@ class MatrixRepository internal constructor(
                 }
             }
             true
+        }
+
+    // Reuse the SDK's complete, verification- and block-filtered group snapshot.
+    // Unlike a posting check, this allows verified readers in admin-only groups.
+    private suspend fun currentTimerGroup(c: Connection, slot: OpenTimeline): Boolean =
+        requireRoom(c, slot.room.id).use { group ->
+            val fresh = roomSnapshot(c, group) ?: return@use false
+            fresh.isGroup && fresh.allowsIncomingTimers(slot.ownUserId) && slot.matches(fresh)
         }
 
     // Read only the SDK's synced membership. Avoid a network member lookup when opening.
@@ -3493,10 +3544,11 @@ class MatrixRepository internal constructor(
         }
     }
 
-    private fun currentVisit(visit: ChatVisit, ending: Boolean = false): OpenTimeline? {
+    private fun currentVisit(visit: ChatVisit, ending: Boolean = false, reading: Boolean = false): OpenTimeline? {
         val s = state.value
         val room = s.selectedRoom ?: return null
-        return opened?.takeIf { (ending || visit.visible) && !closed && s.canSend && s.connection == MessengerConnection.Synced &&
+        if (reading && !s.canStartIncomingReading() || !reading && !s.canSend) return null
+        return opened?.takeIf { (ending || visit.visible) && !closed && s.connection == MessengerConnection.Synced &&
             s.userId == visit.account && room.id == visit.roomId && it.ownUserId == visit.account && it.matches(room) &&
             erasure.permitsSessionAccess() }
     }
@@ -3506,19 +3558,22 @@ class MatrixRepository internal constructor(
     internal suspend fun startVisibleTextTimers(visit: ChatVisit, expected: List<MessengerMessage>): Unit =
         withContext(Dispatchers.IO) {
             gate.withLock {
-                val slot = currentVisit(visit) ?: return@withLock
+                val slot = currentVisit(visit, reading = true) ?: return@withLock
                 val c = connection ?: return@withLock
                 val id = visit.roomId
-                val peer = slot.room.peerId ?: return@withLock
+                val peer = slot.room.peerId
                 fun eligible(): Boolean {
                     val screen = state.value
                     val room = screen.selectedRoom ?: return false
-                    return currentVisit(visit) === slot && connection === c && !slot.closed && !slot.historyScan &&
+                    return currentVisit(visit, reading = true) === slot && connection === c && !slot.closed && !slot.historyScan &&
                         c.blocksReady && c.recoveryConfirmed && !screen.busy && screen.verification == null &&
-                        room.allowsPrivateOpening(visit.account, peer, slot.room.contactKeyRevision) &&
-                        c.safety.policy.visibleRoom(room) != null && openingScreenActive()
+                        (room.isGroup || peer != null && room.allowsPrivateOpening(visit.account, peer, slot.room.contactKeyRevision)) &&
+                        c.safety.policy.visibleRoom(room) == room && openingScreenActive()
                 }
-                if (expected.isEmpty() || !eligible() || !openingPair(c, id, visit.account, peer)) return@withLock
+                if (expected.isEmpty() || !eligible()) return@withLock
+                if (slot.room.isGroup) {
+                    if (!currentTimerGroup(c, slot)) return@withLock
+                } else if (peer == null || !openingPair(c, id, visit.account, peer)) return@withLock
                 val request = kotlinx.coroutines.currentCoroutineContext()
                 request.ensureActive()
                 synchronized(slot) {
@@ -3528,6 +3583,7 @@ class MatrixRepository internal constructor(
                     val now = System.currentTimeMillis()
                     val rows = expected.mapNotNull { marker ->
                         if (!marker.waitingForRead || marker.text.isNotEmpty() ||
+                            !slot.room.timerIncoming(visit.account, marker.sender) || !slot.room.acceptsSender(marker.sender) ||
                             shown.singleOrNull { it.id == marker.id } != marker ||
                             !policy.allows(id, marker.sender, marker.id, marker.timestampMillis)) return@mapNotNull null
                         val entry = slot.items.singleOrNull { it?.message?.id == marker.id } ?: return@mapNotNull null
@@ -3777,10 +3833,10 @@ class MatrixRepository internal constructor(
         if (now.userId != owner || now.recovery != MessengerRecovery.Ready) return false
         val room = now.rooms.firstOrNull { it.id == line.room && it.canArchiveHistory() } ?: return false
         // Archives can come from another phone. Old rows have no type beyond text vs attachment.
-        if (room.peerId == line.sender &&
+        if (room.timerIncoming(owner, line.sender) &&
             connection?.safety?.policy?.incomingTimers?.protectedAt(line.room, line.time, line.attachment != null) != false) return false
-        return (line.sender == owner || if (room.isGroup) room.members.any { it.verified && it.userId == line.sender }
-            else room.peerId == line.sender) && safetyAllows(owner, line.room, line.sender, line.id, line.time)
+        return (line.sender == owner || room.acceptsSender(line.sender)) &&
+            safetyAllows(owner, line.room, line.sender, line.id, line.time)
     }
 
     internal suspend fun confirmHistoryBlocks(owner: String, guard: HistoryExportGuard) {
@@ -3984,6 +4040,37 @@ class MatrixRepository internal constructor(
             writer.finish(unavailable)
         }
 
+    private suspend fun watchContactWarnings(c: Connection, room: Room, slot: OpenTimeline) {
+        val watch = ContactWarningWatch(slot.ownUserId, slot.room)
+        if (!watch.active) return
+        val observer = object : IdentityStatusChangeListener {
+            override fun call(identityStatusChange: List<IdentityStatusChange>) {
+                val affected = identityStatusChange.asSequence().filter {
+                    it.changedTo == IdentityState.VERIFICATION_VIOLATION || it.changedTo == IdentityState.PIN_VIOLATION
+                }.map { it.userId }
+                if (!watch.enqueue(affected)) return
+                scope.launch {
+                    gate.withLock {
+                        if (closed || connection !== c || opened !== slot || slot.closed || !erasure.permitsSessionAccess())
+                            return@withLock
+                        val peers = watch.take(state.value) - c.safety.policy.blocked
+                        if (peers.isEmpty()) return@withLock
+                        // Persist even a brief violation if the old key has already returned. A
+                        // group-only observation cannot enrol a user or authorise a directory query.
+                        flagContacts(c, peers, ContactComparison.Changed)
+                        refreshStoredRooms(c)
+                    }
+                }
+            }
+        }
+        try {
+            // Attaching the SDK observer can wait for room membership to load. The normal sync
+            // loop and the send checks remain active even if this optional fast path times out.
+            withTimeoutOrNull(1_500L) { slot.identityListener = room.subscribeToIdentityStatusChanges(observer) }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: ClientException) { /* The existing refresh loop continues to recheck local identities. */ }
+    }
+
     private suspend fun attachTimeline(c: Connection, room: Room, info: MessengerRoom,
         depth: InboxSearchDepth = InboxSearchDepth.Recent) {
         val timeline = room.timeline()
@@ -4003,6 +4090,7 @@ class MatrixRepository internal constructor(
             slot.listener = timeline.addListener(object : TimelineListener {
                 override fun onUpdate(diff: List<TimelineDiff>) = applyTimelineDiffs(c, slot, diff)
             })
+            watchContactWarnings(c, room, slot)
         } catch (e: Exception) {
             closeTimeline()
             throw e
@@ -4475,6 +4563,7 @@ class MatrixRepository internal constructor(
                 old.expiryJob?.cancel()
                 old.items.clear()
             }
+            old.identityListener?.apply { cancel(); close() }
             old.typingListener?.apply { cancel(); close() }
             old.listener?.apply { cancel(); close() }
             old.timeline.close()
@@ -5014,6 +5103,7 @@ class MatrixRepository internal constructor(
             activeOpening = null
             openingMarker = null
         }
+        var identityListener: TaskHandle? = null
         var typingListener: TaskHandle? = null
         @Volatile var typingUsers: Set<String> = emptySet()
         @Volatile var typingUntil = 0L

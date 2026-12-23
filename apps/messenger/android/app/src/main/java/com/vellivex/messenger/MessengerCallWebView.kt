@@ -303,13 +303,13 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     }
 
     @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null,
-        relayOnly: Boolean = false, preferTcp: Boolean = false) {
+        relayOnly: Boolean = false, preferTcp: Boolean = false, reduceVideo: Boolean = false) {
         check(!closed && !started)
         require(!relayOnly || mediaRelay != null)
         onlyRelay = relayOnly
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp})")
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp},$reduceVideo)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
     fun networkChanged() {

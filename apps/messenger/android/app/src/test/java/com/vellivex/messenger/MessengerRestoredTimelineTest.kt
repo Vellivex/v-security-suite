@@ -106,4 +106,21 @@ class MessengerRestoredTimelineTest {
         assertFalse(membership.allows(old))
         assertTrue(membership.allows(file))
     }
+
+    @Test fun importedGroupHistoryHonoursEachMembersLocalTimersAndLeavesOwnCopiesAlone() {
+        val group = room.copy(isGroup = true, peerId = null, canReadHistory = true,
+            members = listOf(owner, peer, stranger.sender).map {
+                MessengerGroupMember(it, MessengerMembership.Joined, true)
+            })
+        val rules = IncomingTimers().change(group.id, null, 15L, afterReading = ChatExpiry.Hour)
+            .changeMedia(group.id, ChatExpiry.Day, 1L)
+        val local = policy.copy(incomingTimers = rules)
+        val access = requireNotNull(RestoredRoomAccess.verified(owner, group, local))
+        assertEquals(listOf(old, file), rows(group, local))
+        assertFalse(access.allows(peer, file.id, file.time, media = true))
+        assertFalse(access.allows(stranger.sender, file.id, file.time, media = true))
+        assertTrue(access.allows(owner, stranger.id, stranger.time, media = false))
+        assertNull(RestoredRoomAccess.verified(owner, group, local, peer))
+        assertNull(RestoredRoomAccess.verified(owner, group, local.phoneBlock(group.id, true, true)))
+    }
 }
