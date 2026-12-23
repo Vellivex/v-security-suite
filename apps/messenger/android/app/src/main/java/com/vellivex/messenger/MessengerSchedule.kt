@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val SCHEDULE_LIMIT = 64
-private const val SCHEDULE_MAX_AGE = 24L * 60 * 60 * 1000
+internal const val SCHEDULE_MAX_AGE = 24L * 60 * 60 * 1000
 
 internal enum class OutboxStatus { Pending, Held, Unconfirmed }
 
@@ -20,13 +20,21 @@ internal data class ScheduledText(
     val defaultDuration: Long,
     val status: OutboxStatus = OutboxStatus.Pending,
     val sharedTimerId: String? = null,
+    val waitingForEncryption: Boolean = false,
 ) {
+    init {
+        if (waitingForEncryption) {
+            require(expiry == null && defaultDuration == 0L && whenMillis in 1L..(Long.MAX_VALUE - SCHEDULE_MAX_AGE))
+            require(body.isNotBlank() && body.encodeToByteArray().size <= 4096 && messengerTransferName(body) == null)
+        }
+    }
     override fun toString() = "ScheduledText(redacted)"
 
-    fun canReschedule(now: Long) = status == OutboxStatus.Pending && now - whenMillis < SCHEDULE_MAX_AGE
+    fun canReschedule(now: Long) = !waitingForEncryption && status == OutboxStatus.Pending && now - whenMillis < SCHEDULE_MAX_AGE
 
     fun action(now: Long, sameAudience: Boolean, timer: Long?, sharedId: String? = null): ScheduleAction = when {
         status != OutboxStatus.Pending -> ScheduleAction.Stop
+        now < whenMillis && waitingForEncryption -> ScheduleAction.Hold
         now < whenMillis -> ScheduleAction.Wait
         now - whenMillis >= SCHEDULE_MAX_AGE || !sameAudience || timer != defaultDuration || sharedId != sharedTimerId -> ScheduleAction.Hold
         else -> ScheduleAction.Send
@@ -51,6 +59,17 @@ internal fun replaceScheduledTime(
     return true
 }
 
+// A pre-upgrade worker must reject this new pending state rather than sending
+// the queued text through its older message path after a downgrade.
+private const val ENCRYPTION_PENDING = "WaitingForEncryption"
+
+internal fun encryptionQueueLabel(states: List<OutboxStatus>): String? = when {
+    states.isEmpty() -> null
+    OutboxStatus.Unconfirmed in states -> "Delivery unconfirmed · Review messages"
+    OutboxStatus.Held in states -> "Sending paused · Review messages"
+    else -> "Waiting for encryption · " + states.size + " · Review"
+}
+
 internal fun packScheduled(items: List<ScheduledText>): ByteArray {
     require(items.size <= SCHEDULE_LIMIT)
     val rows = JSONArray()
@@ -58,7 +77,9 @@ internal fun packScheduled(items: List<ScheduledText>): ByteArray {
         rows.put(JSONObject().put("id", item.id.toString()).put("room", item.room)
             .put("time", item.whenMillis).put("text", item.body).put("audience", item.audience)
             .put("expiry", item.expiry?.millis ?: 0L).put("default", item.defaultDuration)
-            .put("status", item.status.name).put("sharedTimerId", item.sharedTimerId))
+            .put("status", if (item.waitingForEncryption && item.status == OutboxStatus.Pending)
+                ENCRYPTION_PENDING else item.status.name)
+            .put("waitingForEncryption", item.waitingForEncryption).put("sharedTimerId", item.sharedTimerId))
     }
     return rows.toString().encodeToByteArray()
 }
@@ -70,6 +91,10 @@ internal fun unpackScheduled(bytes: ByteArray): List<ScheduledText> {
     return List(rows.length()) { index ->
         val row = rows.getJSONObject(index)
         val millis = row.getLong("expiry")
+        val waiting = if (row.has("waitingForEncryption")) row.get("waitingForEncryption") as Boolean else false
+        val stored = row.getString("status")
+        val status = if (stored == ENCRYPTION_PENDING) OutboxStatus.Pending else OutboxStatus.valueOf(stored)
+        require((stored == ENCRYPTION_PENDING) == (waiting && status == OutboxStatus.Pending))
         ScheduledText(UUID.fromString(row.getString("id")).also { require(unique.add(it)) },
             row.getString("room").also { require(it.isNotBlank()) },
             row.getLong("time").also { require(it > 0) },
@@ -77,8 +102,8 @@ internal fun unpackScheduled(bytes: ByteArray): List<ScheduledText> {
             row.getString("audience").also { require(it.isNotBlank()) },
             if (millis == 0L) null else requireNotNull(ChatExpiry.fromMillis(millis)),
             row.getLong("default"),
-            OutboxStatus.valueOf(row.getString("status")),
-            (row.opt("sharedTimerId") as? String)?.also { require(validPollEventId(it)) })
+            status,
+            (row.opt("sharedTimerId") as? String)?.also { require(validPollEventId(it)) }, waiting)
     }
 }
 

@@ -38,7 +38,9 @@ class MessengerLinkedDevicesTest {
             verifyPair(original, peer, room)
             val oldMessage = "Original session $id"
             assertTrue(peer.sendMessage(oldMessage))
-            original.await("the original phone to receive the first message") { it.messages.any { event -> event.text == oldMessage } }
+            original.await("the original phone to receive the first message") {
+                it.messages.any { event -> event.text == oldMessage && event.automaticProtected }
+            }
             val oldSession = checkNotNull(firstStore.read()).let { it.storeKey.fill(0); it.session }
 
             delay((nextCode - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
@@ -61,16 +63,23 @@ class MessengerLinkedDevicesTest {
             assertTrue(linked.openRoom(room))
             linked.await("the recovered phone to trust the previously verified peer") { it.selectedRoom?.peerVerified == true && it.canSend }
             assertNull(MessengerHardenedAccess(context, "linked-$id").validUntil(newSession.userId))
+            // Automatic sessions are pinned to one phone. Adding a second phone must never
+            // downgrade a send, share the original session, or import its earlier plaintext.
+            assertFalse(peer.sendMessage("Blocked peer send $id"))
+            assertFalse(original.sendMessage("Blocked owner send $id"))
+            assertFalse(linked.sendMessage("Blocked linked send $id"))
+            assertFalse(linked.sendAttachment(room, "test.txt", "text/plain", byteArrayOf(1)))
+            assertFalse(linked.state.value.messages.any { it.text == oldMessage })
             val peerMessage = "For both trusted phones $id"
-            assertTrue(peer.sendMessage(peerMessage))
+            peer.seedLegacyText(room, peerMessage)
             for ((label, receiver) in listOf("original" to original, "linked" to linked)) {
                 receiver.await("the $label phone to receive the verified peer's message") {
-                    it.messages.any { event -> event.text == peerMessage && event.delivery == MessengerDelivery.Received }
+                    it.messages.any { event -> event.text == peerMessage && !event.automaticProtected && event.delivery == MessengerDelivery.Received }
                 }
             }
             assertTrue(original.state.value.messages.any { it.text == oldMessage })
             val linkedMessage = "From linked phone $id"
-            assertTrue(linked.sendMessage(linkedMessage))
+            linked.seedLegacyText(room, linkedMessage)
             for ((label, receiver) in listOf("peer" to peer, "original" to original)) {
                 receiver.await("the $label phone to receive the linked phone's message") {
                     it.messages.any { event -> event.text == linkedMessage }
@@ -113,7 +122,7 @@ class MessengerLinkedDevicesTest {
             // the confirmation is open must never silently expand its range.
             val previous = checkNotNull(LinkedClear.selected(room, original.state.value.messages))
             val latest = "Through this message $id"
-            assertTrue(peer.sendMessage(latest))
+            peer.seedLegacyText(room, latest)
             for (receiver in listOf(original, linked)) {
                 receiver.await("the message at the clear boundary") {
                     it.messages.any { m -> m.text == latest && m.delivery == MessengerDelivery.Received }
@@ -137,7 +146,7 @@ class MessengerLinkedDevicesTest {
             assertTrue(peer.state.value.messages.any { it.id == received.id })
             assertTrue(peer.state.value.messages.any { it.text == latest })
             val later = "After clearing $id"
-            assertTrue(peer.sendMessage(later))
+            peer.seedLegacyText(room, later)
             for (receiver in listOf(original, linked)) {
                 receiver.await("new messages after a linked clear") { it.messages.singleOrNull()?.text == later }
             }
@@ -164,7 +173,7 @@ class MessengerLinkedDevicesTest {
             assertTrue(fixture.isAuthenticated(oldSession.accessToken))
             val remaining = "From original phone $id"
             assertTrue(original.sendMessage(remaining))
-            peer.await("the peer to receive a message after the second phone signs out") { it.messages.any { event -> event.text == remaining } }
+            peer.await("the peer to receive a message after the second phone signs out") { it.messages.any { event -> event.text == remaining && event.automaticProtected } }
         } finally {
             key.fill('\u0000')
             wrongKey.fill('\u0000')

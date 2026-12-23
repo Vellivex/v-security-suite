@@ -13,7 +13,7 @@ import kotlinx.coroutines.channels.Channel
 import org.json.JSONObject
 
 internal class MessengerGroupCallWebView(val video:Boolean,private val stateChanged:(String)->Unit,private val failed:()->Unit,
-    private val reduceVideo: Boolean = false) {
+    private val reduceVideo: Boolean = false, private val protectionFailed: () -> Unit = failed) {
     val events = MessengerLiveCallEvents()
     var speaker by mutableIntStateOf(-1)
         private set
@@ -55,6 +55,7 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
             else runCatching { JSONObject(raw) }.onSuccess { if(!outgoing.trySend(it).isSuccess) failed() }.onFailure { failed() }
         }
         @JavascriptInterface fun failed()=whenOpen { this@MessengerGroupCallWebView.failed.invoke() }
+        @JavascriptInterface fun protectionFailure()=whenOpen { protectionFailed() }
     }
     fun create(context:Context)=page.create(context,Bridge())
     fun command(op:String, data:JSONObject=JSONObject()) {

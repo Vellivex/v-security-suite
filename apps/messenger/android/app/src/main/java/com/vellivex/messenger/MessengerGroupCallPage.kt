@@ -54,6 +54,7 @@ internal class MessengerGroupCallPage(private val video:Boolean, private val ass
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
                 val full = request.url.toString()
+                if (request.method == "GET") callFrameAsset(context.assets, full)?.let { return it }
                 val file = when {
                     request.method != "GET" -> null
                     full == document -> "index.html"

@@ -3,6 +3,10 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
+// Synthetic transports exercise consent and routing. The frame worker has
+// separate coverage with real encoded audio/video and its pinned bundle.
+const fixtureMedia = () => ({attach(){}, close(){}});
+
 const script = await readFile(new URL('../apps/messenger/android/app/src/main/assets/messenger-call/client.js',import.meta.url),'utf8');
 const controls = await readFile(new URL('../apps/messenger/android/app/src/main/assets/messenger-call/controls.js',import.meta.url),'utf8');
 
@@ -17,7 +21,7 @@ function endpoint() {
     async createOffer() { return {type:'offer',sdp:'a=fingerprint:sha-256 synthetic\r\na=candidate:1\r\n'}; }
     async setLocalDescription(value) { this.localDescription = value; this.iceGatheringState='complete'; }
   }
-  const window = {MessengerCall:{ready(){},send(value){sent.push(JSON.parse(value));},status(){},failure(reason){assert.fail(reason);}},
+  const window = {VellivexMedia:fixtureMedia,MessengerCall:{ready(){},send(value){sent.push(JSON.parse(value));},status(){},failure(reason){assert.fail(reason);}},
     addEventListener(){},RTCPeerConnection:Peer};
   const navigator = {mediaDevices:{async getUserMedia(args){captures.push(args); return stream;}}};
   vm.runInNewContext(script,{window,document:{getElementById(){return {};}},
@@ -90,7 +94,7 @@ test('backgrounding releases the camera, including a pending restart, while audi
     async setLocalDescription(value) { this.localDescription = value; this.iceGatheringState = 'complete'; }
     close() {}
   }
-  const window = {RTCPeerConnection:Peer, addEventListener() {},
+  const window = {VellivexMedia:fixtureMedia,RTCPeerConnection:Peer, addEventListener() {},
     MessengerCall:{ready() {}, send() {}, status() {}, cameraUnavailable() {}, failure(reason) { failure = reason; }}};
   const navigator = {mediaDevices:{getUserMedia(args) {
     return args.audio ? Promise.resolve(stream) : new Promise(resolve => { nextCapture = resolve; });
@@ -156,7 +160,7 @@ function sleepingEndpoint() {
     close(){}
   }
   const document={hidden:false,addEventListener:(name,callback)=>{listeners[name]=callback;},getElementById:()=>({})};
-  const window={RTCPeerConnection:Peer,addEventListener(){},MessengerCall:{
+  const window={VellivexMedia:fixtureMedia,RTCPeerConnection:Peer,addEventListener(){},MessengerCall:{
     ready(){},status(){},send:value=>sent.push(JSON.parse(value)),failure:reason=>failures.push(reason),
     canCaptureCamera:()=>allowed,cameraUnavailable(){},
   }};
@@ -285,7 +289,7 @@ function routeEndpoint({empty=0, relay=false, validRelay=false, channel, voiceAn
     lateCandidate(){this.localDescription.sdp+=host;this.events.get('icecandidate')?.();}
     fail(){this.iceConnectionState='failed';this.oniceconnectionstatechange();}
   }
-  const window={RTCPeerConnection:Peer,addEventListener(key,fn){listeners[key]=fn;},MessengerCall:{
+  const window={VellivexMedia:fixtureMedia,RTCPeerConnection:Peer,addEventListener(key,fn){listeners[key]=fn;},MessengerCall:{
     ready(){},status:v=>statuses.push(v),failure:r=>failures.push(r),send:s=>sent.push(JSON.parse(s)),
     callActivity:(seat,value)=>activities.push([seat,value]),
     routeHint:value=>routes.push(value),relayAudio:tcp=>heard.push(tcp),

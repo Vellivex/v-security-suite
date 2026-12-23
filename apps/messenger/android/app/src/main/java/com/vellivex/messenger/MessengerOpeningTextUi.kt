@@ -32,7 +32,7 @@ internal fun OpeningTimerDialog(limit: ChatExpiry, selected: ChatExpiry?, saving
             Text("New incoming texts in this chat will stay covered until you open them once on this phone.")
             Text("Your ${limit.label} limit starts when the server receives a text and still applies while unread. An earlier sender deadline always wins.",
                 style = MaterialTheme.typography.bodyMedium)
-            Text("You need a connection and a verified contact to open each text. Closing the viewer, locking the phone or leaving Messenger ends the view. Opening sends no read receipt. Your normal activity settings still apply to other messages.",
+            Text("You need a connection and a trusted contact key to open each text. Closing the viewer, locking the phone or leaving Messenger ends the view. Opening sends no read receipt. Your normal activity settings still apply to other messages.",
                 style = MaterialTheme.typography.bodySmall)
             Text("Older apps and other phones can keep their copies. Signing out clears this local rule and may restore hidden history. Attachments and V Cipher packages are unchanged.",
                 style = MaterialTheme.typography.bodySmall)
@@ -152,8 +152,8 @@ internal fun ReadingTimerDialog(limit: ChatExpiry?, selected: ChatExpiry?, savin
             Text(if (limit == null) "Unread texts wait unless the sender set an earlier deadline."
                 else "Your ${limit.label} limit still runs from delivery to the server, even while unread. Earlier sender deadlines also apply.",
                 style = MaterialTheme.typography.bodyMedium)
-            Text(if (group) "Only on this phone. Reconnect and verify the group to start reading. Texts from members who have left stay covered. Your read receipt setting is separate. Signing out clears local timers."
-                else "Only on this phone. Reconnect and verify this contact to start reading. Your read receipt setting is separate. Other devices and older apps may keep copies. Signing out clears local timers.",
+            Text(if (group) "Only on this phone. Reconnect to check member keys and start reading. Texts from members who have left stay covered. Your read receipt setting is separate. Signing out clears local timers."
+                else "Only on this phone. Reconnect to check this contact’s keys and start reading. Your read receipt setting is separate. Other devices and older apps may keep copies. Signing out clears local timers.",
                 style = MaterialTheme.typography.bodySmall)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Text("After reading · " + (selected?.label ?: "Off"), style = MaterialTheme.typography.titleSmall)
@@ -177,7 +177,7 @@ internal fun WaitingTimedText(id: String, attempt: Int, group: Boolean = false, 
     Text("Timed text", color = VxSky, style = MaterialTheme.typography.labelLarge)
     if (delayed) {
         Text(if (group) "Keep this text in view. Check your connection, group verification and phone storage. The sender must still be a member."
-            else "Keep this text in view. Check your connection, verified contact and phone storage.",
+            else "Keep this text in view. Check your connection, contact keys and phone storage.",
             style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = retry) { Text("Try reading again") }
     }

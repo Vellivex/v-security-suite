@@ -109,7 +109,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
         if (capability.mayEnable) {
             TextButton(enabled = !checking, onClick = { enable = true }) { Text("Enable group calls") }
             if (enable) AlertDialog(onDismissRequest = { enable = false },
-                title = { Text("Enable group calls?") }, text = { Text("Allow verified members of this group to join an encrypted conference.") },
+                title = { Text("Enable group calls?") }, text = { Text("Allow members of this group to join an encrypted conference.") },
                 confirmButton = { Button(onClick = {
                     enable = false
                     if (unlocked()) scope.launch {
@@ -185,7 +185,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
                     Text("${reviewed.joined} joined the chat · ${reviewed.invited} invited · ${reviewed.members.size} of $GROUP_MAX_MEMBERS group places used")
                     Text("A place in the call is checked when you join.")
                     TextButton(onClick = { expanded = !expanded }) {
-                        Text(if (expanded) "Hide verified IDs" else "Review verified IDs")
+                        Text(if (expanded) "Hide member IDs" else "Review member IDs")
                     }
                     if (expanded) for (member in reviewed.members) {
                         val status = when {
@@ -291,7 +291,7 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
                         } catch (_: ConferenceAdmissionTimeout) {
                             latestFinish("The conference service did not answer. Check call services in Calls and try again.")
                         } catch (_: ConferenceAdmissionDenied) {
-                            latestFinish("Couldn’t get a conference place. Check group verification and try again when a place is free.")
+                            latestFinish("Couldn’t get a conference place. Check the group members and try again when a place is free.")
                         } catch (_: ConferenceJoinTimeout) {
                             latestFinish("The conference did not connect. Check your network and try joining again.")
                         } catch (_: ConferenceRosterLost) {

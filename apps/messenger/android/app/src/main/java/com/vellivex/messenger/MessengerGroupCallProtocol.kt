@@ -74,7 +74,9 @@ data class MessengerGroupCall(val id:String,val binding:MessengerGroupCallBindin
     }
 }
 
-data class MessengerGroupCallEvent(val call:MessengerGroupCall,val sender:String,val deviceId:String?=null,val publicKey:String?=null) {
+data class MessengerGroupCallEvent(val call:MessengerGroupCall,val sender:String,val deviceId:String?=null,val publicKey:String?=null,
+    val mediaKey:String?=if (deviceId!=null && publicKey!=null) newCallMediaKey() else null) {
+    override fun toString() = "MessengerGroupCallEvent(redacted)"
     val isInvitation:Boolean get()=deviceId==null && publicKey==null
     internal fun body()=if (isInvitation) (if (call.video) "Group video call invitation" else "Group voice call invitation") else "Group call accepted"
     internal fun payload()=if (isInvitation) call.invitationJson() else
@@ -83,30 +85,35 @@ data class MessengerGroupCallEvent(val call:MessengerGroupCall,val sender:String
         .put("verified",true).put("encrypted",true).put("content",payload())
 }
 
+// Sender media material lives only inside the protected Matrix event. Never put
+// it in the public device seat, grouping context, relay request or SDP.
 internal fun MessengerGroupCallEvent.toGroupCallContent():String=JSONObject().put("msgtype","m.text").put("body",body())
-    .put(GROUP_CALL_FIELD,JSONObject().put("type",if (isInvitation) "invite" else "accept").put("payload",payload())).toString()
+    .put(GROUP_CALL_FIELD,JSONObject().put("v",2).put("type",if (isInvitation) "invite" else "accept")
+        .put("payload",payload()).apply { if (!isInvitation) put("media",requireNotNull(mediaKey)) }).toString()
 
 internal fun parseMessengerGroupCallEvent(content:JSONObject,room:MessengerRoom,sender:String,
     now:Long=System.currentTimeMillis()):MessengerGroupCallEvent?=runCatching {
     val wrap=content.getJSONObject(GROUP_CALL_FIELD)
     val payload=wrap.getJSONObject("payload")
-    require(content.getString("msgtype")=="m.text" && wrap.length()==2)
+    require(content.getString("msgtype")=="m.text" && wrap.opt("v")==2)
     val event=when(wrap.getString("type")){
         "invite" -> {
-            require(payload.length()==6 && payload.get("video") is Boolean && payload.get("expires") is Number)
+            require(wrap.length()==3 && payload.length()==6 && payload.get("video") is Boolean && payload.get("expires") is Number)
             val call=MessengerGroupCall.fromContext(JSONArray().put(payload.getString("version")).put(payload.getString("id"))
                 .put(payload.getJSONArray("binding")).put(payload.getString("caller")).put(payload.getBoolean("video")).put(payload.getLong("expires")))
             require(call.caller==sender)
             MessengerGroupCallEvent(call,sender)
         }
         "accept" -> {
-            require(payload.length()==2)
+            require(wrap.length()==4 && payload.length()==2)
+            val media = wrap.get("media") as String
+            require(validGroupBase64(media,32))
             val call=MessengerGroupCall.fromContext(payload.getJSONArray("context"))
             val seat=payload.getJSONArray("seat")
             val device=seat.getString(1)
             val key=seat.getString(2)
             require(seat.length()==3 && seat.getString(0)==sender && safeGroupValue(device,128) && validGroupBase64(key,65) && groupDecoder.decode(key)[0]==4.toByte())
-            MessengerGroupCallEvent(call,sender,device,key)
+            MessengerGroupCallEvent(call,sender,device,key,media)
         }
         else -> error("Unknown group call event")
     }

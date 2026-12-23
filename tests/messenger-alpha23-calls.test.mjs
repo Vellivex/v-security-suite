@@ -5,6 +5,10 @@ import vm from 'node:vm';
 import {GroupCallMesh} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/mesh.mjs';
 import {fixture} from './fixtures/group-call/fixture.mjs';
 
+// Synthetic transports exercise consent and routing. The frame worker has
+// separate coverage with real encoded audio/video and its pinned bundle.
+const fixtureMedia = () => ({attach(){}, close(){}});
+
 const assets = new URL('../apps/messenger/android/app/src/main/assets/messenger-call/',import.meta.url);
 const controls = await readFile(new URL('controls.js', assets),'utf8');
 const client = await readFile(new URL('client.js', assets),'utf8');
@@ -37,7 +41,7 @@ function phone(description=sdp, ignoreRelay=false) {
     async setLocalDescription(value){this.localDescription=value;this.iceGatheringState='complete';}
     close(){}
   }
-  const window={RTCPeerConnection:Peer,addEventListener(){},
+  const window={VellivexMedia:fixtureMedia,RTCPeerConnection:Peer,addEventListener(){},
     MessengerCall:{ready(){},status(){},send(raw){sent.push(JSON.parse(raw));},failure(reason){failures.push(reason);},
       cameraUnavailable(){failures.push('camera');},callActivity(seat,value){activities.push([seat,value]);}}};
   const context=vm.createContext({window,document:{getElementById(){return {style:{}};}},

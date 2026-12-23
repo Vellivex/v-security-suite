@@ -39,6 +39,38 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
         return checkedProtectedPair(session.userId,session.deviceId,peer,room,current.digits,response)
     }
 
+    // Validate one small directory batch at a time. Every pair is checked against
+    // the same locally held account, even if the homeserver supplies extra keys.
+    fun protectedPairs(room: String, codes: Map<String, MessengerContactCode>): Map<String, ProtectedPair> {
+        require(codes.size in 1..99)
+        val owner = session.userId
+        val pairs = linkedMapOf<String, ProtectedPair>()
+        for (peers in codes.keys.chunked(12)) {
+            val users = listOf(owner) + peers
+            val keys = JSONObject()
+            for (user in users) {
+                require(matrixUserId(user) == user && user.substringAfter(':') == owner.substringAfter(':'))
+                keys.put(user, org.json.JSONArray())
+            }
+            val all = request("$matrix/keys/query", "POST", JSONObject().put("device_keys", keys))
+            require(!all.has("failures") || all.getJSONObject("failures").length() == 0)
+            val fields = listOf("master_keys", "device_keys", "self_signing_keys")
+            for (field in fields) require(all.getJSONObject(field).keys().asSequence().toSet() == users.toSet())
+            for (user in users) requireAutomaticDeviceSignatures(user,all)
+            for (peer in peers) {
+                val both = JSONObject()
+                for (field in fields) {
+                    val source = all.getJSONObject(field)
+                    both.put(field, JSONObject().put(owner, source.getJSONObject(owner)).put(peer, source.getJSONObject(peer)))
+                }
+                val code = codes.getValue(peer)
+                require(directoryContactCode(owner, peer, both).qr == code.qr)
+                pairs[peer] = checkedProtectedPair(owner, session.deviceId, peer, room, code.digits, both)
+            }
+        }
+        return pairs
+    }
+
     fun list(): List<SafetyDevice> {
         val values = request("$matrix/devices", "GET").getJSONArray("devices")
         return (0 until values.length()).map { index ->

@@ -9,6 +9,7 @@ function syncPreview(){
 let seat, mesh, snapshot, updated=0, queue=Promise.resolve(), stopped=false, video=false;
 let mediaRelay, relayOnly = false;
 const streams=new Map();
+const mediaKeys=new Map();
 let focus=-1;
 function focusSeat(index){
   if(![0,1,-1].includes(index))return;
@@ -18,6 +19,7 @@ function focusSeat(index){
 function stop(){
   if(stopped)return;
   stopped=true;
+  mediaKeys.clear();
   mediaRelay=undefined;
   mesh?.stop();
   seat?.close();
@@ -26,6 +28,17 @@ function stop(){
   streams.clear();
 }
 function failed(){if(!stopped){stop();host.failed();}}
+function protectionFailure(){if(!stopped){stop();host.protectionFailure();}}
+async function frameProtection(peer) {
+  try {
+    if (!seat.ready || mediaKeys.size!==3 || !seat.peers.includes(peer)) throw Error();
+    // Each participant's two outgoing links use different LiveKit contexts.
+    // These public labels come from the already checked, ordered group roster.
+    const link = JSON.stringify(['Vellivex trio media 2', seat.contribution.context[1],
+      [seat.self, peer].sort()]);
+    return await window.VellivexMedia([mediaKeys.get(seat.self),mediaKeys.get(peer)], link, protectionFailure);
+  } catch (error) { protectionFailure(); throw error; }
+}
 function refresh(room){snapshot=room;updated=performance.now();seat?.revalidate(room);}
 function streamFor(user,stream){
   if(stopped)return;
@@ -65,19 +78,23 @@ async function handle(cmd){
     }
     case 'event': {
       await seat.addVerifiedAcceptance(cmd.event,cmd.device,cmd.room);
+      if (stopped) return;
+      if (mediaKeys.has(cmd.event.sender) || typeof cmd.media !== 'string' ||
+          Array.from(mediaKeys.values()).includes(cmd.media)) return protectionFailure();
+      mediaKeys.set(cmd.event.sender,cmd.media);
       if(seat.ready&&!stopped)host.verified();
       break;
     }
     case 'start': {
       if(!seat.ready||mesh)throw Error();
-      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,reduceVideo:cmd.reduceVideo===true,onSpeaker:index=>host.activeSpeaker(index),
+      mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,frameProtection,reduceVideo:cmd.reduceVideo===true,onSpeaker:index=>host.activeSpeaker(index),
         onActivity:(index,token)=>host.callActivity(index,token),authority:{
         read:async()=>{if(stopped || performance.now()-updated>4200)throw Error();return snapshot;},
         subscribe:()=>()=>{},
       },send:box=>host.send(JSON.stringify(box)),onRemote:streamFor,
         onLocal:stream=>{if(video){preview.srcObject=stream;syncPreview();}},
         onState:value=>host.status(value),onClose:()=>{if(!stopped){stop();host.failed();}}});
-      await mesh.start();if(!stopped)host.linksReady();
+      await mesh.start();mediaKeys.clear();if(!stopped)host.linksReady();
       break;
     }
     case 'receive': await mesh.receive(cmd.box);break;

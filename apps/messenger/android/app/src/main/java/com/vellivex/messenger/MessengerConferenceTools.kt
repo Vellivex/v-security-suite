@@ -45,6 +45,7 @@ internal fun ConferenceTools(
     val activity = session.activity
     val state by activity.state.collectAsState()
     val capture by session.media.state.collectAsState()
+    val mediaFailures by session.mediaDeliveryFailures.collectAsState()
     val self = session.ownId
     var joinedAt by remember(session) { mutableStateOf<Long?>(null) }
     if (self !in state.participants) {
@@ -69,6 +70,11 @@ internal fun ConferenceTools(
     fun name(user: String) = if (user == self) "You" else labels[user]?.takeIf { it.isNotBlank() } ?: user
 
     val notice = state.notice
+    if (state.participants.any { it in mediaFailures }) {
+        Text("Some members couldn’t receive your encrypted media. Ask them to update Messenger and rejoin.",
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall)
+    }
     if (notice != null || state.hands.isNotEmpty() || state.reactions.isNotEmpty()) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
             .semantics { liveRegion = LiveRegionMode.Polite }) {

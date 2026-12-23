@@ -5,6 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createSocket } from 'node:dgram';
 import { chromium } from 'playwright';
+import { randomBytes } from 'node:crypto';
+import { library, media } from './messenger-call-worker.mjs';
 
 const assets = new URL('../apps/messenger/android/app/src/main/assets/messenger-call/', import.meta.url);
 const index = await readFile(new URL('index.html', assets));
@@ -12,6 +14,8 @@ const script = await readFile(new URL('client.js', assets));
 const controls = await readFile(new URL('controls.js', assets));
 const server = createServer((request, response) => {
   if (request.url === '/client.js') { response.setHeader('Content-Type','application/javascript'); response.end(script); }
+  else if (request.url === '/media-library.js') { response.setHeader('Content-Type','application/javascript'); response.end(library); }
+  else if (request.url === '/media.js') { response.setHeader('Content-Type','application/javascript'); response.end(media); }
   else if (request.url === '/controls.js') { response.setHeader('Content-Type','application/javascript'); response.end(controls); }
   else if (request.url === '/') { response.setHeader('Content-Type','text/html'); response.end(index); }
   else { response.writeHead(404); response.end(); }
@@ -157,6 +161,7 @@ try {
               return {type:value.type,sdp:value.sdp.replace(/^a=candidate:.*\r?\n/gm,'')};
             }
             constructor(config) {
+              if(config.encodedInsertableStreams!==true) throw Error('Missing encoded frame protection');
               window.requestedIceServers = config.iceServers;
               if (turn) checkRelay(config);
               else if (config.iceServers.length) {
@@ -191,10 +196,11 @@ try {
           expectTcp:expectTcp[i],retryPair,available:available?.[i],holdSender:silent[1-i]});
         await page.goto(origin);
       }
-      const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause]) => {
-        window.callStart(outgoing,v,stun,turn,Boolean(turn),pause !== 'prestart',pause === 'audioOnly');
+      const mediaKeys = [0,1].map(()=>randomBytes(32).toString('base64url'));
+      const start = i => pages[i].evaluate(([outgoing,v,stun,turn,pause,keys]) => {
+        window.callStart(outgoing,v,stun,turn,Boolean(turn),pause !== 'prestart',pause === 'audioOnly',false,false,keys);
         if (pause === 'ringing' || pause === 'awaitOffer') window.testPause();
-      },[i===0,video,consent[i],turnFixture?.[i],pauses[i]]);
+      },[i===0,video,consent[i],turnFixture?.[i],pauses[i],[mediaKeys[i],mediaKeys[1-i]]]);
       await start(0);
       assert.equal(await pages[0].evaluate(()=>window.testTracks.length),0,'no capture before answer');
       assert.equal(stunRequests,previousRequests,'no STUN before acceptance');

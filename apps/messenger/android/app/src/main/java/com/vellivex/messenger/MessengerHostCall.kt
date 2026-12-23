@@ -110,7 +110,7 @@ internal fun HostCallRequestDialog(owner: String, state: MessengerState, reposit
                 } else {
                     Text("Your first guest", style = MaterialTheme.typography.labelLarge)
                     HostGuest(current, false, true) {}
-                    Text("Share the link with a different verified contact. It shows your ID and hides the first guest’s ID. Open the request in Messages on this phone to review both people.")
+                    Text("Share the link with a different contact. It shows your ID and hides the first guest’s ID. Open the request in Messages on this phone to review both people.")
                     CallAction("Share request link", CallSymbol.Link, Modifier.fillMaxWidth(),
                         enabled = canShare, solid = true) {
                         waiting = true
@@ -148,7 +148,7 @@ internal fun HostCallRequestDialog(owner: String, state: MessengerState, reposit
                 Text("First guest", style = MaterialTheme.typography.labelLarge)
                 HostGuest(picked, enabled, true) { choice = null }
                 TextButton(enabled = enabled, onClick = { choice = null }) { Text("Choose another contact") }
-                Text("Send the link to a second verified contact. Once you approve their request, both people get an invitation to a new encrypted group. No earlier chat is shared.")
+                Text("Send the link to a second contact. Once you approve their request, both people get an invitation to a new encrypted group. No earlier chat is shared.")
                 Text("The link includes your ID and works for one approval on this phone. The server and members can see group membership. Everyone must join and verify before calling. The group stays until you leave.",
                     style = MaterialTheme.typography.bodySmall)
                 CallAction("Create 15-minute link", CallSymbol.Link, Modifier.fillMaxWidth(),
@@ -160,12 +160,12 @@ internal fun HostCallRequestDialog(owner: String, state: MessengerState, reposit
                 if (selected != null) Text("The selected contact changed. Choose again.")
                 val distinct = remember(contacts) { contacts.distinctBy { it.peerId } }
                 if (distinct.size < 2) {
-                    Text("Verify two different contacts in Messages before hosting a three-person call.")
+                    Text("Open chats with two different contacts in Messages before hosting a three-person call.")
                 } else {
                     OutlinedTextField(value = search, onValueChange = { search = it.take(255) },
-                        modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Search verified contacts") })
+                        modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Search contacts") })
                     val results = remember(distinct, search) { distinct.filter { groupContactMatches(it, search) } }
-                    if (results.isEmpty()) Text("No verified contact matches.")
+                    if (results.isEmpty()) Text("No matching contact.")
                     results.take(12).forEach { guest ->
                         HostGuest(guest, enabled, false) { choice = guest }
                     }
@@ -183,7 +183,7 @@ private fun HostGuest(room: MessengerRoom, enabled: Boolean, selected: Boolean, 
     Surface(onClick = choose, enabled = enabled, shape = RoundedCornerShape(18.dp),
         color = if (selected) CallColors.blue.copy(alpha = .15f) else CallColors.raised,
         modifier = Modifier.fillMaxWidth().semantics {
-            stateDescription = if (selected) "First guest" else "Verified contact"
+            stateDescription = if (selected) "First guest" else "Contact"
         }) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {

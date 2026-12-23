@@ -535,7 +535,7 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
     ) {
         if (restricted) {
             CallPortrait(null, null)
-            Text("Verified caller · Chats stay locked", fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            Text("Encrypted call · Chats stay locked", fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
         } else {
             val display = callerName?.takeIf { it.isNotBlank() } ?: invite.caller
             CallPortrait(display, invite.roomId)
@@ -549,7 +549,7 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
                 else "Answering turns on your microphone.", style = MaterialTheme.typography.bodyMedium)
             if (relayOnly) CallRelayNotice(relay) { retry++ }
             else {
-                Text("Direct calls can reveal your network address to this verified contact.",
+                Text("Direct calls can reveal your network address to this contact.",
                     style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                 CallNetworkDiscovery(discover, onDiscovery)
             }

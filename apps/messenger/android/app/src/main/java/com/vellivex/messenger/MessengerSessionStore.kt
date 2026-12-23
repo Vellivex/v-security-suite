@@ -229,10 +229,35 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return MessengerProtectedStore(File(directory,store),namespace,store,room)
     }
 
+    fun automaticReceipts(storeId: String, roomId: String): AutomaticHistoryReceipts {
+        require(UUID.fromString(storeId).toString() == storeId && roomId.startsWith('!') && roomId.length in 2..512)
+        val home = File(directory,storeId)
+        return AutomaticHistoryReceipts(home,storeId,roomId,
+            load = { name ->
+                readRecord(storeId,name) { clear ->
+                    require(clear.size <= 30_000)
+                    JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
+                }
+            },
+            write = { name, clear ->
+                // Never create a new session directory or key after sign-out.
+                check(home.isDirectory)
+                writeRecord(storeId,name,clear)
+            },
+            delete = { name ->
+                val file = localRecord(storeId,name)
+                file.delete()
+                check(!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists() &&
+                    !File(file.baseFile.path + ".new").exists())
+            })
+    }
+
     fun clear() {
-        record.delete()
-        keyStore.deleteEntry(keyAlias)
-        check(!directory.exists() || directory.deleteRecursively())
+        synchronized(automaticReceiptLock) {
+            record.delete()
+            keyStore.deleteEntry(keyAlias)
+            check(!directory.exists() || directory.deleteRecursively())
+        }
         MessengerProtectedStore.clear(keyStore,namespace)
         check(!directory.exists() && !keyStore.containsAlias(keyAlias))
         if (namespace == "default") MessengerGuardGate.clear(app)

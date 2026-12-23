@@ -78,6 +78,8 @@ data class MessengerRoom(
     val contactComparison: ContactComparison = ContactComparison.None,
     val automaticContactCheck: Boolean = false,
     val earlierTimersUnavailable: Boolean = false,
+    val automaticReady: Boolean = false,
+    val firstContact: Boolean = false,
 )
 
 internal const val MAX_ATTACHMENT_BYTES = 12 * 1024 * 1024
@@ -123,6 +125,7 @@ data class MessengerMessage(
     val groupDeliveredTo: Set<String> = emptySet(),
     val openWindowMillis: Long = 0L,
     val waitingForRead: Boolean = false,
+    val automaticProtected: Boolean = false,
 ) {
     val messagePinned: Boolean get() = pinOrder >= 0
 }

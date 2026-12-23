@@ -422,6 +422,90 @@ class MessengerCallProtocolTest {
         assertFalse(invite.toString().contains(invite.secret))
     }
 
+    @Test fun callRequiresDistinctDirectionalMediaKeysAndRejectsOlderInvitations() {
+        val invite = newMessengerCallInvite(room, caller, callee, true)
+        val outgoing = invite.mediaKeys(true)
+        val incoming = invite.mediaKeys(false)
+        assertTrue(outgoing.getString(0) == incoming.getString(1) && outgoing.getString(1) == incoming.getString(0))
+        assertEquals(3, setOf(invite.secret, invite.callerMedia, invite.calleeMedia).size)
+        assertFalse(invite.toString().contains(invite.callerMedia))
+        assertFalse(invite.copy(calleeMedia = invite.callerMedia).isCurrent(room, caller, callee))
+        assertFalse(invite.copy(callerMedia = invite.secret).isCurrent(room, caller, callee))
+        val body = JSONObject(invite.toCallContent())
+        assertEquals(invite.expiresAt, callMediaExpiry(body, System.currentTimeMillis()))
+        assertThrows(IllegalArgumentException::class.java) { callMediaExpiry(body, invite.expiresAt) }
+        val envelope = body.getJSONObject(CALL_INVITE_KEY)
+        envelope.put("v", 1)
+        assertNull(parseMessengerCallInvite(body))
+        envelope.put("v", 2).remove("media")
+        assertNull(parseMessengerCallInvite(body))
+    }
+
+    @Test fun priorCallLabelsOnlyExistForTheOriginalTrustedEventAndCarryNoKeys() {
+        val invite = newMessengerCallInvite(room, caller, callee, true)
+        val conversation = MessengerRoom(room, "Example", caller, MessengerMembership.Joined, true, true)
+        val history = MessengerCallHistory()
+        val at = invite.expiresAt - 60_000L
+        val id = "$" + "event"
+        history.record(conversation, callee, id, caller, at, false, JSONObject(invite.toCallContent()))
+        fun earlier(current: MessengerRoom = conversation, account: String = callee,
+            event: String = id, now: Long = invite.expiresAt) =
+            history.prior(current, account, event, caller, at, false, MessengerDelivery.Received, now)
+        assertNull(earlier(now = invite.expiresAt - 1))
+        val record = requireNotNull(earlier())
+        assertTrue(record.callRecord && record.automaticProtected)
+        assertNull(record.callInvite)
+        assertNull(record.groupCallEvent)
+        assertEquals("Incoming video call", record.text)
+        assertTrue(listOf(invite.callId, invite.secret, invite.callerMedia, invite.calleeMedia).none { it in record.toString() })
+        assertNull(earlier(event = "$" + "other"))
+        assertNull(earlier(account = "@other:example.org"))
+        assertNull(earlier(conversation.copy(id = "!other:example.org")))
+        assertNull(earlier(conversation.copy(contactKeyChanged = true)))
+        assertNull(earlier(conversation.copy(peerVerified = false)))
+        history.clear()
+        assertNull(earlier())
+    }
+
+    @Test fun groupSenderKeyIsRequiredAndNeverAppearsInThePublicSeat() {
+        val members = listOf(caller, callee, "@carol:example.org").mapIndexed { i, user ->
+            MessengerGroupMember(user, MessengerMembership.Joined, true, "$" + i)
+        }
+        val group = MessengerRoom("!group:example.org", "Group", null, MessengerMembership.Joined,
+            encrypted = true, peerVerified = true, isGroup = true, members = members, canReadHistory = true)
+        val binding = MessengerGroupCallBinding(group.id, "active", members.map {
+            MessengerGroupCallMember(it.userId, requireNotNull(it.membershipEvent))
+        })
+        val call = MessengerGroupCall.new(MessengerGroupCall.newId(), binding, caller, true)
+        val public = groupBase64.encodeToString(ByteArray(65).apply { this[0] = 4 })
+        val event = MessengerGroupCallEvent(call, caller, "A", public)
+        val key = requireNotNull(event.mediaKey)
+        assertFalse(event.toString().contains(key))
+        assertFalse(event.verifiedEnvelope().toString().contains(key))
+        val content = JSONObject(event.toGroupCallContent())
+        val invitation = JSONObject(MessengerGroupCallEvent(call, caller).toGroupCallContent())
+        assertEquals(call.expiresAt, callMediaExpiry(invitation, System.currentTimeMillis()))
+        assertEquals(call.expiresAt, callMediaExpiry(content, System.currentTimeMillis()))
+        assertThrows(IllegalArgumentException::class.java) { callMediaExpiry(content, call.expiresAt) }
+        val history = MessengerCallHistory()
+        val at = call.expiresAt - 60_000L
+        val first = "$" + "invite"
+        val second = "$" + "accept"
+        history.record(group, caller, first, caller, at, true, invitation)
+        history.record(group, caller, second, caller, at, true, content)
+        fun prior(id: String, room: MessengerRoom = group) =
+            history.prior(room, caller, id, caller, at, true, MessengerDelivery.Sent, call.expiresAt)
+        assertEquals("Outgoing group video call", requireNotNull(prior(first)).text)
+        assertNull(prior(second))
+        assertNull(prior(first, group.copy(members = members.drop(1))))
+        assertNull(prior(first, group.copy(members = members.dropLast(1) + members.last().copy(membershipEvent = "$" + "new"))))
+        assertEquals(event, parseMessengerGroupCallEvent(content, group, caller))
+        content.getJSONObject(GROUP_CALL_FIELD).remove("media")
+        assertNull(parseMessengerGroupCallEvent(content, group, caller))
+        content.getJSONObject(GROUP_CALL_FIELD).put("media", "bad")
+        assertNull(parseMessengerGroupCallEvent(content, group, caller))
+    }
+
     @Test fun eachDirectionHasAuthenticatedOrderAndIdentity() {
         val invite = newMessengerCallInvite(room, caller, callee, false)
         val outgoing = MessengerCallCipher(invite, caller)

@@ -248,6 +248,9 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
     if (warning == null && (status == null || status == ContactCodeResult.Match)) {
         if (room.contactComparison == ContactComparison.Same)
             Text("Matches the comparison saved on this phone.", color = VxBlue, style = MaterialTheme.typography.titleSmall)
+        else if (room.firstContact && room.peerVerified && !room.contactKeyChanged)
+            Text("Encryption started automatically. Compare this code in person or through a trusted channel to confirm who you’re talking to.",
+                color = VxBlue, style = MaterialTheme.typography.bodyMedium)
         else if (room.automaticContactCheck && room.peerVerified && !room.contactKeyChanged)
             Text("This phone checks verified keys locally. You haven’t saved a comparison.", color = VxBlue,
                 style = MaterialTheme.typography.bodyMedium)

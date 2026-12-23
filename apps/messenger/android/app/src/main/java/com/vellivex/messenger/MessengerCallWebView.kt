@@ -144,7 +144,8 @@ internal fun callScreenUnlocked(context: Context): Boolean =
     context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
         context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
 
-/** Only the shipped resources are reachable. Neither session tokens nor invitation keys enter JavaScript. */
+/** Only shipped resources are reachable. The local renderer receives independent
+ * media keys. Session tokens and the SDP signalling key remain native. */
 internal class MessengerCallWebView(private val video: Boolean, val onStatus: (String) -> Unit,
     val onFailure: (String) -> Unit, private val audioOnly: Boolean = false,
     private val onRouteHint: (DirectCallStage) -> Unit = {},
@@ -210,7 +211,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         } }
         @JavascriptInterface fun failure(reason: String) { handler.post {
             if (!closed) fail(when (reason) {
-                "network", "negotiation", "route" -> reason
+                "network", "negotiation", "route", "protection" -> reason
                 else -> "media"
             })
         } }
@@ -262,6 +263,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                if (request.method == "GET") callFrameAsset(context.assets, request.url.toString())?.let { return it }
                 val resource = if (request.method != "GET") null else when (request.url.toString()) {
                     CALL_DOCUMENT -> "text/html" to "index.html"
                     "$CALL_ORIGIN/controls.js" -> "application/javascript" to "controls.js"
@@ -302,14 +304,16 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         loadUrl(CALL_DOCUMENT)
     }
 
-    @Synchronized fun start(caller: Boolean, allowStun: Boolean, mediaRelay: JSONObject? = null,
+    @Synchronized fun start(caller: Boolean, allowStun: Boolean, invite: MessengerCallInvite, mediaRelay: JSONObject? = null,
         relayOnly: Boolean = false, preferTcp: Boolean = false, reduceVideo: Boolean = false) {
         check(!closed && !started)
         require(!relayOnly || mediaRelay != null)
+        require(invite.video == video)
+        val media = invite.mediaKeys(caller)
         onlyRelay = relayOnly
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp},$reduceVideo)")
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp},$reduceVideo,$media)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
     fun networkChanged() {

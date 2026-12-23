@@ -295,6 +295,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         }
     }, { reason ->
         finish(when {
+            reason == "protection" -> CALL_FRAME_FAILURE
             reason == "route" || reason == "network" -> mediaFailure()
             reason == "negotiation" && progress == DirectCallStage.AwaitingReply -> mediaFailure()
             reason == "negotiation" -> "The phones couldn’t agree on a call connection. Check both have the latest update."
@@ -530,7 +531,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             if (!canAnswer()) return expired()
             if (relayOnly) initialRelayNetwork = app.calls.defaultNetwork()
             val preferTcp = relayOnly && app.calls.relayRoutes.preferTcp(initialRelayNetwork, SystemClock.elapsedRealtime())
-            browser.start(caller, allowStun && !relayOnly, mediaRelay, relayOnly, preferTcp, reduceVideo)
+            browser.start(caller, allowStun && !relayOnly, invite, mediaRelay, relayOnly, preferTcp, reduceVideo)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
                 check(JSONObject(accept).getString("type") == "accept")
@@ -693,10 +694,10 @@ private fun finishRelay(relay: MessengerCallRelay, id: String) {
 }
 
 private enum class CallStep(val failureMessage: String) {
-    VerifyPeer("Check that this contact is still verified and both phones are online."),
+    VerifyPeer("Open the chat to check this contact’s device and make sure both phones are online."),
     StartMedia("Couldn’t start the call. Check microphone, camera and Android System WebView access."),
     CreateSession("Couldn’t open the private call service. Try again in a moment."),
-    Invite("Couldn’t send the call invitation. Check your connection and try again."),
+    Invite("Couldn’t send the encrypted invitation. Check both phones are online with the latest Messenger update."),
     SendSignal("Couldn’t send the call setup to the other phone. Check your connection."),
     ReadSignals("Couldn’t receive the call setup from the private call service. Check your connection."),
     OpenSignal("Couldn’t verify the other phone’s call setup. End the call and try again."),

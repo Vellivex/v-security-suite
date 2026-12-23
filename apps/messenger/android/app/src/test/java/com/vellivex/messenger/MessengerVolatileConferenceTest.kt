@@ -327,7 +327,12 @@ class MessengerVolatileConferenceTest {
         val rows = JSONArray().put(row(me)).put(row(peer))
         MessengerConferenceProof(transport, room, {
             JSONObject().put("epoch", "RM-1").put("devices", rows)
-        }, this, now = { time }, permitted = { permitted }).use { proof ->
+        }, this, object : ConferenceKeyProtection {
+            override suspend fun send(peer: ConferenceDevice, content: JSONObject, post: suspend (JSONObject) -> Boolean): Boolean =
+                error("Projecting the roster must not emit a key")
+            override suspend fun open(peer: ConferenceDevice, packet: JSONObject): JSONObject? =
+                error("Projecting the roster must not open a key")
+        }, now = { time }, permitted = { permitted }).use { proof ->
             proof.start { _, _, _ -> fail("No keys requested") }
             assertNull(proof.widgetRoster())
             permitted = true

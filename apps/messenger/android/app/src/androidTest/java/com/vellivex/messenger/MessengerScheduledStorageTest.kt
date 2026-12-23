@@ -62,6 +62,18 @@ class MessengerScheduledStorageTest {
             for (value in listOf(row.body, row.room, row.audience, updated.id.toString()))
                 assertFalse(replacement.decodeToString().contains(value))
 
+            val waiting = updated.copy(id = UUID.randomUUID(), expiry = null, defaultDuration = 0L,
+                waitingForEncryption = true)
+            val revision = ScheduledStorage.revisions.value
+            reopened.write(listOf(updated, waiting))
+            assertTrue(ScheduledStorage.revisions.value > revision)
+            assertEquals(listOf(updated, waiting), queue.read())
+            val waitingFile = file.readBytes().decodeToString()
+            for (value in listOf(waiting.body, waiting.room, waiting.audience, waiting.id.toString(), "waitingForEncryption"))
+                assertFalse(waitingFile.contains(value))
+            queue.write(queue.read() - waiting)
+            assertEquals(listOf(updated), reopened.read())
+
             val automatic = "Synthetic private folder"
             val settings = PersonalInbox().editFolder(null, "Manual", setOf(row.room))
                 .editFolder(null, automatic, emptySet(), FolderRules(true, true, setOf(row.room)), 0)

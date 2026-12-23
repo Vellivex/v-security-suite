@@ -126,7 +126,7 @@ class MessengerConferenceMediaTest {
                     repository.state.first { it.recovery == MessengerRecovery.Ready }
                     report("conference_signed_in_devices", index + 1)
                 }
-                val roomId = peer?.joinGroup(clients) ?: joinVerifiedGroup(clients)
+                val roomId = peer?.joinGroup(clients) ?: joinAutomaticGroup(clients)
                 val callers = if (peer == null) clients.take(2) else clients.take(1)
                 val caller = callers.first()
                 val service = awaitService(caller, roomId)
@@ -194,15 +194,17 @@ class MessengerConferenceMediaTest {
         } finally { request.disconnect() }
     }
 
-    private suspend fun joinVerifiedGroup(clients: List<MatrixRepository>): String {
-        val (alice, bob) = clients
-        // The two media participants explicitly verify each of the other
-        // devices. The remaining two people join only the encrypted chat.
-        var verifiedPairs = 0
-        for (i in 0..1) for (j in i + 1 until clients.size) {
-            val dm = directRoom(clients[i], clients[j])
-            verifyPair(clients[i], clients[j], dm)
-            report("conference_verified_pairs", ++verifiedPairs)
+    private suspend fun joinAutomaticGroup(clients: List<MatrixRepository>): String {
+        val alice = clients.first()
+        // No SAS pairing. The creator has ordinary direct chats with the
+        // invitees. Only the first two people will open a media session.
+        for ((index, guest) in clients.drop(1).withIndex()) {
+            val dm = directRoom(alice, guest)
+            assertTrue(alice.openRoom(dm))
+            assertTrue(guest.openRoom(dm))
+            awaitAutomaticContact(alice, dm)
+            awaitAutomaticContact(guest, dm)
+            report("conference_automatic_contacts", index + 1)
         }
         val targets = clients.drop(1).map { checkNotNull(it.state.value.userId) }
         val room = checkNotNull(alice.createGroup("Conference device fixture", targets))
@@ -212,13 +214,13 @@ class MessengerConferenceMediaTest {
             }
             assertTrue("Could not join the isolated encrypted group", participant.joinRoom(room))
         }
-        for (participant in listOf(alice, bob)) {
-            assertTrue(participant.openRoom(room))
-            withTimeout(45_000) {
-                participant.state.first { state ->
-                    state.permitsConference(room) && state.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined } == 4
-                }
-            }
+        for (participant in clients) assertTrue(participant.openRoom(room))
+        for (participant in clients) {
+            awaitAutomaticContact(participant, room)
+            val state = participant.state.value
+            assertTrue(state.permitsConference(room))
+            assertEquals(4, state.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined })
+            assertNull(state.verification)
         }
         report("conference_joined_room_members", clients.size)
         return room

@@ -146,7 +146,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         try {
             val verified = if (invitation != null) repository.openGroupCallInvitation(invitation)
                 else repository.checkedGroupCallRoom(request.room.id)?.takeIf { state.selectedRoomId == it.id }
-            if (verified == null || !unlocked() || !granted(consent)) onStatus("This verified group call is no longer available.")
+            if (verified == null || !unlocked() || !granted(consent)) onStatus("This group call is no longer available.")
             else {
                 active = consent.copy(request = request.copy(room = verified), relayOnly = consent.relayOnly || app.alertPreferences.relayOnly)
                 admitted = true
@@ -231,7 +231,7 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
     val recents = application.calls.recents
     val reduceVideo = remember(consent) { consent.publishCamera && application.alertPreferences.reduceCallVideo }
     val video = consent.request.video
-    var stage by remember(consent) { mutableStateOf("Checking the three verified members…") }
+    var stage by remember(consent) { mutableStateOf("Checking the three members’ devices…") }
     var completed by remember(consent) { mutableStateOf(false) }
     var connectedAt by remember(consent) { mutableStateOf<Long?>(null) }
     var connected by remember(consent) { mutableStateOf(false) }
@@ -254,7 +254,8 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
         connected = connection == "connected"
         stage = if (connected) "Connected to both members" else "Connecting the three phones…"
     }, { finish(if (consent.relayOnly) "The group call ended. Check relay audio on all three phones. Direct calling stayed off."
-        else "The group call ended. Check the phone permissions and try the same Wi-Fi network.") }, reduceVideo) }
+        else "The group call ended. Check the phone permissions and try the same Wi-Fi network.") }, reduceVideo,
+        protectionFailed = { finish(CALL_FRAME_FAILURE) }) }
     DisposableEffect(browser) { onDispose { browser.close() } }
     LifecycleResumeEffect(browser) { onPauseOrDispose { browser.close(); finish("Group call ended.") } }
     LaunchedEffect(browser) {
@@ -262,7 +263,7 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
             lifecycle.withResumed {}
             runMessengerGroupCall(self, room.id, consent.request.invitation, video, consent.allowStun,
                 repository, relay, browser, consent.relayOnly, consent.startMuted) {
-                stage = if (it < 3) "Waiting for answers · $it of 3 verified" else "Connecting the three phones…"
+                stage = if (it < 3) "Waiting for answers · $it of 3 ready" else "Connecting the three phones…"
             }
         } catch (_: MissingGroupRelay) {
             finish("The private relay is unavailable. Direct calling stayed disabled.")
@@ -271,7 +272,7 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            finish("The group call ended or a verified member is unavailable.")
+            finish("Couldn’t continue the encrypted group call. Check all three phones are online with the latest Messenger update.")
         }
     }
     fun hangUp() {

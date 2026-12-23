@@ -26,7 +26,26 @@ internal class MessengerProtectedStore(directory: File, namespace: String, store
     private var generation: String? = null
     private var version: String? = null
 
-    fun read(pair: ProtectedPair): ProtectedConversation? {
+    fun read(pair: ProtectedPair): ProtectedConversation? = readRecord(pair.tag) { ProtectedConversation.open(pair,it) }
+
+    fun readAutomatic(pair: ProtectedPair): AutomaticConversation? =
+        readRecord(pair.tag) { AutomaticConversation.open(pair,it) }
+
+    fun readNotes(identity: AutomaticNoteIdentity): AutomaticNotes? =
+        readRecord(identity.tag) { AutomaticNotes.open(identity,it) }
+
+    // Pin on first authenticated contact, even if that happens in a group.
+    // A newly created room cannot bypass the original account/device pin.
+    fun pinAutomaticTrust(pair: ProtectedPair) {
+        val tag = checkNotNull(pair.continuity)
+        val exists = readRecord(tag) {
+            check(it.contentEquals(tag.encodeToByteArray()))
+            true
+        }
+        if (exists == null) saveRecord(tag) { tag.encodeToByteArray() }
+    }
+
+    private fun <T> readRecord(tag: String, decode: (ByteArray) -> T): T? {
         check(!loaded)
         val aliases = live()
         if (aliases.isEmpty()) {
@@ -49,20 +68,32 @@ internal class MessengerProtectedStore(directory: File, namespace: String, store
         cipher.updateAAD(name.encodeToByteArray())
         val clear = cipher.doFinal(bytes,12,bytes.size-12)
         try {
-            val session = ProtectedConversation.open(pair,clear)
+            val session = decode(clear)
             generation = name
-            version = pair.tag
+            version = tag
             loaded = true
             return session
         } finally { clear.fill(0) }
     }
 
     fun save(session: ProtectedConversation) {
-        check(loaded && (version==null || version==session.pair.tag))
+        saveRecord(session.pair.tag,session::save)
+        session.persisted()
+    }
+
+    fun saveAutomatic(session: AutomaticConversation) {
+        saveRecord(session.pair.tag,session::save)
+        session.persisted()
+    }
+
+    fun saveNotes(notes: AutomaticNotes) = saveRecord(notes.identity.tag,notes::save)
+
+    private fun saveRecord(tag: String, serialize: () -> ByteArray) {
+        check(loaded && (version==null || version==tag))
         val prior = generation
         check(live()==listOfNotNull(prior))
         val name = prefix + UUID.randomUUID().toString()
-        val clear = session.save()
+        val clear = serialize()
         try {
             val key = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore").run {
                 init(KeyGenParameterSpec.Builder(name,KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -89,8 +120,7 @@ internal class MessengerProtectedStore(directory: File, namespace: String, store
             if (prior!=null) keys.deleteEntry(prior)
             check(live()==listOf(name))
             generation = name
-            version = session.pair.tag
-            session.persisted()
+            version = tag
         } finally { clear.fill(0) }
     }
     companion object {

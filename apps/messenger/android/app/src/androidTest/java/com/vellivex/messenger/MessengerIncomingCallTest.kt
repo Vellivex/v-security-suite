@@ -119,7 +119,12 @@ class MessengerIncomingCallTest {
                 withTimeout(60_000) { repository.state.first { it.recovery == MessengerRecovery.Ready } }
             }
             val room = directRoom(caller, app.repository)
-            verifyPair(caller, app.repository, room)
+            assertTrue(caller.openRoom(room))
+            assertTrue(app.repository.openRoom(room))
+            awaitAutomaticContact(caller, room)
+            awaitAutomaticContact(app.repository, room)
+            assertNull(caller.state.value.verification)
+            assertNull(app.repository.state.value.verification)
             app.repository.closeRoom()
             assertNull(app.repository.state.value.selectedRoomId)
             test(CallPair(caller, room, namespace))
@@ -164,7 +169,7 @@ class MessengerIncomingCallTest {
                     val invite = pair.ring(video)
                     val cipher = MessengerCallCipher(invite, pair.callerId)
                     try {
-                        withContext(Dispatchers.Main) { engine.start(true, false) }
+                        withContext(Dispatchers.Main) { engine.start(true, false, invite) }
                         awaitText(if (video) "Incoming video call" else "Incoming voice call")
                         assertNull("Ringing must not open the sending chat", pair.recipient.state.value.selectedRoomId)
                         compose.onNodeWithTag("incoming_call_answer").performClick()
@@ -398,7 +403,7 @@ class MessengerIncomingCallTest {
             try {
                 // Hold the next genuine peer signal, so the emulator cannot establish
                 // ICE or open the app's microphone/camera before screen-off.
-                withContext(Dispatchers.Main) { peer.start(!outgoing, false) }
+                withContext(Dispatchers.Main) { peer.start(!outgoing, false, invite) }
                 if (!outgoing) {
                     val accept = awaitPeerSignal(pair, invite, cipher, 0, "accept")
                     withContext(Dispatchers.Main) { peer.receive(accept) }

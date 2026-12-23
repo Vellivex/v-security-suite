@@ -312,7 +312,7 @@ internal fun VxCallsContent(
                 if (pasting) item {
                     Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(20.dp)).padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Open a verified conversation or review a request to join a new call group. Your microphone and camera stay off.",
+                        Text("Open an encrypted conversation or review a request to join a new call group. Your microphone and camera stay off.",
                             style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                         linkTools()
                     }
@@ -365,7 +365,7 @@ internal fun VxCallsContent(
                 item {
                     Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Verified conversations", Modifier.weight(1f), fontWeight = FontWeight.SemiBold,
+                        Text("Encrypted conversations", Modifier.weight(1f), fontWeight = FontWeight.SemiBold,
                             style = MaterialTheme.typography.titleMedium)
                         Text(rooms.size.toString(), Modifier.background(CallColors.raised, CircleShape)
                             .padding(horizontal = 10.dp, vertical = 3.dp), style = MaterialTheme.typography.labelMedium,
@@ -376,7 +376,7 @@ internal fun VxCallsContent(
                     Column(Modifier.fillMaxWidth().background(CallColors.panel, RoundedCornerShape(22.dp)).padding(22.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         CallIcon(CallSymbol.Lock, CallColors.blue, 32.dp)
-                        Text("Verify a contact in Messages to make your first call.", color = CallColors.muted)
+                        Text("Open a conversation in Messages to make your first call.", color = CallColors.muted)
                         Button(onClick = close) { Text("Go to Messages") }
                     }
                 }
@@ -473,7 +473,7 @@ private fun ShareCallLink(selected: MessengerRoom, current: MessengerRoom, owner
         title = { Text("Private call link") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(current.title, style = MaterialTheme.typography.titleMedium)
-            Text("Only verified members can use this link. Choose a link expiry of 15 minutes to 24 hours. Its lifetime starts now. Changing the duration creates a fresh link and leaves earlier links valid until they expire.")
+            Text("Only members of this conversation can use this link. Choose a link expiry of 15 minutes to 24 hours. Its lifetime starts now. Changing the duration creates a fresh link and leaves earlier links valid until they expire.")
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (choice in CallLinkDuration.entries) FilterChip(selected = duration == choice,
                     onClick = { duration = choice }, label = { Text(choice.caption) })
@@ -557,8 +557,8 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
                 when {
                     expired -> Text("This call link has expired. Ask for a new link.")
                     !online -> Text("Connect to Messenger to check the call link.")
-                    looking -> Text("Checking your verified conversations…")
-                    room == null -> Text("No matching verified conversation. Check your group membership or ask for a new link.")
+                    looking -> Text("Checking your encrypted conversations…")
+                    room == null -> Text("No matching encrypted conversation. Check your group membership or ask for a new link.")
                     else -> {
                         Text(room.title, style = MaterialTheme.typography.titleMedium)
                         if (room.isGroup) Text("${room.members.size} members") else Text(room.peerId.orEmpty())

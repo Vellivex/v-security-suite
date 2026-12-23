@@ -46,6 +46,30 @@ class MessengerChatLayoutTest {
     @get:Rule
     val compose = createComposeRule()
 
+    @Test fun automaticProtectionDistinguishesSetupReadinessAndEarlierMessages() {
+        val earlier = message(1)
+        val protected = message(2).copy(automaticProtected = true)
+        val initial = conversation(listOf(earlier, protected))
+        var room by mutableStateOf(initial.rooms.single().copy(firstContact = true))
+        compose.setContent {
+            Chat(state = initial.copy(rooms = listOf(room), recoveredWithKey = false), back = {},
+                send = { _, _ -> }, retry = {}, verify = {}, join = {})
+        }
+        compose.onNodeWithText("Setting up encryption…", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Write a message").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Contact verified").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Automatically encrypted").assertIsDisplayed()
+        compose.runOnIdle { room = room.copy(automaticReady = true) }
+        compose.onNodeWithText("Post-quantum encryption", substring = true).assertIsDisplayed().performClick()
+        compose.onNodeWithText("Encryption details").assertIsDisplayed()
+        compose.onNodeWithText("This phone remembered the first keys", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Close").performClick()
+        compose.runOnIdle { room = room.copy(contactComparison = ContactComparison.Changed) }
+        compose.onNodeWithText("Contact code changed").assertIsDisplayed()
+        compose.onNodeWithText("Post-quantum encryption", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Write a message").assertDoesNotExist()
+    }
+
     @Test fun composerRestoresMyTimerAfterTheExplicitUntimedTextAndProtectsOfflineSend() {
         val fixture = conversation(emptyList())
         val context = InstrumentationRegistry.getInstrumentation().targetContext

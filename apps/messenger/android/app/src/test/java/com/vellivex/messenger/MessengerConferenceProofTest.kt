@@ -35,6 +35,21 @@ class MessengerConferenceProofTest {
         val clients = mutableMapOf<ConferenceDevice, MessengerConferenceProof>()
         val listeners = mutableMapOf<ConferenceDevice, (String, ConferenceDevice, String) -> Unit>()
         var intercept: (Packet) -> Boolean = { false }
+        var beforeSeal: () -> Unit = {}
+        var reject = emptySet<ConferenceDevice>()
+        private var next = 0
+        private val packets = mutableMapOf<Triple<ConferenceDevice, ConferenceDevice, Int>, String>()
+        private fun protection(id: ConferenceDevice) = object : ConferenceKeyProtection {
+            override suspend fun send(peer: ConferenceDevice, content: JSONObject, post: suspend (JSONObject) -> Boolean): Boolean {
+                beforeSeal()
+                if (peer in reject) return false
+                val ref = ++next
+                packets[Triple(id, peer, ref)] = content.toString()
+                return post(JSONObject().put("reference", ref))
+            }
+            override suspend fun open(peer: ConferenceDevice, packet: JSONObject): JSONObject? =
+                packets.remove(Triple(peer, id, packet.getInt("reference")))?.let { JSONObject(it) }
+        }
 
         fun attach(id: ConferenceDevice, activity: ConferenceActivity? = null,
             permitted: () -> Boolean = { true }): MessengerConferenceProof {
@@ -61,14 +76,14 @@ class MessengerConferenceProofTest {
                         put(JSONArray().put(device.user).put(device.device).put(sid).put("member-" + device.device))
                     }
                 })
-            }, scope, attemptMs = 150L, rosterRetryMs = 1L, now = { clock }, permitted = permitted)
+            }, scope, protection(id), attemptMs = 150L, rosterRetryMs = 1L, now = { clock }, permitted = permitted)
             clients[id] = proof
             proof.start(activity) { user, device, key -> received.trySend(ConferenceDevice(user, device) to key) }
             return proof
         }
 
         suspend fun pump() { repeat(24) { yield() } }
-        fun mediaPackets() = sent.filter { it.type == CONFERENCE_MEDIA_KEY }
+        fun mediaPackets() = sent.filter { it.type == CONFERENCE_PROTECTED_KEY }
         override fun close() = clients.values.forEach { it.close() }
     }
 
@@ -127,6 +142,14 @@ class MessengerConferenceProofTest {
         assertNull(sender(info.copy(senderDeviceId = "*")))
         assertNull(sender(info.copy(senderCurve25519Key = null)))
         assertNull(sender(info.copy(shieldStateStrict = ShieldState.Red(TimelineEventShieldStateCode.UNVERIFIED_IDENTITY))))
+        val unverified = ShieldState.Red(TimelineEventShieldStateCode.UNVERIFIED_IDENTITY)
+        val first = info.copy(shieldStateStrict = unverified)
+        fun accepted(i: EventEncryptionInfo) = attestedConferenceSender(
+            ToDeviceMessage(CONFERENCE_PROTECTED_KEY, alice.user, "{}", i)) { it == alice }
+        assertEquals(alice, accepted(first))
+        assertNull(accepted(first.copy(senderDeviceId = "REPLACED")))
+        assertNull(accepted(first.copy(shieldState = unverified)))
+        assertNull(accepted(first.copy(senderCurve25519Key = null)))
     }
 
     @Test fun bothCurrentDevicesProvePossessionBeforeASenderKeyIsDelivered() = runBlocking {
@@ -137,12 +160,13 @@ class MessengerConferenceProofTest {
             val (source, content) = withTimeout(1500) { f.received.receive() }
             assertEquals(alice, source)
             assertEquals(key(alice).toString(), content.toString())
-            assertEquals(2, f.sent.count { it.type.endsWith(".challenge.v1") })
-            assertEquals(2, f.sent.count { it.type.endsWith(".response.v1") })
+            assertEquals(2, f.sent.count { it.type.endsWith(".challenge.v2") })
+            assertEquals(2, f.sent.count { it.type.endsWith(".response.v2") })
             assertEquals(1, f.mediaPackets().size)
             assertEquals(mapOf(alice to 1, bob to 1), f.leases)
             assertFalse(content.has("com.vellivex.conference.binding.v1"))
-            assertTrue(f.sent.filterNot { it.type == CONFERENCE_MEDIA_KEY }.none { it.raw.contains("media_key") })
+            assertTrue(f.sent.none { it.type == CONFERENCE_MEDIA_KEY || it.raw.contains("media_key") })
+            assertTrue(f.mediaPackets().single().raw.contains("packet"))
         }
     }
 
@@ -155,16 +179,32 @@ class MessengerConferenceProofTest {
             val targets = audience.map { it.target() }.toSet()
             assertTrue(a.sendKeysWithFailures(targets, key(alice)).isEmpty())
             repeat(19) { assertEquals(alice, withTimeout(2000) { f.received.receive() }.first) }
-            assertEquals(targets, f.mediaPackets().single().to.map { it.target() }.toSet())
+            assertEquals(targets, f.mediaPackets().map { it.to.single().target() }.toSet())
+            assertEquals(19, f.mediaPackets().map { it.raw }.distinct().size)
             assertEquals(20, f.leases.size)
             assertTrue(f.leases.values.all { it == 1 })
             assertFalse(a.sendKeys(targets + stranger.target(), key(alice)))
-            assertEquals(1, f.mediaPackets().size)
+            assertEquals(19, f.mediaPackets().size)
             f.clock += 30_001
             assertTrue(a.authorize(setOf(bob.target())))
             assertEquals(2, f.sent.count {
-                it.type.endsWith(".challenge.v1") && it.sender == alice && bob in it.to
+                it.type.endsWith(".challenge.v2") && it.sender == alice && bob in it.to
             })
+        }
+    }
+
+    @Test fun sessionFailureAndMembershipChangeDuringSealNeverSendBareKeys() = runBlocking {
+        Fixture(this).use { f ->
+            val a = f.attach(alice)
+            f.attach(bob)
+            f.reject = setOf(bob)
+            assertFalse(a.sendKeys(setOf(bob.target()), key(alice)))
+            f.reject = emptySet()
+            f.beforeSeal = { f.clock += 510; f.sids[bob] = "PA_new" }
+            assertFalse(a.sendKeys(setOf(bob.target()), key(alice)))
+            assertTrue(f.mediaPackets().isEmpty())
+            assertTrue(f.sent.none { it.type == CONFERENCE_MEDIA_KEY || it.raw.contains("media_key") })
+            assertTrue(f.received.tryReceive().isFailure)
         }
     }
 
@@ -186,7 +226,7 @@ class MessengerConferenceProofTest {
             assertTrue(f.received.tryReceive().isFailure)
             assertTrue(a.sendKeys(setOf(bob.target()), key(alice, 4)))
             assertEquals(4, withTimeout(1500) { f.received.receive() }.second.getJSONObject("media_key").getInt("index"))
-            assertEquals(2, f.sent.count { it.type.endsWith(".challenge.v1") && it.sender == alice })
+            assertEquals(2, f.sent.count { it.type.endsWith(".challenge.v2") && it.sender == alice })
         }
     }
 
@@ -195,7 +235,7 @@ class MessengerConferenceProofTest {
             val a = f.attach(alice)
             f.attach(bob)
             f.intercept = { packet ->
-                if (packet.type.endsWith(".response.v1") && packet.sender == bob) {
+                if (packet.type.endsWith(".response.v2") && packet.sender == bob) {
                     f.listeners.getValue(alice)(packet.type, stranger, packet.raw)
                     val wrong = JSONObject(packet.raw).put("nonce", "wrong")
                     f.listeners.getValue(alice)(packet.type, bob, wrong.toString())
@@ -205,7 +245,7 @@ class MessengerConferenceProofTest {
             assertFalse(a.sendKeys(setOf(bob.target()), key(alice)))
             assertTrue(f.mediaPackets().isEmpty())
             f.intercept = { packet ->
-                if (packet.type.endsWith(".response.v1") && packet.sender == bob) {
+                if (packet.type.endsWith(".response.v2") && packet.sender == bob) {
                     f.sids.remove(bob)
                     f.clock += 501
                 }
@@ -232,6 +272,10 @@ class MessengerConferenceProofTest {
             }
             deliver(valid.type, stranger, valid.raw)
             deliver(valid.type, alice, key(alice).toString())
+            deliver(CONFERENCE_MEDIA_KEY, alice, key(alice).toString())
+            deliver(valid.type, alice, valid.raw)
+            f.pump()
+            assertTrue(f.received.tryReceive().isFailure)
             f.epoch = "RM_new"
             f.clock += 501
             deliver(valid.type, alice, valid.raw)
@@ -312,7 +356,7 @@ class MessengerConferenceProofTest {
             f.attach(bob)
             val seats = requireNotNull(a.audience())
             f.intercept = { packet ->
-                if (packet.sender == bob && packet.type.endsWith(".response.v1")) allowed = false
+                if (packet.sender == bob && packet.type.endsWith(".response.v2")) allowed = false
                 false
             }
             assertFalse(a.sendKeys(setOf(bob.target()), key(alice)))

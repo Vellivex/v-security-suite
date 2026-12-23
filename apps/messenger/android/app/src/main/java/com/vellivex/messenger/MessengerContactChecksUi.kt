@@ -43,7 +43,7 @@ internal fun ContactChecksDialog(state: MessengerState, owner: String, open: (Me
                         1 -> "1 chat needs attention"
                         else -> "$warnings chats need attention"
                     }, color = if (warnings > 0) VxCoral else VxWhite, fontWeight = FontWeight.SemiBold)
-                    Text("This phone checks both account keys in verified direct chats during sync, even when chats are closed. Archived chats are hidden here.",
+                    Text("This phone checks both account keys in encrypted direct chats during sync, even when chats are closed. Archived chats are hidden here.",
                         color = VxMuted, style = MaterialTheme.typography.bodyMedium)
                     Text("Local checks can miss changes hidden by the server. Compare codes in person or through another trusted channel to confirm who you’re talking to.",
                         color = VxMuted, style = MaterialTheme.typography.bodySmall)
@@ -132,11 +132,11 @@ internal fun PrivateListDialog(state: MessengerState, owner: String, repository:
                                 else -> ChatExpiry.Day
                             }
                         }) { Text("Maximum time · ${expiry.label}") }
-                        Text("Choose 2 to ${GROUP_MAX_MEMBERS - 1} verified contacts · ${selected.size} selected", color = VxWhite)
+                        Text("Choose 2 to ${GROUP_MAX_MEMBERS - 1} contacts · ${selected.size} selected", color = VxWhite)
                         if (selected.isNotEmpty()) TextButton(onClick = { selected = emptyList() }) { Text("Clear selection") }
                         if (selected.any { !state.matchesPrivateCopy(owner, it) })
                             Text("A contact changed. Clear the selection and check the contact again.", color = VxCoral)
-                        if (choices.size < 2) Text("Connect and verify two direct contacts to send.", color = VxMuted)
+                        if (choices.size < 2) Text("Open two direct chats and wait for their keys to be checked.", color = VxMuted)
                     }
                     items(choices, key = { it.id }) { room ->
                         val chosen = selected.any { it.id == room.id }

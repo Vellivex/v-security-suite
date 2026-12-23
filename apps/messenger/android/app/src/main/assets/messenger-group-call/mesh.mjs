@@ -64,11 +64,12 @@ export class GroupCallMesh {
   #lease; #startTimer; #started=false; #renewing=false; #unsubscribe;
   #mediaRelay; #relayOnly; #onActivity; #rear = false; #changing = false; #camera = true; #muted = false;
   #speakerTimer; #onSpeaker;
-  #reduceVideo;
-  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,reduceVideo=false,onActivity=()=>{},onSpeaker}) {
+  #reduceVideo; #frameProtection; #frames=new Map();
+  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,reduceVideo=false,onActivity=()=>{},onSpeaker,frameProtection}) {
     if (!seat.ready) fail('All three verified seats must consent first');
     this.#seat=seat; this.#authority=authority; this.#send=send; this.#remote=onRemote; this.#localView=onLocal; this.#state=onState;
     this.#scope=seat.signal;
+    this.#frameProtection=frameProtection;
     this.#muted=seat.mediaConsent.muted;
     this.#camera=seat.mediaConsent.video;
     this.#reduceVideo=seat.mediaConsent.video && reduceVideo===true;
@@ -80,6 +81,8 @@ export class GroupCallMesh {
       clearInterval(this.#speakerTimer);clearInterval(this.#lease);clearTimeout(this.#startTimer);this.#unsubscribe?.();
       this.#local?.getTracks().forEach(track=>track.stop());
       for (const {pc,timer} of this.#links.values()) { clearTimeout(timer); pc.close(); }
+      for (const frames of this.#frames.values()) frames.close();
+      this.#frames.clear();
       this.#links.clear(); onClose();
       this.#mediaRelay=undefined;
     },{once:true});
@@ -132,6 +135,12 @@ export class GroupCallMesh {
         this.#renewing=true;
         try { await this.#fresh(); } catch { this.stop(); } finally { this.#renewing=false; }
       },2_000);
+      for (const peer of this.#seat.peers) {
+        const frames=await this.#frameProtection(peer);
+        if (this.#scope.aborted) { frames.close(); fail('Call ended'); }
+        this.#frames.set(peer,frames);
+      }
+      await this.#fresh();
       const consent=this.#seat.mediaConsent;
       const capture=navigator.mediaDevices.getUserMedia({
         audio:{echoCancellation:true,noiseSuppression:true},video:!consent.video?false:this.#reduceVideo?{
@@ -156,7 +165,7 @@ export class GroupCallMesh {
         const iceServers=consent.stun&&!this.#relayOnly?[{urls:'stun:stun.cloudflare.com:3478'}]:[];
         if((consent.stun || this.#relayOnly) && this.#mediaRelay)iceServers.push(this.#mediaRelay);
         const pc=new RTCPeerConnection({iceServers, iceTransportPolicy:this.#relayOnly?'relay':'all',
-          bundlePolicy:'max-bundle',iceCandidatePoolSize:0});
+          encodedInsertableStreams:true,bundlePolicy:'max-bundle',iceCandidatePoolSize:0});
         const link={pc,stage:this.#seat.self<peer?'offer':'awaitOffer',timer:null,queue:Promise.resolve()};
         this.#links.set(peer,link);
         if(this.#relayOnly && pc.getConfiguration?.().iceTransportPolicy!=='relay')fail('Relay unavailable');
@@ -176,6 +185,7 @@ export class GroupCallMesh {
         // The offering side must request a video section even when it publishes no camera.
         // An answer automatically receives the existing offer's video section.
         if(consent.receiveOnly && link.stage==='offer') pc.addTransceiver('video',{direction:'recvonly'});
+        this.#frames.get(peer).attach(pc);
       }
       if(this.#onSpeaker) {
         const speaker=new GroupSpeaker();
@@ -212,6 +222,7 @@ export class GroupCallMesh {
       if ((link.stage==='awaitOffer' && description.type==='offer')||(link.stage==='awaitAnswer' && description.type==='answer')) {
         link.stage='negotiated';
         await link.pc.setRemoteDescription({type:description.type,sdp:description.sdp});
+        this.#frames.get(box.from).attach(link.pc);
         if(description.type==='offer') {
           const answer=await fullDescription(link.pc,await link.pc.createAnswer(),this.#relayOnly);
           await this.#send(await this.#seat.seal(box.from,answer,await this.#fresh()));

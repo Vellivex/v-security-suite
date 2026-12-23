@@ -151,6 +151,7 @@ test('unexpected camera capture ends an audio-only session before preview or neg
   }
   t.after(()=>seats.forEach(s=>s.close()));
   const mesh=new GroupCallMesh(seats[0],{
+    frameProtection:async()=>({close(){},attach(){assert.fail("Attached a video track");}}),
     authority:{subscribe:()=>()=>{},read:async()=>room},
     onClose:()=>{},onLocal:()=>assert.fail('Preview opened'),send:()=>assert.fail('Signalling started'),
   });

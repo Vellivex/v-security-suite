@@ -99,6 +99,8 @@ internal fun MessengerRoom.contactCheckLabel(): String = when {
     contactComparison == ContactComparison.Unavailable -> "Key check unavailable"
     contactKeyChanged -> "Contact key changed"
     !peerVerified -> "Contact not verified"
+    firstContact && contactComparison == ContactComparison.Same -> "Saved code matches"
+    firstContact -> "Identity not confirmed"
     contactComparison == ContactComparison.Same -> "Verified · Saved code matches"
     automaticContactCheck -> "Verified · Checked locally"
     else -> "Contact verified"

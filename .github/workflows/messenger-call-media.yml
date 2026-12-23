@@ -52,8 +52,17 @@ jobs:
           else
             npx playwright install --with-deps chromium
           fi
+      - name: Verify the bundled media worker dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 https://repo.maven.apache.org/maven2/io/element/android/element-call-embedded/0.28.2/element-call-embedded-0.28.2.aar -o "$RUNNER_TEMP/element-call.aar"
+          echo "96fea12691c89376134d44d632a77b799356b39ec83496c4f49bfa40faae3db7  $RUNNER_TEMP/element-call.aar" | sha256sum -c -
+          echo "MESSENGER_ELEMENT_BUNDLE=$RUNNER_TEMP/element-call.aar" >> "$GITHUB_ENV"
       - name: Exchange voice and video RTP across independent browsers on a local fixture
-        run: node scripts/test-messenger-call-webrtc.mjs
+        run: |
+          node tests/messenger-call-media-browser.mjs
+          node scripts/test-messenger-call-webrtc.mjs
       - name: Verify two-way audio and video using relay-only ICE candidates
         run: |
           sudo systemctl mask --runtime coturn.service

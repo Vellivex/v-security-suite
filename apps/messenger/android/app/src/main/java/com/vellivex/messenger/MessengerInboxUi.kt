@@ -252,14 +252,14 @@ internal fun InboxRequestReview(room: MessengerRoom, state: MessengerState, inbo
                                 color = MaterialTheme.colorScheme.error)
                             request.group && !request.verifiedInviter ->
                                 Text("Verify this inviter in a direct chat before joining the group.")
-                            request.group -> Text("You’ve verified the inviter. Check the full membership after joining.")
+                            request.group -> Text("The inviter’s key is available. Check the full membership after joining.")
                             else -> Text("You have not joined this chat. Check the ID with the sender before accepting.")
                         }
                         val shared = remember(state.rooms, request) { request.sharedGroups(state) }
                         HorizontalDivider()
-                        if (shared.isEmpty()) Text("No shared verified groups found on this phone.")
+                        if (shared.isEmpty()) Text("No shared groups found on this phone.")
                         else {
-                            Text("Verified groups in common · ${shared.size}", style = MaterialTheme.typography.titleSmall)
+                            Text("Groups in common · ${shared.size}", style = MaterialTheme.typography.titleSmall)
                             shared.take(5).forEach { Text(it.title, maxLines = 2) }
                             if (shared.size > 5) Text("And ${shared.size - 5} more")
                             Text("Sharing a group does not prove who sent this request.",
@@ -505,7 +505,7 @@ internal fun LocalProfileButton(inbox: InboxController) {
             if (error) Text("Could not read that image.")
             OutlinedTextField(name, { name = it.take(50) }, label = { Text("Display name") }, singleLine = true)
             OutlinedTextField(about, { about = it.take(140) }, label = { Text("About") })
-            Text("Saved on this phone. After saving, choose Share profile update to send a copy to verified contacts.", style = MaterialTheme.typography.bodySmall)
+            Text("Saved on this phone. After saving, choose Share profile update to send a copy to selected contacts.", style = MaterialTheme.typography.bodySmall)
             if (inbox.failure) Text("Could not save. Please try again.")
         }
     }, confirmButton = { TextButton(onClick = {
@@ -575,8 +575,8 @@ internal fun ShareProfileDialog(inbox: InboxController, room: MessengerRoom?, cl
                 HorizontalDivider()
                 if (direct != null) Text("Send a copy to " + direct.peerId)
                 else {
-                    Text("Verified contacts · choose up to 10")
-                    if (contacts.isEmpty()) Text("A joined, verified direct conversation is required.")
+                    Text("Contacts · choose up to 10")
+                    if (contacts.isEmpty()) Text("Open an encrypted direct chat first.")
                     for (contact in contacts) {
                         val checked = selected.any { it.peerId == contact.peerId }
                         ProfileChoice(contact.title + "\n" + contact.peerId, checked, checked || selected.size < 10) { value ->
@@ -596,7 +596,7 @@ internal fun ShareProfileDialog(inbox: InboxController, room: MessengerRoom?, cl
             job = scope.launch {
                 val unconfirmed = audience.filterNot { inbox.repository.sendProfileUpdate(owner, it, update) }
                 result = if (unconfirmed.isEmpty()) {
-                    if (audience.size == 1) "Sent to one verified contact." else "Sent to ${audience.size} verified contacts."
+                    if (audience.size == 1) "Sent to one contact." else "Sent to ${audience.size} contacts."
                 } else "Check these chats before trying again. Sending could not be confirmed for\n" +
                         unconfirmed.joinToString("\n") { it.peerId.orEmpty() }
             }

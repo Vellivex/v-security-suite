@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -117,6 +118,7 @@ internal data class ConferenceService(val homeserver: String, val sfu: String, v
 // Widget reactions use ordinary Matrix timeline events. Conference activity must only use
 // the authenticated to-device channel. Never let the widget publish a fallback room reaction.
 internal val conferenceDeniedRoomEvents = setOf(CONFERENCE_MEDIA_KEY, CONFERENCE_GESTURE,
+    CONFERENCE_PROTECTED_KEY, CONFERENCE_CHALLENGE, CONFERENCE_RESPONSE,
     "m.reaction", "io.element.call.reaction", "org.matrix.rageshake_request", "m.rtc.member", "org.matrix.msc4354.rtc.member")
 
 private const val CONFERENCE_TICKET = "org.matrix.msc4533.rtc_livekit_get_token"
@@ -167,11 +169,13 @@ internal class MessengerConferenceSession private constructor(
     private val client: Client,
     private val settings: WidgetSettings,
     private val lease: suspend () -> JSONObject,
+    private val protection: ConferenceKeyProtection,
     private val current: () -> Boolean,
     video: Boolean,
 ) : AutoCloseable, ConferenceWidgetHost {
     val activity = ConferenceActivity(ownId)
     val media = ConferenceMediaControls(video)
+    val mediaDeliveryFailures = MutableStateFlow<Set<String>>(emptySet())
     private val bridge = makeWidgetDriver(settings)
     private val maximum = getElementCallRequiredPermissions(ownId, client.deviceId())
     private val incoming = Channel<String>(64)
@@ -194,7 +198,7 @@ internal class MessengerConferenceSession private constructor(
         val projection = if (service.volatileMembership) MessengerVolatileConference(settings.widgetId, room.id(),
             ConferenceDevice(ownId, client.deviceId()), service.sfu) else null
         val updates = Mutex()
-        val proof = MessengerConferenceProof(client, room.id(), lease, this,
+        val proof = MessengerConferenceProof(client, room.id(), lease, this, protection,
             permitted = { issued.isCompleted && !closed && !end.isCompleted && projection?.left != true && current() })
         try {
             proof.start(activity) { sender, _, content ->
@@ -324,6 +328,12 @@ internal class MessengerConferenceSession private constructor(
                             }
                         }
                         val response = JSONObject()
+                        // A caller on an earlier client or without the selected
+                        // protected session must not be shown as a successful
+                        // media recipient. Do not disclose keys in the warning.
+                        mediaDeliveryFailures.value =
+                            (mediaDeliveryFailures.value - targets.map { it.first }.toSet()) +
+                                failures.keys().asSequence().toSet()
                         if (failures.length() != 0) {
                             response.put("failures", failures)
                         }
@@ -416,7 +426,7 @@ internal class MessengerConferenceSession private constructor(
 
     companion object {
         suspend fun open(client: Client, room: Room, service: ConferenceService, video: Boolean, active: Boolean,
-            lease: suspend () -> JSONObject, current: () -> Boolean): MessengerConferenceSession {
+            lease: suspend () -> JSONObject, protection: ConferenceKeyProtection, current: () -> Boolean): MessengerConferenceSession {
             require(service.permittedForSession())
             val widgetId = UUID.randomUUID().toString()
             // Route playback through WebView's audio devices, including Android's current output.
@@ -435,7 +445,7 @@ internal class MessengerConferenceSession private constructor(
             // The pinned Rust enum lacks group-voice intent variants supported by the bundled Element Call.
             val fragment = parts.map { if (!video && it == "intent=$intent") "intent=${intent}_voice" else it }
             val url = "$CONFERENCE_ENTRY#?" + (fragment + "allowIceFallback=false").joinToString("&")
-            return MessengerConferenceSession(url, service, client.userId(), room, client, settings, lease, current, video)
+            return MessengerConferenceSession(url, service, client.userId(), room, client, settings, lease, protection, current, video)
         }
     }
 }

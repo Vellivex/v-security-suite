@@ -189,7 +189,7 @@ private fun ThreadList(groups: Map<PrivateThread, List<PrivateThreadRow>>, loadi
     open: (PrivateThread) -> Unit, refresh: () -> Unit) {
     LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Text("Review a text and send it to each verified member in a separate chat. No shared room is created. To change members, start a new group.", color = VxMuted)
+            Text("Review a text and send it to each member in a separate chat. No shared room is created. To change members, start a new group.", color = VxMuted)
             Text("Only recent copies on this phone appear here, while a message from the creator remains. Read other messages in the direct chats.", color = VxMuted)
             if (incomplete) Text("Some chats or older copies could not be checked.", color = VxCoral)
             if (!loading && groups.isEmpty()) Text("No recent groups here.", color = VxWhite)
@@ -219,7 +219,7 @@ internal fun PrivateGroupComposer(current: PrivateThread?, rows: List<PrivateThr
             } else {
                 Text("Created by " + current.creator + " · " + current.members.size + " people", color = VxBlue)
                 if (rows.isEmpty()) Text("The creator’s message is no longer available. Check the direct chats.", color = VxCoral)
-                else if (selected.isEmpty()) Text("To reply, you need one verified direct chat per person. Check all contacts first.", color = VxCoral)
+                else if (selected.isEmpty()) Text("To reply, you need one encrypted direct chat per person. Check all contacts first.", color = VxCoral)
             }
             OutlinedTextField(value = body, onValueChange = { if (it.length <= 4096) write(it) }, maxLines = 5,
                 label = { Text(if (current == null) "First message" else "Reply to everyone") }, modifier = Modifier.fillMaxWidth())
@@ -233,7 +233,7 @@ internal fun PrivateGroupComposer(current: PrivateThread?, rows: List<PrivateThr
             }) }) { Text("Maximum time · " + expiry.label) }
             if (changed) Text("A contact changed. Go back and check the members again.", color = VxCoral)
             else if (waiting) Text("Waiting for chat timers to sync. If this continues, open each chat and check its timer.", color = VxMuted)
-            if (current == null) Text("Choose 2–99 verified contacts · " + selected.size + " selected", color = VxWhite)
+            if (current == null) Text("Choose 2–99 contacts · " + selected.size + " selected", color = VxWhite)
             else Text("Recent messages · newest first", color = VxWhite)
         }
         if (current == null) {

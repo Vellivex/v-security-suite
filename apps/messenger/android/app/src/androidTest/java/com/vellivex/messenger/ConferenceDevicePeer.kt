@@ -71,7 +71,7 @@ internal class ConferenceDevicePeer(
                 joined != null && joined.id == room && joined.encrypted && joined.isGroup &&
                     joined.membership == MessengerMembership.Joined)
         }
-        assertTrue(caller.openRoom(room))
+        for (participant in clients) assertTrue(participant.openRoom(room))
         caller.state.first { s -> s.permitsConference(room) &&
             s.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined } == 4 }
         barrier("group-joined")

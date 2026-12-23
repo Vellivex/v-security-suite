@@ -69,31 +69,36 @@ internal suspend fun Room.profileSource(snapshot: MessengerRoom, self: String, e
     catch (_: Exception) { null } // Missing profile state must never disable group administration or leaving.
 }
 
-internal suspend fun Room.fetchGroupProfile(source: GroupProfileSource): GroupProfile? {
+internal typealias NoticeReader = suspend (org.matrix.rustcomponents.sdk.EventTimelineItem) -> JSONObject?
+
+internal suspend fun Room.fetchGroupProfile(source: GroupProfileSource, readProtected: NoticeReader): GroupProfile? {
     val id = source.reference ?: return null
-    return fetchCreatorNotice(id, source.creator, "group-details") { content, _ ->
+    return fetchCreatorNotice(id, source.creator, "group-details",readProtected) { content, _ ->
         authenticatedGroupProfile(source, id, source.creator, content)
     }
 }
 
-internal suspend fun Room.fetchGroupNotice(id: String, sender: String): JSONObject? =
-    fetchCreatorNotice(id, sender, "member-label") { content, _ -> content }
+internal suspend fun Room.fetchGroupNotice(id: String, sender: String, readProtected: NoticeReader): JSONObject? =
+    fetchCreatorNotice(id, sender, "member-label",readProtected) { content, _ -> content }
 
-internal suspend fun Room.fetchSharedTimer(roomId: String, id: String, creator: String): SharedTextTimer? =
-    fetchCreatorNotice(id, creator, "text-timer") { content, timestamp ->
+internal suspend fun Room.fetchSharedTimer(roomId: String, id: String, creator: String, readProtected: NoticeReader): SharedTextTimer? =
+    fetchCreatorNotice(id, creator, "text-timer",readProtected) { content, timestamp ->
         readSharedTimer(roomId, id, timestamp, content)
     }
 
 private suspend fun <T: Any> Room.fetchCreatorNotice(id: String, creator: String, label: String,
-    parse: (JSONObject, Long) -> T?): T? {
+    readProtected: NoticeReader, parse: (JSONObject, Long) -> T?): T? {
     suspend fun read(timeline: Timeline): T? {
         val event = timeline.getEventTimelineItemByEventId(id)
         try {
             if (!event.isRemote || event.sender != creator ||
-                (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId != id ||
-                !canRenderStrictTimelineText(true, event.lazyProvider.getShields(true))) return null
+                (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId != id) return null
             val kind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message ?: return null
-            if (kind.content.isEdited || kind.content.msgType !is MessageType.Notice) return null
+            if (kind.content.isEdited) return null
+            if (kind.content.msgType is MessageType.Text)
+                return parse(readProtected(event) ?: return null,event.timestamp.toLong())
+            if (kind.content.msgType !is MessageType.Notice ||
+                !canRenderStrictTimelineText(true,event.lazyProvider.getShields(true))) return null
             val debug = event.lazyProvider.debugInfo()
             if (debug.latestEditJson != null) return null
             val content = JSONObject(debug.originalJson ?: return null).optJSONObject("content") ?: return null

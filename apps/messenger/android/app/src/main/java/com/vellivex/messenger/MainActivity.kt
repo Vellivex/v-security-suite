@@ -854,9 +854,9 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         if (showMediaSettings && canUseMessages) MessengerMediaSettings { showMediaSettings = false; showProfile = true }
         chooseRecipientFor?.takeIf { canUseMessages }?.let { packet ->
             val contacts = state.rooms.filter { !it.isGroup && it.encrypted && it.peerVerified && it.membership == MessengerMembership.Joined && it.peerId != null }
-            AlertDialog(onDismissRequest = { chooseRecipientFor = null }, title = { Text("Choose verified recipient") },
+            AlertDialog(onDismissRequest = { chooseRecipientFor = null }, title = { Text("Choose recipient") },
                 text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    if (contacts.isEmpty()) Text("Verify a contact in a direct conversation first.")
+                    if (contacts.isEmpty()) Text("Open an encrypted direct chat first.")
                     for (contact in contacts.distinctBy { it.peerId }) TextButton(onClick = {
                         chooseRecipientFor = null
                         model.run { if (openRoom(contact.id)) stagedPackage = contact.id to packet }
@@ -903,7 +903,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         state.verification?.takeIf { canUseMessages }?.let { v -> VerificationDialog(v, state.busy,
             checkCode = state.rooms.any { it.peerId == v.userId && it.contactComparison.requiresCheck },
             confirmed = state.rooms.any { it.peerId == v.userId && it.membership == MessengerMembership.Joined &&
-                it.encrypted && !it.isGroup && !it.selfNotes && it.peerVerified && !it.contactKeyChanged && it.canPost },
+                it.encrypted && !it.isGroup && !it.selfNotes && it.peerVerified && !it.firstContact && !it.contactKeyChanged && it.canPost },
             accept = { model.run { acceptVerification(v) } },
             confirm = { model.run { confirmVerification(v) } },
             reject = { model.run { rejectVerification(v) } },
@@ -1198,12 +1198,12 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val searchSession = LocalTextDrafts.current?.generation
     var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
     var searchMessages by remember(state.userId, search != null) { mutableStateOf(false) }
-    var protectedChats by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
+    var earlierHistory by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var privateGroups by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var privateList by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var reviewingContacts by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     LifecycleResumeEffect(state.userId, searchSession) {
-        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false; privateGroups = false; protectedChats = false }
+        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false; privateGroups = false; earlierHistory = false }
     }
     var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
     val query = search.orEmpty().trim()
@@ -1213,8 +1213,8 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
     }
-    if (protectedChats && inbox != null && state.canReviewContacts(inbox.owner)) {
-        ProtectedChatsDialog(state, inbox.owner, inbox.repository) { protectedChats = false }
+    if (earlierHistory && inbox != null && state.canReviewContacts(inbox.owner)) {
+        EarlierProtectedHistory(state, inbox.owner, inbox.repository) { earlierHistory = false }
     }
     if (privateGroups && inbox != null && state.canReviewContacts(inbox.owner)) {
         PrivateGroupsDialog(state, inbox.owner, inbox.repository) { privateGroups = false }
@@ -1323,10 +1323,10 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         onClick = { options = false; accountTimerOpen = true })
                     if (inbox != null) RestoredInboxMenu(state, inbox, backups) { options = false }
                     if (inbox != null && state.canReviewContacts(inbox.owner))
-                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Protected chats") },
-                            modifier = Modifier.testTag("protected-chats"),
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Earlier protected messages") },
+                            modifier = Modifier.testTag("earlier-protected-messages"),
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
-                            onClick = { options = false; protectedChats = true })
+                            onClick = { options = false; earlierHistory = true })
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact checks") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
@@ -1447,6 +1447,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val inbox = LocalInbox.current
     val palette = palettes.getOrElse(inbox?.value?.colours?.get(state.selectedRoomId) ?: 0) { palettes.first() }
     var showContactCode by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
+    var showProtection by remember(state.userId, state.selectedRoomId, state.verification) { mutableStateOf(false) }
     var coloursOpen by remember(state.selectedRoomId) { mutableStateOf(false) }
     var privateContact by remember(state.userId, state.selectedRoomId, state.selectedRoom?.contactKeyRevision, state.selectedRoom?.peerVerified) { mutableStateOf(false) }
     var shareProfile by remember(state.selectedRoomId) { mutableStateOf(false) }
@@ -1561,6 +1562,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             activityRepository.setChatSharing(account, roomId, new, deliveryAudience).also { saved -> if (saved) sharing = new }
         }, close = { privacyOpen = false })
     }
+    if (showProtection && room != null && room.encrypted && room.membership == MessengerMembership.Joined) {
+        val checkCode: (() -> Unit)? = if (activityRepository != null && account != null && room.peerId != null &&
+            !room.isGroup && !room.selfNotes) ({ showProtection = false; showContactCode = true }) else null
+        ChatProtectionDialog(room, state.connection == MessengerConnection.Synced, checkCode) { showProtection = false }
+    }
     if (showContactCode && activityRepository != null && account != null && room?.peerId != null &&
         room.encrypted && room.membership == MessengerMembership.Joined && !room.selfNotes && !room.isGroup &&
         state.connection == MessengerConnection.Synced && state.verification == null) {
@@ -1671,7 +1677,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             if (showAvatar) VxAvatar(heading, room?.id.orEmpty(), size = if (compact || short) 36.dp else 42.dp,
                 group = room?.isGroup == true, notes = room?.selfNotes == true)
             val checkNeeded = room?.contactComparison?.requiresCheck == true || room?.contactKeyChanged == true
-            Column(Modifier.weight(1f).padding(start = if (showAvatar) 9.dp else 2.dp)) {
+            val protection = room?.automaticStatus(state.connection == MessengerConnection.Synced)
+            Column(Modifier.weight(1f).clickable(enabled = room?.encrypted == true && room.membership == MessengerMembership.Joined,
+                onClickLabel = "Encryption details") { showProtection = true }
+                .padding(start = if (showAvatar) 9.dp else 2.dp)) {
                 Text(heading, color = VxWhite, fontSize = 17.sp, lineHeight = 21.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
@@ -1679,14 +1688,18 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     activity.typing > 0 -> if (room?.isGroup == true) {
                         if (activity.typing == 1) "One member is typing…" else "${activity.typing} members are typing…"
                     } else "Typing…"
+                    room?.contactKeyChanged == true -> "Contact key changed"
+                    protection != null && room?.isGroup == true -> protection + " · " + groupSummary(room)
+                    protection != null && room?.firstContact == true -> protection + " · " + room.contactCheckLabel()
+                    protection != null && alias != null -> protection + " · " + room?.peerId.orEmpty()
+                    protection != null -> protection
                     room?.isGroup == true -> if (room.membership == MessengerMembership.Invited) "Group invitation" else groupSummary(room)
                     room?.selfNotes == true -> "Personal encrypted chat"
-                    room?.contactKeyChanged == true -> "Contact key changed"
                     alias != null -> room?.peerId.orEmpty()
                     else -> room?.contactCheckLabel() ?: "Contact not verified"
                 }, color = when {
                     checkNeeded -> VxCoral
-                    activity.typing > 0 || (room?.peerVerified == true && alias == null && !room.isGroup) -> Accent
+                    activity.typing > 0 || (protection != null && room?.automaticReady == true) -> Accent
                     else -> Muted
                 }, fontSize = 12.sp, lineHeight = 16.sp, maxLines = if (checkNeeded && !short) 2 else 1,
                     overflow = TextOverflow.Ellipsis)
@@ -1704,7 +1717,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         else -> Muted
                     }
                     Box(Modifier.size(36.dp).background(statusColor.copy(alpha = 0.12f), CircleShape), Alignment.Center) {
-                        Icon(if (room.peerVerified && !checkNeeded) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
+                        Icon(if (room.peerVerified && !room.firstContact && !checkNeeded) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
                             if (room.peerVerified || room.contactComparison.requiresCheck) "Check contact code" else "Verify contact",
                             modifier = Modifier.size(21.dp), tint = statusColor)
                     }
@@ -1800,6 +1813,13 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         leadingIcon = { Icon(Icons.Outlined.CheckCircle, null, tint = Accent) },
                         enabled = state.canSend && !state.busy && state.connection == MessengerConnection.Synced,
                         onClick = { options = false; showPoll = true })
+                    if (room.encrypted) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Encryption details") },
+                        leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
+                        onClick = { options = false; showProtection = true })
+                    if (room.firstContact && room.peerVerified && !room.isGroup && !room.selfNotes && !checkNeeded)
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Verify contact") },
+                            enabled = state.connection == MessengerConnection.Synced && !state.busy,
+                            onClick = { options = false; verify() })
                     if (activityRepository != null && room.peerId != null && !room.isGroup && !room.selfNotes && room.encrypted)
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact security code") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
@@ -1857,9 +1877,12 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         .background(Surface.copy(alpha = 0.9f), RoundedCornerShape(18.dp)).padding(14.dp, 10.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (room?.encrypted == true) Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = Accent)
-                        Text(if (room?.encrypted == true) "Messages are end-to-end encrypted. Your server still sees account and conversation metadata."
-                            else "This conversation cannot be used for private messages.",
-                            color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                        Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(room?.protectionExplanation(state.connection == MessengerConnection.Synced)
+                                ?: "This conversation cannot be used for private messages.",
+                                color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                            room?.identityReminder()?.let { Text(it, color = VxSky, fontSize = 12.sp, lineHeight = 17.sp) }
+                        }
                     }
                 }
             }
@@ -1979,6 +2002,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                     msg.own -> Color(0xFFD2EBEA)
                                     else -> Color(0xFFB5C9E2)
                                 }
+                                if (msg.automaticProtected) Icon(Icons.Outlined.Lock, "Automatically encrypted",
+                                    Modifier.padding(end = 4.dp).size(12.dp), tint = captionTint)
                                 Column(Modifier.weight(1f, fill = false), horizontalAlignment = Alignment.End) {
                                     if (msg.forwarded || msg.edited) Text(when {
                                         msg.forwarded && msg.edited -> "Forwarded · Edited"
@@ -2008,6 +2033,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 }
             }
         }
+        if (!searching && activityRepository != null && account != null && room?.membership == MessengerMembership.Joined)
+            EncryptionOutboxButton(activityRepository, account, room.id) { showSchedule = true }
         if (searching) Unit else if (room?.membership == MessengerMembership.Invited) {
             Column(Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
@@ -2034,9 +2061,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     } == true -> "This group is paused while it includes someone you blocked."
                     room.isGroup && state.connection != MessengerConnection.Synced -> "Group messaging is available when this phone is connected and synced."
                     room.isGroup && !room.canPost -> "This group currently allows only admins to post."
-                    room.isGroup && room.members.none { it.userId != state.userId && it.membership == MessengerMembership.Joined } -> "You can send when another member joins and everyone is verified."
-                    room.isGroup -> "Open the member list and verify each contact in a direct conversation before sending."
-                    else -> "Compare a short code with your contact before your first message."
+                    room.isGroup && room.members.none { it.userId != state.userId && it.membership == MessengerMembership.Joined } -> "You can send when another member joins and their keys are ready."
+                    room.isGroup -> "Open Members to check which contacts need a key review."
+                    room.contactKeyChanged -> "This contact’s keys changed. Check them together before sending."
+                    else -> "Checking this contact’s keys. Sending stays paused until the check succeeds."
                 }, fontSize = 14.sp, color = Muted)
                 if (room?.isGroup == true) TextButton(onClick = { showMembers = true }) { Text("View members") }
                 else if (room?.encrypted == true && room.peerId != null) Button(onClick = verify, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) { Text("Verify contact") }
@@ -2261,7 +2289,7 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
     val invited = room.membership == MessengerMembership.Invited
     val warning = !room.encrypted || (!room.isGroup && !room.selfNotes &&
         (room.contactComparison.requiresCheck || room.contactKeyChanged || room.contactComparison == ContactComparison.Changed))
-    val verified = !warning && !invited && !room.isGroup && !room.selfNotes && room.peerVerified
+    val verified = !warning && !invited && !room.isGroup && !room.selfNotes && room.peerVerified && !room.firstContact
     val shape = RoundedCornerShape(if (featured) 24.dp else 20.dp)
     val hasDraft = !warning && LocalTextDrafts.current?.has(room, state.verification?.userId) == true
     val canChoose = inbox != null && inbox.owner == state.userId && room.membership == MessengerMembership.Joined
@@ -2302,6 +2330,8 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
                             fontWeight = if (room.unread || featured) FontWeight.Bold else FontWeight.SemiBold,
                             fontSize = if (featured) 18.sp else 16.sp)
                         if (verified) Icon(Icons.Outlined.CheckCircle, "Contact verified", Modifier.size(15.dp), tint = Accent)
+                        else if (room.automaticReady && !warning && !invited && room.peerVerified)
+                            Icon(Icons.Outlined.Lock, "Automatic encryption ready", Modifier.size(15.dp), tint = Accent)
                     }
                     if (recent != null) Text(inboxTimeLabel(recent.time, System.currentTimeMillis()),
                         modifier = Modifier.widthIn(max = 72.dp), color = if (room.unread) Accent else Muted,
@@ -2323,8 +2353,8 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
                     !room.encrypted -> "Messaging blocked · room is not encrypted"
                     room.selfNotes -> "Your encrypted notes"
                     room.isGroup -> groupSummary(room)
-                    warning || verified -> room.contactCheckLabel()
-                    else -> "Verify your contact to start chatting"
+                    warning || verified || room.firstContact -> room.contactCheckLabel()
+                    else -> "Checking contact keys"
                 }, color = when {
                     warning -> Color(0xFFFFABAB)
                     invited -> VxSky

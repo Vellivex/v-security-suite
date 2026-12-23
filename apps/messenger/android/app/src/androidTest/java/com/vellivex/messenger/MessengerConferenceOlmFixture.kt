@@ -18,6 +18,44 @@ import uniffi.matrix_sdk_crypto.CollectStrategy
 import uniffi.matrix_sdk_crypto.DecryptionSettings
 import uniffi.matrix_sdk_crypto.TrustRequirement
 
+// The two clients have been restored independently of MatrixRepository. Use
+// their checked identities to create a test-only in-memory libsignal exchange.
+// The media key itself crosses the real encrypted Olm transport below.
+private fun conferenceProtectionPair(room: String, a: ConferenceDevice, b: ConferenceDevice):
+    Pair<ConferenceKeyProtection, ConferenceKeyProtection> {
+    val tag = protectedDigest(JSONArray(listOf("conference-fixture", room, a.user, a.device, b.user, b.device)).toString())
+    fun make(self: ConferenceDevice, peer: ConferenceDevice) =
+        AutomaticConversation.start(ProtectedPair(self.user, peer.user, room, self.device, peer.device, tag))
+    val first = make(a, b)
+    val second = make(b, a)
+    repeat(4) {
+        for ((sending, receiving) in listOf(first to second, second to first)) {
+            val now = System.currentTimeMillis()
+            val next = sending.next(now) ?: continue
+            val packet = requireNotNull(AutomaticPacket.read(JSONObject(next.content())))
+            receiving.ingest(listOf(AutomaticEvent(packet, "$" + packet.reference, now, Long.MAX_VALUE, false)), now)
+            sending.delivered(next)
+        }
+    }
+    check(first.ready && second.ready)
+    fun adapter(state: AutomaticConversation, other: ConferenceDevice) = object : ConferenceKeyProtection {
+        override suspend fun send(peer: ConferenceDevice, content: JSONObject, post: suspend (JSONObject) -> Boolean): Boolean {
+            check(peer == other)
+            val now = System.currentTimeMillis()
+            val packet = state.seal(content, now, now + 60_000, toDevice = true)
+            return post(JSONObject(packet.content())).also { if (it) state.delivered(packet) }
+        }
+        override suspend fun open(peer: ConferenceDevice, packet: JSONObject): JSONObject? {
+            check(peer == other)
+            val wire = requireNotNull(AutomaticPacket.read(packet))
+            val now = System.currentTimeMillis()
+            val event = AutomaticEvent(wire, wire.reference, now, now + 60_000, false, toDevice = true)
+            return state.receiveDevice(event, now)
+        }
+    }
+    return adapter(first, b) to adapter(second, a)
+}
+
 /** Two independently SAS-verified clients use actual encrypted Olm to-device transport.
  * The loopback homeserver handles all cryptography traffic; SFU presence is a test input here.
  * Call after closing these two non-default fixture repositories so each store has one owner. */
@@ -43,8 +81,9 @@ internal suspend fun exerciseNativeConferenceProof(
             })
             coroutineScope {
                 val results = Channel<Pair<ConferenceDevice, JSONObject>>(4)
-                MessengerConferenceProof(alice, room, { lease }, this).use { sender ->
-                    MessengerConferenceProof(carol, room, { lease }, this).use { listener ->
+                val (aKeys, cKeys) = conferenceProtectionPair(room, a, c)
+                MessengerConferenceProof(alice, room, { lease }, this, aKeys).use { sender ->
+                    MessengerConferenceProof(carol, room, { lease }, this, cKeys).use { listener ->
                         sender.start { account, device, content -> results.trySend(ConferenceDevice(account, device) to content) }
                         val activity = ConferenceActivity(c.user)
                         listener.start(activity) { account, device, content -> results.trySend(ConferenceDevice(account, device) to content) }

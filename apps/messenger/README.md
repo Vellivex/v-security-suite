@@ -1,10 +1,10 @@
 # Vellivex Messenger Android alpha
 
-**Alpha 45 starts with an empty inbox.** Update both phones before starting new test chats. See the [Android test guide](docs/alpha45-android.md) for protected text, pairing, permissions, limits and build instructions.
+**Alpha 46 starts encryption automatically.** Use one signed-in phone per account and update all test phones. See the [Android test guide](docs/alpha46-android.md) for setup, the waiting queue, call protection and current limits.
 
 Messenger is an Android source alpha for one-to-one and private group text conversations. The core is free. Use fictional conversations when testing the app or the local server described below.
 
-The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
+Sign in by email, share a Vellivex ID by QR code or Matrix link, and accept the chat invitation. The app remembers the first keys it sees. Compare security codes through a separate trusted channel to check who owns them. Investigate a change before continuing.
 
 See the [Alpha 42 Android guide](docs/alpha42-android.md) for relay route recovery, incoming attachment timers, opening a restored search result in a verified chat and checking contact keys.
 
@@ -62,15 +62,15 @@ Use **Share current location** to preview a single location and confirm which co
 
 ## Private group chats
 
-Start a new conversation, choose **New group**, enter a name and select 2–99 verified contacts. Standard groups support 100 people in total, including the creator. Pending invitations reserve a place until the person declines or the invitation is withdrawn. Open the member list to see who has joined and how many places are used. The creator can invite more verified contacts from the same service. Groups above 32 people need an updated Messenger app for every participant and a homeserver configured for larger groups.
+Start a new conversation, choose **New group**, enter a name and select 2–99 contacts with current keys. Standard groups support 100 people in total, including the creator. Pending invitations reserve a place until the person declines or the invitation is withdrawn. Open the member list to see who has joined and how many places are used. The creator can invite more verified contacts from the same service. Groups above 32 people need an updated Messenger app for every participant and a homeserver configured for larger groups.
 
-Group messages use Matrix end-to-end encryption. Senders need a connection and verified contacts in the group. If someone needs verification, open a direct conversation with them and compare the verification codes. New group names, descriptions and member labels travel inside encrypted messages. A generic title is shown until the creator syncs with verified members. The service can still see membership, earlier public labels and metadata, and references to the encrypted details. New members receive messages sent after joining.
+Group messages use automatic hybrid sessions inside Matrix end-to-end encryption. Each joined member needs a compatible phone before receiving new content keys. Open a direct conversation to check identity changes. New group names, descriptions and member labels travel inside encrypted messages. A generic title is shown until the creator syncs with verified members. The service can still see membership, earlier public labels and metadata, and references to the encrypted details. New members receive messages sent after joining.
 
-In a verified group, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option. The poll creator can close voting.
+In a group with current keys, choose **New poll** to ask a question and add answers. Group members can vote and see who selected each option. The poll creator can close voting.
 
 ## Voice and video calls
 
-Open a verified direct chat and tap **Voice call** or **Video call**. The other person sees **Answer** and **Decline** even when they are in their inbox or another conversation. Android asks for microphone access the first time they answer a voice call, and for camera access when answering a video call.
+Open a direct chat with encryption ready and tap **Voice call** or **Video call**. The other person sees **Answer** and **Decline** even when they are in their inbox or another conversation. Android asks for microphone access the first time they answer a voice call, and for camera access when answering a video call.
 
 To receive a call while Messenger is in the background, enable **Your profile → Enable background alerts** and allow Android notifications. With App Lock on, **Answer** requires your usual unlock unless you opt into answering direct calls without the app PIN. Android’s own device lock still applies. You can decline from the call notification.
 
@@ -114,7 +114,7 @@ cd apps/messenger/android
 
 The debug APKs are `apps/messenger/android/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk` for modern ARM phones and `app-x86_64-debug.apk` in the same directory for the emulator. They use the `com.vellivex.messenger.alpha` application ID and a local debug signer. The build commands recreate a debug APK from source. Release signing and binary reproducibility require separate verification.
 
-A second Android phone can sign in with the account email and use its recovery key to establish a cross-signed session. For a new contact verification the SDK still requires one eligible peer device and refuses to choose silently between several.
+A second Android phone can sign in with the account email and use its recovery key to establish a cross-signed session. Alpha 46 requires a single current device for automatic encryption. An extra signed-in device blocks new protected sends. A recovery key alone cannot restore the protected session or its local history.
 
 For a remote private test, follow [the server deployment instructions](server/deploy/README.md). Build the release APK with `assembleRelease -PmessengerProductionServerUrl=https://YOUR_SERVICE_HOST` and sign it with the retained private release key. Release builds require this HTTPS origin and hide development server settings; they fail configuration if the origin is missing or invalid. Do not distribute an unsigned or placeholder-server release as ready to use.
 

@@ -34,7 +34,7 @@ internal fun AdditionalMediaRecipients(choices: List<MessengerRoom>, selected: L
     var draft by remember { mutableStateOf(selected) }
     AlertDialog(onDismissRequest = { open = false }, title = { Text("Send separate copies") },
         text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-            Text("Choose up to four more verified contacts. Each gets a separate encrypted copy of this attachment and caption.")
+            Text("Choose up to four more contacts. Each gets a separate encrypted copy of this attachment and caption.")
             for (contact in choices) {
                 val checked = draft.any { it.id == contact.id }
                 TextButton(enabled = checked || draft.size < 4, onClick = {

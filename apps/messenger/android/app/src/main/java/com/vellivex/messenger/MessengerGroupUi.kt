@@ -120,7 +120,7 @@ internal fun GroupMemberDirectory(roomId: String, members: List<MessengerGroupMe
         val membership = if (invited) "Invited" else "Joined"
         val status = when {
             self -> "You"
-            member.verified -> "Verified"
+            member.verified -> "Key accepted"
             else -> "Unverified"
         }
         val role = if (invited) "Invited" else roles?.role(member.userId)
@@ -204,19 +204,19 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
                 OutlinedTextField(value = name, onValueChange = { if (it.length <= GROUP_MAX_NAME_LENGTH) name = it },
                     enabled = !creating, singleLine = true, label = { Text("Group name") }, modifier = Modifier.fillMaxWidth(),
                     isError = name.isNotBlank() && validName == null)
-                Text("The name and messages are encrypted. The server can see who belongs to the group. Invitations show a generic name until members join and verify each other.",
+                Text("The name and messages are encrypted. The server can see who belongs to the group. Invitations show a generic name until members join and their keys are checked.",
                     style = MaterialTheme.typography.bodySmall)
                 if (contacts.size < 2) {
-                    Text("Verify at least two contacts in direct conversations before creating a group.")
+                    Text("Open direct chats with at least two contacts before creating a group.")
                 } else {
-                    Text("Choose 2–${GROUP_MAX_MEMBERS - 1} verified contacts · ${invitees.size} selected", fontWeight = FontWeight.Medium)
+                    Text("Choose 2–${GROUP_MAX_MEMBERS - 1} contacts · ${invitees.size} selected", fontWeight = FontWeight.Medium)
                 }
                 if (changed) Text("A selected contact changed or is no longer available. Check who is still selected.",
                     color = MaterialTheme.colorScheme.error)
                 if (invitees.isNotEmpty()) FilterChip(selected = selectedOnly, enabled = !creating,
                     onClick = { selectedOnly = !selectedOnly }, label = { Text(if (selectedOnly) "Back to all contacts" else "Show selected") })
                 if (contacts.isNotEmpty() && !selectedOnly) GroupContactSearch(search, !creating) { search = it }
-                if (!selectedOnly && search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
+                if (!selectedOnly && search.isNotBlank() && shown.isEmpty()) Text("No matching contacts.")
                 for (contact in shown) {
                     val checked = contact in selected
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
@@ -277,7 +277,7 @@ internal fun GroupMembersDialog(room: MessengerRoom, state: MessengerState, clos
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (!joined) Text("Check the inviter’s ID. You can see the full member list after you join.",
                     style = MaterialTheme.typography.bodySmall)
-                if (room.title == PRIVATE_GROUP_NAME) Text("The name appears after members are verified and the creator’s device shares it.",
+                if (room.title == PRIVATE_GROUP_NAME) Text("The name appears after member keys are checked and the creator’s device shares it.",
                     style = MaterialTheme.typography.bodySmall)
                 if (joined && room.canReadHistory) {
                     Column(Modifier.fillMaxWidth().vxContours().background(VxPanel).padding(14.dp),
@@ -327,14 +327,14 @@ private fun GroupInviteDialog(contacts: List<GroupInviteContact>, busy: Boolean,
     AlertDialog(onDismissRequest = { if (!sending) cancel() }, title = { Text("Add member") },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (contacts.isEmpty()) Text("No other verified contacts to invite. Verify a contact in a direct conversation first.")
+                if (contacts.isEmpty()) Text("No other contacts to invite. Open a direct chat first.")
                 if (contacts.isNotEmpty()) {
                     Text("Check the ID. The server and group members can see who you invite, even before they join.",
                         style = MaterialTheme.typography.bodySmall)
                     GroupContactSearch(search, !sending) { search = it; chosen = null; failed = false }
                 }
-                if (changed) Text("The selected contact changed. Choose a verified contact again.", color = MaterialTheme.colorScheme.error)
-                if (search.isNotBlank() && shown.isEmpty()) Text("No matching verified contacts.")
+                if (changed) Text("The selected contact changed. Check their key and choose again.", color = MaterialTheme.colorScheme.error)
+                if (search.isNotBlank() && shown.isEmpty()) Text("No matching contacts.")
                 for (contact in shown) {
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = if (contact == selected) .15f else .05f))

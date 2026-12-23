@@ -40,6 +40,13 @@ class MessengerCallWebViewTest {
 
     @Test fun recipientOnlyAudioLossRecoversWithMuteAndCameraFreeAnswerIntact() = exerciseCall(true)
 
+    @Test fun packagedWorkerMustBePresentAndPinned() {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val script = assets.open(CALL_FRAME_BUNDLE).use(::callFrameWorkerSource)
+        assertTrue(script.decodeToString().startsWith("window.VellivexFrameSource='"))
+        assertTrue(runCatching { callFrameWorkerSource(ByteArray(128).inputStream()) }.isFailure)
+    }
+
     @Test fun relayCheckRunsFromPackagedAssetsAndReleasesTheRenderer() {
         val host = AtomicReference<android.widget.FrameLayout>()
         compose.setContent {
@@ -84,8 +91,11 @@ class MessengerCallWebViewTest {
             runBlocking { withTimeout(20_000) { clients.forEach { it.ready.await() } } }
             for (view in views) {
                 val web = requireNotNull(view)
-                check(js(web,"window.isSecureContext && typeof navigator.mediaDevices?.getUserMedia === 'function' && typeof RTCPeerConnection === 'function'")=="true") {
-                    "Android WebView lacks a secure WebRTC capture API: ${captureEvidence(views)}"
+                check(js(web,"window.isSecureContext && typeof navigator.mediaDevices?.getUserMedia === 'function' && " +
+                    "typeof RTCPeerConnection === 'function' && typeof VellivexMedia === 'function' && " +
+                    "typeof RTCRtpSender.prototype.createEncodedStreams === 'function' && " +
+                    "typeof RTCRtpReceiver.prototype.createEncodedStreams === 'function'")=="true") {
+                    "Android WebView lacks protected WebRTC media support: ${captureEvidence(views)}"
                 }
                 js(web, """
                 (() => {
@@ -118,10 +128,10 @@ class MessengerCallWebViewTest {
             compose.runOnUiThread {
                 // Negotiate a video slot without requesting a physical camera on either side.
                 if (recover) clients[0].camera(false)
-                clients[0].start(true,false)
+                clients[0].start(true,false,invite)
             }
             assertEquals("false",js(requireNotNull(views[0]),"Boolean(window.testTracks || window.testConnection)"))
-            compose.runOnUiThread { clients[1].start(false,false) }
+            compose.runOnUiThread { clients[1].start(false,false,invite) }
             runBlocking {
                 withTimeout(65_000) {
                     while (true) {

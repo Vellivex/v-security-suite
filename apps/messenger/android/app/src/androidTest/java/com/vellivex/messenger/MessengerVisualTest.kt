@@ -57,7 +57,7 @@ class MessengerVisualTest {
     private val joined = MessengerMembership.Joined
     private fun direct(id: String, name: String) = MessengerRoom(
         "!$id:example.test", name, "@$id:example.test", joined, encrypted = true, peerVerified = true,
-        contactKeyRevision = ContactKeyRevision("fixture-$id"),
+        contactKeyRevision = ContactKeyRevision("fixture-$id"), automaticReady = true,
     )
 
     private val ivy = direct("ivy", "Ivy Bennett").copy(pinned = true)
@@ -75,7 +75,7 @@ class MessengerVisualTest {
     private val state = MessengerState(
         userId = owner, connection = MessengerConnection.Synced, recovery = MessengerRecovery.Ready,
         rooms = listOf(ivy, walkers, kit, bea, direct("leila", "Leila Shaw"), direct("milo", "Milo Hart"),
-            direct("nia", "Nia Ellis").copy(membership = MessengerMembership.Invited, peerVerified = false,
+            direct("nia", "Nia Ellis").copy(membership = MessengerMembership.Invited, peerVerified = false, automaticReady = false,
                 contactKeyRevision = null)),
     )
     private val local = PersonalInbox(
@@ -91,7 +91,7 @@ class MessengerVisualTest {
         }.timeInMillis
         fun line(minute: Int, own: Boolean, text: String) = MessengerMessage(
             id = "\$line-$minute", sender = if (own) owner else requireNotNull(ivy.peerId), text = text,
-            timestampMillis = start + minute * 60_000L, own = own, deviceDelivered = own,
+            timestampMillis = start + minute * 60_000L, own = own, deviceDelivered = own, automaticProtected = true,
             delivery = if (own) MessengerDelivery.Sent else MessengerDelivery.Received,
         )
         return state.copy(selectedRoomId = ivy.id, messages = listOf(

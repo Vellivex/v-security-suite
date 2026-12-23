@@ -18,10 +18,19 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /** All reads and writes run under MatrixRepository.gate. The session directory and key are
  * retired together on sign-out and during local emergency erasure. */
 internal class ScheduledStorage(context: Context, namespace: String, storeId: String) {
+    companion object {
+        // Wake a visible chat without disclosing the account, destination or text.
+        private val changes = MutableStateFlow(0L)
+        val revisions = changes.asStateFlow()
+    }
+
     // The fresh chat boundary applies to background workers as well as the inbox.
     // Use a separate file and authenticated domain. Old work IDs have no new entry.
     private val file = AtomicFile(File(context.noBackupFilesDir, "messenger/$namespace/$storeId/scheduled45.gcm"))
@@ -60,6 +69,7 @@ internal class ScheduledStorage(context: Context, namespace: String, storeId: St
         }
         // AtomicFile on older Android versions can silently fail to rename a file.
         check(file.readFully().contentEquals(box))
+        changes.update { it + 1L }
     }
 }
 

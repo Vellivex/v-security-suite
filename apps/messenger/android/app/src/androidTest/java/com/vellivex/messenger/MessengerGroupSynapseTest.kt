@@ -66,8 +66,19 @@ class MessengerGroupSynapseTest {
             exerciseAccountPins(alice, carol, aliceCarol)
             assertFalse("Decline on a joined room must fail", alice.declineInvitation(aliceBob))
             assertTrue(alice.openRoom(aliceBob))
-            assertFalse("Unverified direct room accepted a file", alice.sendAttachment(aliceBob, "sample.txt", "text/plain", byteArrayOf(1)))
-            assertFalse(alice.checkCallPeer(aliceBob, bob.userId))
+            assertTrue(bob.openRoom(aliceBob))
+            for (client in listOf(alice, bob)) client.await("automatic encryption before optional comparison") {
+                it.canSend && it.selectedRoom?.firstContact == true && it.verification == null
+            }
+            val firstBytes = "Before comparing codes $run".encodeToByteArray()
+            assertTrue(alice.sendAttachment(aliceBob, "sample.txt", "text/plain", firstBytes))
+            val automatic = bob.await("automatically protected direct file") { state ->
+                state.messages.any { it.attachment?.name == "sample.txt" && it.automaticProtected }
+            }.messages.single { it.attachment?.name == "sample.txt" }
+            assertArrayEquals(firstBytes, bob.readAttachment(aliceBob, automatic.id))
+            assertFalse(alice.sendAttachment(aliceBob, "wrong-recipient.txt", "text/plain", firstBytes,
+                expectedOwner = alice.userId, expectedPeer = carol.userId))
+            assertFalse(alice.checkCallPeer(aliceBob, carol.userId))
             verifyPair(alice, bob, aliceBob)
             checkDirectChatActivity(alice, bob, aliceBob)
             assertTrue(alice.checkCallPeer(aliceBob, bob.userId))
@@ -78,6 +89,7 @@ class MessengerGroupSynapseTest {
             val file = bob.await("verified file") { state ->
                 state.messages.any { it.attachment?.name == "report.txt" && it.text == caption }
             }.messages.single { it.text == caption }
+            assertTrue(file.automaticProtected)
             assertEquals(MessengerAttachmentKind.File, file.attachment?.kind)
             assertArrayEquals(binary, bob.readAttachment(aliceBob, file.id))
             assertNull("Wrong room could fetch media", bob.readAttachment(aliceCarol, file.id))
@@ -87,7 +99,8 @@ class MessengerGroupSynapseTest {
             assertEquals(alice.userId, direct.messages.single { it.text == directSample }.sender)
             val invitees = listOf(bob.userId, carol.userId)
             val groupName = "Test group $run"
-            assertNull("Creator cannot include an unverified contact", alice.createGroup(groupName, invitees))
+            assertNull("Creator cannot include the same account twice", alice.createGroup(groupName, listOf(bob.userId, bob.userId)))
+            assertTrue(alice.state.value.rooms.single { it.id == aliceCarol }.firstContact)
             verifyPair(alice, carol, aliceCarol)
             // Private list fan-out takes place only over established direct rooms.
             alice.await("completed comparison before returning to inbox") {
@@ -139,14 +152,28 @@ class MessengerGroupSynapseTest {
                 } == true
             }
             assertEquals(PRIVATE_GROUP_NAME, bob.state.value.selectedRoom?.title)
-            assertFalse("Unverified group participant unexpectedly allowed sending", bob.state.value.canSend)
-            assertFalse(bob.setIncomingMediaTimer(bob.userId, group, ChatTimerChoice(ChatExpiry.Hour)))
-            assertFalse(bob.setReadingTimer(bob.userId, group, null, ChatTimerChoice(ChatExpiry.Hour)))
-            assertFalse("Unverified group participant bypassed the send check", bob.sendMessage("unverified $run"))
+            for (client in clients) {
+                assertTrue(client.openRoom(group))
+                client.await("joined room ready for automatic group setup") {
+                    it.selectedRoomId == group && it.canSend && it.selectedRoom?.members?.size == 3
+                }
+            }
+            assertTrue(bob.state.value.selectedRoom?.firstContact == true)
+            val beforeComparison = "Group attachment before optional identity comparison $run"
+            assertTrue(bob.sendAttachment(group, "private.mp4", "video/mp4", binary, caption = beforeComparison))
+            val ids = clients.map { client ->
+                val message = client.await("one protected group attachment") { state ->
+                    state.messages.any { it.text == beforeComparison && it.automaticProtected }
+                }.messages.single { it.text == beforeComparison }
+                assertArrayEquals(binary, client.readAttachment(group, message.id))
+                message.id
+            }
+            assertEquals(1, ids.distinct().size)
+            val staleGroup = checkNotNull(bob.state.value.selectedRoom).let { it.copy(members = it.members.dropLast(1)) }
+            assertFalse(bob.sendAttachment(group, "stale.mp4", "video/mp4", binary,
+                expectedOwner = bob.userId, expectedAudience = staleGroup))
             val fictionalFix = checkNotNull(locationFix(12.34567, -23.45678, 10f, false, android.os.SystemClock.elapsedRealtime()))
-            assertNull(bob.sendLocation(bob.userId, checkNotNull(bob.state.value.selectedRoom), fictionalFix))
-            assertFalse(bob.sendAttachment(group, "private.mp4", "video/mp4", binary))
-            assertNull("An unverified participant became eligible for group calls", bob.checkedGroupCallRoom(group))
+            assertNull(bob.sendLocation(bob.userId, staleGroup, fictionalFix))
             verifyPair(bob, carol, bobCarol)
             checkPrivateReplies(context, namespaces.first(), fixture, clients, aliceBob, aliceCarol, bobCarol, run)
             for (member in clients) {
@@ -244,8 +271,9 @@ class MessengerGroupSynapseTest {
                     assertEquals(sample, received.text)
                     assertEquals(sender.userId, received.sender)
                     assertFalse(received.own)
+                    assertTrue(received.automaticProtected && sent.automaticProtected)
                     assertFalse("Rejected text appeared in the group", visible.messages.any {
-                        it.text == "pending $run" || it.text == "unverified $run" || it.text == directSample
+                        it.text == "pending $run" || it.attachment?.name == "stale.mp4" || it.text == directSample
                     })
                 }
                 val raw = fixture.readEvent(auditToken, group, sent.id)
@@ -350,82 +378,69 @@ class MessengerGroupSynapseTest {
         assertEquals(2, privateThreads(listOf(other, response)).getValue(thread).size)
         assertEquals(initialRooms, clients.map { c -> c.state.value.rooms.map { it.id }.toSet() })
         paceSynapseWrites(start, 2)
-        checkProtectedChats(clients, ab, ac, bc, fixture, token, run)
+        checkEarlierHistory(context, namespace, alice, bob, ab, fixture, token, run)
     }
 
-    private suspend fun checkProtectedChats(clients: List<MatrixRepository>, ab: String, ac: String, bc: String,
-        fixture: LocalSynapseFixture, token: String, run: String) {
-        val (alice, bob, carol) = clients
-        suspend fun step(client: MatrixRepository, id: String, action: ProtectedAction): ProtectedView? {
-            val room = client.state.value.rooms.single { it.id == id }
-            return client.protectedExchange(client.userId, room, action) { true }
+    // Build one genuine Alpha 45 record via a test-only client. Its read-only viewer must
+    // still open it while every attempt to pair, retry or send through the old route fails.
+    private suspend fun checkEarlierHistory(context: Context, namespace: String, alice: MatrixRepository,
+        bob: MatrixRepository, id: String, fixture: LocalSynapseFixture, token: String, run: String) {
+        assertTrue(alice.openRoom(id))
+        assertTrue(bob.openRoom(id))
+        val code = requireNotNull(alice.contactCode(alice.userId, id, bob.userId))
+        val store = MessengerSessionStore(context, namespace)
+        val record = requireNotNull(store.read())
+        record.storeKey.fill(0)
+        val pair = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            MessengerSafetyHttp(MessengerEmailAuth(context), record.session).protectedPair(bob.userId, id, code)
         }
-        suspend fun see(client: MatrixRepository, id: String, label: String, ready: (ProtectedView) -> Boolean): ProtectedView {
-            var latest: ProtectedView? = null
-            val result = withTimeoutOrNull(45_000L) {
-                do {
-                    latest = step(client, id, ProtectedAction.Refresh)
-                    val seen = latest
-                    if (seen != null && !seen.incomplete && ready(seen)) return@withTimeoutOrNull seen
-                    delay(900L)
-                } while (isActive)
-                null
+        val saved = store.protectedStore(record.storeId, id)
+        assertNull(saved.read(pair))
+        val ours = ProtectedConversation.start(pair)
+        val theirs = ProtectedConversation.start(ProtectedPair(pair.peer, pair.owner, id, pair.other, pair.mine, pair.tag))
+        val now = System.currentTimeMillis()
+        fun relay(from: ProtectedConversation, to: ProtectedConversation, packet: ProtectedPacket) {
+            from.delivered(packet)
+            to.ingest(listOf(ProtectedEvent(packet, "$" + packet.kind, now, now + ChatExpiry.Hour.millis, false)), now)
+        }
+        relay(ours, theirs, ours.offer())
+        relay(theirs, ours, theirs.offer())
+        val (initiator, responder) = if (pair.initiator) ours to theirs else theirs to ours
+        val first = initiator.view(emptyList(), now)
+        val second = responder.view(emptyList(), now)
+        val codeMatch = requireNotNull(first.pin)
+        assertTrue(codeMatch == second.pin && codeMatch.length == 60)
+        assertNull(responder.confirm(ProtectedAction.Approve(second.identity, codeMatch)))
+        relay(initiator, responder, requireNotNull(initiator.confirm(ProtectedAction.Approve(first.identity, codeMatch))))
+        relay(responder, initiator, responder.acknowledge())
+        val text = "Synthetic earlier history $run"
+        val who = theirs.view(emptyList(), now)
+        val earlier = theirs.write(ProtectedAction.Write(who.identity, text), ChatExpiry.Hour, now)
+        saved.save(ours)
+        val event = bob.seedLegacyEvent(id, JSONObject(earlier.content(ChatExpiry.Hour)))
+        val encrypted = fixture.readEvent(token, id, event)
+        assertEquals("m.room.encrypted", encrypted.getString("type"))
+        assertFalse(encrypted.toString().contains(text) || encrypted.toString().contains(PROTECTED_FIELD))
+        alice.closeRoom()
+        bob.closeRoom()
+        alice.await("read-only legacy access") { state -> state.canReviewContacts(alice.userId) && !state.busy }
+        suspend fun check(action: ProtectedAction): ProtectedView? {
+            val room = alice.state.value.rooms.single { it.id == id }
+            return alice.protectedExchange(alice.userId, room, action) { true }
+        }
+        val opened = requireNotNull(withTimeoutOrNull(45_000L) {
+            while (isActive) {
+                val result = check(ProtectedAction.Refresh)
+                if (result?.lines?.singleOrNull { it.event.id == event }?.text == text) return@withTimeoutOrNull result
+                delay(900L)
             }
-            return checkNotNull(result) { "Protected $label timed out at " + latest?.stage + ", partial " + latest?.incomplete }
-        }
-        suspend fun pair(a: MatrixRepository, b: MatrixRepository, id: String) {
-            val started = SystemClock.elapsedRealtime()
-            val first = if (a.userId < b.userId) a else b
-            val second = if (first === a) b else a
-            val new = see(first, id, "fresh inbox") { it.stage == ProtectedStage.New }
-            assertNull(step(first, id, ProtectedAction.Write(new.identity, "premature")))
-            checkNotNull(step(first, id, ProtectedAction.Start)) { "First protected request failed" }
-            checkNotNull(step(second, id, ProtectedAction.Start)) { "Second protected request failed" }
-            val l = see(first, id, "first comparison") { it.stage == ProtectedStage.Compare }
-            val r = see(second, id, "second comparison") { it.stage == ProtectedStage.Compare }
-            val pin = checkNotNull(l.pin)
-            assertTrue("Paired phones disagree", pin == r.pin && pin.length == 60)
-            checkNotNull(step(first, id, ProtectedAction.Approve(l.identity, pin))) { "First comparison failed" }
-            checkNotNull(step(second, id, ProtectedAction.Approve(r.identity, pin))) { "Second comparison failed" }
-            see(second, id, "pre-key receipt") { it.stage == ProtectedStage.Confirm }
-            checkNotNull(step(second, id, ProtectedAction.Finish)) { "Confirmation did not send" }
-            for (client in listOf(first, second)) see(client, id, "pairing") { it.stage == ProtectedStage.Active }
-            paceSynapseWrites(started, 2)
-        }
-        suspend fun send(from: MatrixRepository, to: MatrixRepository, id: String, text: String, post: PrivateThreadPost?) {
-            val live = see(from, id, "ready") { it.stage == ProtectedStage.Active && it.pending == null }
-            val request = ProtectedAction.Write(live.identity, text, post)
-            val room = from.state.value.rooms.single { it.id == id }
-            assertNull(from.protectedExchange(from.userId, room, request) { false })
-            checkNotNull(step(from, id, request)) { "Protected text failed" }
-            val result = see(to, id, "reply") { v ->
-                v.lines.any { !it.event.own && it.text == text && it.group == post }
-            }
-            val line = result.lines.single { it.text == text }
-            assertTrue(line.expires > System.currentTimeMillis())
-            see(from, id, "own receipt") { v -> v.lines.count { it.event.own && it.text == text && it.group == post } == 1 }
-            if (id == ab || id == ac) {
-                val raw = fixture.readEvent(token, id, line.event.id)
-                assertEquals("m.room.encrypted", raw.getString("type"))
-                assertFalse("Protected information in room envelope", raw.toString().contains(text) ||
-                    raw.toString().contains(PROTECTED_FIELD) || raw.toString().contains(PROTECTED_NOTICE))
-            }
-        }
-        pair(alice, bob, ab)
-        pair(alice, carol, ac)
-        pair(bob, carol, bc)
-        val writing = SystemClock.elapsedRealtime()
-        send(alice, bob, ab, "New protected direct $run", null)
-        send(bob, alice, ab, "New protected reply $run", null)
-        val targets = listOf(ab, ac).map { id -> alice.state.value.rooms.single { it.id == id } }
-        val thread = checkNotNull(PrivateThread.create(alice.userId, "Friends", targets))
-        val post = PrivateThreadPost(thread)
-        send(alice, bob, ab, "First group text $run", post)
-        send(alice, carol, ac, "First group text $run", post)
-        val reply = PrivateThreadPost(thread)
-        send(bob, alice, ab, "Group response $run", reply)
-        send(bob, carol, bc, "Group response $run", reply)
-        paceSynapseWrites(writing, 3)
+            null
+        })
+        assertNull(check(ProtectedAction.Start))
+        assertNull(check(ProtectedAction.Finish))
+        assertNull(check(ProtectedAction.Approve(opened.identity, codeMatch)))
+        assertNull(check(ProtectedAction.Resend(earlier.reference)))
+        assertNull(check(ProtectedAction.Write(opened.identity, text)))
     }
 
     private suspend fun checkEncryptedGroupProfile(
@@ -1099,7 +1114,10 @@ internal suspend fun verifyPair(first: MatrixRepository, second: MatrixRepositor
         confirmation.await()
     }
     for (member in listOf(first, second)) {
-        member.await("verified direct contact") { it.selectedRoom?.id == room && it.canSend }
+        member.await("verified direct contact") {
+            it.selectedRoom?.id == room && it.canSend && it.selectedRoom?.firstContact == false &&
+                it.verification?.stage == MessengerVerificationStage.Done
+        }
     }
 }
 

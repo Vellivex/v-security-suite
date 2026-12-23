@@ -39,6 +39,7 @@ private fun protectedJson(bytes: ByteArray) = JSONObject(bytes.decodeToString(th
 internal class ProtectedPair(
     val owner: String, val peer: String, val room: String, val mine: String, val other: String,
     val tag: String,
+    internal val continuity: String? = null,
 ) {
     init {
         require(owner != peer && matrixUserId(owner) == owner && matrixUserId(peer) == peer)
@@ -73,12 +74,13 @@ internal fun checkedProtectedPair(owner: String, device: String, peer: String, r
     require(local.first == device && code.isNotBlank())
     val sides = listOf(local.second, remote.second).sorted()
     val binding = protectedDigest(JSONArray(listOf("Vellivex paired text 1", room, code) + sides).toString())
-    return ProtectedPair(owner, peer, room, local.first, remote.first, binding)
+    val continuity = protectedDigest(JSONArray(listOf("Vellivex automatic trust 1",code) + sides).toString())
+    return ProtectedPair(owner, peer, room, local.first, remote.first, binding, continuity)
 }
 
 private typealias PhoneKeys = InMemorySignalProtocolStore
 
-private class ProtectedOffer(raw: String, val pair: ProtectedPair, sender: String) {
+internal class ProtectedOffer(raw: String, val pair: ProtectedPair, sender: String) {
     private val json = protectedJson(raw.bytes(8_192))
     val address = SignalProtocolAddress(UUID.fromString(json.string("address")).toString(), 1)
     val key = IdentityKey(json.octets("identity", 80))
@@ -358,7 +360,10 @@ internal class ProtectedConversation private constructor(val pair: ProtectedPair
     }
 
     companion object {
-        fun start(pair: ProtectedPair): ProtectedConversation {
+        fun start(pair: ProtectedPair) = ProtectedConversation(pair, freshRow(pair)).apply { changed=true }
+
+        // Both session types generate independent identities and one-time key material.
+        internal fun freshRow(pair: ProtectedPair): JSONObject {
             val id = IdentityKeyPair.generate()
             val one = ECKeyPair.generate()
             val signed = ECKeyPair.generate()
@@ -376,8 +381,8 @@ internal class ProtectedConversation private constructor(val pair: ProtectedPair
                 .put("kyber",KyberPreKeyRecord(3,stamp,kem,ksig).serialize().b64())
             val secret=id.serialize()
             val data=try { JSONObject().put("secret",secret.b64()) } finally { secret.fill(0) }
-            return ProtectedConversation(pair,data.put("user",pair.owner).put("version",1).put("tag",pair.tag)
-                .put("local",public.toString().encodeToByteArray().b64()).put("prekeys",prekeys).put("cache",JSONObject())).apply { changed=true }
+            return data.put("user",pair.owner).put("version",1).put("tag",pair.tag)
+                .put("local",public.toString().encodeToByteArray().b64()).put("prekeys",prekeys).put("cache",JSONObject())
         }
         fun open(pair: ProtectedPair, bytes: ByteArray) = ProtectedConversation(pair, protectedJson(bytes))
     }

@@ -193,13 +193,23 @@ internal class MessengerCallContinuity {
 data class MessengerCallInvite(
     val callId: String, val roomId: String, val caller: String, val callee: String,
     val video: Boolean, val expiresAt: Long, val secret: String,
+    val callerMedia: String, val calleeMedia: String,
 ) {
     override fun toString() = "MessengerCallInvite(redacted)"
+    internal fun mediaKeys(outgoing: Boolean): JSONArray {
+        require(validMedia())
+        return if (outgoing) JSONArray().put(callerMedia).put(calleeMedia)
+        else JSONArray().put(calleeMedia).put(callerMedia)
+    }
+    internal fun validMedia() = callerMedia.isCallValue(32) && calleeMedia.isCallValue(32) &&
+        callerMedia != calleeMedia && callerMedia != secret && calleeMedia != secret
 }
 
 internal fun newMessengerCallInvite(roomId: String, caller: String, callee: String, video: Boolean) =
     MessengerCallInvite(randomCallValue(16), roomId, caller, callee, video,
-        System.currentTimeMillis() + CALL_INVITE_LIFETIME, randomCallValue(32))
+        System.currentTimeMillis() + CALL_INVITE_LIFETIME, randomCallValue(32), newCallMediaKey(), newCallMediaKey())
+
+internal fun newCallMediaKey() = randomCallValue(32)
 
 private fun randomCallValue(size: Int): String {
     val value = ByteArray(size).also(callRandom::nextBytes)
@@ -217,22 +227,45 @@ internal fun MessengerCallInvite.isCurrent(roomId: String, caller: String, calle
     this.roomId == roomId && this.caller == caller && this.callee == callee && caller != callee &&
         roomId.startsWith("!") && roomId.length <= 255 && caller.startsWith("@") && caller.length <= 255 &&
         callee.startsWith("@") && callee.length <= 255 && expiresAt in (now + 1)..(now + CALL_INVITE_LIFETIME + 10_000) &&
-        callId.isCallValue(16) && secret.isCallValue(32)
+        callId.isCallValue(16) && secret.isCallValue(32) && validMedia()
 
 internal fun MessengerCallInvite.toCallContent(): String = JSONObject()
     .put("msgtype", "m.text").put("body", if (video) "Video call invitation" else "Voice call invitation")
-    .put(CALL_INVITE_KEY, JSONObject().put("v", 1).put("id", callId).put("room", roomId)
+    .put(CALL_INVITE_KEY, JSONObject().put("v", 2).put("id", callId).put("room", roomId)
         .put("from", caller).put("to", callee).put("video", video).put("expires_at", expiresAt)
-        .put("secret", secret)).toString()
+        .put("secret", secret).put("media", mediaKeys(true))).toString()
 
 internal fun parseMessengerCallInvite(content: JSONObject): MessengerCallInvite? = runCatching {
     val obj = content.getJSONObject(CALL_INVITE_KEY)
     require(content.optString("msgtype") == "m.text" && !content.has("m.relates_to"))
-    require(obj.getInt("v") == 1 && obj.get("video") is Boolean)
+    require(obj.opt("v") == 2 && obj.get("video") is Boolean)
+    val media = obj.getJSONArray("media")
+    require(media.length() == 2)
     require(content.optString("body") == if (obj.getBoolean("video")) "Video call invitation" else "Voice call invitation")
     MessengerCallInvite(obj.getString("id"), obj.getString("room"), obj.getString("from"), obj.getString("to"),
-        obj.getBoolean("video"), obj.getLong("expires_at"), obj.getString("secret"))
+        obj.getBoolean("video"), obj.getLong("expires_at"), obj.getString("secret"),
+        media.get(0) as String, media.get(1) as String).also { require(it.validMedia()) }
 }.getOrNull()
+
+// Expire the protected cache entry at the original ringing deadline. An
+// already joined call holds its own in-memory keys until teardown.
+internal fun callMediaExpiry(content: JSONObject, now: Long): Long {
+    require(content.has(CALL_INVITE_KEY) != content.has(GROUP_CALL_FIELD))
+    val expiry = if (content.has(CALL_INVITE_KEY)) {
+        requireNotNull(parseMessengerCallInvite(content)).expiresAt
+    } else {
+        val event = content.getJSONObject(GROUP_CALL_FIELD)
+        require(event.opt("v") == 2)
+        val payload = event.getJSONObject("payload")
+        when (event.opt("type")) {
+            "invite" -> payload.getLong("expires")
+            "accept" -> MessengerGroupCall.fromContext(payload.getJSONArray("context")).expiresAt
+            else -> error("Invalid call event")
+        }
+    }
+    require(now > 0 && expiry > now && expiry - now <= CALL_INVITE_LIFETIME + 10_000L)
+    return expiry
+}
 
 /** Authenticate direction, sequence and participants along with each DTLS fingerprint in SDP. */
 internal class MessengerCallCipher(private val invite: MessengerCallInvite, private val self: String) {

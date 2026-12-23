@@ -17,6 +17,7 @@
   let reduceVideo = false, refreshVideoRate;
   let videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
+  let media, frameKeys;
 
   // A native check can arrive before an overdue WebView timer after sleep.
   // Both paths share one callback, one due time and one cancellation.
@@ -46,6 +47,8 @@
     stopGathering?.();
     if (stream) stream.getTracks().forEach(track => track.stop());
     if (pc) pc.close();
+    media?.close();
+    frameKeys = undefined;
     mediaRelay = backupRelay = undefined;
     detachOutput();
     local.hidden = true;
@@ -175,6 +178,13 @@
     if (pc || closed) throw Error();
     if (relayOnly && !mediaRelay) return fail('route');
     if (!navigator.mediaDevices || !window.RTCPeerConnection) throw Error();
+    try {
+      media = await window.VellivexMedia(frameKeys, 'Vellivex direct media 2', () => fail('protection'));
+    } catch (error) {
+      fail('protection');
+      throw error;
+    } finally { frameKeys = undefined; }
+    if (closed) { media.close(); throw Error(); }
     // A screen-off transition can precede callStart, acceptance, the native
     // permission callback or resolution of the capture promise.
     if (cameraWanted && !foregroundCamera()) pauseVideo();
@@ -227,7 +237,8 @@
   function buildTransport() {
     const iceServers = useStun && !relayOnly ? [{urls:'stun:stun.cloudflare.com:3478'}] : [];
     if ((useStun || relayOnly) && mediaRelay) iceServers.push(mediaRelay);
-    pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all', iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
+    pc = new RTCPeerConnection({iceServers, iceTransportPolicy:relayOnly?'relay':'all',
+      encodedInsertableStreams:true, iceCandidatePoolSize:0, bundlePolicy:'max-bundle'});
     if (reduceVideo) refreshVideoRate = window.VellivexReduceVideo?.(pc, 240000);
     if (relayOnly && pc.getConfiguration?.().iceTransportPolicy !== 'relay') return fail('route');
     const transport = pc;
@@ -280,6 +291,7 @@
       // Camera on can then replace the null track without a second offer.
       videoSender = pc.addTransceiver('video', {direction:'sendrecv', streams:[stream]}).sender;
     }
+    media.attach(pc);
     if (!restarted) bridge.status('connecting');
   }
   function pairReady() {
@@ -728,6 +740,7 @@
   async function applyRemote(event) {
     await pc.setRemoteDescription({type:event.type,sdp:event.sdp});
     if (closed) return;
+    media.attach(pc);
     localNamesOnly ||= onlyLocalNames(event.sdp);
     if (event.type === 'offer' && video && !videoSender) {
       // Use the caller's video section, not a second unmatched transceiver.
@@ -739,9 +752,10 @@
       videoSender.setStreams?.(stream);
     }
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false, saveData = false) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false, saveData = false, keys) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
+    frameKeys = keys;
     relayOnly = requireRelay === true;
     mediaRelay = useStun || relayOnly ? relay : undefined;
     // Gathering UDP and TCP simultaneously can exhaust the per-user TURN

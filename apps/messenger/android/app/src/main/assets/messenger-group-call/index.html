@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; media-src blob:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src blob:; style-src 'unsafe-inline'; media-src blob:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <style>html,body{margin:0;height:100%;overflow:hidden;background:#0b131e;color:white;font:14px sans-serif}
 main{height:100%;display:flex;gap:3px;touch-action:manipulation}
 @media(orientation:portrait){main{flex-direction:column}}
@@ -13,4 +13,4 @@ max-width:calc(100% - 32px - var(--call-left,0px) - var(--call-right,0px))}
 @media(orientation:landscape){figure[data-seat="1"]:not(:only-child){--call-left:0px}figure[data-seat="0"]:not(:only-child){--call-right:0px}}
 figure.focus{flex:4}figure.audio:before{content:"Audio";position:absolute;inset:0;display:grid;place-items:center;color:#bdd2dc}
 </style>
-</head><body><main role="button" tabindex="0" aria-label="Group video. Show or hide call controls"></main><video id="self" hidden muted autoplay playsinline aria-label="Your camera"></video><script src="/controls.js"></script><script type="module" src="/group.mjs"></script></body></html>
+</head><body><main role="button" tabindex="0" aria-label="Group video. Show or hide call controls"></main><video id="self" hidden muted autoplay playsinline aria-label="Your camera"></video><script src="/media-library.js"></script><script src="/media.js"></script><script src="/controls.js"></script><script type="module" src="/group.mjs"></script></body></html>

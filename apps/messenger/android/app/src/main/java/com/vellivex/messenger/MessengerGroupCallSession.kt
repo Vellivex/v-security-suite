@@ -55,6 +55,7 @@ internal suspend fun runMessengerGroupCall(
         check(repository.sendGroupCallEvent(own))
 
         val accepted = mutableMapOf<String, GroupCallDevice>()
+        val media = mutableMapOf<String, String>()
         val received = mutableSetOf<String>()
         var started = false
         while (true) {
@@ -73,9 +74,13 @@ internal suspend fun runMessengerGroupCall(
                     if (event.isInvitation || event.call != call) continue
                     val bound = lease.devices[event.sender] ?: continue
                     require(event.deviceId == bound.device && event.publicKey == bound.publicKey)
+                    val key = requireNotNull(event.mediaKey)
+                    require(event.sender != self || key == own.mediaKey)
+                    require(media[event.sender]?.let { it == key } ?: (key !in media.values))
+                    media[event.sender] = key
                     if (accepted.put(event.sender, bound) == null) {
                         browser.command("event", JSONObject().put("event", event.verifiedEnvelope())
-                            .put("device", bound.json(id)).put("room", snapshot))
+                            .put("device", bound.json(id)).put("room", snapshot).put("media", key))
                         onAccepted(accepted.size)
                     }
                 }

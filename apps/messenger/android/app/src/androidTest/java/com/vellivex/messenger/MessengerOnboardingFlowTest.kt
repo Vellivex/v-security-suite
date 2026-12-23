@@ -46,6 +46,7 @@ import org.matrix.rustcomponents.sdk.Client
 import org.matrix.rustcomponents.sdk.ClientException
 import org.matrix.rustcomponents.sdk.EncryptedMessage
 import org.matrix.rustcomponents.sdk.MsgLikeKind
+import org.matrix.rustcomponents.sdk.MessageType
 import org.matrix.rustcomponents.sdk.ShieldState
 import org.matrix.rustcomponents.sdk.Timeline
 import org.matrix.rustcomponents.sdk.TimelineItemContent
@@ -121,15 +122,23 @@ class MessengerOnboardingFlowTest {
             compose.onNodeWithText("Conversation invitation").performClick()
             compose.waitForText("Accept invitation")
             compose.onNodeWithText("Accept invitation").performClick()
-            compose.waitForText("Compare a short code with your contact before your first message.")
-            compose.onNodeWithContentDescription("Send message").assertDoesNotExist()
+            compose.waitForText("Write a message")
+            assertTrue(device.state.value.selectedRoom?.firstContact == true)
+            assertTrue(device.state.value.canSend)
+            compose.onNodeWithText("Send pairing request").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Contact verified").assertDoesNotExist()
 
             awaitPeer(peer, "the UI account joining the room") { state ->
                 state.rooms.any { it.id == roomId && it.peerId == deviceId }
             }
             assertTrue("Could not open the second account's conversation", peer.openRoom(roomId))
+            compose.waitUntil(60_000L) {
+                device.state.value.selectedRoom?.automaticReady == true && peer.state.value.selectedRoom?.automaticReady == true
+            }
+            compose.waitForText("Post-quantum encryption", substring = true)
+            assertTrue(device.state.value.verification == null && peer.state.value.verification == null)
             peer.beginVerification()
-            reportUiStage("Comparing verification values")
+            reportUiStage("Comparing optional verification values")
             compose.waitForText("Compare codes")
             compose.onNodeWithText("Compare codes").performClick()
             val sas = checkNotNull(awaitPeer(peer, "SAS comparison") {
@@ -152,6 +161,8 @@ class MessengerOnboardingFlowTest {
             val sent = awaitPeer(peer, "the message sent through the UI") { state ->
                 state.messages.any { it.text == UI_MESSAGE && it.delivery == MessengerDelivery.Received }
             }.messages.single { it.text == UI_MESSAGE }
+            assertTrue(sent.automaticProtected)
+            assertFalse(device.state.value.selectedRoom?.firstContact == true)
             assertTrue("The verified peer could not reply", peer.sendMessage(PEER_REPLY))
             compose.waitForText(PEER_REPLY)
             compose.onNodeWithText(PEER_REPLY).assertIsDisplayed()
@@ -193,22 +204,16 @@ class MessengerOnboardingFlowTest {
                     compose.waitForText("Messages")
                 }
 
-                reportUiStage("Checking recovered account access and sending new encrypted messages")
+                reportUiStage("Checking recovered account access and the existing device identity hold")
                 compose.openVerifiedConversation()
                 try {
                     compose.waitForText(RECOVERED_HISTORY_NOTE)
                     compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertIsDisplayed()
                     requireUnavailableOriginalEvents(device, setOf(sent.id, reply.id))
                     compose.assertOriginalRecoveryHistoryHidden(device)
-                    compose.waitForText("Write a message")
-                    compose.field("Write a message").performTextReplacement(RECOVERED_MESSAGE)
-                    compose.onNodeWithContentDescription("Send message").assertIsEnabled().performClick()
-                    awaitPeer(peer, "the recovered device's encrypted message") { state ->
-                        state.messages.any { it.text == RECOVERED_MESSAGE && it.delivery == MessengerDelivery.Received }
-                    }
-                    assertTrue("The verified peer could not reply to the recovered device", peer.sendMessage(RECOVERED_REPLY))
-                    compose.waitForDisplayedText(RECOVERED_REPLY, compose.activity)
-                    compose.onNodeWithText(RECOVERED_REPLY).assertIsDisplayed()
+                    assertFalse("A replacement device silently reused an earlier session", device.sendMessage("Replacement handset $runId"))
+                    assertFalse("The peer silently accepted the replacement device", peer.sendMessage("Changed device $runId"))
+                    assertTrue(device.state.value.messages.none { it.text.contains(runId) })
                     compose.assertOriginalRecoveryHistoryHidden(device)
                 } catch (error: AssertionError) {
                     reportRestoredHistoryDiagnostics(device, activePeerEvent = reply.id, signedOutDeviceEvent = sent.id)
@@ -219,9 +224,32 @@ class MessengerOnboardingFlowTest {
                     }
                     throw error
                 }
-                // The process-restart case starts from the inbox and opens the same recovered room.
                 compose.onNodeWithContentDescription("Back to messages").performClick()
                 compose.waitForText("Messages")
+                reportUiStage("Exchanging new protected messages with a new contact after recovery")
+                val fresh = MatrixRepository(context, sessionNamespace = "fresh-$runId")
+                try {
+                    fixture.signIn(fresh, "fresh-$runId@example.test")
+                    fixture.createRecoveryFor(fresh).fill('\u0000')
+                    val freshId = directRoom(device, fresh)
+                    assertTrue(device.openRoom(freshId))
+                    assertTrue(fresh.openRoom(freshId))
+                    compose.waitForText("Write a message")
+                    compose.field("Write a message").performTextReplacement(RECOVERED_MESSAGE)
+                    compose.onNodeWithContentDescription("Send message").assertIsEnabled().performClick()
+                    awaitPeer(fresh, "the recovered device's new encrypted conversation") { state ->
+                        state.messages.any { it.text == RECOVERED_MESSAGE && it.delivery == MessengerDelivery.Received && it.automaticProtected }
+                    }
+                    assertTrue(fresh.sendMessage(RECOVERED_REPLY))
+                    compose.waitForDisplayedText(RECOVERED_REPLY, compose.activity)
+                    assertTrue(device.state.value.messages.single { it.text == RECOVERED_REPLY }.automaticProtected)
+                    recoveredRoomFile().writeText(freshId)
+                    compose.onNodeWithContentDescription("Back to messages").performClick()
+                    compose.waitForText("Messages")
+                } finally {
+                    fresh.close()
+                    MessengerSessionStore(context, "fresh-$runId").clear()
+                }
             }
             if (seedVersion == 31L || seedVersion == 32L || seedVersion == 33L || seedVersion == 34L || seedVersion == 35L || seedVersion == 36L || seedVersion == 37L || seedVersion == 38L) {
                 seedLocalUpgradeData(device, deviceId, roomId, withRules = seedVersion != 31L)
@@ -286,7 +314,8 @@ class MessengerOnboardingRestartTest {
                 "43" -> 43L
                 "44" -> 44L
                 "45" -> 45L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 45")
+                "46" -> 46L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 46")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Install the exact selected update", expectedVersion, installedVersionCode())
@@ -312,7 +341,7 @@ class MessengerOnboardingRestartTest {
                 .assertIsDisplayed().assertIsEnabled().assertHasClickAction()
             reportUiStage("Confirmed the original session, device and local key survived the update")
         }
-        if (upgradeFromVersion != null && installedVersionCode() == 45L) {
+        if (upgradeFromVersion != null && upgradeFromVersion < 45L && installedVersionCode() >= 45L) {
             reportUiStage("Checking the new conversation boundary and retained login")
             compose.waitUntil(60_000) {
                 device.state.value.connection == MessengerConnection.Synced && !device.state.value.busy
@@ -362,17 +391,27 @@ class MessengerOnboardingRestartTest {
             compose.signOutThroughUi()
             return
         }
-        compose.openVerifiedConversation()
         if (upgradeFromVersion != null) {
+            compose.openVerifiedConversation()
             compose.waitForText(PEER_REPLY)
             compose.onNodeWithText(PEER_REPLY).assertIsDisplayed()
             compose.waitForText(UI_MESSAGE)
             compose.onNodeWithText(UI_MESSAGE).assertIsDisplayed()
             compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertDoesNotExist()
+            if (upgradeFromVersion == 45L) {
+                assertTrue(device.state.value.messages.filter { it.text in setOf(UI_MESSAGE, PEER_REPLY) }
+                    .let { it.size == 2 && it.none { m -> m.automaticProtected } })
+                compose.onNodeWithContentDescription("Automatically encrypted").assertDoesNotExist()
+            }
             if (upgradeFromVersion in 31L..38L) {
                 runBlocking { verifyLocalUpgradeData(device, withRules = upgradeFromVersion != 31L) }
             }
         } else {
+            val retained = recoveredRoomFile()
+            val id = retained.readText()
+            compose.waitUntil(60_000L) { device.state.value.rooms.any { it.id == id } }
+            runBlocking { assertTrue(device.openRoom(id)) }
+            assertTrue(retained.delete())
             compose.waitForText(RECOVERED_HISTORY_NOTE)
             compose.waitForText(RECOVERED_MESSAGE)
             compose.onNodeWithText(RECOVERED_MESSAGE).assertIsDisplayed()
@@ -496,6 +535,10 @@ private fun savedSession(): org.matrix.rustcomponents.sdk.Session {
 /** The runner executes as the target UID. Only this synthetic digest crosses the in-place update. */
 private fun upgradeStateFile() = InstrumentationRegistry.getInstrumentation()
     .targetContext.noBackupFilesDir.resolve("messenger-test-upgrade-state.sha256")
+
+// A synthetic room ID lets the restart test distinguish the newly established conversation.
+private fun recoveredRoomFile() = InstrumentationRegistry.getInstrumentation()
+    .targetContext.noBackupFilesDir.resolve("messenger-test-recovered-room")
 
 private fun savedSessionFingerprint(): String {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -846,7 +889,8 @@ private fun upgradeSourceVersion(argument: String): Long? =
         "42" -> 42L
         "43" -> 43L
         "44" -> 44L
-        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 44")
+        "45" -> 45L
+        else -> throw AssertionError("$argument must name supported source version 2, 4, 5, 20 or 22 through 45")
     }
 
 private fun SemanticsNodeInteractionsProvider.field(label: String) = onNode(hasSetTextAction() and hasText(label))
@@ -1074,7 +1118,9 @@ private suspend fun Timeline.restoredEventCategory(eventId: String): RestoredEve
             is MsgLikeKind.Message -> when (val shield = event.lazyProvider.getShields(true)) {
                 is ShieldState.Red -> RestoredEventCategory("decrypted, strict red shield (${shield.code.name})", unavailable = true)
                 is ShieldState.Grey -> RestoredEventCategory("decrypted, strict grey shield (${shield.code.name})", unavailable = true)
-                ShieldState.None -> RestoredEventCategory("decrypted, no strict shield")
+                ShieldState.None -> if ((kind.content.msgType as? MessageType.Text)?.content?.body == AUTOMATIC_NOTICE)
+                    RestoredEventCategory("only the outer encrypted message is available", unavailable = true)
+                else RestoredEventCategory("decrypted, no strict shield")
             }
             else -> RestoredEventCategory("event present without message content")
         }

@@ -25,12 +25,16 @@ import org.matrix.rustcomponents.sdk.ToDeviceMessage
 import org.matrix.rustcomponents.sdk.ToDeviceMessageListener
 
 internal const val CONFERENCE_MEDIA_KEY = "io.element.call.encryption_keys"
-private const val CHALLENGE = "com.vellivex.conference.challenge.v1"
-private const val RESPONSE = "com.vellivex.conference.response.v1"
+// Only the local widget uses Element's key event. Require the protected
+// protocol for both device admission and key delivery, including on rejoin.
+internal const val CONFERENCE_PROTECTED_KEY = "com.vellivex.conference.media.v2"
+internal const val CONFERENCE_CHALLENGE = "com.vellivex.conference.challenge.v2"
+internal const val CONFERENCE_RESPONSE = "com.vellivex.conference.response.v2"
 internal const val CONFERENCE_BINDING = "com.vellivex.conference.binding.v1"
-private val TYPES = listOf(CHALLENGE, RESPONSE, CONFERENCE_MEDIA_KEY, CONFERENCE_GESTURE)
+private val TYPES = listOf(CONFERENCE_CHALLENGE, CONFERENCE_RESPONSE, CONFERENCE_PROTECTED_KEY, CONFERENCE_GESTURE)
 private const val MAX_TARGETS = CONFERENCE_LIMIT - 1
 private const val MAX_WIRE_CHARS = 16_384
+private const val MAX_PROTECTED_WIRE = 48 * 1024
 private const val PROOF_LIFETIME_MS = 30_000L
 private val random = SecureRandom()
 
@@ -80,27 +84,39 @@ private data class Pairing(val epoch: String, val from: Seat, val to: Seat) {
     }
 }
 
-// The crypto SDK supplies sender and device attestations independently of the room, signalling or widget.
+/** Uses the same device-bound automatic session as this room's messages.
+ * A failed post never causes a clear key to be sent to the transport. */
+internal interface ConferenceKeyProtection {
+    fun acceptsFirstContact(peer: ConferenceDevice): Boolean = false
+    suspend fun send(peer: ConferenceDevice, content: JSONObject, post: suspend (JSONObject) -> Boolean): Boolean
+    suspend fun open(peer: ConferenceDevice, packet: JSONObject): JSONObject?
+}
+
 internal interface ConferenceProofTransport {
     val local: ConferenceDevice
     fun listen(receive: (String, ConferenceDevice, String) -> Unit): AutoCloseable
     suspend fun send(type: String, recipients: Set<ConferenceDevice>, content: JSONObject): Set<ConferenceDevice>
 }
 
-internal fun attestedConferenceSender(message: ToDeviceMessage): ConferenceDevice? {
+// Olm supplies device metadata separately from the body. Its to-device events
+// do not carry a Megolm room-session ID. A first-use shield is eligible only
+// for the precise device already admitted to this room's automatic session.
+internal fun attestedConferenceSender(message: ToDeviceMessage,
+    acceptsFirstContact: (ConferenceDevice) -> Boolean = { false }): ConferenceDevice? {
     val info = message.encryptionInfo ?: return null
     val device = info.senderDeviceId ?: return null
-    if (info.shieldStateStrict != ShieldState.None || info.senderId != message.senderId ||
-        info.senderCurve25519Key.isNullOrBlank()) return null
-    return ConferenceDevice(info.senderId, device).takeIf { it.valid() }
+    val peer = ConferenceDevice(info.senderId, device)
+    if (info.senderId != message.senderId || !peer.valid() || info.senderCurve25519Key.isNullOrBlank()) return null
+    val first = info.shieldStateStrict != ShieldState.None && acceptsFirstContact(peer)
+    return peer.takeIf { automaticShields(info.shieldStateStrict, info.shieldState, first) }
 }
 
-private class SdkConferenceTransport(private val client: Client) : ConferenceProofTransport {
+private class SdkConferenceTransport(private val client: Client, private val protection: ConferenceKeyProtection) : ConferenceProofTransport {
     override val local = ConferenceDevice(client.userId(), client.deviceId())
     override fun listen(receive: (String, ConferenceDevice, String) -> Unit): AutoCloseable {
         val handle = client.subscribeToCustomToDeviceMessages(TYPES, object : ToDeviceMessageListener {
             override fun onMessage(message: ToDeviceMessage) {
-                val sender = attestedConferenceSender(message) ?: return
+                val sender = attestedConferenceSender(message, protection::acceptsFirstContact) ?: return
                 receive(message.eventType, sender, message.content)
             }
         })
@@ -128,14 +144,15 @@ internal class MessengerConferenceProof internal constructor(
     private val roomId: String,
     private val lease: suspend () -> JSONObject,
     parent: CoroutineScope,
+    private val protection: ConferenceKeyProtection,
     private val attemptMs: Long = 2_000L,
     private val rosterRetryMs: Long = 500L,
     private val now: () -> Long = { System.nanoTime() / 1_000_000L },
     private val permitted: () -> Boolean = { true },
 ) : AutoCloseable {
     constructor(client: Client, roomId: String, lease: suspend () -> JSONObject, scope: CoroutineScope,
-        permitted: () -> Boolean = { true }) :
-        this(SdkConferenceTransport(client), roomId, lease, scope, permitted = permitted)
+        protection: ConferenceKeyProtection, permitted: () -> Boolean = { true }) :
+        this(SdkConferenceTransport(client, protection), roomId, lease, scope, protection, permitted = permitted)
 
     private data class Pending(val nonce: String, val result: CompletableDeferred<Boolean>)
     private data class Event(val sender: ConferenceDevice, val body: JSONObject)
@@ -171,22 +188,25 @@ internal class MessengerConferenceProof internal constructor(
         repeat(3) {
             scope.launch {
                 for (event in challenges) {
-                    try { checked { answer(event) } } finally { dequeued(CHALLENGE, event.sender) }
+                    try { checked { answer(event) } } finally { dequeued(CONFERENCE_CHALLENGE, event.sender) }
                 }
             }
             scope.launch {
                 for (event in keys) {
-                    try { checked { deliver(event, onKey) } } finally { dequeued(CONFERENCE_MEDIA_KEY, event.sender) }
+                    try { checked { deliver(event, onKey) } } finally { dequeued(CONFERENCE_PROTECTED_KEY, event.sender) }
                 }
             }
         }
     }
 
     private fun receive(type: String, sender: ConferenceDevice, raw: String) {
-        if (!active || type !in TYPES || sender == transport.local || !sender.valid() || raw.length > MAX_WIRE_CHARS) return
+        if (!active || type !in TYPES || sender == transport.local || !sender.valid()) return
+        val limit = if (type == CONFERENCE_PROTECTED_KEY) MAX_PROTECTED_WIRE else MAX_WIRE_CHARS
+        if (raw.length > limit || raw.encodeToByteArray().size > limit) return
         val body = runCatching { JSONObject(raw) }.getOrNull() ?: return
         if (body.opt("room_id") != roomId) return
-        if (type == RESPONSE) {
+        if (type == CONFERENCE_PROTECTED_KEY && (body.length() != 2 || body.optJSONObject("packet") == null)) return
+        if (type == CONFERENCE_RESPONSE) {
             // Resolve only an in-flight nonce. No request, media or call state can be created by a reply.
             val pair = runCatching { Pairing.parse(body) }.getOrNull() ?: return
             if (pair.from.id != transport.local || pair.to.id != sender) return
@@ -194,7 +214,7 @@ internal class MessengerConferenceProof internal constructor(
             return
         }
         val channel = when (type) {
-            CHALLENGE -> challenges
+            CONFERENCE_CHALLENGE -> challenges
             CONFERENCE_GESTURE -> gestures
             else -> keys
         }
@@ -250,7 +270,7 @@ internal class MessengerConferenceProof internal constructor(
         if (nonce.length != 32 || nonce.any { it !in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" } ||
             pair.to.id != transport.local || pair.from.id != event.sender) return
         val roster = roster() ?: return
-        if (pair.inRoster(roster) && active && permitted()) transport.send(RESPONSE, setOf(event.sender), pair.request(roomId, nonce))
+        if (pair.inRoster(roster) && active && permitted()) transport.send(CONFERENCE_RESPONSE, setOf(event.sender), pair.request(roomId, nonce))
     }
 
     private suspend fun proof(pair: Pairing): Boolean {
@@ -273,7 +293,7 @@ internal class MessengerConferenceProof internal constructor(
             repeat(3) { attempt ->
                 if (!active || !permitted()) return false
                 val result = withTimeoutOrNull(attemptMs) {
-                    if (checked { transport.send(CHALLENGE, setOf(pair.to.id), pair.request(roomId, entry.nonce)).isEmpty() } != true) false
+                    if (checked { transport.send(CONFERENCE_CHALLENGE, setOf(pair.to.id), pair.request(roomId, entry.nonce)).isEmpty() } != true) false
                     else entry.result.await()
                 }
                 // An Olm session may still be forming. Avoid burning all attempts in one burst.
@@ -327,7 +347,7 @@ internal class MessengerConferenceProof internal constructor(
 
     suspend fun sendKeysWithFailures(targets: Set<Pair<String, String>>, content: JSONObject): Set<Pair<String, String>> {
         val peers = devices(targets) ?: return targets
-        if (content.has(CONFERENCE_BINDING) || content.toString().length > 4096 || content.opt("room_id") != roomId) return targets
+        if (content.has(CONFERENCE_BINDING) || content.toString().encodeToByteArray().size > 4096 || content.opt("room_id") != roomId) return targets
         val initial = roster()
         val (ready, connecting) = peers.partition { initial?.seats?.containsKey(it) == true }
         // Promptly serve admitted peers. Unreachable or still-connecting devices never
@@ -347,7 +367,23 @@ internal class MessengerConferenceProof internal constructor(
         if (!keyFor(content, own)) return emptySet()
         val admitted = pairs.filter { it.inRoster(current) }
         if (admitted.isEmpty() || !active) return emptySet()
-        return sendBound(CONFERENCE_MEDIA_KEY, current, own, admitted, content)
+        // Never broadcast a common wrapper. Each verified device has its own
+        // libsignal session, binding, counter and delivery acknowledgement.
+        return coroutineScope {
+            admitted.map { pair -> async {
+                val peer = pair.to.id
+                val body = bound(current, own, listOf(pair), content)
+                val sent = checked {
+                    protection.send(peer, body) { packet ->
+                        if (!active || !permitted() || roster()?.let(pair::inRoster) != true) return@send false
+                        val wire = JSONObject().put("room_id", roomId).put("packet", packet)
+                        if (wire.toString().encodeToByteArray().size > MAX_PROTECTED_WIRE) return@send false
+                        transport.send(CONFERENCE_PROTECTED_KEY, setOf(peer), wire).isEmpty()
+                    }
+                }
+                peer.takeIf { sent == true }
+            } }.awaitAll().filterNotNull().toSet()
+        }
     }
 
     suspend fun sendGesture(command: ConferenceCommand): Int {
@@ -361,19 +397,17 @@ internal class MessengerConferenceProof internal constructor(
         if (!active || current.audience() != command.audience || !event.valid(System.currentTimeMillis())) return 0
         val admitted = pairs.filter { it.inRoster(current) }
         if (admitted.isEmpty()) return 0
-        return sendBound(CONFERENCE_GESTURE, current, current.seats.getValue(transport.local), admitted,
-            event.body(roomId)).size
+        if (!permitted()) return 0
+        val enclosed = bound(current, current.seats.getValue(transport.local), admitted, event.body(roomId))
+        val recipients = admitted.map { it.to.id }.toSet()
+        val failed = checked { transport.send(CONFERENCE_GESTURE, recipients, enclosed) } ?: return 0
+        return (recipients - failed).size
     }
 
-    private suspend fun sendBound(type: String, current: Roster, own: Seat, admitted: List<Pairing>,
-        content: JSONObject): Set<ConferenceDevice> {
-        if (!active || !permitted()) return emptySet()
+    private fun bound(current: Roster, own: Seat, admitted: List<Pairing>, content: JSONObject): JSONObject {
         val binding = JSONObject().put("epoch", current.epoch).put("from", own.row())
             .put("to", JSONArray().apply { admitted.forEach { put(it.to.row()) } })
-        val enclosed = JSONObject(content.toString()).put(CONFERENCE_BINDING, binding)
-        val recipients = admitted.map { it.to.id }.toSet()
-        val failed = checked { transport.send(type, recipients, enclosed) } ?: return emptySet()
-        return recipients - failed
+        return JSONObject(content.toString()).put(CONFERENCE_BINDING, binding)
     }
 
     private fun keyFor(content: JSONObject, seat: Seat): Boolean {
@@ -402,7 +436,7 @@ internal class MessengerConferenceProof internal constructor(
         val from = Seat.parse(binding.getJSONArray("from"))
         if (from.id != event.sender || media && !keyFor(event.body, from)) return null
         val recipients = binding.getJSONArray("to")
-        if (recipients.length() !in 1..MAX_TARGETS) return null
+        if (recipients.length() !in 1..MAX_TARGETS || media && recipients.length() != 1) return null
         val rows = (0 until recipients.length()).map { Seat.parse(recipients.getJSONArray(it)) }
         if (rows.map { it.id }.distinct().size != rows.size || rows.any { it.id == from.id }) return null
         val mine = rows.singleOrNull { it.id == transport.local } ?: return null
@@ -413,8 +447,10 @@ internal class MessengerConferenceProof internal constructor(
     }
 
     private suspend fun deliver(event: Event, onKey: (String, String, JSONObject) -> Unit) {
-        authenticate(event, media = true) ?: return
-        val upstream = JSONObject(event.body.toString()).apply { remove(CONFERENCE_BINDING) }
+        if (roster()?.seats?.containsKey(event.sender) != true || !active || !permitted()) return
+        val body = protection.open(event.sender, event.body.getJSONObject("packet")) ?: return
+        authenticate(Event(event.sender, body), media = true) ?: return
+        val upstream = JSONObject(body.toString()).apply { remove(CONFERENCE_BINDING) }
         synchronized(lock) { if (active && permitted()) onKey(event.sender.user, event.sender.device, upstream) }
     }
 

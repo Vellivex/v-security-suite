@@ -27,6 +27,9 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.launch
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import kotlinx.coroutines.flow.collectLatest
 
 private val clock = DateTimeFormatter.ofPattern("HH:mm")
 private val dayTime = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm z")
@@ -34,6 +37,20 @@ private val dayTime = DateTimeFormatter.ofPattern("EEE d MMM yyyy, HH:mm z")
 private class SendTime(start: LocalDateTime) {
     var date by mutableStateOf(start.toLocalDate().toString())
     var time by mutableStateOf(clock.format(start))
+}
+
+@Composable
+internal fun EncryptionOutboxButton(repository: MatrixRepository, owner: String, roomId: String, review: () -> Unit) {
+    var status by remember(repository, owner, roomId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(repository, owner, roomId) {
+        ScheduledStorage.revisions.collectLatest {
+            status = try { encryptionQueueLabel(repository.waitingForEncryption(owner, roomId)) }
+                catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (_: Exception) { "Couldn’t read queued messages · Review" }
+        }
+    }
+    val label = status ?: return
+    TextButton(onClick = review, modifier = Modifier.fillMaxWidth()) { Text(label) }
 }
 
 @Composable
@@ -72,7 +89,8 @@ internal fun ScheduledMessagesDialog(
         entries = repository.scheduledTexts(owner)
         if (entries == null) note = "Could not read the schedule. Try again."
     }
-    AlertDialog(onDismissRequest = { if (!processing) back() }, title = {
+    AlertDialog(onDismissRequest = { if (!processing) back() },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn), title = {
         Text(if (edit == null) "Scheduled messages" else "Reschedule message")
     }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -104,20 +122,29 @@ internal fun ScheduledMessagesDialog(
                 Text("This phone must be online. Android may delay delivery. The message is held if recipients, verification or either timer change, if the shared timer can’t be checked, or if delivery is a day late.",
                     style = MaterialTheme.typography.bodySmall)
             } else {
-                Text("To schedule a new text, write it in a verified conversation first. Replies and tool packages cannot be scheduled.")
+                Text("To schedule a new text, write it in an encrypted conversation first. Replies and tool packages cannot be scheduled.")
             }
             if (edit != null) return@Column
             note?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             TextButton(enabled = !processing, onClick = { note = null; reload++ }) { Text("Refresh all scheduled texts") }
-            val queue = entries
+            val queue = entries?.sortedBy { if (it.waitingForEncryption) (if (it.room == currentRoom.id) 0 else 1) else 2 }
             if (queue?.isEmpty() == true) Text("Nothing scheduled on this phone.")
             queue?.forEach { item ->
                 val room = visibleRoom(item)
                 Text(room?.title ?: "Unavailable conversation", fontWeight = FontWeight.SemiBold)
                 if (room != null) Text(parseChatDisplay(item.body).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                Text(dayTime.format(Instant.ofEpochMilli(item.whenMillis).atZone(zone)))
+                val timeLabel = dayTime.format(Instant.ofEpochMilli(item.whenMillis).atZone(zone))
+                Text(if (item.waitingForEncryption) "Queued $timeLabel" else timeLabel)
+                if (item.waitingForEncryption && item.status == OutboxStatus.Pending) {
+                    val until = item.whenMillis + SCHEDULE_MAX_AGE
+                    val deadline = dayTime.format(Instant.ofEpochMilli(until).atZone(zone))
+                    Text(if (System.currentTimeMillis() >= until) "Held for review. The 24-hour wait has ended."
+                        else "Waiting for encryption. This phone can send automatically until $deadline. A change to recipients, keys or timers pauses delivery.")
+                }
                 when (item.status) {
-                    OutboxStatus.Held -> Text("Held for review. Cancel and schedule again after checking the recipients and timer.")
+                    OutboxStatus.Held -> Text(if (item.waitingForEncryption)
+                        "Held for review. Check the recipients, keys and timer before sending a new message."
+                        else "Held for review. Cancel and schedule again after checking the recipients and timer.")
                     OutboxStatus.Unconfirmed -> Text("Delivery unconfirmed. Check the chat before sending again.")
                     OutboxStatus.Pending -> if (room != null && item.canReschedule(System.currentTimeMillis())) {
                         TextButton(enabled = !processing, onClick = { note = null; editing = item }) { Text("Reschedule") }
@@ -131,7 +158,11 @@ internal fun ScheduledMessagesDialog(
                         processing = false
                         reload++
                     }
-                }) { Text(if (item.status == OutboxStatus.Unconfirmed) "Remove entry" else "Cancel scheduled message") }
+                }) { Text(when {
+                    item.status == OutboxStatus.Unconfirmed -> "Remove entry"
+                    item.waitingForEncryption -> "Cancel queued message"
+                    else -> "Cancel scheduled message"
+                }) }
             }
         }
     }, confirmButton = {

@@ -178,7 +178,7 @@ internal fun ChatSharingDialog(setting: ChatSharing, change: suspend (ChatSharin
                     }
                     Text("Everyone in this group can see encrypted confirmations from this phone, even in the background. This can reveal when you’re online. The server can see the timing of encrypted events. Only ordinary messages qualify. A confirmation covers arrival, never opening or playback. Check these settings again after a membership change.")
                 } else {
-                    Text("Delivery confirmations require a fully verified group of up to $GROUP_DELIVERY_LIMIT people with no pending invitations.")
+                    Text("Delivery confirmations require keys for every member, up to $GROUP_DELIVERY_LIMIT people, with no pending invitations.")
                 }
             }
             if (failed) Text("Could not save your settings. Try again.", Modifier.padding(top = 8.dp))

@@ -43,7 +43,8 @@ CONFERENCE_ROOM_EVENTS = frozenset({
     "m.rtc.notification", "org.matrix.msc4075.rtc.notification", "m.rtc.decline",
     "org.matrix.msc4310.rtc.decline", "io.element.call.reaction", "io.element.call.encryption_keys",
     "com.vellivex.conference.gesture.v1", "com.vellivex.conference.challenge.v1",
-    "com.vellivex.conference.response.v1",
+    "com.vellivex.conference.response.v1", "com.vellivex.conference.media.v2",
+    "com.vellivex.conference.challenge.v2", "com.vellivex.conference.response.v2",
 })
 
 

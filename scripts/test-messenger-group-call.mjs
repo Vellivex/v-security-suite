@@ -8,12 +8,15 @@ import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {randomBytes} from 'node:crypto';
 import {chromium} from 'playwright';
+import {library,media} from './messenger-call-worker.mjs';
 import {groupInvitation} from '../apps/messenger/android/app/src/main/assets/messenger-group-call/protocol.mjs';
 import {knownRoom,users,envelope} from '../tests/fixtures/group-call/fixture.mjs';
 
 const base=new URL('../apps/messenger/android/app/src/main/assets/messenger-group-call/',import.meta.url);
 const resources=new Map(await Promise.all(['protocol.mjs','mesh.mjs'].map(async file=>['/'+file,await readFile(new URL(file,base))])));
 resources.set('/controls.js',await readFile(new URL('../messenger-call/controls.js',base)));
+resources.set('/media.js',media);
+resources.set('/media-library.js',library);
 const server=createServer((req,res)=>{
   if(req.url==='/'){res.setHeader('Content-Type','text/html');res.end('<!doctype html><title>Local group-call fixture</title>');}
   else if(resources.has(req.url)){res.setHeader('Content-Type','text/javascript');res.end(resources.get(req.url));}
@@ -58,6 +61,7 @@ try {
     room.epoch=epoch;
     const invite={...groupInvitation(room,users[0],video),id};
     const announcement=envelope(users[0],room,invite);
+    const frameKeys=Object.fromEntries(users.map(user=>[user,randomBytes(32).toString('base64url')]));
     const cursors=users.map(()=>new Map(users.map(user=>[user,0])));
     try {
       const events=[];
@@ -73,6 +77,8 @@ try {
           assert.equal('sdp' in box,false);assert.ok(box.data.length<94_000);await rpc('send',id,i,{box});
         });
         await page.goto(origin);
+        await page.addScriptTag({url:origin+'/media-library.js'});
+        await page.addScriptTag({url:origin+'/media.js'});
         await page.addScriptTag({url:origin+'/controls.js'});
         const content=await page.evaluate(async ({announcement,room,user,device,video,relay,receiveOnly})=>{
           const {GroupCallSeat}=await import('/protocol.mjs');
@@ -81,6 +87,7 @@ try {
           const Native=window.RTCPeerConnection;
           window.RTCPeerConnection=class extends Native {
             constructor(opts){
+              if(opts.encodedInsertableStreams!==true)throw Error('Missing encoded frame protection');
               if(relay){
                 if(opts.iceServers.length!==1 || opts.iceTransportPolicy!=='relay' || JSON.stringify(opts.iceServers[0])!==JSON.stringify(relay))
                   throw Error('Missing local relay configuration');
@@ -101,9 +108,11 @@ try {
           const seat=await GroupCallSeat.accept(announcement,room,user,device,
             {microphone:true,camera:video&&!receiveOnly,stun:Boolean(relay),receiveOnly,muted:receiveOnly});
           window.fixture={seat,connections,tracks,watchers,room,captureCount:0,remote:new Map(),ended:false,activities:[],
-            init(){
+            init(keys){
               const f=window.fixture;
               f.mesh=new GroupCallMesh(seat,{mediaRelay:relay,relayOnly:Boolean(relay),
+                frameProtection:peer=>window.VellivexMedia([keys[user],keys[peer]],
+                  JSON.stringify(['Vellivex trio media 2',seat.contribution.context[1],[user,peer].sort()]),()=>f.mesh.stop()),
                 onActivity:(index,value)=>f.activities.push([index,value]),authority:{read:async()=>{
                   const lease=await window.fixtureLease();
                   if(lease.binding[1]!==f.room.epoch||lease.devices.length!==3)throw Error('Incomplete group authority');
@@ -128,7 +137,7 @@ try {
         const device={user:actual[0],device:actual[1],publicKey:actual[2],call:id};
         await page.evaluate(({event,device})=>fixture.seat.addVerifiedAcceptance(event,device,fixture.room),{event,device});
       }
-      await Promise.all(fixture.map(({page})=>page.evaluate(async()=>{fixture.init();await fixture.mesh.start();})));
+      await Promise.all(fixture.map(({page})=>page.evaluate(async keys=>{fixture.init(keys);await fixture.mesh.start();},frameKeys)));
       const deliverUntil=Date.now()+45_000;let connected=false, endpoints=[];
       while(Date.now()<deliverUntil){
         for(const [i,{page}] of fixture.entries()){

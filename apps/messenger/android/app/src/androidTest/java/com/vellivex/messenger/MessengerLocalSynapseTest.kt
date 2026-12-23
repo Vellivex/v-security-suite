@@ -97,8 +97,16 @@ class MessengerLocalSynapseTest {
             }
             assertTrue("Alice could not open the direct room", alice.openRoom(roomId))
             assertTrue("Bob could not open the direct room", bob.openRoom(roomId))
-            val refusedMessage = "refused sample $runId"
-            assertFalse("An unverified peer must not unlock sending", alice.sendMessage(refusedMessage))
+            awaitAutomaticContact(alice,roomId)
+            awaitAutomaticContact(bob,roomId)
+            val automaticMessage = "automatic sample $runId"
+            assertTrue(alice.sendMessage(automaticMessage))
+            awaitState(bob, "automatic message before optional verification") {
+                it.messages.any { row -> row.text == automaticMessage && row.automaticProtected &&
+                    row.delivery == MessengerDelivery.Received }
+            }
+            assertTrue(alice.state.value.selectedRoom?.automaticContactCheck == true)
+            assertTrue(bob.state.value.selectedRoom?.automaticContactCheck == true)
 
             val aliceUserId = requireNotNull(alice.state.value.userId)
             val leftCode = requireNotNull(alice.contactCode(aliceUserId, roomId, bobUserId)) { "Missing initiator contact code" }
@@ -110,8 +118,9 @@ class MessengerLocalSynapseTest {
             assertFalse(bob.rememberContactComparison(bobUserId, roomId, aliceUserId, leftCode))
             assertTrue(bob.rememberContactComparison(bobUserId, roomId, aliceUserId, rightCode))
             assertEquals(ContactComparison.Same, bob.state.value.selectedRoom?.contactComparison)
-            assertFalse("Saving a contact code must never approve SAS", bob.state.value.canSend)
-            assertFalse("Comparing a contact code must never approve SAS", alice.state.value.canSend)
+            assertFalse(bob.state.value.selectedRoom?.automaticContactCheck == true)
+            assertTrue("Saving a contact code must never approve SAS", bob.state.value.selectedRoom?.firstContact == true)
+            assertTrue("Comparing a contact code must never approve SAS", alice.state.value.selectedRoom?.firstContact == true)
             assertTrue(alice.contactCode(aliceUserId, roomId, aliceUserId) == null)
 
             compareSas(alice, bob, "first attempt")
@@ -121,23 +130,37 @@ class MessengerLocalSynapseTest {
             awaitState(alice, "Alice's rejected comparison") {
                 it.verification?.stage == MessengerVerificationStage.Failed
             }
-            assertFalse("Alice still trusts Bob after a rejected SAS", alice.state.value.selectedRoom?.peerVerified == true)
-            assertFalse("Bob still trusts Alice after a rejected SAS", bob.state.value.selectedRoom?.peerVerified == true)
+            for (client in listOf(alice,bob)) {
+                awaitState(client, "contact hold after rejected SAS") {
+                    !it.canSend && it.selectedRoom?.peerVerified == false &&
+                        it.selectedRoom?.contactComparison == ContactComparison.Disagreement
+                }
+            }
             val refusedAfterMismatch = "refused after rejected comparison $runId"
             assertFalse("Alice can send after a rejected SAS", alice.sendMessage(refusedAfterMismatch))
             assertFalse("Bob can send after a rejected SAS", bob.sendMessage(refusedAfterMismatch))
 
-            compareSas(bob, alice, "fresh reverse-direction attempt after rejection")
+            // A successful directory refresh must never silently clear a mismatch.
+            val checkedLeft = checkNotNull(alice.contactCode(aliceUserId,roomId,bobUserId))
+            val checkedRight = checkNotNull(bob.contactCode(bobUserId,roomId,aliceUserId))
+            assertEquals(ContactCodeResult.Match,checkedLeft.check(checkedRight.qr,checkedLeft))
+            assertFalse(alice.state.value.canSend)
+            assertFalse(bob.state.value.canSend)
+            assertTrue(alice.rememberContactComparison(aliceUserId,roomId,bobUserId,checkedLeft))
+            assertFalse(bob.state.value.canSend)
+            assertTrue(bob.rememberContactComparison(bobUserId,roomId,aliceUserId,checkedRight))
+            compareSas(bob, alice, "fresh reverse-direction attempt after explicit contact checks")
             // A delayed tap from an old dialog cannot confirm or cancel this new SDK request.
             val fresh = checkNotNull(alice.state.value.verification)
             alice.confirmVerification(rejected)
             alice.cancelVerification(rejected)
             assertTrue("A stale tap changed the new review", alice.state.value.verification === fresh)
-            assertFalse(alice.state.value.canSend)
+            assertTrue(alice.state.value.selectedRoom?.firstContact == true)
             confirmSas(alice, bob)
-            awaitState(alice, "Alice's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
-            val checkedRoom = requireNotNull(awaitState(alice, "Automatic local contact check") {
-                it.selectedRoom?.automaticContactCheck == true
+            val checkedRoom = requireNotNull(awaitState(alice, "Alice's verified room") {
+                it.canSend && it.selectedRoom?.firstContact == false &&
+                    it.selectedRoom?.contactComparison == ContactComparison.Same &&
+                    it.verification?.stage == MessengerVerificationStage.Done
             }.selectedRoom)
             assertFalse(bob.state.value.selectedRoom?.automaticContactCheck == true)
             val localCard = PrivateContact(requireNotNull(checkedRoom.contactKeyRevision).localReference(),
@@ -147,7 +170,8 @@ class MessengerLocalSynapseTest {
             assertEquals(localCard, checkedRoom.privateContact(requireNotNull(alice.readPersonalInbox(aliceUserId)).privateContacts))
             assertTrue(requireNotNull(bob.readPersonalInbox(bobUserId)).privateContacts.isEmpty())
             assertTrue(alice.savePersonalInbox(aliceUserId, original))
-            awaitState(bob, "Bob's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
+            awaitState(bob, "Bob's verified room") { it.canSend && it.selectedRoom?.firstContact == false &&
+                it.verification?.stage == MessengerVerificationStage.Done }
             assertEquals(leftCode.qr, alice.contactCode(aliceUserId, roomId, bobUserId)?.qr)
 
             bob.close()
@@ -196,7 +220,8 @@ class MessengerLocalSynapseTest {
                 it.messages.any { message -> message.id == received.id }
             }
             assertEquals(listOf(received.id), reopened.messages.filter { it.text == offlineMessage }.map { it.id })
-            assertFalse("A rejected pre-verification message was delivered", reopened.messages.any { it.text == refusedMessage })
+            assertTrue("The earlier protected message disappeared",
+                reopened.messages.any { it.text == automaticMessage && it.automaticProtected })
             assertFalse("A message rejected after SAS mismatch was delivered", reopened.messages.any { it.text == refusedAfterMismatch })
 
             // Simulate a previous confirmed directory conflict in this synthetic
@@ -330,8 +355,8 @@ class MessengerLocalSynapseTest {
             assertTrue(receiver.openRoom(roomId))
             compareSas(sender, receiver, "notification fixture")
             confirmSas(sender, receiver)
-            awaitState(sender, "verified notification sender") { it.canSend }
-            awaitState(receiver, "verified notification recipient") { it.canSend }
+            awaitState(sender, "verified notification sender") { it.canSend && it.selectedRoom?.firstContact == false }
+            awaitState(receiver, "verified notification recipient") { it.canSend && it.selectedRoom?.firstContact == false }
 
             fixture.signIn(otherPeer, otherAddress)
             fixture.createRecoveryFor(otherPeer).fill('\u0000')
