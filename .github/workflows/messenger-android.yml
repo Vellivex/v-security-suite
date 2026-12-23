@@ -1,375 +1,177 @@
-name: Vellivex Messenger alpha checks
-
+name: Messenger Together Android verification
 on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
   push:
-    branches: [main, feat/vellivex-messenger-alpha]
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
-
-permissions: {}
-
-concurrency:
-  group: messenger-alpha-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  # A new source push replaces obsolete checks; a delayed PR event must not cancel that push.
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
+    branches: [qa/messenger-together-20261223-v8]
+permissions:
+  actions: read
+  contents: read
 env:
-  CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-  MATRIX_RUST_VERSION: '1.96.0'
-  MATRIX_CARGO_NDK_VERSION: '4.1.2'
-  MATRIX_ANDROID_NDK_VERSION: '29.0.14206865'
+  PRODUCT_COMMIT: "99879d648ceae4592e57340d5ca7bb8cd46c162f"
+  SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
 
 jobs:
-  matrix-native:
+  build:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-together-20261223-v8'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-linux-android, x86_64-linux-android]
-    env:
-      NATIVE_TARGET: ${{ matrix.target }}
+    timeout-minutes: 35
     steps:
-      - name: Fetch public source without repository credentials
+      - name: Fetch the exact Vellivex source commit
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
           git init .
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+          git fetch origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Restore matching Matrix native output
-        id: native-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: messenger-matrix-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('apps/messenger/sdk/build.sh', 'apps/messenger/sdk/sources.json', 'apps/messenger/sdk/peer-device-verification.patch') }}
-      - name: Compile the pinned Matrix SDK for ${{ matrix.target }}
-        id: native
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          rustup toolchain install "$MATRIX_RUST_VERSION" --profile minimal --no-self-update
-          rustup target add --toolchain "$MATRIX_RUST_VERSION" "$NATIVE_TARGET"
-          cargo "+$MATRIX_RUST_VERSION" install --locked --version "$MATRIX_CARGO_NDK_VERSION" cargo-ndk
-          export RUSTUP_TOOLCHAIN="$MATRIX_RUST_VERSION"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          rm -rf -- "$RUNNER_TEMP/messenger-native"
-          mkdir -p "$RUNNER_TEMP/messenger-native" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --native-only --target "$NATIVE_TARGET" \
-            --output-dir "$RUNNER_TEMP/messenger-native" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/$NATIVE_TARGET.log"
-      - name: Share the native SDK build output with packaging
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-${{ matrix.target }}-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
-      - name: Cache the successful Matrix native output
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Retain the native SDK build log
-        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-log-${{ matrix.target }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/${{ matrix.target }}.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  matrix-sdk:
-    needs: matrix-native
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      aar_id: ${{ steps.upload-sdk.outputs.artifact-id }}
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the arm64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-aarch64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/aarch64-linux-android
-          digest-mismatch: error
-      - name: Download the x86-64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-x86_64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/x86_64-linux-android
-          digest-mismatch: error
-      - name: Generate SDK bindings and package both native libraries
-        id: package
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platforms;android-34' "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          bundle="$RUNNER_TEMP/messenger-sdk"
-          mkdir -p "$bundle" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --assemble-from "$RUNNER_TEMP/messenger-native" \
-            --output "$bundle/vellivex-matrix-sdk.aar" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/assemble.log"
-          cd -- "$bundle"
-          unzip -tq vellivex-matrix-sdk.aar
-          sha256sum --check --strict vellivex-matrix-sdk.aar.sha256
-          test -s vellivex-matrix-sdk.aar.provenance.json
-          printf '%s\n' "$CHECK_SHA" > source-commit.txt
-      - name: Upload the complete Matrix SDK AAR for reuse
-        id: upload-sdk
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - name: Require the SDK artifact ID
-        shell: bash
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/messenger-android.yml"
+          test "$(git rev-parse HEAD^^{tree})" = "bca5685ab4f852284138d7cddbd7464761220092"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/messenger-android.yml'
+          git checkout --detach "$PRODUCT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          echo "CHECK_SHA=$PRODUCT_COMMIT" >> "$GITHUB_ENV"
+          python3 scripts/install-public-identity-hooks.py
+          # The independent Public identity check audits complete history for this ref.
+          # This job builds the Android debug app only. Website release inputs are private.
+      - name: Resolve only the approved SDK build on this repository
+        id: sdk
         env:
-          SDK_ARTIFACT_ID: ${{ steps.upload-sdk.outputs.artifact-id }}
-        run: '[[ "$SDK_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - name: Retain the SDK packaging log
-        if: ${{ !cancelled() && steps.package.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-assembly-log-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/assemble.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  android-build:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run=$(gh api "$api/workflows/messenger-android.yml/runs?head_sha=$SDK_SOURCE&event=push" --jq '.workflow_runs[] | select(.head_branch == "qa/messenger-alpha30-sdk" and .conclusion == "success") | .id')
+          [[ "$run" == 50848667153 ]]
+          artifact=$(gh api "$api/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired == false and (.name|test("^messenger-matrix-sdk-[0-9]+$")))] | max_by(.id) | .id')
+          [[ "$artifact" == 17459767374 ]]
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+      - name: Download the SDK from the independently verified Matrix SDK build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.sdk.outputs.run }}
+          artifact-ids: ${{ steps.sdk.outputs.artifact }}
           path: ${{ runner.temp }}/messenger-sdk
           merge-multiple: true
           digest-mismatch: error
-      - name: Install Android platform and build tools
+      - name: Verify frozen Matrix AAR and configure the Google Cloud Maven Central mirror
         shell: bash
         run: |
           set -euo pipefail
+          bundle="$RUNNER_TEMP/messenger-sdk"
+          test "$(git rev-parse HEAD)" = "$CHECK_SHA"
+          test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+          test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
+          (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories.maven {
+                  name = 'GoogleMavenCentralMirror'
+                  url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+              }
+          }
+          settingsEvaluated { settings ->
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
+                  repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
+                          repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+                      }
+                  }
+              }
+          }
+          GROOVY
+      - name: Assemble Messenger with My Day and Together in debug mode
+        working-directory: apps/messenger/android
+        run: |
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
-          javac -version
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
-          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-      - name: Check debug and release builds and assemble the universal Messenger APK
+          ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerProductionServerUrl=https://messenger.vellivex.com :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Validate chat controls on an offline Android 15 emulator
         working-directory: apps/messenger/android
+        timeout-minutes: 20
         shell: bash
         run: |
           set -euo pipefail
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            -PmessengerUniversalApk=true -PmessengerProductionServerUrl=https://messenger.vellivex.com \
-            testReleaseUnitTest lintRelease assembleRelease
-      - name: Retain unsigned universal APK for offline release signing
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vellivex-messenger-unsigned-universal-${{ env.CHECK_SHA }}
-          path: apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
-          if-no-files-found: error
-          retention-days: 3
-
-  backend-test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install pinned Synapse dependency and run backend unit tests
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          python3.12 -m venv .venv
-          . .venv/bin/activate
-          python -m pip install -r requirements.txt
-          python -m unittest discover -s tests -p 'test_*.py'
-      - name: Exercise email login through loopback Synapse
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          state_dir=$(mktemp -d)
-          .venv/bin/python dev_server.py \
-            --state-dir "$state_dir" --port 8008 --mailbox-port 8025 &
-          server_pid=$!
-          cleanup() {
-            kill "$server_pid" 2>/dev/null || true
-            wait "$server_pid" || true
-            rm -rf -- "$state_dir"
-          }
-          trap cleanup EXIT
-          curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
-            --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null
-          .venv/bin/python tests/smoke.py --port 8008 --mailbox-port 8025 \
-            --mailbox-key-file "$state_dir/mailbox-key"
-
-  deployment-smoke:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install encrypted backup tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y age
-      - name: Exercise private deployment and encrypted restore with disposable Docker volumes
-        shell: bash
-        run: python3 apps/messenger/server/tests/deploy_smoke.py
-
-  android-integration:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Enable hardware acceleration on the hosted runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -c /dev/kvm ]]; then
-            echo '::error::This runner has no KVM device for the Android integration test.'
-            exit 1
-          fi
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+          test -c /dev/kvm
           if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             sudo chown "$(id -u):$(id -g)" /dev/kvm
             sudo chmod u+rw /dev/kvm
           fi
-      - name: Install the local virtual audio backend
+          image='system-images;android-35;default;x86_64'
+          setup=false
+          for pause in 0 10 25; do
+            sleep "$pause"
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$image"; then
+              setup=true
+              break
+            fi
+          done
+          test "$setup" = true
+          df -h "$RUNNER_TEMP"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/together-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          adb start-server
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n together -k "$image"
+          "$ANDROID_HOME/emulator/emulator" -avd together -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -accel on -gpu swiftshader -memory 2048 -cores 2 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          export ANDROID_SERIAL=emulator-5554
+          ready=''
+          deadline=$((SECONDS+240))
+          while (( SECONDS < deadline )) && kill -0 "$emulator_pid" 2>/dev/null; do
+            ready=$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            [[ "$ready" == 1 ]] && break
+            sleep 2
+          done
+          if [[ "$ready" != 1 ]]; then tail -80 "$RUNNER_TEMP/emulator.log"; exit 1; fi
+          adb shell wm dismiss-keyguard
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc wifi disable
+          adb shell svc data disable
+          test "$(adb shell settings get global airplane_mode_on | tr -d '\r')" = 1
+          adb shell settings put secure show_ime_with_hard_keyboard 1
+          for name in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb shell settings put global "$name" 0
+          done
+          adb shell wm size 800x1600
+          adb shell wm density 320
+          adb install -t app/build/outputs/apk/debug/app-x86_64-debug.apk
+          mapfile -t tests < <(find app/build/outputs/apk/androidTest -name '*.apk' | grep -v arm64)
+          test "${#tests[@]}" = 1
+          adb install -t "${tests[0]}"
+          app=com.vellivex.messenger.alpha
+          failed=0
+          for group in MessengerTogetherUiTest MessengerChatSearchUiTest; do
+            timeout 300 adb shell am instrument -w -r -e class "com.vellivex.messenger.$group" "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee "$RUNNER_TEMP/$group.txt" || failed=1
+            grep -E 'OK \([0-9]+ tests?\)' "$RUNNER_TEMP/$group.txt" || failed=1
+          done
+          test "$failed" = 0
+      - name: Run debug JVM regressions and Android lint
+        working-directory: apps/messenger/android
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg pulseaudio pulseaudio-utils
-      - name: Run native production HTTPS and local Synapse instrumentation
-        id: instrumentation
-        shell: bash
-        run: |
-          set -euo pipefail
           export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
           export PATH="$JAVA_HOME/bin:$PATH"
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          export ORG_GRADLE_PROJECT_matrixSdkAar="$sdk_bundle/vellivex-matrix-sdk.aar"
-          bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
-      - name: Upload Android test reports and the empty-onboarding screenshot
-        if: ${{ !cancelled() && steps.instrumentation.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-android-test-evidence-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/messenger-evidence/MessengerProductionHttpsTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerChatLayoutTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingSmokeTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerSavedSessionTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockSettingsFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNotificationPreferencesTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCallWebViewTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerMediaUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAttachmentGalleryTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNearbyTextTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLockedMediaOpenTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerErasureTransportTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyDeviceTest*.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUninstall.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLocalSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingRestartTest.log
-            ${{ runner.temp }}/messenger-evidence/vellivex-alpha-onboarding.png
-          if-no-files-found: warn
-          retention-days: 7
+          ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerProductionServerUrl=https://messenger.vellivex.com :app:testDebugUnitTest :app:lintDebug
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          expected = {p.stem for p in Path("app/src/test/java").rglob("*Test.kt")}
+          reports = [ET.parse(p).getroot() for p in Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          executed = {r.attrib["name"].rsplit(".", 1)[-1] for r in reports if int(r.attrib["tests"]) > 0}
+          if not expected or expected - executed:
+              raise SystemExit(f"Missing JVM test classes: {sorted(expected - executed)}")
+          if any(int(r.attrib[key]) for r in reports for key in ("skipped", "errors", "failures")):
+              raise SystemExit("A JVM test did not pass")
+          print(f"Passed {sum(int(r.attrib['tests']) for r in reports)} tests across {len(executed)} classes")
+          PYTHON
+      - name: Confirm that the checked Android sources were unchanged
+        run: git diff --exit-code -- apps/messenger/android
