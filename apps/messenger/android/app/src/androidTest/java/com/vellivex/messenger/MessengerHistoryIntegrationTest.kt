@@ -71,7 +71,13 @@ class MessengerHistoryIntegrationTest {
                         state.messages.any { it.attachment?.name == "sample.txt" }
                 }
             }
+            // The same live callback that rendered these events must suppress a
+            // matching backup copy before a timer can expire or a user unlocks it.
+            val hidden = requireNotNull(source.restoredGuard.value?.hiddenFor(owner, store, room))
+            assertTrue(received.messages.first { it.text == timed }.id in hidden)
+            assertTrue(received.messages.first { it.attachment?.name == "temporary.txt" }.id in hidden)
             source.closeRoom()
+            assertNull(source.restoredGuard.value)
             verifyPortableBackup(source, owner, room, received.messages.first { it.text == regular },
                 received.messages.first { it.text == timed },
                 received.messages.first { it.attachment?.name == "temporary.txt" })

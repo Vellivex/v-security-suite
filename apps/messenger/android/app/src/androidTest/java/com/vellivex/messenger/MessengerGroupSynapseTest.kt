@@ -369,12 +369,23 @@ class MessengerGroupSynapseTest {
             .messages.single { it.text == ephemeral }
         assertEquals(timed.timestampMillis + ChatExpiry.Hour.millis, timed.expiresAt)
         assertFalse("Do not duplicate timed content into another chat", alice.forwardMessage(group, timed.id, aliceBob))
+        // Reuse the existing group and document. Keep individual incoming
+        // rules separate from the sender's enforced cross-device limit.
+        val sharedLimit = requireNotNull(ChatExpiry.fromMillis(900_000L))
+        delay(10_500L) // Allow the creator's notice and room-state write.
+        assertTrue(alice.setSharedTimer(alice.userId, group, ChatTimerChoice(sharedLimit)))
+        bob.awaitSharedDuration(group, sharedLimit)
         val temporary = "private,group\nsample,1\n".encodeToByteArray()
         assertTrue(bob.sendAttachment(group, "sample.csv", "text/csv", temporary, caption = ephemeral + " file",
             mediaExpiry = ChatExpiry.Hour))
         val file = alice.await("timed group document") { it.messages.any { m -> m.text == ephemeral + " file" } }
             .messages.single { it.text == ephemeral + " file" }
-        assertEquals(file.timestampMillis + ChatExpiry.Hour.millis, file.expiresAt)
+        assertEquals(file.timestampMillis + sharedLimit.millis, file.expiresAt)
+        val ownCopy = bob.await("sender copy of timed group document") { state ->
+            state.messages.any { it.id == file.id && it.own }
+        }.messages.single { it.id == file.id }
+        assertEquals(file.expiresAt, ownCopy.expiresAt)
+        assertFalse(ownCopy.canExportAttachment() || ownCopy.eligibleForHistory())
         assertFalse(file.canExportAttachment() || file.eligibleForHistory())
         assertFalse(alice.forwardMessage(group, file.id, aliceBob))
         val opened = requireNotNull(alice.readAttachment(group, file.id))
@@ -401,6 +412,24 @@ class MessengerGroupSynapseTest {
         assertTrue(carol.setIncomingMediaTimer(carol.userId, group, ChatTimerChoice(null)))
         assertEquals(read.expiresAt, carol.state.value.messages.single { it.id == timed.id }.expiresAt)
         assertEquals(limited.expiresAt, carol.state.value.messages.single { it.id == file.id }.expiresAt)
+        delay(10_500L)
+        assertTrue(alice.setSharedTimer(alice.userId, group, ChatTimerChoice(null)))
+        bob.awaitSharedDuration(group, null)
+        assertEquals(file.expiresAt, bob.state.value.messages.single { it.id == file.id }.expiresAt)
+    }
+
+    private suspend fun MatrixRepository.awaitSharedDuration(group: String, duration: ChatExpiry?) {
+        val synced = withTimeoutOrNull(40_000L) {
+            while (true) {
+                refreshSharedTimer(userId, group)
+                val room = state.value.selectedRoom
+                if (room?.id == group && !room.sharedTimerUnavailable &&
+                    room.sharedTextMillis == (duration?.millis ?: 0L)) break
+                delay(500L)
+            }
+            true
+        }
+        assertTrue("Group timer did not sync", synced == true)
     }
 
     private suspend fun checkGroupLeaveAndRejoin(

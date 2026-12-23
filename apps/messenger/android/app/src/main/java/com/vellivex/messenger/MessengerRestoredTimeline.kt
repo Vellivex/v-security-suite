@@ -65,6 +65,61 @@ internal fun HistoryIndex.chatRows(
 }
 
 /**
+ * The SDK can report edits and removals without ever exposing the original
+ * event to the UI. Record those IDs before any chat unlock, even if the list
+ * of visible messages is unchanged. A missing decryption key alone still
+ * permits the separately labelled, read-only backup copy.
+ *
+ * One writer under the open timeline's lock. No message bodies or media are
+ * retained. Exceeding either bound disables the overlay for this visit.
+ */
+internal class RestoredCopyGuard(private val owner: String, private val store: String, private val room: String) {
+    private val hidden = hashSetOf<String>()
+    private var characters = 0
+    private var failed = false
+    private var published = Snapshot(owner, store, room, emptySet())
+
+    fun observe(id: String, unavailableKeys: Boolean, edited: Boolean, message: MessengerMessage?) {
+        if (unavailableKeys || (!edited && message != null && !message.edited &&
+            message.eligibleForHistory() && !message.waitingForRead && message.openWindowMillis == 0L)) return
+        remove(id)
+    }
+
+    fun remove(id: String) {
+        // Only valid archive event identifiers can collide.
+        if (failed || !id.startsWith('$') || id.length !in 2..512 || id in hidden) return
+        if (hidden.size >= 50_000 || characters + id.length > 2_000_000) {
+            fail()
+            return
+        }
+        hidden.add(id)
+        characters += id.length
+    }
+
+    fun fail() {
+        failed = true
+        hidden.clear()
+    }
+
+    fun snapshot(): Snapshot {
+        val before = published.hiddenFor(owner, store, room)
+        if (before != null && (failed || before.size != hidden.size)) {
+            published = Snapshot(owner, store, room, if (failed) null else hidden.toSet())
+        }
+        return published
+    }
+
+    internal class Snapshot(
+        private val owner: String, private val store: String, private val room: String,
+        private val hidden: Set<String>?,
+    ) {
+        fun hiddenFor(account: String, currentStore: String?, selected: String): Set<String>? =
+            if (account == owner && currentStore == store && selected == room) hidden else null
+        override fun toString() = "RestoredCopyGuard.Snapshot(private)"
+    }
+}
+
+/**
  * Build this index once off the main thread. The lazy list can then address the
  * first or last of 50,000 archived rows without rebuilding 50,000 bubbles for each
  * receipt, edit or live reply. A live timeline is never reordered, even if the
@@ -88,7 +143,8 @@ internal class RestoredTimelineRows(
         }
     }
 
-    fun merge(live: List<MessengerMessage>, seen: Set<String> = emptySet()): List<ChatTimelineItem> {
+    fun merge(live: List<MessengerMessage>, seen: Set<String> = emptySet(),
+        hiddenBySdk: Set<String> = emptySet()): List<ChatTimelineItem> {
         if (positions.isEmpty()) return live.map { ChatTimelineItem.Live(it) }
         val suppressed = hashSetOf<Int>()
         fun suppress(id: String) {
@@ -96,6 +152,7 @@ internal class RestoredTimelineRows(
             if (id.startsWith("restored:")) positions[id.removePrefix("restored:")]?.let { suppressed.add(it) }
         }
         seen.forEach(::suppress)
+        hiddenBySdk.forEach(::suppress)
         live.forEach { suppress(it.id) }
         val hidden = suppressed.toIntArray().apply { sort() }
         val messages = live.map { ChatTimelineItem.Live(it) }
@@ -191,12 +248,19 @@ private fun ChatSearchFilter.acceptsCopy(line: HistoryLine, account: String?): B
 
 internal fun searchChatTimeline(
     timeline: List<ChatTimelineItem>, account: String?, query: String, filter: ChatSearchFilter,
-    checkActive: () -> Unit = {},
+    restoredOnly: Boolean = false, checkActive: () -> Unit = {},
 ): List<ChatTimelineItem> {
     val needle = query.trim()
-    if (needle.isEmpty() && filter == ChatSearchFilter.All) return emptyList()
-    val live = timeline.mapNotNull { (it as? ChatTimelineItem.Live)?.message }
-    val ids = searchChatMessages(live, needle, filter, checkActive).mapTo(hashSetOf()) { it.id }
+    if (!restoredOnly && needle.isEmpty() && filter == ChatSearchFilter.All) return emptyList()
+    // Use only the final authorised timeline, including its live-event exclusions.
+    // A backup-only search never reads the archive separately or requests SDK pages.
+    val ids = if (restoredOnly) emptySet() else {
+        val live = timeline.mapNotNull {
+            checkActive()
+            (it as? ChatTimelineItem.Live)?.message
+        }
+        searchChatMessages(live, needle, filter, checkActive).mapTo(hashSetOf()) { it.id }
+    }
     return timeline.asReversed().filter { item ->
         checkActive()
         when (item) {

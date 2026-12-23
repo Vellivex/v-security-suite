@@ -60,20 +60,25 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
     val keyboard = LocalFocusManager.current
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(ChatSearchFilter.All) }
+    // If a live update removes the last restored match, keep the user's
+    // chosen scope until explicitly changed. Never fall back to live results.
+    var restoredOnly by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
+    val hasRestored = messages.size > state.messages.size
     var filtersOpen by remember { mutableStateOf(false) }
     var resultsOpen by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var history by remember { mutableStateOf(EarlierSearchResult.More) }
     var revision by remember { mutableIntStateOf(0) }
-    var selectedId by remember(query, filter) { mutableStateOf<String?>(null) }
-    var matches by remember(query, filter, messages) { mutableStateOf<List<ChatTimelineItem>?>(null) }
-    val searching = query.isNotBlank() || filter != ChatSearchFilter.All
+    var selectedId by remember(query, filter, restoredOnly) { mutableStateOf<String?>(null) }
+    var matches by remember(query, filter, messages, restoredOnly) { mutableStateOf<List<ChatTimelineItem>?>(null) }
+    val searching = restoredOnly || query.isNotBlank() || filter != ChatSearchFilter.All
     LaunchedEffect(Unit) { focus.requestFocus() }
-    LaunchedEffect(query, filter, messages) {
+    LaunchedEffect(query, filter, messages, restoredOnly) {
         val needle = query
         val scope = filter
+        val copies = restoredOnly
         matches = withContext(Dispatchers.Default) {
-            searchChatTimeline(messages, state.userId, needle, scope) { ensureActive() }
+            searchChatTimeline(messages, state.userId, needle, scope, restoredOnly = copies) { ensureActive() }
         }
     }
     val hits = matches.orEmpty()
@@ -129,8 +134,11 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
             Box {
                 TextButton(onClick = { filtersOpen = true }, modifier = Modifier.semantics {
                     contentDescription = "Filter conversation search"
-                }) { Text(filter.label + " ▾") }
+                }) { Text((if (restoredOnly) "Restored · " else "") + filter.label + " ▾") }
                 DropdownMenu(filtersOpen, onDismissRequest = { filtersOpen = false }, containerColor = VxRaised) {
+                    if (hasRestored || restoredOnly) DropdownMenuItem(colors = vxMenuItemColors(),
+                        text = { Text(if (restoredOnly) "Include live messages" else "Restored messages only") },
+                        onClick = { restoredOnly = !restoredOnly; filtersOpen = false; keyboard.clearFocus() })
                     for (option in ChatSearchFilter.entries) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(option.label) },
                         onClick = { filter = option; filtersOpen = false; keyboard.clearFocus() })
                 }
@@ -147,7 +155,7 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
                 } else Text(if (matches == null) "Searching…" else "No matches")
             } else Text("Search loaded messages or choose a filter", style = MaterialTheme.typography.labelSmall)
         }
-        if (searching) when (history) {
+        if (searching && !restoredOnly) when (history) {
             EarlierSearchResult.Start -> Text("Start of conversation reached", style = MaterialTheme.typography.labelSmall)
             EarlierSearchResult.Limit -> Text("Search limit reached · 5,000 messages", style = MaterialTheme.typography.labelSmall)
             else -> Row(Modifier.fillMaxWidth(), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween) {

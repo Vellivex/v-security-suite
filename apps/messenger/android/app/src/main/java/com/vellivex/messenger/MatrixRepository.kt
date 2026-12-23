@@ -128,6 +128,8 @@ class MatrixRepository internal constructor(
     internal val alertSync: StateFlow<AlertSyncHealth> = mutableAlertSync.asStateFlow()
     private val mutableBlockSync = MutableStateFlow(BlockSyncStatus())
     internal val blockSync: StateFlow<BlockSyncStatus> = mutableBlockSync.asStateFlow()
+    private val mutableRestoredGuard = MutableStateFlow<RestoredCopyGuard.Snapshot?>(null)
+    internal val restoredGuard = mutableRestoredGuard.asStateFlow()
     private val mutableBackgroundMessageEvents =
         MutableSharedFlow<VerifiedMessageEvent>(extraBufferCapacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -1033,7 +1035,10 @@ class MatrixRepository internal constructor(
     internal suspend fun sendProfileUpdate(owner: String, audience: MessengerRoom, copy: ProfileCopy): Boolean =
         mediaTransfer(false, "Could not share your profile. Check your connection and verified contact.") {
             val c = operation<Connection?>(null, "Review your profile and verify this contact first.") {
-                safetySession(owner).also { checkProfileRecipient(it, owner, audience, copy) }
+                safetySession(owner).also {
+                    checkProfileRecipient(it, owner, audience, copy)
+                    if (copy.photo.isNotEmpty()) requireUntimedMediaCopy(it, audience)
+                }
             } ?: return@mediaTransfer false
             val label = copy.label(owner)
             require(label.encodeToByteArray().size in 1..1024)
@@ -1054,6 +1059,8 @@ class MatrixRepository internal constructor(
             }
             content.put(PROFILE_SHARE_FIELD, true)
             operation(false, "Review the conversation and your saved profile before sharing again.") {
+                if (connection !== c) fail("The signed-in account changed.")
+                if (copy.photo.isNotEmpty()) requireUntimedMediaCopy(c, audience)
                 val lifetime = if (copy.photo.isEmpty()) outgoingTextTimer(c, audience) else null
                 val outgoing = lifetime?.let { timedTextContent(label, it).put(PROFILE_SHARE_FIELD, true) } ?: content
                 checkProfileRecipient(c, owner, audience, copy)
@@ -1427,6 +1434,7 @@ class MatrixRepository internal constructor(
                     val info = requireRoom(c, destinationId).use { room -> roomSnapshot(c, room) }
                         ?.takeIf { it.isForwardDestination(roomId) } ?: fail("Choose another verified conversation.")
                     checkCanSendTo(c, info, requireJoinedPeer = true)
+                    if (attachment != null) requireUntimedMediaCopy(c, info)
                     Triple(c, slot, info)
                 } ?: return@mediaTransfer false
                 val (c, slot, destination) = target
@@ -1443,6 +1451,7 @@ class MatrixRepository internal constructor(
                     if (connection !== c || opened !== slot || state.value.messages.none { it == message && it.canForward() })
                         fail("The original conversation changed.")
                     requireMediaSend(c, slot)
+                    if (attachment != null) requireUntimedMediaCopy(c, destination)
                     val duration = if (attachment == null) outgoingTextTimer(c, destination) else null
                     val outgoing = duration?.let { timedTextContent(message.text, it).put(FORWARDED_FIELD, true) } ?: content
                     checkCanSendTo(c, destination, requireJoinedPeer = true)
@@ -1727,6 +1736,14 @@ class MatrixRepository internal constructor(
             true
         }
 
+    // Profile-photo and forwarded-media controls cannot be added to the
+    // strict timed envelope. Do not silently strip them or send a permanent copy.
+    private suspend fun requireUntimedMediaCopy(c: Connection, destination: MessengerRoom) {
+        if (state.value.connection != MessengerConnection.Synced ||
+            sharedTextTimer(c, destination)?.duration != null)
+            fail("Check the shared timer. Send the file as a new attachment in that chat.")
+    }
+
     /** Upload only ciphertext outside the repository lock. The decryption key leaves this device
      * in the encrypted room event after a second check of the exact room, roster and session. */
     internal suspend fun sendAttachment(
@@ -1739,11 +1756,8 @@ class MatrixRepository internal constructor(
         val meta = attachmentMetadata(name, mimeType, bytes.size.toLong(), voiceNote, durationMillis)
         require(caption.encodeToByteArray().size <= 1024)
         require(!viewOnce || (meta.allowsViewOnce() && caption.isEmpty()))
-        require(mediaExpiry == null || (!viewOnce && meta.supportsMediaTimer()))
-        // Recheck the actual send buffer, even if review already showed a page.
-        if (mediaExpiry != null && meta.kind == MessengerAttachmentKind.File)
-            require(privateDocumentReady(meta, bytes, null))
-        val target = operation<Pair<Connection, OpenTimeline>?>(null, "Verify the conversation before attaching a file.") {
+        val target = operation<Triple<Connection, OpenTimeline, SharedMediaLimit>?>(
+            null, "Verify the conversation before attaching a file.") {
             val c = requireConnection()
             val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the conversation first.")
             require(!viewOnce || !slot.room.selfNotes)
@@ -1759,9 +1773,16 @@ class MatrixRepository internal constructor(
                     separateCopy.peerId != slot.ownUserId && separateCopy.peerId != slot.room.peerId)
                 checkCanSendTo(c, separateCopy, requireJoinedPeer = true)
             }
-            c to slot
+            val destination = separateCopy ?: slot.room
+            val shared = sharedTextTimer(c, destination)?.duration
+            val limit = SharedMediaLimit.beforeUpload(destination.id, meta, viewOnce, mediaExpiry, shared)
+                ?: fail("The shared timer requires an attachment that can disappear. Review the file and viewing options.")
+            Triple(c, slot, limit)
         } ?: return@mediaTransfer false
-        val (c, slot) = target
+        val (c, slot, checked) = target
+        // Recheck the actual send buffer, including limits discovered at send time.
+        if (checked.duration != null && meta.kind == MessengerAttachmentKind.File)
+            require(privateDocumentReady(meta, bytes, null))
         val epoch = if (viewOnce) {
             val session = c.client.session()
             viewOnceRequest(session, auth.checkedBaseUrl(session.homeserverUrl), JSONObject().put("action", "epoch")).getString("epoch")
@@ -1775,12 +1796,18 @@ class MatrixRepository internal constructor(
         }
         operation(false, "Could not send the attachment. Verify the conversation and try again.") {
             if (connection !== c || opened !== slot) fail("The conversation changed during upload.")
+            val destination = separateCopy ?: slot.room
+            if (state.value.connection != MessengerConnection.Synced) fail("Reconnect before sending an attachment.")
+            val finalLimit = checked.recheck(destination.id, sharedTextTimer(c, destination)?.duration)
+                ?: fail("The shared timer changed during upload. Review this attachment again.")
+            // The timer lookup may suspend. Recheck authorisation before releasing the key.
             requireMediaSend(c, slot)
             val file = upload.fileAt(url)
             check(MatrixMediaFile.parse(file, c.client.userIdServerName()) != null)
+            val lifetime = finalLimit.duration
             val content = when {
                 epoch != null -> viewOnceContent(meta, file, epoch)
-                mediaExpiry != null -> timedMediaContent(meta, caption, file, mediaExpiry, c.client.userIdServerName())
+                lifetime != null -> timedMediaContent(meta, caption, file, lifetime, c.client.userIdServerName())
                 else -> mediaContent(meta, caption, file)
             }
             if (separateCopy != null) checkCanSendTo(c, separateCopy, requireJoinedPeer = true)
@@ -4078,6 +4105,7 @@ class MatrixRepository internal constructor(
         // Use the same bounded window before the SDK delivers its first update.
         // Opening a result never asks the server for older pages.
         slot.visibleLimit = depth.limit
+        slot.restoredGuard = RestoredCopyGuard(slot.ownUserId, c.storeId, slot.room.id)
         opened = slot
         try {
             slot.typingListener = room.subscribeToTypingNotifications(object : TypingNotificationsListener {
@@ -4113,8 +4141,15 @@ class MatrixRepository internal constructor(
                     TimelineDiff.PopFront -> slot.items.removeAt(0)
                     TimelineDiff.PopBack -> slot.items.removeAt(slot.items.lastIndex)
                     is TimelineDiff.Insert -> slot.items.add(diff.index.toInt(), readMessage(slot, diff.value))
-                    is TimelineDiff.Set -> slot.items[diff.index.toInt()] = readMessage(slot, diff.value)
-                    is TimelineDiff.Remove -> slot.items.removeAt(diff.index.toInt())
+                    is TimelineDiff.Set -> {
+                        val replacement = readMessage(slot, diff.value)
+                        val previous = slot.items.set(diff.index.toInt(), replacement)
+                        if (previous != null && previous.message.id != replacement?.message?.id)
+                            slot.restoredGuard?.remove(previous.message.id)
+                    }
+                    is TimelineDiff.Remove -> slot.items.removeAt(diff.index.toInt())?.let {
+                        slot.restoredGuard?.remove(it.message.id)
+                    }
                     is TimelineDiff.Truncate -> slot.items.subList(diff.length.toInt(), slot.items.size).clear()
                     is TimelineDiff.Reset -> {
                         slot.historyKeys?.clear()
@@ -4127,6 +4162,9 @@ class MatrixRepository internal constructor(
                     slot.historyRevision++
                     return
                 }
+                // A hidden event may be the only change. Publish it before
+                // dropping the old live item, including for an unchanged viewport.
+                mutableRestoredGuard.value = checkNotNull(slot.restoredGuard).snapshot()
                 val rendered = visibleMessages(slot)
                 // Timeline decryption can complete after the sync-only background callback.
                 rendered.asReversed().firstNotNullOfOrNull { message ->
@@ -4181,6 +4219,10 @@ class MatrixRepository internal constructor(
                     return
                 }
                 slot.closeOpening()
+                if (!slot.closed) slot.restoredGuard?.let {
+                    it.fail()
+                    mutableRestoredGuard.value = it.snapshot()
+                }
                 if (!slot.closed && state.value.selectedRoomId == slot.room.id) {
                     mutableState.update {
                         it.copy(messages = emptyList(), error = "Conversation updates could not load. Reopen the conversation.")
@@ -4458,7 +4500,17 @@ class MatrixRepository internal constructor(
                 delivery, media.meta, replyToId = replyToId, forwarded = forwarded), media.file)
         }
         try {
-            return decode()?.also { it.fromServer = event.isRemote }
+            val decoded = decode()?.also { it.fromServer = event.isRemote }
+            slot.restoredGuard?.let { guard ->
+                val id = (event.eventOrTransactionId as? EventOrTransactionId.EventId)?.eventId
+                    ?: (event.localSendState as? EventSendState.Sent)?.eventId
+                if (id != null) {
+                    val kind = (event.content as? TimelineItemContent.MsgLike)?.content?.kind
+                    guard.observe(id, kind is MsgLikeKind.UnableToDecrypt,
+                        (kind as? MsgLikeKind.Message)?.content?.isEdited == true, decoded?.message)
+                }
+            }
+            return decoded
         } finally {
             event.destroy()
         }
@@ -4559,6 +4611,7 @@ class MatrixRepository internal constructor(
         if (old != null) {
             synchronized(old) {
                 old.closed = true
+                mutableRestoredGuard.value = null
                 old.closeOpening()
                 old.expiryJob?.cancel()
                 old.items.clear()
@@ -5088,6 +5141,7 @@ class MatrixRepository internal constructor(
         var historyScan = false
         var historyKeys: HistoryKeyWait? = null
         var historyObserver: ((String) -> Unit)? = null
+        var restoredGuard: RestoredCopyGuard? = null
         fun historyReady(expectsEvents: Boolean) =
             historyKeys?.ready(expectsEvents, items.isNotEmpty()) ?: (!expectsEvents || items.isNotEmpty())
         @Volatile var historyRevision = 0L

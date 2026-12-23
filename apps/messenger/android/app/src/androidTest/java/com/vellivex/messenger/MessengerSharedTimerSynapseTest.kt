@@ -52,10 +52,31 @@ class MessengerSharedTimerSynapseTest {
                     .messages.single { it.text == "Timed reply" }
             }
             assertEquals(reply.timestampMillis + duration.millis, reply.expiresAt)
+            // An untimed selection from another client cannot override the room.
+            val picture = "synthetic photo".encodeToByteArray()
+            assertFalse(writer.sendAttachment(room, "payload.bin", "application/octet-stream", picture))
+            assertFalse(writer.sendAttachment(room, "photo.png", "image/png", picture, viewOnce = true))
+            assertTrue(writer.sendAttachment(room, "photo.png", "image/png", picture, caption = "Shared media"))
+            val copies = listOf(owner, writer).map { client ->
+                withTimeout(20_000) {
+                    client.state.first { it.messages.any { m -> m.text == "Shared media" } }
+                        .messages.single { it.text == "Shared media" }
+                }
+            }
+            assertTrue(copies.last().own)
+            assertFalse(copies.first().own)
+            assertEquals(copies.first().id, copies.last().id)
+            assertEquals(copies.first().expiresAt, copies.last().expiresAt)
+            for (item in copies) {
+                assertEquals(item.timestampMillis + duration.millis, item.expiresAt)
+                assertFalse(item.canForward() || item.canExportAttachment() || item.eligibleForHistory())
+            }
+            val sharedFileId = copies.first().id
             assertTrue(owner.setSharedTimer(creator, room, ChatTimerChoice(null)))
             withTimeout(35_000) {
                 for (client in listOf(owner, writer)) {
-                    client.state.first { it.messages.none { m -> m.id == target.id || m.id == reply.id } }
+                    client.state.first { it.messages.none { m -> m.id == target.id || m.id == reply.id || m.id == sharedFileId } }
+                    assertNull(client.readAttachment(room, sharedFileId))
                 }
             }
             // A per-upload timer must work independently of the shared text timer.
@@ -101,6 +122,8 @@ class MessengerSharedTimerSynapseTest {
             withTimeout(30_000) {
                 owner.state.first { it.messages.any { m -> m.text == "Persistent message" && m.expiresAt == null } }
             }
+            assertTrue(owner.state.value.messages.none { it.id == sharedFileId })
+            assertNull(owner.readAttachment(room, sharedFileId))
             assertTrue(owner.state.value.messages.none { it.id == timed.id })
             assertTrue(owner.state.value.messages.none { it.id == file.id })
             assertNull(owner.readAttachment(room, file.id))

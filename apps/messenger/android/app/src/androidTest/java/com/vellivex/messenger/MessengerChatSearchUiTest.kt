@@ -95,6 +95,41 @@ class MessengerChatSearchUiTest {
         compose.onNodeWithText("Write a message").assertIsDisplayed()
     }
 
+    @Test fun restoredOnlySearchStaysLocalAndDoesNotFallBackAfterRelock() {
+        val owner = "@me:test.invalid"
+        val peer = "@friend:test.invalid"
+        val room = MessengerRoom("!search:test.invalid", "Contact", peer, MessengerMembership.Joined, true, true)
+        val live = MessengerMessage("\$live", peer, "Example live", 20, false, MessengerDelivery.Received)
+        val archived = HistoryLine(room.id, "Contact", "\$copy", peer, 10, "Example backup")
+        val state = MessengerState(owner, rooms = listOf(room), selectedRoomId = room.id,
+            messages = listOf(live), connection = MessengerConnection.Synced, recovery = MessengerRecovery.Ready)
+        val rows = mutableStateOf(chatTimeline(state.messages, listOf(archived)))
+        val actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> },
+            earlier = { error("The backup filter may not request live pages") })
+        compose.setContent {
+            VxTheme {
+                Column {
+                    ChatSearchBar(state, actions, androidx.compose.foundation.lazy.rememberLazyListState(),
+                        androidx.compose.ui.unit.IntSize.Zero, rows.value) {}
+                }
+            }
+        }
+        fun waitFor(label: String) = compose.waitUntil(5_000L) {
+            compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Text, sender or filename").performTextInput("example")
+        waitFor("1 of 2")
+        compose.onNodeWithContentDescription("Filter conversation search").performClick()
+        compose.onNodeWithText("Restored messages only").performClick()
+        waitFor("1 of 1")
+        compose.onNodeWithContentDescription("Search earlier messages").assertDoesNotExist()
+        compose.runOnIdle { rows.value = chatTimeline(state.messages, emptyList()) }
+        waitFor("No matches")
+        compose.onNodeWithContentDescription("Filter conversation search").performClick()
+        compose.onNodeWithText("Include live messages").performClick()
+        waitFor("1 of 1")
+    }
+
     @Test fun olderSearchIsOptInAndPreviousPageContainsTheOriginalLiveResult() {
         val owner = "@me:test.invalid"
         val peer = "@other:test.invalid"

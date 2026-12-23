@@ -101,9 +101,11 @@ class MessengerMediaUiTest {
         }
         compose.onNodeWithText("Next").performClick()
         compose.onNodeWithText("Last row").assertIsDisplayed()
-        compose.onNodeWithText("Media timer · Off").performClick()
+        compose.onNodeWithText("Hide media after 37 seconds").performClick()
         compose.runOnIdle { assertNull(timer) }
-        compose.onNodeWithText("Use shared text timer · 37 seconds").performScrollTo().performClick()
+        compose.onNodeWithText("Off").assertDoesNotExist()
+        compose.onNodeWithText("1 hour").assertDoesNotExist()
+        compose.onNodeWithText("Use shared timer · 37 seconds").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(37_000L, timer?.millis) }
         compose.onNodeWithText("Save a copy…").assertDoesNotExist()
         compose.onNodeWithText("Previous").performClick()

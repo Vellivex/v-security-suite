@@ -86,6 +86,72 @@ class MessengerTimedMediaTest {
         assertNull(initialMediaTimer(off, timed.copy(sharedTimerUnavailable = true)))
     }
 
+    @Test fun sharedAttachmentLimitNeverGrowsWhileUploadingOrAcrossChoices() {
+        val room = "!chat:test.invalid"
+        val limits = listOf(null, duration, ChatExpiry.Hour, ChatExpiry.Week)
+        for (reviewed in limits) for (initial in limits) for (latest in limits) {
+            val before = requireNotNull(SharedMediaLimit.beforeUpload(room, meta(), false, reviewed, initial))
+            val after = requireNotNull(before.recheck(room, latest))
+            assertEquals(listOfNotNull(reviewed, initial).minByOrNull { it.millis }, before.duration)
+            assertEquals(listOfNotNull(reviewed, initial, latest).minByOrNull { it.millis }, after.duration)
+            assertNull(before.recheck("!different:test.invalid", latest))
+        }
+        val a = requireNotNull(SharedMediaLimit.beforeUpload(room, meta(), false, null, duration))
+        val b = requireNotNull(SharedMediaLimit.beforeUpload("!other:test.invalid", meta(), false, null, null))
+        assertEquals(duration, a.recheck(room, null)?.duration)
+        assertNull(requireNotNull(b.recheck("!other:test.invalid", null)).duration)
+    }
+
+    @Test fun incompatibleAttachmentsStopBeforeTheKeyCanBeReleased() {
+        val room = "!chat:test.invalid"
+        val file = meta("application/octet-stream")
+        for (m in listOf(file, meta("text/plain"), meta("application/pdf").copy(size = 100))) {
+            // All files need local validation before they can become timed.
+            val ordinary = requireNotNull(SharedMediaLimit.beforeUpload(room, m, false, null, null))
+            assertNotNull(ordinary.recheck(room, null))
+            assertNull(ordinary.recheck(room, duration))
+        }
+        assertNull(SharedMediaLimit.beforeUpload(room, file, false, null, duration))
+        assertNull(SharedMediaLimit.beforeUpload(room, file, false, duration, null))
+        assertNull(SharedMediaLimit.beforeUpload(room, meta(), true, null, duration))
+        assertNull(SharedMediaLimit.beforeUpload(room, meta(), true, duration, null))
+        assertNull(SharedMediaLimit.beforeUpload(room, meta("audio/ogg"), true, null, null))
+        assertNull(SharedMediaLimit.beforeUpload(room, meta().copy(viewOnce = true), false, null, null))
+        val once = requireNotNull(SharedMediaLimit.beforeUpload(room, meta(), true, null, null))
+        assertNotNull(once.recheck(room, null))
+        assertNull(once.recheck(room, duration))
+        val document = requireNotNull(SharedMediaLimit.beforeUpload(room, meta("text/plain"), false, null, ChatExpiry.Day))
+        assertEquals(duration, document.recheck(room, duration)?.duration)
+    }
+
+    @Test fun copiedGroupMediaHasOneDeadlineEvenAfterReopeningWithChangedRules() {
+        val id = "!group:test.invalid"
+        val room = MessengerRoom(id, "Group", null, MessengerMembership.Joined, encrypted = true,
+            peerVerified = true, isGroup = true, canReadHistory = true, members = List(100) {
+                MessengerGroupMember("@m$it:$server", MessengerMembership.Joined, true, "\$join$it")
+            })
+        val sender = room.members.first().userId
+        val checked = requireNotNull(SharedMediaLimit.beforeUpload(id, meta(), false, null, ChatExpiry.Hour))
+        val limit = requireNotNull(checked.recheck(id, duration)?.duration)
+        val raw = timedMediaContent(meta(), "sample", file(), limit, server).toString()
+        val deadline = 31_000L
+        for ((index, member) in room.members.withIndex()) {
+            val own = member.userId == sender
+            val value = requireNotNull(read(JSONObject(raw), at = 1000L + index))
+            assertEquals(deadline, value.expiresAt)
+            val item = MessengerMessage("\$id", sender, value.media.caption, 1000L, own,
+                if (own) MessengerDelivery.Sent else MessengerDelivery.Received,
+                value.media.meta, expiresAt = value.expiresAt)
+            val longer = IncomingTimers().changeMedia(id, ChatExpiry.Week, 1L).changeMedia(id, null, 2000L)
+            assertEquals(deadline, longer.applyDeadline(room, item, 2500L).expiresAt)
+            val shorter = IncomingTimers().changeMedia(id, ChatExpiry.fromMillis(2000L), 1L)
+            assertEquals(if (own) deadline else 3000L, shorter.applyDeadline(room, item, 2500L).expiresAt)
+            assertFalse(item.eligibleForHistory() || item.canForward() || item.canExportAttachment())
+        }
+        assertNull(read(JSONObject(raw), at = deadline))
+        assertNull(read(JSONObject(raw), at = deadline + 1))
+    }
+
     @Test fun extendedTextTypesUseOnlyStrictInertTextPages() {
         for (type in listOf("application/json", "application/yaml", "text/calendar", "text/vcard", "text/vtt",
             "application/x-subrip", "text/x-log")) {

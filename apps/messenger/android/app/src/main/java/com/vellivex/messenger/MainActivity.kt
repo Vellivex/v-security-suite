@@ -1742,7 +1742,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             onClick = { options = false; showFormatting = true })
                         if (activityRepository != null) HorizontalDivider(color = Muted.copy(alpha = 0.18f))
                         if (activityRepository != null && room.peerVerified && room.encrypted && !room.selfNotes)
-                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Shared text timer") },
+                            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Shared message timer") },
                                 onClick = { options = false; showSharedTimer = true })
                         if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Default timer for my texts") },
                             onClick = { options = false; showDefaultTimer = true })
