@@ -103,6 +103,37 @@ class MessengerNotificationPreferencesTest {
         assertEquals(0L, prefs.deliverySince(account, room))
     }
 
+    @Test fun onlyNewDeliveryConsentAdvancesPastTheNewestVisibleEvent() {
+        var now = 12_000L
+        val prefs = MessengerAlertPreferences(context, namespace) { now }
+        val direct = ChatSharing(delivery = true)
+        assertTrue(prefs.setChatSharing(account, room, direct, newestSeen = 12_500L))
+        assertEquals(12_501L, prefs.deliverySince(account, room))
+        assertEquals(0L, prefs.deliverySince(account, room, attachment = true))
+        now = 13_000L
+        val both = direct.copy(attachmentDelivery = true, typing = true)
+        assertTrue(prefs.setChatSharing(account, room, both, newestSeen = 13_500L))
+        assertEquals(12_501L, prefs.deliverySince(account, room))
+        assertEquals(13_501L, prefs.deliverySince(account, room, attachment = true))
+        val first = GroupDeliveryAudience(room, listOf(account to "\$join", "@bob:example.test" to "\$bob"))
+        val next = GroupDeliveryAudience(room, listOf(account to "\$join", "@bob:example.test" to "\$again"))
+        val group = ChatSharing(groupDelivery = true, groupAttachmentDelivery = true)
+        assertTrue(prefs.setChatSharing(account, room, group, first, newestSeen = 14_000L))
+        assertTrue(prefs.setChatSharing(account, room, group.copy(read = true), first, newestSeen = 14_500L))
+        for (file in listOf(false, true)) assertEquals(14_001L, prefs.deliverySince(account, room, file, first))
+        assertFalse(prefs.setChatSharing(account, room, group, next, newestSeen = Long.MAX_VALUE))
+        for (file in listOf(false, true)) assertEquals(0L, prefs.deliverySince(account, room, file, next))
+        assertTrue(prefs.setChatSharing(account, room, group, next, newestSeen = 15_000L))
+        for (file in listOf(false, true)) {
+            assertEquals(0L, prefs.deliverySince(account, room, file, first))
+            assertEquals(15_001L, reopenPrefs().deliverySince(account, room, file, next))
+        }
+        now = 0L
+        assertTrue(prefs.setChatSharing(account, room, ChatSharing(), newestSeen = Long.MAX_VALUE))
+        assertFalse(prefs.setChatSharing(account, room, direct))
+        assertEquals(ChatSharing(), reopenPrefs().chatSharing(account, room, next))
+    }
+
     @Test fun groupDeliveryDoesNotInheritOldSettingsOrConsentForAnotherRoster() {
         val prefs = reopenPrefs()
         val peer = "@bob:example.test"

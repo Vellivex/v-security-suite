@@ -424,7 +424,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     } catch (_: Exception) { 0L }
 
     @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing,
-        group: GroupDeliveryAudience? = null): Boolean {
+        group: GroupDeliveryAudience? = null, newestSeen: Long = 0L): Boolean {
         if (account.isBlank() || room.isBlank()) return false
         if (setting.sharesGroupDelivery && (group == null || group.room != room || !group.contains(account) ||
             setting.delivery || setting.attachmentDelivery)) return false
@@ -434,19 +434,21 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
             val edit = store.edit()
             if (setting.read) edit.putBoolean("read_$id", true) else edit.remove("read_$id")
             if (setting.typing) edit.putBoolean("typing_$id", true) else edit.remove("typing_$id")
-            if (!setting.delivery) edit.remove("delivery_$id")
-            else if (!store.contains("delivery_$id")) edit.putLong("delivery_$id", System.currentTimeMillis())
-            // Earlier releases only offered text delivery. Never infer consent for attachments from it.
-            if (!setting.attachmentDelivery) edit.remove("delivery_file_$id")
-            else if (!store.contains("delivery_file_$id")) edit.putLong("delivery_file_$id", System.currentTimeMillis())
+            // One boundary for newly granted options only. A failed commit may have
+            // changed the in-memory preferences, so never reuse those untrusted dates.
+            val since by lazy(LazyThreadSafetyMode.NONE) { prospectiveDeliveryStart(clock(), newestSeen) }
+            fun delivery(key: String, enabled: Boolean, renew: Boolean = false) {
+                if (!enabled) edit.remove(key)
+                else if (renew || sharingWriteFailed || !store.contains(key)) edit.putLong(key, since)
+            }
+            delivery("delivery_$id", setting.delivery)
+            delivery("delivery_file_$id", setting.attachmentDelivery)
             val audience = if (setting.sharesGroupDelivery)
                 token(account, requireNotNull(group).preferenceScope(), false) ?: return false else null
             val changed = audience != store.getString("delivery_roster_$id", null)
             if (audience == null) edit.remove("delivery_roster_$id") else edit.putString("delivery_roster_$id", audience)
-            if (!setting.groupDelivery) edit.remove("delivery_group_$id")
-            else if (changed || !store.contains("delivery_group_$id")) edit.putLong("delivery_group_$id", System.currentTimeMillis())
-            if (!setting.groupAttachmentDelivery) edit.remove("delivery_group_file_$id")
-            else if (changed || !store.contains("delivery_group_file_$id")) edit.putLong("delivery_group_file_$id", System.currentTimeMillis())
+            delivery("delivery_group_$id", setting.groupDelivery, changed)
+            delivery("delivery_group_file_$id", setting.groupAttachmentDelivery, changed)
             // SharedPreferences can change its in-memory copy even if the disk write fails.
             sharingWriteFailed = true
             sharingWriteFailed = !edit.commit()

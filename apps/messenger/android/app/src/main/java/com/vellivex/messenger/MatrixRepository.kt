@@ -3451,8 +3451,7 @@ class MatrixRepository internal constructor(
                     live.connection != MessengerConnection.Synced)) return@operation false
                 // Never move an already displayed message into the new interval if its
                 // server timestamp is ahead. Exclude SDK updates until the rule is durable.
-                val newest = slot.items.asSequence().filterNotNull().filter { it.visible && !it.message.own }
-                    .maxOfOrNull { it.message.timestampMillis } ?: 0L
+                val newest = slot.newestVisibleIncoming()
                 val now = System.currentTimeMillis()
                 val timers = if (media) policy.incomingTimers.changeMedia(roomId, choice.duration, now, newest)
                     else policy.incomingTimers.change(roomId, choice.duration, now, newest,
@@ -3566,8 +3565,21 @@ class MatrixRepository internal constructor(
             if (value.sharesGroupDelivery && (audience == null || audience != s.selectedRoom?.groupDeliveryAudience(account) ||
                 !s.canSend)) return@withLock false
             if ((value.delivery || value.attachmentDelivery) && s.selectedRoom?.peerId == null) return@withLock false
-            s.userId == account && s.selectedRoomId == id && !closed && erasure.permitsSessionAccess() &&
-                chatPrivacy.setChatSharing(account, id, value, audience)
+            if (s.userId != account || s.selectedRoomId != id || closed || !erasure.permitsSessionAccess())
+                return@withLock false
+            // Turning delivery off must not require a live timeline or a working clock.
+            if (!value.delivery && !value.attachmentDelivery && !value.sharesGroupDelivery)
+                return@withLock chatPrivacy.setChatSharing(account, id, value, audience)
+            val slot = opened ?: return@withLock false
+            synchronized(slot) {
+                val live = state.value
+                val room = live.selectedRoom ?: return@withLock false
+                if (slot.closed || opened !== slot || slot.ownUserId != account || slot.historyScan ||
+                    live.userId != account || room.id != id || room != s.selectedRoom || !slot.matches(room) ||
+                    closed || !erasure.permitsSessionAccess() || value.sharesGroupDelivery && !live.canSend)
+                    return@withLock false
+                chatPrivacy.setChatSharing(account, id, value, audience, newestSeen = slot.newestVisibleIncoming())
+            }
         }
     }
 
@@ -5165,6 +5177,11 @@ class MatrixRepository internal constructor(
         var listener: TaskHandle? = null
         var closed = false
         val items = mutableListOf<TimelineEntry?>()
+
+        // Call while holding this timeline's lock, through the durable preference write.
+        fun newestVisibleIncoming(): Long = items.asSequence().filterNotNull().filter { it.visible && !it.message.own }
+            .maxOfOrNull { it.message.timestampMillis } ?: 0L
+
         val pendingDecryptionSessions = linkedSetOf<String>()
         val retriedDecryptionSessions = mutableSetOf<String>()
     }

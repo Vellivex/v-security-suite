@@ -109,6 +109,26 @@ class MessengerDeviceDeliveryTest {
         assertTrue(queue.next().isEmpty())
     }
 
+    @Test fun delayedLiveEventsCannotCrossAnOptInBoundaryEvenWhenTheServerClockLeads() {
+        val audience = requireNotNull(group().groupDeliveryAudience(own))
+        for (roster in listOf(null, audience)) for (file in listOf(false, true)) {
+            val old = DeliveryCandidate(roster?.room ?: room.id, peer, id, 12_500L, attachment = file, group = roster)
+            assertTrue(old.current(12_000L, 12_000L))
+            val since = prospectiveDeliveryStart(12_000L, old.at)
+            assertEquals(12_501L, since)
+            assertFalse(old.current(since, 12_000L))
+            assertFalse(old.current(since, 12_800L))
+            assertFalse(old.copy(at = since).current(since, 12_000L))
+            assertTrue(old.copy(at = since).current(since, since))
+        }
+        assertEquals(12_000L, prospectiveDeliveryStart(12_000L, 11_000L))
+        assertEquals(12_001L, prospectiveDeliveryStart(12_000L, 12_000L))
+        assertEquals(42_001L, prospectiveDeliveryStart(12_000L, 42_000L))
+        for (invalid in listOf(-1L, 42_001L, Long.MAX_VALUE))
+            assertThrows(IllegalArgumentException::class.java) { prospectiveDeliveryStart(12_000L, invalid) }
+        assertThrows(IllegalArgumentException::class.java) { prospectiveDeliveryStart(0L, 0L) }
+    }
+
     @Test fun sharingIsIndependentAndOffByDefault() {
         assertFalse(ChatSharing().delivery)
         assertFalse(ChatSharing(read = true, typing = true).delivery)

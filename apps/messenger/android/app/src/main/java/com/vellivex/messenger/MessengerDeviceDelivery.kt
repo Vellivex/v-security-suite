@@ -8,6 +8,7 @@ private const val DEVICE_DELIVERY_BODY = "Device delivery confirmation"
 private const val DELIVERY_BATCH = 16
 private const val DELIVERY_QUEUE = 64
 private const val DELIVERY_AGE = 10L * 60 * 1000
+private const val DELIVERY_CLOCK_LEAD = 30_000L
 // Large rooms stagger their encrypted confirmations and batch multiple senders
 // only when the complete, individually approved membership is identical.
 internal const val GROUP_DELIVERY_LIMIT = GROUP_MAX_MEMBERS
@@ -114,6 +115,14 @@ internal fun MessengerRoom.groupDeliveryAudience(own: String?): GroupDeliveryAud
     return GroupDeliveryAudience(id, members.sortedBy { it.userId }.map { it.userId to requireNotNull(it.membershipEvent) })
 }
 
+// DeliveryCandidate.current accepts the boundary itself. A delayed event callback
+// must never acknowledge a row already visible when the user granted consent.
+internal fun prospectiveDeliveryStart(now: Long, newestSeen: Long): Long {
+    require(now > 0L && newestSeen >= 0L && newestSeen < Long.MAX_VALUE &&
+        newestSeen - now <= DELIVERY_CLOCK_LEAD)
+    return maxOf(now, newestSeen + 1L)
+}
+
 internal data class DeliveryCandidate(val room: String, val peer: String, val event: String, val at: Long,
     val attachment: Boolean = false, val revision: ContactKeyRevision? = null, val group: GroupDeliveryAudience? = null) {
     fun matchesKey(info: MessengerRoom): Boolean = group == null && !info.isGroup && room == info.id && peer == info.peerId && revision != null &&
@@ -124,7 +133,7 @@ internal data class DeliveryCandidate(val room: String, val peer: String, val ev
     else room == info.id && info.canPost && peer != own && group.contains(peer) && group == info.groupDeliveryAudience(own)
 
     fun current(since: Long, now: Long = System.currentTimeMillis()): Boolean =
-        since > 0 && now >= since && at >= since && at in (now - DELIVERY_AGE)..(now + 30_000L) &&
+        since > 0 && now >= since && at >= since && at in (now - DELIVERY_AGE)..(now + DELIVERY_CLOCK_LEAD) &&
             isDeliveredEventId(event)
 }
 
