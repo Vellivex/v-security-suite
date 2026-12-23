@@ -36,6 +36,7 @@ internal data class MessengerSafetyPolicy(
     val accountBlocks: AccountBlocks? = null,
     val incomingTimers: IncomingTimers = IncomingTimers(),
     val sharedTimers: Map<String, SharedTextTimer> = emptyMap(),
+    val sharedPeriods: Map<String, List<SharedTimerPeriod>> = emptyMap(),
 ) {
     // A remote unblock never removes a separate phone-only rule.
     val blocked = phoneUsers + accountBlocks?.users.orEmpty()
@@ -88,6 +89,7 @@ internal data class MessengerSafetyPolicy(
             }
             .put("groups", JSONArray(phoneGroups.toList())).put("times", times)
             .put("sharedTimers", packSharedTimers(sharedTimers))
+            .apply { if (sharedPeriods.isNotEmpty()) put("sharedPeriods", packSharedPeriods(sharedPeriods)) }
             .put("hidden", markers).put("incomingTimers", incomingTimers.encode())
             .apply { incomingTimers.mediaRules().takeIf { it.length() > 0 }?.let { put("incomingMediaTimers", it) } }
             .apply { incomingTimers.openingRules().takeIf { it.length() > 0 }?.let { put("incomingOpenWindows", it) } }
@@ -104,6 +106,7 @@ internal data class MessengerSafetyPolicy(
             fun ids(values: JSONArray) = (0 until values.length()).map { values.getString(it) }.toSet()
             val times = json.getJSONObject("times")
             val markers = json.getJSONObject("hidden")
+            val shared = unpackSharedTimers(json)
             return MessengerSafetyPolicy(
                 ids(json.getJSONArray("users")), ids(json.getJSONArray("groups")),
                 times.keys().asSequence().associateWith { times.getLong(it) },
@@ -112,7 +115,8 @@ internal data class MessengerSafetyPolicy(
                     AccountBlocks(ids(it.getJSONArray("users")), ids(it.getJSONArray("rooms")))
                 } else null,
                 incomingTimers = IncomingTimers.decode(json),
-                sharedTimers = unpackSharedTimers(json),
+                sharedTimers = shared,
+                sharedPeriods = unpackSharedPeriods(json, shared),
             )
         }
     }

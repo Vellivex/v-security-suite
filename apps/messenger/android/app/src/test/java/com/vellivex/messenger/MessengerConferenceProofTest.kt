@@ -27,6 +27,7 @@ class MessengerConferenceProofTest {
         var epoch = "RM_one"
         var clock = 0L
         var available = true
+        var beforeLease: () -> Unit = {}
         val sids = linkedMapOf(alice to "PA_a", bob to "PA_b")
         val leases = mutableMapOf<ConferenceDevice, Int>()
         val sent = mutableListOf<Packet>()
@@ -53,6 +54,7 @@ class MessengerConferenceProofTest {
             }
             val proof = MessengerConferenceProof(transport, room, {
                 leases[id] = (leases[id] ?: 0) + 1
+                beforeLease()
                 check(available)
                 JSONObject().put("epoch", epoch).put("devices", JSONArray().apply {
                     sids.forEach { (device, sid) ->
@@ -75,6 +77,44 @@ class MessengerConferenceProofTest {
         val member = "member-" + sender.device
         return JSONObject().put("room_id", room).put("member_id", member).put("keys", data).put("media_key", data)
             .put("member", JSONObject().put("claimed_device_id", sender.device).put("id", member))
+    }
+
+    @Test fun quickLostRosterReadUsesTheFreshMembershipAndKeepsTheOriginalDeadline() = runBlocking<Unit> {
+        Fixture(this).use { f ->
+            val a = f.attach(alice)
+            assertTrue(bob.user in requireNotNull(a.audience()).seats)
+            f.clock += 510
+            f.beforeLease = {
+                if (f.leases[alice] == 2) {
+                    f.sids.remove(bob)
+                    throw java.net.SocketException()
+                }
+            }
+            assertEquals(setOf(alice.user), requireNotNull(a.audience()).seats.keys)
+            assertEquals(3, f.leases[alice])
+            f.clock += 510
+            f.beforeLease = {
+                if (f.leases[alice] == 4) throw java.io.EOFException()
+                f.clock += 2_001
+            }
+            assertNull(a.audience())
+            assertEquals(5, f.leases[alice])
+        }
+    }
+
+    @Test fun missingPermissionOrSlowFailureCannotRetryARosterLookup() = runBlocking<Unit> {
+        for (revoked in listOf(false, true)) {
+            Fixture(this).use { f ->
+                var permitted = true
+                val a = f.attach(alice, permitted = { permitted })
+                f.beforeLease = {
+                    if (revoked) permitted = false else f.clock += 1_001
+                    throw java.io.EOFException()
+                }
+                assertNull(a.audience())
+                assertEquals(1, f.leases[alice])
+            }
+        }
     }
 
     @Test fun strictlyVerifiedNativeMetadataIsRequired() {

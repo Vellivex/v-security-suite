@@ -209,6 +209,30 @@ class MessengerCallLinksTest {
         assertEquals(20, CONFERENCE_LIMIT)
     }
 
+    @Test fun aThreePersonChatCanReviewASeparateConferenceButMustNotSwitchOrShareAutomatically() {
+        fun route(room: MessengerRoom, services: CallServices? = CallServices.Both, supported: Boolean = true) =
+            callOption(room, true, services, supported, relayOnly = true, relayOffered = false)
+        assertEquals(CallOption.ReviewConference, route(group))
+        assertFalse(route(group).mayShare)
+        assertTrue(group.mayReviewSeparateConference(CallServices.Both, true))
+        assertEquals(CallOption.Three, callOption(group, true, CallServices.Both, true, true, true))
+        assertEquals(CallOption.Checking, callOption(group, true, CallServices.Both, true, true, null))
+        assertEquals(CallOption.RelayUnavailable, route(direct))
+        assertEquals(CallOption.RelayUnavailable, route(group, CallServices.Unconfirmed))
+        assertEquals(CallOption.RelayUnavailable, route(group, supported = false))
+        for (service in listOf(null, CallServices.Three, CallServices.Unconfirmed, CallServices.Unreachable)) {
+            assertFalse(group.mayReviewSeparateConference(service, true))
+        }
+        for (room in listOf(direct, group.copy(hasConferenceCall = true), group.copy(canPost = false),
+            group.copy(canReadHistory = false), group.copy(peerVerified = false), group.copy(contactKeyChanged = true),
+            group.copy(members = members + members.first()), group.copy(members = members.dropLast(1)),
+            group.copy(members = members.dropLast(1) + members.last().copy(verified = false)),
+            group.copy(members = members.dropLast(1) + members.last().copy(membership = MessengerMembership.Invited)))) {
+            assertFalse(room.mayReviewSeparateConference(CallServices.Both, true))
+            assertNotEquals(CallOption.ReviewConference, route(room))
+        }
+    }
+
     @Test fun elapsedTimeUsesTheOriginalConnectionAndDoesNotWrapAtOneHour() {
         assertEquals("0:00", callTimeLabel(1000, 900))
         assertEquals("0:09", callTimeLabel(1000, 10_999))

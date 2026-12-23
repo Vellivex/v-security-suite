@@ -289,6 +289,28 @@ internal class RestoredHistoryExport(
 }
 
 internal class HistoryAlreadyCombined : IllegalStateException()
+internal class HistoryCopyConflict : IllegalStateException()
+
+// A chosen two-file merge explicitly prefers a local edit. When recovering a set,
+// never use the document provider's ordering or a filename date to guess which
+// version of a message or attachment is authoritative. Ignore title changes.
+private class HistoryIdentity(row: HistoryLine, strict: Boolean) {
+    private val sender = row.sender
+    private val time = row.time
+    private val body = if (strict) digest(row.body) else null
+    private val media = if (strict) row.attachment else null
+    private val bytes = if (strict) row.attachmentDigest else null
+
+    private fun digest(text: String): ByteArray {
+        val encoded = text.encodeToByteArray(throwOnInvalidSequence = true)
+        return try { MessageDigest.getInstance("SHA-256").digest(encoded) } finally { encoded.fill(0) }
+    }
+
+    fun matches(row: HistoryLine): Boolean =
+        sender == row.sender && time == row.time && (body == null ||
+            media == row.attachment && bytes.contentEquals(row.attachmentDigest) &&
+                MessageDigest.isEqual(body, digest(row.body)))
+}
 
 /**
  * Combine two authenticated snapshots inside the private store. The input files are read-only.
@@ -298,15 +320,24 @@ internal class HistoryAlreadyCombined : IllegalStateException()
 internal fun stageCombinedHistory(
     local: File, incoming: File, staged: File, owner: String, localCode: String, incomingCode: String,
     allowed: (HistoryLine) -> Boolean, active: () -> Unit,
+): HistoryIndex = stageHistorySet(local, staged, owner, localCode, incomingCode, 1, { incoming }, allowed, active)
+
+// Read one encrypted candidate at a time. The resolver can reuse the same temporary
+// file for each source. No index, attachment stream or file handle survives that step.
+internal fun stageHistorySet(
+    local: File?, staged: File, owner: String, outputCode: String, incomingCode: String,
+    incomingCount: Int, checkedFile: (Int) -> File,
+    allowed: (HistoryLine) -> Boolean, active: () -> Unit,
 ): HistoryIndex {
-    require(local.isFile && incoming.isFile && staged.isFile && staged.length() == 0L)
-    require(local.parentFile == staged.parentFile && incoming.parentFile == staged.parentFile)
-    val seen = hashMapOf<Pair<String, String>, Pair<String, Long>>()
+    require(staged.isFile && staged.length() == 0L && incomingCount in 1..HISTORY_KEEP)
+    require(local != null || (incomingCount >= 2 && normalizeHistoryCode(outputCode) == normalizeHistoryCode(incomingCode)))
+    val seen = hashMapOf<Pair<String, String>, HistoryIdentity>()
     var unavailable = 0
     staged.outputStream().use { output ->
-        HistoryWriter(output, owner, localCode).use { writer ->
+        HistoryWriter(output, owner, outputCode).use { writer ->
             fun appendFile(file: File, code: String) {
                 active()
+                require(file != staged && file.isFile && file.parentFile == staged.parentFile)
                 val index = readHistoryIndex(file, owner, code, active)
                 unavailable = Math.addExact(unavailable, index.counts.unavailable)
                 file.inputStream().use { input ->
@@ -316,34 +347,36 @@ internal fun stageCombinedHistory(
                             // Never silently drop inaccessible local rows to make an import succeed.
                             check(allowed(row))
                             val key = row.room to row.id
-                            val identity = row.sender to row.time
                             val previous = seen[key]
                             if (previous != null) {
-                                check(previous == identity)
+                                if (!previous.matches(row)) throw HistoryCopyConflict()
                                 continue
                             }
                             val payload = row.attachment?.let { indexedAttachment(decrypted, owner, row) }
                             try {
                                 active()
                                 writer.append(row, payload)
-                                seen[key] = identity
+                                seen[key] = HistoryIdentity(row, incomingCount > 1)
                             } finally { payload?.fill(0) }
                         }
                     }
                 }
             }
-            appendFile(local, localCode)
+            if (local != null) appendFile(local, outputCode)
             val localRows = seen.size
-            appendFile(incoming, incomingCode)
+            repeat(incomingCount) { position ->
+                active()
+                appendFile(checkedFile(position), incomingCode)
+            }
             if (seen.size == localRows) throw HistoryAlreadyCombined()
             writer.finish(unavailable)
         }
     }
     active()
-    val verified = readHistoryIndex(staged, owner, localCode, active)
+    val verified = readHistoryIndex(staged, owner, outputCode, active)
     check(verified.rows.size == seen.size && verified.rows.all {
         active()
-        seen[it.room to it.id] == (it.sender to it.time) && allowed(it)
+        seen[it.room to it.id]?.matches(it) == true && allowed(it)
     })
     return verified
 }

@@ -62,8 +62,15 @@ internal enum class CallOption(val description: String, val mayShare: Boolean = 
     NoConference("A private conference is unavailable on this server. A verified group of three can call separately."),
     Unconfirmed("Could not confirm the conference address. Check call services again. Three-person calls use a separate service."),
     Unsupported("Update Android System WebView to use conferences."),
-    RelayUnavailable("Relay unavailable. Relay-only calls stay disabled."),
+    RelayUnavailable("Relay unavailable. Direct connections stay off."),
+    ReviewConference("Relay unavailable. Direct connections stay off. Open the chat to review a separate conference."),
 }
+
+// No automatic switch. Each participant must separately review a conference
+// and its server before joining. A chat link grants no conference permission.
+internal fun MessengerRoom.mayReviewSeparateConference(services: CallServices?, web: Boolean): Boolean =
+    services == CallServices.Both && web && members.size == 3 && !hasConferenceCall && canPost &&
+        permitsCallLink() && canUseConference()
 
 internal fun callOption(room: MessengerRoom, online: Boolean, services: CallServices?, webConference: Boolean,
     relayOnly: Boolean, relayOffered: Boolean?): CallOption {
@@ -82,6 +89,8 @@ internal fun callOption(room: MessengerRoom, online: Boolean, services: CallServ
         }
     }
     if (relayOnly && relayOffered != true) {
+        if (relayOffered == false && room.mayReviewSeparateConference(services, webConference))
+            return CallOption.ReviewConference
         return if (relayOffered == null) CallOption.Checking else CallOption.RelayUnavailable
     }
     return if (trio) CallOption.Three else CallOption.Private
@@ -98,7 +107,7 @@ internal class MessengerGroupCallTransport(context:Context,private val self:Stri
     fun decline(call: MessengerGroupCall) = incoming.decline(call)
 
     fun deviceId():String=http.deviceId()
-    fun mediaRelay(): JSONObject? = http.mediaRelay()
+    suspend fun mediaRelay(): JSONObject? = http.mediaRelay()
     fun create(roomId:String,users:List<String>,callId:String):MessengerGroupCallBinding {
         require(validGroupBase64(callId,16) && users.size==3 && users.distinct().size==3 && self in users)
         val body=JSONObject().put("id",callId).put("room",roomId).put("users",JSONArray(users))

@@ -116,6 +116,80 @@ class MessengerSharedTimerTest {
         assertEquals(policy.copy(sharedTimers = emptyMap()), MessengerSafetyPolicy.decode(legacy.toString().encodeToByteArray()))
     }
 
+    @Test fun verifiedPeriodsSurviveOffGapsLongerLimitsAndReopen() {
+        val installed = MessengerSafetyPolicy().withSharedTimer(room, original)
+        assertSame(installed, installed.withSharedTimer(room, original))
+        val longer = installed.withSharedTimer(room, SharedTextTimer(second, 200L, ChatExpiry.Hour))
+        val off = longer.withSharedTimer(room, SharedTextTimer("\$end", 300L, null))
+        val next = off.withSharedTimer(room, SharedTextTimer("\$again", 500L, ChatExpiry.Day))
+        val restored = MessengerSafetyPolicy.decode(next.encode())
+        assertEquals(next, restored)
+        assertNull(restored.sharedDeadline(room, 99))
+        assertEquals(3_100L, restored.sharedDeadline(room, 100))
+        assertEquals(3_199L, restored.sharedDeadline(room, 199))
+        assertEquals(200L + ChatExpiry.Hour.millis, restored.sharedDeadline(room, 200))
+        assertEquals(299L + ChatExpiry.Hour.millis, restored.sharedDeadline(room, 299))
+        assertNull(restored.sharedDeadline(room, 300))
+        assertNull(restored.sharedDeadline(room, 499))
+        assertEquals(500L + ChatExpiry.Day.millis, restored.sharedDeadline(room, 500))
+        assertNull(restored.sharedDeadline("!different:example.test", 110))
+        assertEquals(0L, restored.sharedDeadline(room, Long.MAX_VALUE))
+        assertThrows(IllegalArgumentException::class.java) { restored.withSharedTimer(room, original) }
+        val priorFormat = MessengerSafetyPolicy.decode(installed.encode())
+        assertEquals(3_198L, priorFormat.sharedDeadline(room, 198))
+        assertNull(priorFormat.sharedDeadline(room, 99))
+    }
+
+    @Test fun malformedStoredPeriodsCannotEraseTimedRowsOrRestorePermanence() {
+        val off = MessengerSafetyPolicy().withSharedTimer(room, original)
+            .withSharedTimer(room, SharedTextTimer(second, 200L, null))
+        for (value in listOf("[]", "[[100,201,3000]]", "[[100,100,3000]]", "[[100,200,0]]",
+            "[[100,200,3001]]", "[[100,198,3000],[197,200,3000]]", "[[100,200,\"3000\"]]")) {
+            val json = JSONObject(off.encode().decodeToString())
+            json.getJSONObject("sharedPeriods").put(room, org.json.JSONArray(value))
+            assertTrue(runCatching { MessengerSafetyPolicy.decode(json.toString().encodeToByteArray()) }.isFailure)
+        }
+    }
+
+    @Test fun olderSendersAreCappedInBothDirectionsIncludingFilesAndLocalPrivateTimers() {
+        val own = "@member:example.test"
+        val direct = MessengerRoom(room, "Verified contact", creator, MessengerMembership.Joined, true, true)
+        val group = direct.copy(isGroup = true, canReadHistory = true, peerId = null,
+            members = listOf(creator, own).map { MessengerGroupMember(it, MessengerMembership.Joined, true) })
+        val capped = MessengerSafetyPolicy().withSharedTimer(room, original)
+            .withSharedTimer(room, SharedTextTimer(second, 200L, null))
+        val local = requireNotNull(ChatExpiry.fromMillis(1_000L))
+        val timers = IncomingTimers().change(room, local, 50).changeMedia(room, local, 50)
+        val preexisting = MessengerMessage("\$message", creator, "Legacy reply", 110L, false,
+            MessengerDelivery.Received, replyToId = "\$reply", edited = true)
+        val media = MessengerAttachment(MessengerAttachmentKind.Image, "pic.jpg", "image/jpeg", 145L)
+        for (chat in listOf(direct, group)) {
+            for (row in listOf(preexisting, preexisting.copy(text = "", attachment = media))) {
+                val sender = row.copy(own = true, sender = own, delivery = MessengerDelivery.Sent)
+                for (copy in listOf(row, sender)) {
+                    val limited = capped.messageDeadline(chat, copy, 1_200L)
+                    assertEquals(3_110L, limited.expiresAt)
+                    assertFalse(limited.canExportAttachment() || limited.canForward() || limited.eligibleForHistory())
+                    assertEquals(1_110L, capped.messageDeadline(chat, copy.copy(expiresAt = 1_110L), 1_200L).expiresAt)
+                    assertEquals(3_110L, capped.messageDeadline(chat, copy.copy(expiresAt = 5_110L), 1_200L).expiresAt)
+                    assertTrue(MessengerState(messages = listOf(limited)).withoutExpiredTexts(3_110L).messages.isEmpty())
+                }
+                val stricter = capped.copy(incomingTimers = timers)
+                assertEquals(1_110L, stricter.messageDeadline(chat, row, 1_200L).expiresAt)
+                assertEquals(3_110L, stricter.messageDeadline(chat, sender, 1_200L).expiresAt)
+            }
+            val read = IncomingTimers().change(room, null, 50, afterReading = ChatExpiry.Hour)
+            val waiting = capped.copy(incomingTimers = read).messageDeadline(chat, preexisting, 150)
+            assertTrue(waiting.waitingForRead)
+            assertEquals("", waiting.withoutPrivateBody().text)
+            assertEquals(3_110L, waiting.expiresAt)
+            val started = read.startReading(chat, listOf(waiting), 160L)
+            assertEquals(3_110L, capped.copy(incomingTimers = started).messageDeadline(chat, waiting, 170L).expiresAt)
+            assertNull(capped.messageDeadline(chat, preexisting.copy(callRecord = true), 150).expiresAt)
+            assertNull(capped.messageDeadline(chat, preexisting.copy(timestampMillis = 200L), 500).expiresAt)
+        }
+    }
+
     @Test fun outboxHoldsOnAnySharedSettingChangeEvenIfThePersonalTimerIsTheSame() {
         val item = ScheduledText(UUID.randomUUID(), room, 1000L, "fixture", "members", short, 0L, sharedTimerId = ref)
         val bundled = unpackScheduled(packScheduled(listOf(item))).single()

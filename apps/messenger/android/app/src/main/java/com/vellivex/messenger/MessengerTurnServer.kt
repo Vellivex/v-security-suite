@@ -8,10 +8,22 @@ import org.json.JSONObject
 // Exact authorised Stockholm host. Never include it in unauthenticated requests.
 // The trial is separately metered and time limited by the relay firewall.
 private const val TRIAL_HOST_SHA256 = "df0c6f26b374260a62b70623e35e23ba636fa5b17928d90c28db211e812c11c3"
-private const val TRIAL_END = 1_798_761_600L
+internal const val CALL_TRIAL_END_SECONDS = 1_801_440_000L // 1 February 2027 at 00:00 UTC, exclusive
+
+internal fun callTrialNotice(conference: Boolean, nowSeconds: Long = System.currentTimeMillis() / 1000L): String =
+    when {
+        nowSeconds >= CALL_TRIAL_END_SECONDS ->
+            "The Stockholm trial ended on 31 January 2027. Check call services for current availability."
+        conference ->
+            "When available, the single conference room shares 512 MiB across all callers. The trial can run until 31 January 2027. " +
+                "A full room can use this in minutes. Choose voice to save data."
+        else ->
+            "The Stockholm relay shares 1 GiB across accounts. When available, one conference of up to 20 people shares a separate 512 MiB. " +
+                "Trials end by 31 January 2027 and can close earlier. Check availability before calling."
+    }
 
 internal fun authorisedTrialTurn(url: String, homeserver: URI, now: Long, pin: String = TRIAL_HOST_SHA256): Boolean {
-    if (now !in 1_797_897_600L until TRIAL_END || homeserver != URI("https://messenger.vellivex.com")) return false
+    if (now !in 1_797_897_600L until CALL_TRIAL_END_SECONDS || homeserver != URI("https://messenger.vellivex.com")) return false
     val host = Regex("""turn:(ec2-[0-9-]{7,15}\.eu-north-1\.compute\.amazonaws\.com):3478\?transport=(udp|tcp)""")
         .matchEntire(url)?.groupValues?.get(1) ?: return false
     val hash = MessageDigest.getInstance("SHA-256").digest(host.encodeToByteArray())

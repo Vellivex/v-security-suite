@@ -73,6 +73,10 @@ class MessengerSharedTimerSynapseTest {
             }
             val sharedFileId = copies.first().id
             assertTrue(owner.setSharedTimer(creator, room, ChatTimerChoice(null)))
+            val retained = checkNotNull(owner.safetyPolicy(creator))
+            assertEquals(target.expiresAt, retained.sharedDeadline(room, target.timestampMillis))
+            assertEquals(reply.expiresAt, retained.sharedDeadline(room, reply.timestampMillis))
+            assertEquals(copies.first().expiresAt, retained.sharedDeadline(room, copies.first().timestampMillis))
             withTimeout(35_000) {
                 for (client in listOf(owner, writer)) {
                     client.state.first { it.messages.none { m -> m.id == target.id || m.id == reply.id || m.id == sharedFileId } }

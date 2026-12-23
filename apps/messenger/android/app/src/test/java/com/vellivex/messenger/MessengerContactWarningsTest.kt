@@ -18,6 +18,51 @@ class MessengerContactWarningsTest {
     private fun state(room: MessengerRoom) = MessengerState(userId = account, recovery = MessengerRecovery.Ready,
         selectedRoomId = room.id, rooms = listOf(room))
 
+
+    @Test fun aChangedGroupKeyInvalidatesEvenAnOtherwiseIdenticalRoster() {
+        val old = group.copy(members = roster.map {
+            if (it.userId == alice) it.copy(contactRevision = ContactKeyRevision("first")) else it
+        })
+        val replacement = old.copy(members = old.members.map {
+            if (it.userId == alice) it.copy(contactRevision = ContactKeyRevision("next")) else it
+        })
+        assertNotEquals(old.members, replacement.members)
+        val watch = ContactWarningWatch(account, old)
+        assertTrue(watch.enqueue(sequenceOf(alice)))
+        assertTrue(watch.take(state(replacement)).isEmpty())
+    }
+
+    @Test fun separateCopiesNeverUseAnInvitationGroupDuplicateOrChangedPeer() {
+        val other = dm.copy(id = "!next:example.test", title = "Bob", peerId = bob)
+        val selected = listOf(dm, other)
+        val s = state(dm).copy(connection = MessengerConnection.Synced, selectedRoomId = null, rooms = selected)
+        assertTrue(s.privateListReady(account, selected))
+        assertFalse(s.privateListReady(account, listOf(dm)))
+        assertFalse(s.privateListReady(account, listOf(dm, dm)))
+        assertFalse(s.privateListReady(bob, selected))
+        assertFalse(s.copy(connection = MessengerConnection.Offline).privateListReady(account, selected))
+        assertFalse(s.copy(selectedRoomId = other.id).privateListReady(account, selected))
+        for (changed in listOf(group, other.copy(peerId = alice), other.copy(peerId = account),
+            other.copy(archived = true), other.copy(encrypted = false), other.copy(peerVerified = false),
+            other.copy(contactKeyRevision = null), other.copy(contactKeyRevision = ContactKeyRevision("new")),
+            other.copy(canPost = false), other.copy(title = "Different"), other.copy(selfNotes = true),
+            other.copy(contactComparison = ContactComparison.Disagreement), other.copy(contactKeyChanged = true),
+            other.copy(membership = MessengerMembership.Invited))) {
+            assertFalse(s.copy(rooms = listOf(dm, changed)).privateListReady(account, selected))
+        }
+        assertTrue(privateCopyTextAllowed("a".repeat(4096)))
+        assertFalse(privateCopyTextAllowed("é".repeat(2049)))
+        assertFalse(privateCopyTextAllowed("\u0000"))
+        assertFalse(privateCopyTextAllowed("   "))
+    }
+
+    @Test fun privateListIncludesSenderInTheHundredPersonLimit() {
+        val peers = (1..100).map { dm.copy(id = "!r$it:example.test", peerId = "@p$it:example.test") }
+        val s = state(dm).copy(connection = MessengerConnection.Synced, selectedRoomId = null, rooms = peers)
+        assertTrue(s.privateListReady(account, peers.dropLast(1)))
+        assertFalse(s.privateListReady(account, peers))
+    }
+
     @Test fun warningsAreBoundedToTheCurrentJoinedMembersAndCoalesced() {
         val source = group.copy(members = roster + MessengerGroupMember(visitor, MessengerMembership.Invited, true))
         val watch = ContactWarningWatch(account, source)

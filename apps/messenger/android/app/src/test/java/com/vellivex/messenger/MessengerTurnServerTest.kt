@@ -22,11 +22,32 @@ class MessengerTurnServerTest {
         assertTrue(authorisedTrialTurn(url, origin, current, pin))
         assertTrue(authorisedTrialTurn(url.replace("udp", "tcp"), origin, current, pin))
         assertFalse(authorisedTrialTurn(url, origin, current))
-        assertFalse(authorisedTrialTurn(url, origin, 1_798_761_600L, pin))
+        val cutOff = java.time.Instant.parse("2027-02-01T00:00:00Z").epochSecond
+        assertEquals(cutOff, CALL_TRIAL_END_SECONDS)
+        for (transport in listOf("udp", "tcp")) {
+            val endpoint = url.replace("udp", transport)
+            for (timestamp in listOf(1_797_897_600L, 1_798_761_600L, cutOff - 1L))
+                assertTrue(authorisedTrialTurn(endpoint, origin, timestamp, pin))
+            for (timestamp in listOf(0L, 1_797_897_599L, cutOff, cutOff + 1L, Long.MAX_VALUE))
+                assertFalse(authorisedTrialTurn(endpoint, origin, timestamp, pin))
+        }
         assertFalse(authorisedTrialTurn(url, URI("https://example.test"), current, pin))
         for (other in listOf(url.replace("3478", "443"), url.replace("42.eu", "43.eu"),
             url.replace("turn:", "turns:"), url + "&x=y", url.replace(".com", ".com.example")))
             assertFalse(authorisedTrialTurn(other, origin, current, pin))
+    }
+
+    @Test fun theTrialIsOneSharedAllowanceAndDoesNotDisableOtherValidatedRoutes() {
+        for (conference in listOf(false, true)) {
+            val notice = callTrialNotice(conference, CALL_TRIAL_END_SECONDS - 1)
+            assertTrue(notice.contains("512 MiB"))
+            assertTrue(notice.contains("31 January 2027"))
+            assertTrue(callTrialNotice(conference, CALL_TRIAL_END_SECONDS).contains("ended"))
+        }
+        val route = "turn:turn.vellivex.com:3478?transport=udp"
+        val later = response(route).put("username", "${CALL_TRIAL_END_SECONDS + 900}:synthetic")
+        assertNotNull(callTurnServer(later, origin, false, CALL_TRIAL_END_SECONDS))
+        assertNull(callTurnServer(later, origin, false, CALL_TRIAL_END_SECONDS + 900))
     }
 
     @Test fun acceptsOnlyBoundedFirstPartyTurnCredentials() {

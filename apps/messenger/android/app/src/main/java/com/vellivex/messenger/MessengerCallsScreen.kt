@@ -105,11 +105,11 @@ internal fun MessengerCallsButton(state: MessengerState, open: (String) -> Unit,
 }
 
 @Composable
-private fun rememberCallServices(owner: String, online: Boolean, refresh: Int): CallServices? {
-    if (!online) return null
+internal fun rememberCallServices(owner: String, online: Boolean, refresh: Int, route: Any?): CallServices? {
+    if (!online || route == null) return null
     val app = LocalContext.current.applicationContext as MessengerApplication
-    var services by remember(owner, refresh) { mutableStateOf<CallServices?>(null) }
-    LaunchedEffect(owner, refresh) {
+    var services by remember(owner, refresh, route) { mutableStateOf<CallServices?>(null) }
+    LaunchedEffect(owner, refresh, route) {
         services = app.repository.callServices(owner)
     }
     return services
@@ -150,9 +150,10 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
     val online = state.connection == MessengerConnection.Synced
     var refresh by remember(owner) { mutableStateOf(0) }
     val web = remember(refresh) { runCatching { conferenceWebViewSupported() }.getOrDefault(false) }
-    val services = rememberCallServices(owner, online, refresh)
+    val route = callCheckRoute(owner)
+    val services = rememberCallServices(owner, online, refresh, route)
     val checkingRelay = online && (relayOnly || refresh > 0)
-    val relay = checkCallRelay(owner, checkingRelay, refresh)
+    val relay = checkCallRelay(owner, checkingRelay, refresh, route)
     var sharing by remember(owner) { mutableStateOf<MessengerRoom?>(null) }
     val shortcuts = recents.recent(owner)
     val rooms = remember(state.rooms, shortcuts) {
@@ -209,7 +210,7 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                 }
                 if (checkingRelay) Text(relayCheckText(relay), style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                 RelayAudioCheckButton(owner, online)
-                Text("The Stockholm test relay shares 1 GiB across accounts. The separate 20-person room shares 512 MiB. Both trials end by 31 December 2026 and can run out earlier.",
+                Text(callTrialNotice(conference = false),
                     style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                 HorizontalDivider(color = CallColors.raised)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -529,11 +530,12 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
     val online = state.connection == MessengerConnection.Synced
     var retry by remember(link) { mutableStateOf(0) }
     val inspect = room != null && online && !expired && !looking
-    val services = rememberCallServices(owner, inspect && room?.isGroup == true, retry)
+    val route = callCheckRoute(owner)
+    val services = rememberCallServices(owner, inspect && room?.isGroup == true, retry, route)
     val web = remember(retry) { runCatching { conferenceWebViewSupported() }.getOrDefault(false) }
     val relayOnly = app.alertPreferences.relayOnly
     val privateCall = room != null && (!room.isGroup || room.members.size == 3 && !room.hasConferenceCall)
-    val offered = checkCallRelay(owner, inspect && privateCall && relayOnly, retry)
+    val offered = checkCallRelay(owner, inspect && privateCall && relayOnly, retry, route)
     val option = room?.let { callOption(it, online, services, web, relayOnly, offered) }
     fun close() { gesture.link = null }
     fun use(video: Boolean?) {
@@ -562,14 +564,16 @@ internal fun MessengerCallLinkHost(state: MessengerState, available: Boolean, op
                         if (room.isGroup) Text("${room.members.size} members") else Text(room.peerId.orEmpty())
                         if (option != null) Text(option.description)
                         if (option == CallOption.NoService || option == CallOption.NoConference || option == CallOption.Unconfirmed ||
-                            option == CallOption.RelayUnavailable) TextButton(onClick = { retry++ }) { Text("Check again") }
+                            option == CallOption.RelayUnavailable || option == CallOption.ReviewConference) TextButton(onClick = { retry++ }) { Text("Check again") }
                         Text("The link alone cannot verify who shared it or start a call.")
                     }
                 }
             }
         },
         confirmButton = {
-            if (inspect && option?.mayShare == true) {
+            if (inspect && option == CallOption.ReviewConference) {
+                Button(onClick = { use(null) }) { Text("Open group chat") }
+            } else if (inspect && option?.mayShare == true) {
                 if (room.isGroup) Button(onClick = { use(null) }) { Text("Open call options") }
                 else Row {
                     TextButton(onClick = { use(false) }) { Text("Voice call") }

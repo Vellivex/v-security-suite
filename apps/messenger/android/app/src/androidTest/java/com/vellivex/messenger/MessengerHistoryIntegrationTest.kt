@@ -76,6 +76,11 @@ class MessengerHistoryIntegrationTest {
             val hidden = requireNotNull(source.restoredGuard.value?.hiddenFor(owner, store, room))
             assertTrue(received.messages.first { it.text == timed }.id in hidden)
             assertTrue(received.messages.first { it.attachment?.name == "temporary.txt" }.id in hidden)
+            // Even a backup that omits a timer cannot expose this observed event.
+            val timedMessage = received.messages.first { it.text == timed }
+            val stale = HistoryLine(room, "Earlier", timedMessage.id, timedMessage.sender,
+                timedMessage.timestampMillis, "Before expiry")
+            assertFalse(source.historyCopyAllowed(owner, stale, store))
             source.closeRoom()
             assertNull(source.restoredGuard.value)
             verifyPortableBackup(source, owner, room, received.messages.first { it.text == regular },
@@ -254,7 +259,25 @@ class MessengerHistoryIntegrationTest {
                 it.append(HistoryLine(room, "Test", "\$other", owner, 99L, "Earlier copy"), null)
                 it.finish(0)
             }
-            alternative.copyTo(local)
+            // On a fresh phone the two good files recover in one operation, without first
+            // replacing the local archive or opening a chat. The broken copy stays unused.
+            val fresh = request()
+            val candidates = target.checkHistoryCopies(resolver, fresh, code) {}
+            assertTrue(runCatching {
+                target.transferHistory(resolver, request(), code, checkedSet = candidates) {}
+            }.isFailure)
+            assertTrue(runCatching {
+                target.transferHistory(resolver, fresh, code, checkedSet = candidates.reversed()) {}
+            }.isFailure)
+            assertFalse(local.exists())
+            val recovered = target.transferHistory(resolver, fresh, code, checkedSet = candidates) {}
+            assertEquals(1, recovered.summary.attachments)
+            assertEquals(requireNotNull(candidates[1].check).counts.messages + 1, recovered.summary.messages)
+            val again = target.transferHistory(resolver, HistorySelection(owner, HistoryAction.Reopen), code) {}
+            assertEquals(1, requireNotNull(again.history).rows.count { it.id == "\$other" })
+            assertEquals(1, again.summary.attachments)
+            assertNull(target.state.value.selectedRoomId)
+            alternative.copyTo(local, overwrite = true)
             val before = local.readBytes()
             val selection = request()
             val checks = target.checkHistoryCopies(resolver, selection, code) {}
@@ -273,6 +296,10 @@ class MessengerHistoryIntegrationTest {
             }.isFailure)
             // The provider swapped one valid backup for another with the same code.
             alternative.writeBytes(original)
+            assertTrue(runCatching {
+                target.transferHistory(resolver, selection, code, localCode = code, checkedSet = checks) {}
+            }.isFailure)
+            assertArrayEquals(before, local.readBytes())
             assertTrue(runCatching {
                 target.transferHistory(resolver, selection, code, choice = checks[2]) {}
             }.isFailure)
@@ -293,6 +320,17 @@ class MessengerHistoryIntegrationTest {
             assertEquals(store, requireNotNull(result.history).storeId)
             assertArrayEquals(original, local.readBytes())
             assertArrayEquals(original, saved.readBytes())
+            alternative.writeBytes(before)
+            // A file appeared since the fresh-phone review. Without explicit local
+            // consent even a correct incoming code cannot overwrite it.
+            assertTrue(runCatching {
+                target.transferHistory(resolver, fresh, code, checkedSet = candidates) {}
+            }.isFailure)
+            assertArrayEquals(original, local.readBytes())
+            val union = target.transferHistory(resolver, selection, code, localCode = code, checkedSet = checks) {}
+            assertEquals(recovered.summary.messages, union.summary.messages)
+            assertEquals(1, union.summary.attachments)
+            assertEquals(1, readHistoryIndex(local, owner, code).rows.count { it.id == "\$other" })
             assertNull(target.state.value.selectedRoomId)
         } finally {
             damaged.delete()

@@ -1,7 +1,10 @@
 package com.vellivex.messenger
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.EOFException
@@ -46,6 +49,26 @@ private fun temporaryCallFailure(error: IOException): Boolean = when (error) {
     is MessengerCallRelay.RelayError -> error.status in setOf(502, 503, 504)
     is SocketException, is SocketTimeoutException, is UnknownHostException, is EOFException -> true
     else -> false
+}
+
+// Only for read-only discovery and current attendance. The second read must
+// revalidate the current session. Never retry a rejection or syntactically bad reply.
+internal suspend fun <T> readCallRoute(
+    mayRetry: () -> Boolean = { true },
+    read: suspend () -> T,
+): T {
+    currentCoroutineContext().ensureActive()
+    val result = try {
+        read()
+    } catch (error: IOException) {
+        if (!temporaryCallFailure(error) || !mayRetry()) throw error
+        delay(300L)
+        if (!mayRetry()) throw error
+        currentCoroutineContext().ensureActive()
+        read()
+    }
+    currentCoroutineContext().ensureActive()
+    return result
 }
 
 // A lost response can follow a successful delivery. The direct call service
@@ -308,7 +331,7 @@ internal class MessengerCallRelay(context: Context, private val self: String, na
         }
     }
     fun end(id: String) { post("end", JSONObject().put("id", id)) }
-    fun mediaRelay(): JSONObject? = http.mediaRelay()
+    suspend fun mediaRelay(): JSONObject? = http.mediaRelay()
 
     internal class RelayError(val status: Int) : IOException("Call service unavailable (HTTP $status).")
 
@@ -322,10 +345,14 @@ internal class MessengerCallHttp(context: Context, private val self: String, nam
     private val allowedRoutes = if (group) setOf("capabilities", "create", "accept", "lease", "send", "poll", "end")
         else setOf("create", "send", "poll", "end")
 
-    fun mediaRelay(): JSONObject? = try {
-        val saved = store.read()
-        saved?.storeKey?.fill(0)
-        if (saved?.session?.userId == self) auth.mediaRelay(saved.session) else null
+    suspend fun mediaRelay(): JSONObject? = try {
+        readCallRoute {
+            val saved = store.read()
+            saved?.storeKey?.fill(0)
+            if (saved?.session?.userId == self) auth.mediaRelay(saved.session) else null
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (_: Exception) {
         // Direct candidates still work when the optional relay is absent or unavailable.
         null

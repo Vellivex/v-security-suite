@@ -89,6 +89,33 @@ class MessengerGroupSynapseTest {
             val groupName = "Test group $run"
             assertNull("Creator cannot include an unverified contact", alice.createGroup(groupName, invitees))
             verifyPair(alice, carol, aliceCarol)
+            // Private list fan-out takes place only over established direct rooms.
+            alice.await("completed comparison before returning to inbox") {
+                it.verification?.stage == MessengerVerificationStage.Done && it.verification.userId == carol.userId &&
+                    it.connection == MessengerConnection.Synced && !it.busy
+            }
+            alice.cancelVerification()
+            assertNull(alice.state.value.verification)
+            alice.closeRoom()
+            val beforeCopies = alice.state.value.rooms.map { it.id }.toSet()
+            val list = listOf(aliceBob, aliceCarol).map { target -> alice.state.value.rooms.single { it.id == target } }
+            assertTrue(alice.state.value.privateListReady(alice.userId, list))
+            val copyBody = "Only private copies $run"
+            assertFalse(alice.sendPrivateCopy(alice.userId,
+                list.first().copy(contactKeyRevision = ContactKeyRevision("stale")), copyBody, ChatExpiry.Day) { true })
+            assertFalse(alice.sendPrivateCopy(alice.userId, list.first(), copyBody, ChatExpiry.Day) { false })
+            for ((index, client) in listOf(bob, carol).withIndex()) {
+                val contact = list[index]
+                assertTrue(client.openRoom(contact.id))
+                assertTrue(alice.sendPrivateCopy(alice.userId, contact, copyBody, ChatExpiry.Day) { true })
+                val received = client.await("private timed copy") { current ->
+                    current.messages.any { it.text == copyBody && it.expiresAt != null }
+                }.messages.single { it.text == copyBody }
+                assertEquals(alice.userId, received.sender)
+                assertTrue(requireNotNull(received.expiresAt) <= received.timestampMillis + ChatExpiry.Day.millis)
+            }
+            assertEquals(beforeCopies, alice.state.value.rooms.map { it.id }.toSet())
+            assertTrue(alice.openRoom(aliceCarol))
             val choices = groupInviteContacts(alice.state.value).filter { it.id in invitees }
             assertEquals(invitees.toSet(), choices.map { it.id }.toSet())
             val stale = choices.map { if (it.id == bob.userId) it.copy(revision = ContactKeyRevision("obsolete")) else it }
@@ -415,6 +442,11 @@ class MessengerGroupSynapseTest {
         delay(10_500L)
         assertTrue(alice.setSharedTimer(alice.userId, group, ChatTimerChoice(null)))
         bob.awaitSharedDuration(group, null)
+        for (participant in listOf(alice, bob)) {
+            val after = checkNotNull(participant.safetyPolicy(participant.userId))
+            assertNull(after.sharedDeadline(group, timed.timestampMillis))
+            assertEquals(file.expiresAt, after.sharedDeadline(group, file.timestampMillis))
+        }
         assertEquals(file.expiresAt, bob.state.value.messages.single { it.id == file.id }.expiresAt)
     }
 

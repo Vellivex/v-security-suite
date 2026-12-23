@@ -282,9 +282,9 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (shared) {
                 sharedStatus?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                Text("The creator sets a maximum for new texts, replies and supported attachments. Update every sender first. Older senders can still send permanent files.")
+                Text("The creator sets a maximum for new texts, replies and supported attachments. Update every phone. Older versions can keep permanent files.")
                 Text("With a shared timer, send files as new attachments. View once, forwarded files and profile photos use different formats and cannot be sent with this timer. Existing messages and V Cipher packages stay unchanged.")
-                Text("The timer starts when the server receives a message. Updated phones hide it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
+                Text("The timer starts when the server receives a message. Changing it keeps earlier deadlines. This phone also limits older senders’ messages for periods it verified. A missed setting, signing out or an old backup can leave copies. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incomingMedia) {
                 val source = if (group) "other members of this group" else "this contact"

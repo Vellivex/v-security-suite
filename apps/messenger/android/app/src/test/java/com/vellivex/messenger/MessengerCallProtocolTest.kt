@@ -16,6 +16,42 @@ class MessengerCallProtocolTest {
     private val caller = "@alice:example.org"
     private val callee = "@bob:example.org"
 
+    @Test fun oneTransientLookupCanRecoverButCannotOutliveItsAuthority() = runBlocking<Unit> {
+        var attempts = 0
+        val route = readCallRoute {
+            if (++attempts == 1) throw SocketException()
+            "current route"
+        }
+        assertEquals("current route", route)
+        assertEquals(2, attempts)
+
+        attempts = 0
+        val failed = runCatching { readCallRoute<String> { attempts++; throw SocketTimeoutException() } }
+        assertTrue(failed.exceptionOrNull() is SocketTimeoutException)
+        assertEquals(2, attempts)
+        attempts = 0
+        var allowed = true
+        val stopped = runCatching {
+            readCallRoute<String>(mayRetry = { allowed.also { allowed = false } }) { attempts++; throw EOFException() }
+        }
+        assertTrue(stopped.exceptionOrNull() is EOFException)
+        assertEquals(1, attempts)
+    }
+
+    @Test fun noCallRouteRetryOnRefusalInvalidDataOrCancellation() = runBlocking<Unit> {
+        for (error in listOf(401, 403, 404, 409, 429).map { MessengerCallRelay.RelayError(it) } +
+            listOf(SSLHandshakeException("Untrusted issuer"), IOException("Invalid call response."),
+                IllegalArgumentException(), kotlinx.coroutines.CancellationException())) {
+            var attempts = 0
+            val failure = runCatching { readCallRoute<String> { attempts++; throw error } }
+            assertSame(error, failure.exceptionOrNull())
+            assertEquals(1, attempts)
+        }
+        var attempts = 0
+        assertNull(readCallRoute<JSONObject?> { attempts++; null })
+        assertEquals(1, attempts)
+    }
+
     @Test fun lostSendAcknowledgementReusesExactlyOneSignalAfterCheckingThePeer() = runBlocking<Unit> {
         for (error in listOf(EOFException(), SocketTimeoutException(), UnknownHostException(),
             SocketException(), MessengerCallRelay.RelayError(502), MessengerCallRelay.RelayError(503),

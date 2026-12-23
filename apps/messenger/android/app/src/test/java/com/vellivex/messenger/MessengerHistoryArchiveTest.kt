@@ -143,6 +143,86 @@ class MessengerHistoryArchiveTest {
         assertEquals(body, readHistoryIndex(first, owner, code).rows.single().body)
     }
 
+    @Test fun verifiedSetUsesOneInputSlotAndSurvivesAColdReopenWithEveryDistinctRow() {
+        val earlier = HistoryLine(room, "Earlier title", "\$earlier", peer, 501L, "Before")
+        val renamed = HistoryLine(room, "Different title", sample.id, sample.sender, sample.time, body)
+        val additional = HistoryLine("!second:chat.example", "Second", media.id, owner, 1121L,
+            "Second file", media.attachment)
+        val sources = listOf(history(code, earlier, renamed), history(code, sample, media),
+            history(code, media, additional))
+        val scratch = folder.newFile()
+        val output = folder.newFile()
+        val visited = mutableListOf<Int>()
+        stageHistorySet(null, output, owner, code, code, 3, { index ->
+            visited.add(index)
+            sources[index].copyTo(scratch, overwrite = true)
+        }, { true }) {}
+        assertEquals(listOf(0, 1, 2), visited)
+        assertTrue(scratch.delete())
+        val reopened = readHistoryIndex(output, owner, code)
+        assertEquals(4, reopened.counts.messages)
+        assertEquals(2, reopened.counts.attachments)
+        assertEquals(listOf("Before", body, "Photo", "Second file"), reopened.rows.map { it.body })
+        for (row in reopened.rows.filter { it.attachment != null })
+            assertArrayEquals(payload, readHistoryAttachment(output, owner, code, row))
+    }
+
+    @Test fun checkedSetRetainsTheExistingLocalCodeAndRejectsConflictingContents() {
+        val existing = newHistoryCode()
+        val old = HistoryLine(room, "Chat", "\$existing", owner, 501L, "From local")
+        val local = history(existing, old)
+        val original = local.readBytes()
+        val source = history(code, sample, media)
+        val output = folder.newFile()
+        stageHistorySet(local, output, owner, existing, code, 2, listOf(source, history(code, media))::get,
+            { true }) {}
+        assertEquals(3, readHistoryIndex(output, owner, existing).counts.messages)
+        assertThrows(Exception::class.java) { readHistoryIndex(output, owner, code) }
+        assertThrows(HistoryAlreadyCombined::class.java) {
+            stageHistorySet(output, folder.newFile(), owner, existing, code, 2, { source }, { true }) {}
+        }
+        val differentFile = folder.newFile().apply {
+            HistoryWriter(outputStream(), owner, code).use { writer ->
+                writer.append(media, payload.clone().apply { this[0] = 99 })
+                writer.finish(0)
+            }
+        }
+        val changedText = HistoryLine(room, "Chat", sample.id, peer, sample.time, "Other content")
+        val otherSender = HistoryLine(room, "Chat", sample.id, owner, sample.time, sample.body)
+        val otherTime = HistoryLine(room, "Chat", sample.id, peer, sample.time + 1, sample.body)
+        val otherName = HistoryLine(room, "Chat", media.id, owner, media.time, media.body,
+            requireNotNull(media.attachment).copy(name = "different.png"))
+        for (conflict in listOf(differentFile, history(code, changedText), history(code, otherSender),
+            history(code, otherTime), history(code, otherName))) {
+            assertThrows(HistoryCopyConflict::class.java) {
+                stageHistorySet(local, folder.newFile(), owner, existing, code, 2, listOf(source, conflict)::get,
+                    { true }) {}
+            }
+        }
+        assertArrayEquals(original, local.readBytes())
+    }
+
+    @Test fun checkedSetRequiresAnAuthenticatedFinalSourceAndCurrentPermissions() {
+        val first = history(code, sample)
+        val extra = HistoryLine(room, "Chat", "\$other", owner, 502L, "New")
+        val second = history(code, extra)
+        val truncated = history(code, extra).apply { writeBytes(readBytes().dropLast(9).toByteArray()) }
+        fun attempt(last: File, allowed: (HistoryLine) -> Boolean = { true }) =
+            stageHistorySet(null, folder.newFile(), owner, code, code, 2, listOf(first, last)::get, allowed) {}
+        assertThrows(Exception::class.java) { attempt(truncated) }
+        assertThrows(Exception::class.java) { attempt(history(newHistoryCode(), extra)) }
+        assertThrows(IllegalStateException::class.java) { attempt(second) { it.id != extra.id } }
+        var calls = 0
+        assertThrows(IllegalStateException::class.java) { attempt(second) { ++calls < 4 } }
+        for (count in listOf(0, 1, 4)) assertThrows(IllegalArgumentException::class.java) {
+            stageHistorySet(null, folder.newFile(), owner, code, code, count, { first }, { true }) {}
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            stageHistorySet(null, folder.newFile(), owner, newHistoryCode(), code, 2, { first }, { true }) {}
+        }
+        assertEquals(sample.body, readHistoryIndex(first, owner, code).rows.single().body)
+    }
+
     @Test fun attachmentFromReplacedFileNeedsItsOwnAuthenticatedIndexEvenWhenTheKeyIsReused() {
         val original = history(code, media)
         val row = readHistoryIndex(original, owner, code).rows.single()

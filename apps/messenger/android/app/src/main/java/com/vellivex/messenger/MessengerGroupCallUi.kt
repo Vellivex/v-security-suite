@@ -52,10 +52,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.withResumed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 private data class GroupCallRequest(val room: MessengerRoom, val video: Boolean, val invitation: MessengerGroupCallEvent? = null)
@@ -79,18 +77,29 @@ private fun GroupCallChoice(label: String, selected: Boolean, onChange: (Boolean
 }
 
 @Composable
-internal fun MessengerGroupCallControls(state: MessengerState, start: (Boolean) -> Unit) {
+internal fun MessengerGroupCallControls(state: MessengerState, repository: MatrixRepository, foreground: Boolean,
+    onStatus: (String) -> Unit, start: (Boolean) -> Unit) {
     val room = state.selectedRoom ?: return
     val self = state.userId ?: return
     if (!state.canSend || !room.isGroup || room.members.size != 3 ||
         room.members.any { !it.verified || it.membership != MessengerMembership.Joined || it.membershipEvent == null }) return
-    val context = LocalContext.current
-    val relay = remember(self) { MessengerGroupCallTransport(context.applicationContext, self) }
+    var conference by remember(room.id, self) { mutableStateOf(false) }
+    if (conference) {
+        TextButton(onClick = { conference = false }) { Text("Back to three-person calls") }
+        MessengerConferenceControls(state, repository, foreground, onStatus)
+        return
+    }
     var retry by remember(room.id, self) { mutableStateOf(0) }
-    var available by remember(room.id, self, retry) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(room.id, relay, retry) { available = withContext(Dispatchers.IO) { relay.available() } }
-    if (available == false) TextButton(onClick = { retry++ }) { Text("Group calls unavailable · Retry") }
-    if (available == true) CallModes(group = true, start = start)
+    val services = rememberCallServices(self, foreground, retry, callCheckRoute(self)) ?: return
+    if (!services.trio) TextButton(onClick = { retry++ }) { Text("Group calls unavailable · Retry") }
+    else CallModes(group = true, start = start)
+    if (services == CallServices.Both) {
+        val web = remember { runCatching { conferenceWebViewSupported() }.getOrDefault(false) }
+        if (room.mayReviewSeparateConference(services, web))
+            TextButton(onClick = { conference = true }) { Text("Use a conference instead") }
+    } else if (services == CallServices.Unconfirmed) {
+        TextButton(onClick = { retry++ }) { Text("Check conference again") }
+    }
 }
 
 @Composable
@@ -244,7 +253,8 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
         started = true
         connected = connection == "connected"
         stage = if (connected) "Connected to both members" else "Connecting the three phones…"
-    }, { finish("The group call ended. Check the phone permissions and try the same Wi-Fi network.") }, reduceVideo) }
+    }, { finish(if (consent.relayOnly) "The group call ended. Check relay audio on all three phones. Direct calling stayed off."
+        else "The group call ended. Check the phone permissions and try the same Wi-Fi network.") }, reduceVideo) }
     DisposableEffect(browser) { onDispose { browser.close() } }
     LifecycleResumeEffect(browser) { onPauseOrDispose { browser.close(); finish("Group call ended.") } }
     LaunchedEffect(browser) {

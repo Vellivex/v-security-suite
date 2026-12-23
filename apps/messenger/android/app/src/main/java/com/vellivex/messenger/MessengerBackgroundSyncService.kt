@@ -379,12 +379,17 @@ class MessengerBackgroundSyncService : Service() {
     private fun publishIncomingMessage(event: VerifiedMessageEvent): Unit = synchronized(messenger.alertPreferences) {
         // The event may have expired while queued. Leave a newer card untouched.
         val now = System.currentTimeMillis()
-        if (event.expiresAt != null && event.expiresAt <= now) return@synchronized
-        val timeout = event.expiresAt?.let { if (it == Long.MAX_VALUE) 0L else it - now }
+        val pending = repository.timerRefreshPending(event.roomId)
+        val policy = repository.safetyPolicy(event.account) ?: return@synchronized
+        // A creator update may have arrived since decryption. Never put the
+        // original content or a quick-reply action on a newly timed card.
+        val deadline = listOfNotNull(event.expiresAt, policy.sharedDeadline(event.roomId, event.timestamp)).minOrNull()
+        if (deadline != null && deadline <= now) return@synchronized
+        val timeout = deadline?.let { if (it == Long.MAX_VALUE) 0L else it - now }
         replyExpiry?.cancel()
         MessengerQuickReply.invalidate()
         // A chat can be hidden after decryption but before the notification is posted.
-        val preview = if (event.expiresAt == null && MessengerQuickReply.unlocked(this) && event.preview != null)
+        val preview = if (!pending && deadline == null && MessengerQuickReply.unlocked(this) && event.preview != null)
             messenger.alertPreferences.previewForVerifiedText(event.account, event.roomId, event.preview,
                 messenger.emergency.lock.enabled) else null
         val reply = event.reply?.takeIf { target ->
@@ -395,6 +400,7 @@ class MessengerBackgroundSyncService : Service() {
         }
         lastAccount = event.account
         lastRoom = event.roomId
+        previewRoom = event.roomId.takeIf { preview != null }
         postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, preview, reply = reply, timedFor = timeout))
         if (reply != null) replyExpiry = scope.launch {
             val remaining = reply.sentAt + QUICK_REPLY_LIFETIME - System.currentTimeMillis()
@@ -425,6 +431,8 @@ class MessengerBackgroundSyncService : Service() {
     }
 
     companion object {
+        @Volatile internal var previewRoom: String? = null
+            private set
         const val SYNC_STATUS_CHANNEL = "vellivex_sync_status"
         const val INCOMING_MESSAGES_CHANNEL = "vellivex_incoming_messages"
         const val SYNC_STATUS_NOTIFICATION_ID = 1001

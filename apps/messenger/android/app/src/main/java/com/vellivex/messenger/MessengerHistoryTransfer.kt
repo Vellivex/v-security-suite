@@ -40,8 +40,17 @@ internal fun MatrixRepository.restoredAccess(owner: String, store: String?): Map
     }.toMap()
 }
 
+// Apply the open timeline's known edits, removals and timers to the archive
+// browser, attachment exports and merges too. A pending or stale guard fails closed.
+internal fun MatrixRepository.historyCopyAllowed(owner: String, line: HistoryLine, store: String?): Boolean {
+    if (store == null || historyStoreId(owner) != store || !historyAllowed(owner, line)) return false
+    if (state.value.selectedRoomId != line.room) return true
+    val hidden = restoredGuard.value?.hiddenFor(owner, store, line.room) ?: return false
+    return line.id !in hidden
+}
+
 private fun MatrixRepository.canOpenHistoryMedia(owner: String, line: HistoryLine, store: String?) =
-    restoredAccess(owner, store)[line.room]?.allows(line) == true && historyAllowed(owner, line)
+    restoredAccess(owner, store)[line.room]?.allows(line) == true && historyCopyAllowed(owner, line, store)
 
 internal class HistorySelection(
     val owner: String, val action: HistoryAction, val uri: Uri? = null,
@@ -180,13 +189,27 @@ internal suspend fun MatrixRepository.checkHistoryCopies(
 internal suspend fun MatrixRepository.transferHistory(
     resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput? = null,
     localCode: String? = null, choice: HistoryChoice? = null,
+    checkedSet: List<HistoryChoice>? = null,
     confirmMissingMedia: suspend (HistoryCount) -> Boolean = { false }, progress: (String) -> Unit,
 ): HistoryOutcome {
     if (request.toPhone) {
         require(background == null && request.uri == null && request.store != null &&
             request.action in setOf(HistoryAction.Export, HistoryAction.ExportWithRestored, HistoryAction.Import))
     }
-    if (request.action == HistoryAction.Import) {
+    // A multi-file action is bound to one explicit, complete check on this sign-in.
+    // Unverified choices are reported to the user and never opened again here.
+    val batch = checkedSet?.let { results ->
+        require(request.action == HistoryAction.Import && !request.toPhone && request.store != null &&
+            choice == null && background == null && request.valid())
+        require(request.copies.size in 2..HISTORY_KEEP && request.copies.distinct().size == request.copies.size)
+        require(results.map { it.source } == request.copies && results.all { it.request === request })
+        results.filter { it.check != null }.also { checked ->
+            require(checked.size >= 2 && checked.all {
+                request.daily?.matches(it.source, checkNotNull(it.check)) != false
+            })
+        }
+    }
+    if (request.action == HistoryAction.Import && batch == null) {
         require(choice != null && choice.check != null && choice.request === request)
         require(request.store != null && choice.source in request.copies && background == null)
         require(!request.toPhone || localCode == null)
@@ -198,15 +221,15 @@ internal suspend fun MatrixRepository.transferHistory(
         require(request.store != null && localCode != null)
         if (background != null) require(background.archive?.code == localCode)
         return historyArchiveChanges.withLock {
-            transferCheckedHistory(resolver, request, code, background, localCode, null, confirmMissingMedia, progress)
+            transferCheckedHistory(resolver, request, code, background, localCode, null, null, confirmMissingMedia, progress)
         }
     }
-    return transferCheckedHistory(resolver, request, code, background, localCode, choice, confirmMissingMedia, progress)
+    return transferCheckedHistory(resolver, request, code, background, localCode, choice, batch, confirmMissingMedia, progress)
 }
 
 private suspend fun MatrixRepository.transferCheckedHistory(
     resolver: ContentResolver, request: HistorySelection, code: String, background: HistoryOutput?,
-    localCode: String?, choice: HistoryChoice?, confirmMissingMedia: suspend (HistoryCount) -> Boolean,
+    localCode: String?, choice: HistoryChoice?, batch: List<HistoryChoice>?, confirmMissingMedia: suspend (HistoryCount) -> Boolean,
     progress: (String) -> Unit,
 ): HistoryOutcome = withContext(Dispatchers.IO) {
     val owner = request.owner
@@ -218,7 +241,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
     val erasureRevision = MessengerErasure.revision.value
     val phonePolicy = if (request.toPhone) checkNotNull(safetyPolicy(owner)) else null
     // The checked-copy route uses the same two-code merge and the user's exact verified document.
-    val combining = request.action == HistoryAction.Combine ||
+    val combining = batch != null || request.action == HistoryAction.Combine ||
         (request.action == HistoryAction.Import && localCode != null)
     val includeRestored = request.action == HistoryAction.ExportWithRestored
     val exporting = request.action == HistoryAction.Export || includeRestored
@@ -230,7 +253,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
         val current = state.value
         check(current.userId == owner && current.recovery == MessengerRecovery.Ready && historyStoreId(owner) == store)
         check(MessengerErasure.revision.value == erasureRevision)
-        if (choice != null) check(request.valid())
+        if (choice != null || batch != null) check(request.valid())
         if (phonePolicy != null) check(request.valid() && safetyPolicy(owner) === phonePolicy)
         export?.checkActive(safetyPolicy(owner), blockSync.value.current, current.connection)
     }
@@ -265,9 +288,20 @@ private suspend fun MatrixRepository.transferCheckedHistory(
     var restoredAdded = 0
     var restoredExcluded = 0
     // Phone transfers, like picker checks, leave no resumable work after process death.
-    val stage = File.createTempFile(if (request.toPhone) "history-check-" else "history-",
+    val stage = File.createTempFile(if (request.toPhone || batch != null) "history-check-" else "history-",
         ".partial", checkNotNull(saved.parentFile))
     try {
+        fun readSource(selected: HistoryChoice?) {
+            active()
+            val source = selected?.source ?: checkNotNull(request.uri)
+            request.daily?.requireAccess(request, resolver)
+            val digest = checkNotNull(resolver.openInputStream(source)).use { input ->
+                stage.outputStream().use { copyHistory(input, it, ::active) }
+            }
+            // A provider can return another valid backup under the same URI and code.
+            if (selected != null) check(checkNotNull(selected.check).matches(digest))
+            active()
+        }
         if (exporting) {
             val restored = if (includeRestored) {
                 progress("Verifying the archive on this phone…")
@@ -283,34 +317,38 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             }
             restoredAdded = restored?.included ?: 0
             restoredExcluded = restored?.excluded ?: 0
-        } else {
-            val source = choice?.source ?: checkNotNull(request.uri)
-            request.daily?.requireAccess(request, resolver)
-            val digest = checkNotNull(resolver.openInputStream(source)).use { input ->
-                stage.outputStream().use { copyHistory(input, it, ::active) }
-            }
-            // A document provider can return different valid backups under the
-            // same URI and code. Only the exact copy the owner checked may replace history.
-            if (choice != null) check(checkNotNull(choice.check).matches(digest))
-        }
+        } else if (batch == null) readSource(choice)
         progress("Checking the encrypted file…")
         if (combining) return@withContext historyArchiveChanges.withLock {
             checkSession()
-            val combined = File.createTempFile("history-combined-", ".partial", checkNotNull(saved.parentFile))
+            val combined = File.createTempFile("history-check-", ".partial", checkNotNull(saved.parentFile))
             try {
-                progress("Combining and verifying both encrypted histories…")
+                progress("Combining and verifying encrypted histories…")
+                val existing = if (batch == null || localCode != null) saved else null
+                check(saved.exists() == (existing != null))
                 val permissions = restoredAccess(owner, store)
-                val verified = stageCombinedHistory(saved, stage, combined, owner, checkNotNull(localCode), code,
-                    allowed = { row -> permissions[row.room]?.allows(row) == true && historyAllowed(owner, row) },
+                val scope = checkNotNull(RestoredChatScope.verifiedChats(state.value, store, safetyPolicy(owner),
+                    blockSync.value.current))
+                val verified = stageHistorySet(existing, combined, owner, localCode ?: code, code, batch?.size ?: 1,
+                    checkedFile = { position ->
+                        if (batch != null) {
+                            progress("Recovering verified backup ${position + 1} of ${batch.size}…")
+                            readSource(batch[position])
+                        }
+                        stage
+                    },
+                    allowed = { row -> scope.includes(row.room) && permissions[row.room]?.allows(row) == true &&
+                        historyCopyAllowed(owner, row, store) },
                     active = ::active)
-                // Recheck membership after reading both files. Never change the account or the source document.
+                // Recheck membership after reading every file. Never change the account or the source documents.
                 checkSession()
                 val latest = restoredAccess(owner, store)
                 check(verified.rows.all { row ->
                     active()
-                    latest[row.room]?.allows(row) == true && historyAllowed(owner, row)
+                    latest[row.room]?.allows(row) == true && historyCopyAllowed(owner, row, store)
                 })
                 checkSession()
+                check(saved.exists() == (existing != null) && consentCurrent(scope))
                 Files.move(combined.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
                 HistoryOutcome(verified.counts, verified)
             } finally { combined.delete() }

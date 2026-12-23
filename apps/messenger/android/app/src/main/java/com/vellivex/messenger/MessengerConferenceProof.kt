@@ -218,9 +218,16 @@ internal class MessengerConferenceProof internal constructor(
         if (fetchedAt?.let { timestamp - it in 0 until 500L } == true) return@withLock cachedRoster
         // Coalesce a rush of participant proofs into one authenticated membership
         // read. Both failures and successes are cached for at most half a second.
-        cachedRoster = checked { Roster.parse(lease()) }?.takeIf { it.seats.containsKey(transport.local) }
+        // A short network handoff can lose one read. A fresh read must still
+        // fit inside the original two-second window. Do not reuse the old seats.
+        cachedRoster = checked {
+            val result = readCallRoute(mayRetry = {
+                active && permitted() && now() - timestamp in 0L..1_000L
+            }) { lease() }
+            Roster.parse(result)
+        }?.takeIf { it.seats.containsKey(transport.local) && active && permitted() && now() - timestamp in 0..2_000L }
         fetchedAt = timestamp
-        cachedRoster.takeIf { active && permitted() && now() - timestamp in 0..2_000L }
+        cachedRoster
     }
 
     private fun Roster.audience() = ConferenceAudience(epoch, seats.getValue(transport.local).incarnation,

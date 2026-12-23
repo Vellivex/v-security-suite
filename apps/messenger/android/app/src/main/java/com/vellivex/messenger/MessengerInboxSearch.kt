@@ -27,7 +27,7 @@ internal fun inboxProjection(
     preview: Boolean, now: Long = System.currentTimeMillis(),
 ): MessengerMessage? {
     if (InboxRecent.from(owner, room, row, policy, showText = false, now = now) == null) return null
-    val message = policy.incomingTimers.applyTo(room, row, now)
+    val message = policy.messageDeadline(room, row, now).withoutPrivateBody()
     if (!preview) return message.takeIf { it.eligibleForHistory() && !it.bodyCovered && it.location == null }
     if (message.expiresAt == null && message.attachment?.viewOnce != true && !message.openedHere) return message
     return MessengerMessage(message.id, message.sender, "", message.timestampMillis, message.own, message.delivery,

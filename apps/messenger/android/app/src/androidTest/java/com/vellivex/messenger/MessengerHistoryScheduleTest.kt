@@ -223,6 +223,53 @@ class MessengerHistoryScheduleTest {
         compose.runOnIdle { assertSame(good, restored) }
     }
 
+    @Test fun recoveringASetNeedsConfirmationAndCannotBeUsedToShareFiles() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val owner = "@archive:chat.example"
+        val code = newHistoryCode()
+        val files = List(3) { Uri.parse("content://documents.test/document/set-$it") }
+        val request = HistorySelection(owner, HistoryAction.Import, store = UUID.randomUUID().toString(), copies = files)
+        val choices = files.mapIndexed { i, uri ->
+            val checked = if (i == 1) null else {
+                val copy = File.createTempFile("history-set-", ".vxh", context.cacheDir)
+                try {
+                    HistoryWriter(copy.outputStream(), owner, code).use { writer ->
+                        writer.append(HistoryLine("!private:chat.example", "Chat", "\$part-$i",
+                            owner, 100L, "Private content"), null)
+                        writer.finish(0)
+                    }
+                    CheckedHistory.inspect(context.cacheDir, owner, code, copy::inputStream) {}
+                } finally { copy.delete() }
+            }
+            HistoryChoice(request, uri, null, checked)
+        }
+        val answers = mutableListOf<String?>()
+        var sharing by mutableStateOf(false)
+        var hasLocal by mutableStateOf(false)
+        compose.setContent {
+            MaterialTheme {
+                HistoryRecoveryResults(choices, {}, {}, toPhone = sharing,
+                    combine = if (hasLocal) { _, _ -> fail("Unexpected single file merge") } else null,
+                    recoverSet = { answers.add(it) }) { fail("Unexpected replacement") }
+            }
+        }
+        compose.onNodeWithText("Private content").assertDoesNotExist()
+        compose.onNodeWithText("Combine 2 verified backups").performScrollTo().performClick()
+        compose.onNodeWithText("Verified copies to use · 1, 3").assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(answers.isEmpty()) }
+        compose.onNodeWithText("Combine 2 verified backups").performScrollTo().performClick()
+        compose.onNodeWithText("Recover together").performClick()
+        compose.runOnIdle { assertEquals(listOf<String?>(null), answers); hasLocal = true }
+        compose.onNodeWithText("Combine 2 verified backups").performScrollTo().performClick()
+        compose.onNodeWithText("Recover together").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction() and hasText("Current local archive code"))
+            .performScrollTo().performTextReplacement(code)
+        compose.onNodeWithText("Recover together").performClick()
+        compose.runOnIdle { assertEquals(listOf(null, code), answers); sharing = true }
+        compose.onNodeWithText("Combine 2 verified backups").assertDoesNotExist()
+    }
+
     @Test fun dailyRecoveryAcceptsOnlyTheRecordedCopiesAndRequiresTheExistingCodeToCombine() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val owner = "@archive:chat.example"

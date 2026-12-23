@@ -76,6 +76,15 @@ class MessengerRestoredTimelineTest {
         assertEquals(listOf(file), rows(room.copy(peerId = null, selfNotes = true)))
     }
 
+    @Test fun sharedTimersExcludeBothArchiveDirectionsAfterTheCreatorTurnsThemOff() {
+        val on = policy.withSharedTimer(room.id, SharedTextTimer("\$on", 2L, ChatExpiry.Hour))
+        val first = on.withSharedTimer(room.id, SharedTextTimer("\$off", 20L, null))
+        assertEquals(listOf(file), rows(p = MessengerSafetyPolicy.decode(first.encode())))
+        val both = first.withSharedTimer(room.id, SharedTextTimer("\$again", 29L, ChatExpiry.Day))
+            .withSharedTimer(room.id, SharedTextTimer("\$end", 40L, null))
+        assertTrue(rows(p = MessengerSafetyPolicy.decode(both.encode())).isEmpty())
+    }
+
     @Test fun groupRequiresVerifiedJoinedSenderAndJoinedOwner() {
         val me = MessengerGroupMember(owner, MessengerMembership.Joined, true)
         val contact = me.copy(userId = peer)

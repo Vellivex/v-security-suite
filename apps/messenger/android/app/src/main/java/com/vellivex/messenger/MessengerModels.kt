@@ -37,6 +37,9 @@ data class MessengerGroupMember(
     val verified: Boolean,
     val membershipEvent: String? = null,
     val label: String? = null,
+    // Never serialised into room state. Invalidate a reviewed roster if a peer changes
+    // their verified identity, even if they keep the same account and join event.
+    val contactRevision: ContactKeyRevision? = null,
 )
 
 internal fun List<MessengerGroupMember>.isCompleteGroupRoster(

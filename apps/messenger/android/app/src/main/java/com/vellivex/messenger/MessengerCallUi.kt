@@ -3,6 +3,10 @@ package com.vellivex.messenger
 import android.Manifest
 import android.app.KeyguardManager
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -78,6 +82,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
@@ -407,13 +412,55 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         (!restricted || (active.invite.callee == self && deviceUnlocked()))) MessengerCallDialog(active, restricted)
 }
 
+// A settings result belongs only to this foreground visit and network.
+// Never pass a network handle to the renderer or keep one in preferences.
+@Composable
+internal fun callCheckRoute(owner: String): Any? {
+    val app = LocalContext.current.applicationContext as MessengerApplication
+    var revision by remember(owner, app) { mutableStateOf<Any?>(null) }
+    LifecycleResumeEffect(owner, app) {
+        var active = true
+        var network = app.calls.defaultNetwork()
+        val manager = app.getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(current: Network) {
+                if (active && current != network) {
+                    network = current
+                    revision = Any()
+                }
+            }
+            override fun onLost(previous: Network) {
+                if (active && previous == network) {
+                    network = null
+                    revision = Any()
+                }
+            }
+        }
+        revision = Any()
+        // Clients without Android route callbacks can still recheck manually.
+        val watching = runCatching {
+            manager?.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+        }.isSuccess
+        onPauseOrDispose {
+            active = false
+            revision = null
+            if (watching) runCatching { manager?.unregisterNetworkCallback(callback) }
+        }
+    }
+    return revision
+}
+
 // Only keep a boolean in the open dialog. The call must still fetch and enforce its own configuration.
 @Composable
-internal fun checkCallRelay(self: String, enabled: Boolean, retry: Int): Boolean? {
-    if (!enabled) return null
+internal fun checkCallRelay(self: String, enabled: Boolean, retry: Int): Boolean? =
+    if (enabled) checkCallRelay(self, true, retry, callCheckRoute(self)) else null
+
+@Composable
+internal fun checkCallRelay(self: String, enabled: Boolean, retry: Int, route: Any?): Boolean? {
+    if (!enabled || route == null) return null
     val app = LocalContext.current.applicationContext
-    var offered by remember(self, retry) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(self, retry) {
+    var offered by remember(self, retry, route) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(self, retry, route) {
         offered = withContext(Dispatchers.IO) { MessengerCallRelay(app, self).mediaRelay() != null }
     }
     return offered

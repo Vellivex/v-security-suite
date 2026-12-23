@@ -176,10 +176,14 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
                 var expanded by remember(choice) { mutableStateOf(false) }
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. $attendance")
-                    if (choice.service.homeserver == "https://messenger.vellivex.com") {
-                        Text("This test room shares 512 MiB across all callers until 31 December 2026 at the latest. A full room can use that in minutes. Choose voice to save data.")
+                    if (room.members.size == 3) {
+                        Text("This uses a separate conference server. Ask each person to choose Use a conference instead in this chat. Nobody is called automatically.")
                     }
-                    Text("${reviewed.joined} joined · ${reviewed.invited} invited · ${reviewed.members.size} of $GROUP_MAX_MEMBERS group places used")
+                    if (choice.service.homeserver == "https://messenger.vellivex.com") {
+                        Text(callTrialNotice(conference = true))
+                    }
+                    Text("${reviewed.joined} joined the chat · ${reviewed.invited} invited · ${reviewed.members.size} of $GROUP_MAX_MEMBERS group places used")
+                    Text("A place in the call is checked when you join.")
                     TextButton(onClick = { expanded = !expanded }) {
                         Text(if (expanded) "Hide verified IDs" else "Review verified IDs")
                     }

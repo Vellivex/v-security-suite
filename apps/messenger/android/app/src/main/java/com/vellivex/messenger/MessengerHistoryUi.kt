@@ -156,9 +156,11 @@ private fun EncryptedHistoryPanel(
         try { withTimeoutOrNull(120_000L) { decision.await() } == true }
         finally { missingMedia = null }
     }
-    fun transfer(request: HistorySelection, chosen: HistoryChoice? = null, combineCode: String? = null) {
+    fun transfer(request: HistorySelection, chosen: HistoryChoice? = null, combineCode: String? = null,
+        checkedSet: List<HistoryChoice>? = null) {
         if (busy || !valid || (chosen != null && copies?.contains(chosen) != true)) return
-        if (combineCode != null && (chosen == null || !local || toPhone || !complete(combineCode))) return
+        if (checkedSet != null && (toPhone || checkedSet !== copies || (combineCode != null) != local)) return
+        if (combineCode != null && ((chosen == null && checkedSet == null) || !local || toPhone || !complete(combineCode))) return
         fun allowed() = chat?.onlyRoom != null && request.action == HistoryAction.Reopen && request.valid() &&
             access?.requestedChat === chat && lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
             repository.consentCurrent(chat)
@@ -168,16 +170,17 @@ private fun EncryptedHistoryPanel(
         progress = "Preparing encrypted history…"
         transferJob = scope.launch {
             try {
-                if (request.action == HistoryAction.Import && chosen == null) {
+                if (request.action == HistoryAction.Import && chosen == null && checkedSet == null) {
                     visible = false
                     copies = repository.checkHistoryCopies(context.contentResolver, request, key) { message ->
                         scope.launch { progress = message }
                     }
                     return@launch
                 }
-                if ((chosen != null && !request.toPhone) || combining) access?.unlocked = null
+                if ((chosen != null && !request.toPhone) || combining || checkedSet != null) access?.unlocked = null
                 val outcome = repository.transferHistory(context.contentResolver, request, key,
                     localCode = combineCode ?: if (combining || includeRestored) archiveKey else null, choice = chosen,
+                    checkedSet = checkedSet,
                     confirmMissingMedia = ::confirmOmissions) { message ->
                     scope.launch { progress = message }
                 }
@@ -235,10 +238,13 @@ private fun EncryptedHistoryPanel(
             } catch (stopped: HistoryExportStopped) {
                 error = stopped.problem.explanation
             } catch (_: HistoryAlreadyCombined) {
-                error = "This file adds no new messages. Your saved history is unchanged."
+                error = "No new messages to add. Your saved history is unchanged."
+            } catch (_: HistoryCopyConflict) {
+                error = "The backups disagree about a message or attachment. Your saved history is unchanged. Review each copy separately."
             } catch (_: Exception) {
-                if (chosen != null) copies = null
-                error = if (request.toPhone) "Could not share this file. Check the code, available storage, chat access and sharing apps. No local archive was replaced."
+                if (chosen != null || checkedSet != null) copies = null
+                error = if (checkedSet != null) "Recovery stopped. Check the files, codes, available space and access to all chats. Your saved history is unchanged."
+                    else if (request.toPhone) "Could not share this file. Check the code, available storage, chat access and sharing apps. No local archive was replaced."
                     else if (combineCode != null) "Could not combine. Check both codes, the selected file, available space and access to every chat. Your local archive is unchanged."
                     else when (request.action) {
                     HistoryAction.Import -> if (chosen == null)
@@ -301,7 +307,7 @@ private fun EncryptedHistoryPanel(
                                 enabled = state.connection == MessengerConnection.Synced) { Text("Combine with another backup") }
                             Text("Restoring instead replaces your local archive after verification. Current conversations stay unchanged.")
                         }
-                        Text("Check up to $HISTORY_KEEP files that use the same backup code. You can check them without restoring anything.")
+                        Text("Check up to $HISTORY_KEEP files that use the same backup code. Restore one file or combine verified backups to recover missing messages and attachments.")
                         OutlinedButton(onClick = { select(HistoryAction.Import) }) {
                             Text("Check or restore backups")
                         }
@@ -340,6 +346,8 @@ private fun EncryptedHistoryPanel(
                         chooseFiles = { select(HistoryAction.Import, sendFile = toPhone) }, toPhone = toPhone,
                         combine = if (local && !toPhone && state.connection == MessengerConnection.Synced)
                             { chosen, previousCode -> transfer(selection, chosen, previousCode) } else null,
+                        recoverSet = if (!toPhone && state.connection == MessengerConnection.Synced)
+                            { previousCode -> transfer(selection, combineCode = previousCode, checkedSet = checkedCopies) } else null,
                         restore = { chosen -> transfer(selection, chosen) })
                     history != null -> HistoryBrowser(owner, state, repository, archiveKey, history,
                         save = { select(HistoryAction.SaveAttachment, it) }, close = close) {
@@ -484,19 +492,26 @@ internal fun HistoryMediaConfirmation(counts: HistoryCount, answer: (Boolean) ->
 internal fun HistoryRecoveryResults(
     choices: List<HistoryChoice>, retry: () -> Unit, chooseFiles: () -> Unit, toPhone: Boolean = false,
     combine: ((HistoryChoice, String) -> Unit)? = null,
+    recoverSet: ((String?) -> Unit)? = null,
     restore: (HistoryChoice) -> Unit,
 ) {
     var selected by remember(choices) { mutableStateOf<HistoryChoice?>(null) }
     var merge by remember(choices, toPhone, combine != null) { mutableStateOf<HistoryChoice?>(null) }
     val valid = choices.count { it.check != null }
+    val allowSet = !toPhone && recoverSet != null && valid >= 2
+    var reviewingSet by remember(choices, allowSet, combine != null) { mutableStateOf(false) }
     val daily = choices.firstOrNull()?.request?.daily != null
     val dates = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(if (choices.size == 1) (if (valid == 1) "Backup verified" else "Backup could not be verified")
             else "Verified $valid of ${choices.size} backups", style = MaterialTheme.typography.titleMedium)
         Text(if (toPhone) "Choose one checked file to send. All included chats must still be accessible. This phone’s restored history stays unchanged."
-            else "Nothing has been restored. Close to finish checking or choose one verified file. Only eligible messages in verified chats will appear.")
+            else "Nothing has been restored. Only eligible messages in verified chats will appear.")
         if (daily && choices.size > 1) Text("Newest daily backup first.")
+        if (allowSet) {
+            Text("Collect messages and attachments from the verified files in one local archive. Matching copies appear once.")
+            Button(onClick = { reviewingSet = true }) { Text("Combine $valid verified backups") }
+        }
         if (!toPhone && combine != null && valid > 0)
             Text("Combine to keep your local history and add missing messages. Restore replaces your local history.")
         choices.forEachIndexed { index, choice ->
@@ -525,6 +540,32 @@ internal fun HistoryRecoveryResults(
         }
         OutlinedButton(onClick = retry) { Text("Check with another code") }
         TextButton(onClick = chooseFiles) { Text("Choose other files") }
+    }
+    if (reviewingSet && recoverSet != null && allowSet) {
+        var previous by remember(choices) { mutableStateOf("") }
+        val normalized = normalizeHistoryCode(previous)
+        val linked = combine != null
+        val numbers = choices.mapIndexedNotNull { i, choice -> if (choice.check != null) i + 1 else null }
+        AlertDialog(onDismissRequest = { reviewingSet = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Recover messages and attachments?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Verified copies to use · " + numbers.joinToString())
+                    if (valid < choices.size) Text("Unverified copies will be skipped.")
+                    Text("All included chats must still be accessible. Conflicting messages stop recovery. Older backups may include messages deleted later.")
+                    Text("Live chats and external files stay unchanged. Allow space for a combined archive and one temporary encrypted copy.")
+                    if (linked) {
+                        Text("Keep the archive on this phone and add missing items. Its current code will open the combined history. If your daily backups include this archive, set up the schedule again.")
+                        HistoryCodeField("Current local archive code", previous, false, 64) { previous = it }
+                    } else Text("Open the new local archive with the same code you used to check these files.")
+                }
+            },
+            confirmButton = {
+                Button(enabled = !linked || normalized.length == 64 && normalized.all { it in '0'..'9' || it in 'a'..'f' },
+                    onClick = { reviewingSet = false; recoverSet(if (linked) normalized else null) }) { Text("Recover together") }
+            },
+            dismissButton = { TextButton(onClick = { reviewingSet = false }) { Text("Cancel") } })
     }
     if (!toPhone && combine != null) merge?.let { chosen ->
         var code by remember(chosen) { mutableStateOf("") }
@@ -584,8 +625,11 @@ internal fun HistoryAvailabilityPanel(counts: HistoryCount, available: HistoryAv
             Text("Read-only history", style = MaterialTheme.typography.titleMedium)
             Text("Messages available · ${available.messages} of ${counts.messages}")
             Text("Attachments available · ${available.attachments} of ${counts.attachments}")
-            if (counts.unavailable > 0)
+            if (counts.unavailable > 0) {
                 Text("Media messages left out at backup time · ${counts.unavailable}", color = VxCoral)
+                Text("Combined histories count each backup’s omissions. Another copy may have recovered some of these files.",
+                    style = MaterialTheme.typography.bodySmall, color = VxMuted)
+            }
             if (available.messages < counts.messages)
                 Text("Some messages are hidden. Check sync and contact verification. Privacy settings can also limit what appears.",
                     style = MaterialTheme.typography.bodySmall, color = VxMuted)
@@ -611,14 +655,15 @@ private fun ColumnScope.HistoryBrowser(
     val permissions = remember(history, state.rooms, state.connection, state.verification, status, store, policy) {
         repository.restoredAccess(owner, history.storeId)
     }
-    var selected by remember(history) { mutableStateOf<HistoryLine?>(null) }
-    var available by remember(history, permissions) { mutableStateOf<HistoryAvailability?>(null) }
-    var filtered by remember(history, permissions, query, filesOnly, roomId) { mutableStateOf<List<HistoryLine>?>(null) }
-    LaunchedEffect(history, permissions, query, filesOnly, roomId) {
+    val guard by repository.restoredGuard.collectAsState()
+    var selected by remember(history, permissions, guard) { mutableStateOf<HistoryLine?>(null) }
+    var available by remember(history, permissions, guard) { mutableStateOf<HistoryAvailability?>(null) }
+    var filtered by remember(history, permissions, guard, query, filesOnly, roomId) { mutableStateOf<List<HistoryLine>?>(null) }
+    LaunchedEffect(history, permissions, guard, query, filesOnly, roomId) {
         val result = withContext(Dispatchers.Default) {
             historyBrowserResult(history.rows, query, filesOnly, roomId, titles) { row ->
                 ensureActive()
-                permissions[row.room]?.allows(row) == true && repository.historyAllowed(owner, row)
+                permissions[row.room]?.allows(row) == true && repository.historyCopyAllowed(owner, row, store)
             }
         }
         selected?.let { if (it !in result.matches) selected = null }
@@ -705,7 +750,7 @@ private fun ColumnScope.HistoryBrowser(
         color = MaterialTheme.colorScheme.error)
     val rows = filtered.orEmpty()
     val row = selected
-    if (row != null && row in rows && row.attachment != null && repository.historyAllowed(owner, row)) {
+    if (row != null && row in rows && row.attachment != null && repository.historyCopyAllowed(owner, row, store)) {
         val attachment = row.attachment
         var preview by remember(row) { mutableStateOf<ByteArray?>(null) }
         var failed by remember(row) { mutableStateOf(false) }
@@ -764,7 +809,7 @@ private fun ColumnScope.HistoryBrowser(
             }
             items(rows, key = { "${it.room.length}:${it.room}${it.id}" }) { message ->
                 val room = rooms[message.room] ?: return@items
-                if (permissions[message.room]?.allows(message) == true && repository.historyAllowed(owner, message)) {
+                if (permissions[message.room]?.allows(message) == true && repository.historyCopyAllowed(owner, message, store)) {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(room.title, style = MaterialTheme.typography.titleSmall)

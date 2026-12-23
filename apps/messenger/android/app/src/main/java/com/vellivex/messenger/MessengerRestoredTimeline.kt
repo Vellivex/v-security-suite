@@ -30,7 +30,8 @@ internal class RestoredRoomAccess private constructor(
             allows(row.sender, row.id, row.time, row.attachment != null)
 
     fun allows(sender: String, event: String, time: Long, media: Boolean): Boolean {
-        if (sender !in senders || !policy.allows(room.id, sender, event, time)) return false
+        if (sender !in senders || !policy.allows(room.id, sender, event, time) ||
+            policy.sharedDeadline(room.id, time) != null) return false
         return !room.timerIncoming(owner, sender) || !policy.incomingTimers.protectedAt(room.id, time, media)
     }
 

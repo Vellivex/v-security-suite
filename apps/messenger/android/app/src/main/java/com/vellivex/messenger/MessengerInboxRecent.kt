@@ -62,7 +62,7 @@ private fun IncomingTimers.previewLimit(room: String, event: String, time: Long,
 internal class InboxRecent private constructor(
     private val account: String, private val source: MessengerRoom, private val sender: String,
     private val event: String, val time: Long, val expiresAt: Long?, val author: String?, val line: String?,
-    private val media: Boolean, private val localLimit: Long?,
+    private val media: Boolean, private val localLimit: Long?, private val sharedLimit: Long?,
 ) {
     override fun toString() = "InboxRecent(private)"
 
@@ -74,6 +74,7 @@ internal class InboxRecent private constructor(
             room.contactComparison == source.contactComparison && room.members == source.members &&
             policy.visibleRoom(room)?.inboxReadable(owner, verifying) == true &&
             policy.allows(room.id, sender, event, time) && (expiresAt == null || now < expiresAt) &&
+            sharedLimit == policy.sharedDeadline(room.id, time) &&
             (sender == owner || localLimit == policy.incomingTimers.previewLimit(room.id, event, time, media, now))
 
     companion object {
@@ -87,7 +88,7 @@ internal class InboxRecent private constructor(
                 it.userId == row.sender && it.membership == MessengerMembership.Joined && it.verified
             } ?: return null else null
             if (!room.isGroup && !row.own && row.sender != room.peerId) return null
-            val message = policy.incomingTimers.applyTo(room, row, now)
+            val message = policy.messageDeadline(room, row, now).withoutPrivateBody()
             val author = when {
                 !showText || message.expiresAt != null || message.attachment?.viewOnce == true -> null
                 message.own && !room.selfNotes -> "You"
@@ -96,7 +97,8 @@ internal class InboxRecent private constructor(
             val media = row.attachment != null
             val local = if (row.own) null else policy.incomingTimers.previewLimit(room.id, row.id, row.timestampMillis, media, now)
             return InboxRecent(owner, room, message.sender, message.id, message.timestampMillis,
-                message.expiresAt, author, if (showText) message.inboxBody() else null, media, local)
+                message.expiresAt, author, if (showText) message.inboxBody() else null, media, local,
+                policy.sharedDeadline(room.id, row.timestampMillis))
                 .takeIf { it.current(owner, room, policy, null, now) }
         }
     }

@@ -13,6 +13,22 @@ private fun MessengerRoom.warningPeers(account: String): Set<String> {
         .mapTo(mutableSetOf()) { it.userId }
 }
 
+internal fun privateCopyTextAllowed(value: String): Boolean =
+    value.isNotBlank() && value.length <= 4096 && value.encodeToByteArray().size <= 4096 &&
+        messengerTransferName(value) == null && value.none { it == '\u0000' }
+
+internal fun MessengerState.matchesPrivateCopy(owner: String, reviewed: MessengerRoom): Boolean {
+    if (!canReviewContacts(owner) || connection != MessengerConnection.Synced || reviewed.archived ||
+        reviewed.contactWarning() || !reviewed.mayShareProfile(owner)) return false
+    val live = rooms.singleOrNull { it.id == reviewed.id } ?: return false
+    return !live.archived && !live.contactWarning() && reviewed.sameProfileRecipient(owner, live) &&
+        reviewed.title == live.title && reviewed.contactComparison == live.contactComparison
+}
+
+internal fun MessengerState.privateListReady(owner: String, chosen: List<MessengerRoom>): Boolean =
+    chosen.size in 2 until GROUP_MAX_MEMBERS && chosen.map { it.peerId }.toSet().size == chosen.size &&
+        chosen.all { matchesPrivateCopy(owner, it) }
+
 // One bounded queue per visible timeline. A burst of callbacks needs at most one pending refresh.
 // Drop late callbacks after leaving, switching accounts, losing verification or changing the roster.
 internal class ContactWarningWatch(private val account: String, private val source: MessengerRoom) {

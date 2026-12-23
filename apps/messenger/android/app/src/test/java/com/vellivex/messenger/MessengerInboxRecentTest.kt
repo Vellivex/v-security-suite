@@ -114,6 +114,28 @@ class MessengerInboxRecentTest {
         assertFalse(read.current(owner, group, started, null, now + ChatExpiry.Hour.millis))
     }
 
+    @Test fun learningASharedLimitRevokesOldPreviewsAndMasksBothSidesAfterSwitchingOff() {
+        val timer = SharedTextTimer("\$on", now - 6_000L, ChatExpiry.Hour)
+        val off = SharedTextTimer("\$off", now - 4_000L, null)
+        val mine = item.copy(sender = owner, own = true, delivery = MessengerDelivery.Sent)
+        val media = MessengerAttachment(MessengerAttachmentKind.Image, "secret.jpg", "image/jpeg", 8L)
+        for (chat in listOf(room, group)) {
+            val changed = policy.withSharedTimer(chat.id, timer).withSharedTimer(chat.id, off)
+            for (row in listOf(item, mine, item.copy(attachment = media), mine.copy(attachment = media))) {
+                val cached = requireNotNull(recent(row, chat))
+                assertFalse(cached.current(owner, chat, changed, null, now))
+                val masked = requireNotNull(recent(row, chat, changed))
+                assertEquals("Disappearing message", masked.line)
+                assertNull(masked.author)
+                assertNull(inboxProjection(owner, chat, row, changed, preview = false, now = now))
+                val projection = requireNotNull(inboxProjection(owner, chat, row, changed, preview = true, now = now))
+                assertEquals("", projection.text)
+                assertTrue(projection.attachment?.name.isNullOrEmpty())
+                assertFalse(masked.current(owner, chat, changed, null, row.timestampMillis + ChatExpiry.Hour.millis))
+            }
+        }
+    }
+
     @Test fun pinnedChatsStayFirstAndTimeOrdersTheRestEvenWithHiddenText() {
         val pin = room.copy(id = "pin", pinned = true)
         val later = room.copy(id = "later")

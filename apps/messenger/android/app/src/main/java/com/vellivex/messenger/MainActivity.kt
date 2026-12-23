@@ -787,7 +787,9 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                         if (state.selectedRoom?.selfNotes == true) Unit
                         else if (group == null) MessengerCallControls(state) { outgoingCall = it }
                         else if (group.members.size == 3 && !group.hasConferenceCall) {
-                            MessengerGroupCallControls(state) { video -> outgoingGroupCall = group.id to video }
+                            MessengerGroupCallControls(state, model.repository, callForeground, onStatus = { message ->
+                                scope.launch { snackbars.showSnackbar(message) }
+                            }) { video -> outgoingGroupCall = group.id to video }
                         } else {
                             MessengerConferenceControls(state, model.repository, callForeground) { message ->
                                 scope.launch { snackbars.showSnackbar(message) }
@@ -1194,9 +1196,10 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val searchSession = LocalTextDrafts.current?.generation
     var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
     var searchMessages by remember(state.userId, search != null) { mutableStateOf(false) }
+    var privateList by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var reviewingContacts by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     LifecycleResumeEffect(state.userId, searchSession) {
-        onPauseOrDispose { search = null; reviewingContacts = false }
+        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false }
     }
     var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
     val query = search.orEmpty().trim()
@@ -1205,6 +1208,9 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     var accountTimerOpen by remember(state.userId) { mutableStateOf(false) }
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
+    }
+    if (privateList && inbox != null && state.canReviewContacts(inbox.owner)) {
+        PrivateListDialog(state, inbox.owner, inbox.repository) { privateList = false }
     }
     if (reviewingContacts && inbox != null) {
         ContactChecksDialog(state, inbox.owner, open = { shown ->
@@ -1309,6 +1315,9 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact checks") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
                             onClick = { options = false; reviewingContacts = true })
+                    if (inbox != null && state.canReviewContacts(inbox.owner))
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Private list") },
+                            onClick = { options = false; privateList = true })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
                 }
