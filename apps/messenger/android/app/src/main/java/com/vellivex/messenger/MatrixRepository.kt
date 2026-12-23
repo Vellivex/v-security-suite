@@ -988,8 +988,39 @@ class MatrixRepository internal constructor(
         requireRoom(c, roomId).use { it.join() }
         closeTimeline()
         mutableState.update { it.copy(selectedRoomId = roomId) }
-        refresh(c)
+        if (invite.isGroup) {
+            if (!awaitJoinedGroup(c, roomId)) {
+                closeTimeline()
+                fail("The group is still syncing. Refresh Messages before opening it.")
+            }
+        } else refresh(c)
         true
+    }
+
+    private suspend fun awaitJoinedGroup(c: Connection, roomId: String): Boolean {
+        // The join response can precede the creation event and full encrypted
+        // room state. Poll the SDK under the repository gate, never repeat join
+        // or admit a room that has not passed the normal history checks.
+        fun current() = !closed && connection === c && erasure.permitsSessionAccess() &&
+            state.value.recovery == MessengerRecovery.Ready && state.value.selectedRoomId == roomId
+        fun accepted(room: MessengerRoom?) = room != null && room.id == roomId &&
+            room.isGroup && room.encrypted && room.membership == MessengerMembership.Joined
+        return withTimeoutOrNull(10_000L) {
+            var waitMillis = 100L
+            while (true) {
+                if (!current()) return@withTimeoutOrNull false
+                val synced = try {
+                    c.client.getRoom(roomId)?.use { accepted(roomSnapshot(c, it)) } == true
+                } catch (_: ClientException) { false }
+                if (synced && current()) {
+                    refresh(c)
+                    if (current() && accepted(state.value.selectedRoom)) break
+                }
+                delay(waitMillis)
+                waitMillis = minOf(waitMillis * 2, 1_000L)
+            }
+            true
+        } == true
     }
 
     suspend fun openRoom(roomId: String): Boolean = openRoom(roomId, null)

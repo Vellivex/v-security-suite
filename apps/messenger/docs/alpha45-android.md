@@ -56,6 +56,8 @@ Disconnect one phone, change the shared timer twice, then reconnect it. The phon
 
 Keep **Always relay private calls** on if you need to hide your address from the other caller. A failed relay check never authorises a direct call. The server sees network addresses. Test a call with one phone on mobile data. Answer, speak in both directions, switch the screen off and restore the picture. Then swap phones. Android's own lock can still require authentication.
 
+When accepting a verified group invitation, wait for the encrypted group to appear before opening it. If a sync notice appears, refresh Messages and reopen the group.
+
 Ordinary calls support up to three people. Where the separate conference is available, verified trios can also choose it explicitly. Each person must join. The server checks availability and capacity at the time. A conference accepts at most 20 participants, with one room sharing 512 MiB. The ordinary relay has a separate 1 GiB aggregate limit across test accounts. Trial availability can end early. The Android app accepts the approved temporary Stockholm relay through 31 January 2027 at the latest.
 
 ## Security boundaries
@@ -64,4 +66,4 @@ Protected chats use [libsignal 0.110.0](https://github.com/signalapp/libsignal/t
 
 ## Build and licences
 
-The [Messenger source](https://github.com/Vellivex/v-security-suite/tree/qa/messenger-alpha45-fresh-inbox) includes the build script, pinned artifact hashes and licence. Building requires Python 3, curl and the Android NDK or LLVM strip. Gradle runs [prepare-protected.py](../android/prepare-protected.py) to package the official production Android JNI libraries and Java classes. The APK includes the [AGPLv3 licence](../android/app/src/main/assets/libsignal-AGPL-3.0.txt) and upstream dependency notices. Messenger source is distributed under its existing GPL terms. libsignal is distributed under the AGPLv3.
+The [Messenger source](../) includes the build script, pinned artifact hashes and licence. Building requires Python 3, curl and the Android NDK or LLVM strip. Gradle runs [prepare-protected.py](../android/prepare-protected.py) to package the official production Android JNI libraries and Java classes. The APK includes the [AGPLv3 licence](../android/app/src/main/assets/libsignal-AGPL-3.0.txt) and upstream dependency notices. Messenger source is distributed under its existing GPL terms. libsignal is distributed under the AGPLv3.

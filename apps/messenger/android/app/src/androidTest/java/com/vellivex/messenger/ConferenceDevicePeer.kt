@@ -65,6 +65,12 @@ internal class ConferenceDevicePeer(
             val groups = caller.state.first { s -> s.rooms.any { it.isGroup && it.membership == MessengerMembership.Invited } }.rooms
             groups.single { it.isGroup && it.membership == MessengerMembership.Invited }.id.also { assertTrue(caller.joinRoom(it)) }
         }
+        if (!host) {
+            val joined = caller.state.value.selectedRoom
+            assertTrue("Joining must expose the encrypted group before opening it",
+                joined != null && joined.id == room && joined.encrypted && joined.isGroup &&
+                    joined.membership == MessengerMembership.Joined)
+        }
         assertTrue(caller.openRoom(room))
         caller.state.first { s -> s.permitsConference(room) &&
             s.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined } == 4 }
