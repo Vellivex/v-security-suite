@@ -89,7 +89,7 @@ internal class TogetherThread(val start: TogetherEntry, val results: List<Togeth
 // key makes a round ambiguous. Never merge it or trust a reply as a new root.
 internal fun togetherThreads(messages: List<MessengerMessage>): List<TogetherThread> {
     val grouped = messages.mapNotNull { msg ->
-        if (!msg.togetherVisible()) null else togetherCard(msg.text)?.let { TogetherEntry(msg, it) }
+        if ("\nVX1 " !in msg.text || !msg.togetherVisible()) null else togetherCard(msg.text)?.let { TogetherEntry(msg, it) }
     }.distinctBy { it.message.id }.groupBy { it.card.key }
     return grouped.values.mapNotNull { rows ->
         val root = rows.singleOrNull { !it.card.response } ?: return@mapNotNull null

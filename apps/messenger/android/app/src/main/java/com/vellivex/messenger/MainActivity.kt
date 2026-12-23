@@ -1691,6 +1691,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             !state.busy && media?.transferring != true && effectiveTimer != null && session == drafts?.generation
         TogetherDialog(active, threads, state.messages, ready, effectiveTimer?.duration != null,
             days = sharedDays, destination = room?.title.orEmpty(),
+            earlier = if (account != null && room?.inboxReadable(account, state.verification?.userId) == true)
+                actions?.earlierSearch else null, busy = state.busy,
             showGames = !hideGameActions, toggleGames = { hideGameActions = !hideGameActions },
             mute = if (room != null) ({ together = null; muteSettings = true }) else null,
             privacy = if (activityRepository != null && sharing != null) ({ together = null; privacyOpen = true }) else null,

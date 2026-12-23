@@ -28,7 +28,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import java.time.ZonedDateTime
 
 internal enum class TogetherPage(val title: String) {
-    MyDay("My Day"), DayEdit("New entry"), DayView("Shared"), Controls("Chat controls"),
+    Board("Shared here"), MyDay("My Day"), DayEdit("New entry"), DayView("Shared"), Controls("Chat controls"),
     Home("Together"), Game("Play a friend"), Thread("In this chat"), Compose("Plan together"),
     Catch("Catch up"), Find("Find & follow up"), Share("Share carefully"),
     Reader("Discreet reader"), Work("Business"), Review("Review draft"), Data("Data use")
@@ -150,6 +150,7 @@ internal fun TogetherBubble(thread: TogetherThread, body: String, open: () -> Un
 internal fun TogetherDialog(
     session: TogetherSession, threads: List<TogetherThread>, messages: List<MessengerMessage>,
     ready: Boolean, timed: Boolean, days: List<SharedDay>, destination: String,
+    earlier: ((Boolean, (EarlierSearchResult) -> Unit) -> Unit)?, busy: Boolean,
     showGames: Boolean, toggleGames: () -> Unit, mute: (() -> Unit)?, privacy: (() -> Unit)?,
     close: () -> Unit, jump: (String) -> Unit, place: (String) -> Unit,
 ) {
@@ -188,6 +189,7 @@ internal fun TogetherDialog(
                         if (!valid) TogetherHint("This activity has changed or left the chat. Close it and check the conversation.")
                         else when (session.page) {
                             TogetherPage.Home -> TogetherHome(session, threads, timed, days, destination, showGames)
+                            TogetherPage.Board -> SharedDayBoard(session, days, earlier, busy)
                             TogetherPage.DayEdit -> {
                                 val newItem = remember(session.dayKind) { session.dayDraft ?: blankDay(session.dayKind) }
                                 TogetherHeading(session.dayKind.label)
@@ -223,7 +225,13 @@ internal fun TogetherDialog(
                             TogetherPage.Share -> TogetherShare(session)
                             TogetherPage.Review -> {
                                 TogetherHeading("To " + destination)
-                                TogetherValue(session.prepared)
+                                val preview = dayPost(session.prepared)
+                                if (preview != null) {
+                                    TogetherValue(preview.title + "\n" + if (preview.kind.list)
+                                        preview.rows.joinToString("\n") { it.display() } else
+                                        localStamp(preview.localCopy().time) + "\n" + preview.note)
+                                    TogetherHint("The chat text includes a reference for this activity.")
+                                } else TogetherValue(session.prepared)
                                 val card = togetherCard(session.prepared)
                                 val conflict = !session.replaces && session.original.isNotEmpty()
                                 val answered = thread?.card?.kind?.game == true && thread.mine != null
@@ -271,11 +279,9 @@ private fun TogetherHome(s: TogetherSession, threads: List<TogetherThread>, time
     if (LocalInbox.current != null) TogetherTile("My Day", "Your private organiser · choose an item to share") {
         s.page = TogetherPage.MyDay
     }
-    if (days.isNotEmpty()) {
-        TogetherHeading("Shared here")
-        days.take(12).forEach { day ->
-            TogetherTile(day.current.title, day.current.kind.label + " · " + day.current.localCopy().summary) { s.openDay(day) }
-        }
+    TogetherTile("Shared here", days.size.toString() + " loaded · find older lists and dates") { s.page = TogetherPage.Board }
+    days.firstOrNull()?.let { day ->
+        TogetherTile(day.current.title, day.current.kind.label + " · " + day.current.localCopy().summary) { s.openDay(day) }
     }
     val due = threads.firstOrNull { showGames && it.mine == null && it.card.kind.game }
     if (due != null) TogetherTile("Your turn · " + due.card.kind.title, due.status, true) { s.open(due) }

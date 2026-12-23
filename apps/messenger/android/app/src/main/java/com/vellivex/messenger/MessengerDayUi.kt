@@ -457,3 +457,50 @@ internal fun MyDayDialog(inbox: InboxController, state: MessengerState, open: (S
         }
     }
 }
+
+@Composable
+internal fun SharedDayBoard(
+    session: TogetherSession, days: List<SharedDay>,
+    earlier: ((Boolean, (EarlierSearchResult) -> Unit) -> Unit)?, busy: Boolean,
+) {
+    var query by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var limit by remember { mutableIntStateOf(24) }
+    var history by remember { mutableStateOf(EarlierSearchResult.More) }
+    var kind by remember { mutableStateOf<DayKind?>(null) }
+    TogetherField("Find a list, item or date", query) { query = it; limit = 24 }
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        (listOf<DayKind?>(null) + DayKind.entries).forEach { k ->
+            FilterChip(selected = kind == k, onClick = { kind = k; limit = 24 }, label = { Text(k?.label ?: "All") })
+        }
+    }
+    val shown = remember(days, kind, query) {
+        val search = query.trim()
+        days.filter { day ->
+            val post = day.current
+            (kind == null || post.kind == kind) && (post.title.contains(search,true) ||
+                post.rows.any { it.label.contains(search,true) } || post.note.contains(search,true) ||
+                (!post.kind.list && localStamp(post.localCopy().time).contains(search,true)))
+        }
+    }
+    TogetherHint(shown.size.toString() + " matches in loaded chat messages. Earlier pages may add missing lists and updates.")
+    when {
+        history == EarlierSearchResult.Start -> TogetherHint("Start of conversation reached.")
+        history == EarlierSearchResult.Limit -> TogetherHint("Reached the chat search limit of 5,000 messages.")
+        earlier != null -> OutlinedButton(enabled = !busy && !loading, onClick = {
+            loading = true
+            earlier(true) { result -> loading = false; history = result }
+        }) {
+            Text(when {
+                loading -> "Looking back…"
+                history == EarlierSearchResult.Retry -> "Try earlier messages again"
+                else -> "Load up to 500 earlier messages"
+            })
+        }
+    }
+    shown.take(limit).forEach { day ->
+        val current = day.current
+        TogetherTile(current.title, current.kind.label + " · " + current.localCopy().summary) { session.openDay(day) }
+    }
+    if (shown.size > limit) TextButton(onClick = { limit += 24 }) { Text("Show more") }
+}

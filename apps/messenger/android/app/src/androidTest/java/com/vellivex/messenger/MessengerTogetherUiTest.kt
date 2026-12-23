@@ -234,4 +234,26 @@ class MessengerTogetherUiTest {
             assertEquals(listOf(DayRow("Apples",true)),delta.rows)
         }
     }
+
+    @Test fun sharedBoardOnlyLoadsOlderListsWhenAsked() {
+        var loads = 0
+        val session = TogetherSession(null, "")
+        val old = requireNotNull(DayItem(DayKind.Buy, title = "Road trip",
+            rows = listOf(DayRow("Batteries"))).forChat("aaaa1111bbbb2222"))
+        ui.setContent { VxTheme {
+            androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.verticalScroll(rememberScrollState())) {
+                SharedDayBoard(session, sharedDays(chat.value.messages), { extended, done ->
+                    assertTrue(extended)
+                    loads++
+                    chat.value = chat.value.copy(messages = listOf(received(old.text())))
+                    done(EarlierSearchResult.Start)
+                }, false)
+            }
+        } }
+        ui.runOnIdle { assertEquals(0,loads) }
+        choose("Load up to 500 earlier messages")
+        ui.onNodeWithTag("Find a list, item or date").performTextInput("Batteries")
+        choose("Road trip")
+        ui.runOnIdle { assertEquals(1,loads); assertEquals("event",session.dayRoot) }
+    }
 }
