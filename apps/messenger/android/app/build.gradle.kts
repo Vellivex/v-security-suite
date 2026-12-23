@@ -43,6 +43,16 @@ val hostedInboxTestAssets = tasks.register<PrepareHostedInboxTestAssets>("prepar
     clients.from(rootProject.file("../../../web/mail-ui.js"), rootProject.file("../../../web/sms-ui.js"))
 }
 
+// Resolve the exact production library at build time. The preparation script verifies
+// the published JAR and AAR, removes desktop and test binaries and keeps attribution.
+val protectedOutput = layout.buildDirectory.dir("generated/protectedMessaging")
+val prepareProtectedMessaging = tasks.register<Exec>("prepareProtectedMessaging") {
+    val script = rootProject.file("prepare-protected.py")
+    inputs.file(script)
+    outputs.dir(protectedOutput)
+    commandLine("python3", "-IB", script.absolutePath, protectedOutput.get().asFile.absolutePath)
+}
+
 android {
     namespace = "com.vellivex.messenger"
     compileSdk = 36
@@ -84,6 +94,8 @@ android {
         }
     }
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1") }
+    sourceSets.getByName("main").jniLibs.srcDir(protectedOutput.map { it.dir("jni") })
+    sourceSets.getByName("main").assets.srcDir(protectedOutput.map { it.dir("assets") })
     // The device interoperability test loads the browser implementation from its original source.
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("../../vault"))
     // Full loopback acceptance builds can pin their own ephemeral issuer. Only its public key is packaged.
@@ -246,6 +258,7 @@ androidComponents {
 }
 
 dependencies {
+    implementation(files(protectedOutput.map { it.file("protocol.jar") }).builtBy(prepareProtectedMessaging))
     implementation(files(matrixSdkAar))
     add(elementCallWidget.name, "io.element.android:element-call-embedded:0.28.2@aar")
     implementation(files(elementCallWidget))
@@ -279,3 +292,5 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
+
+tasks.named("preBuild").configure { dependsOn(prepareProtectedMessaging) }

@@ -1198,11 +1198,12 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val searchSession = LocalTextDrafts.current?.generation
     var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
     var searchMessages by remember(state.userId, search != null) { mutableStateOf(false) }
+    var protectedChats by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var privateGroups by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var privateList by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var reviewingContacts by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     LifecycleResumeEffect(state.userId, searchSession) {
-        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false; privateGroups = false }
+        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false; privateGroups = false; protectedChats = false }
     }
     var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
     val query = search.orEmpty().trim()
@@ -1211,6 +1212,9 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     var accountTimerOpen by remember(state.userId) { mutableStateOf(false) }
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
+    }
+    if (protectedChats && inbox != null && state.canReviewContacts(inbox.owner)) {
+        ProtectedChatsDialog(state, inbox.owner, inbox.repository) { protectedChats = false }
     }
     if (privateGroups && inbox != null && state.canReviewContacts(inbox.owner)) {
         PrivateGroupsDialog(state, inbox.owner, inbox.repository) { privateGroups = false }
@@ -1318,6 +1322,11 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                         onClick = { options = false; accountTimerOpen = true })
                     if (inbox != null) RestoredInboxMenu(state, inbox, backups) { options = false }
+                    if (inbox != null && state.canReviewContacts(inbox.owner))
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Protected chats") },
+                            modifier = Modifier.testTag("protected-chats"),
+                            leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
+                            onClick = { options = false; protectedChats = true })
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact checks") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },

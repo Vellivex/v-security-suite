@@ -27,6 +27,18 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
         return directoryContactCode(session.userId, peer, request("$matrix/keys/query", "POST", query))
     }
 
+    // A second device, changed key, stale lookup or inconsistent response
+    // suspends the pair. A server response alone never enrolls a phone.
+    fun protectedPair(peer: String, room: String, current: MessengerContactCode): ProtectedPair {
+        require(peer != session.userId && matrixUserId(peer)==peer &&
+            peer.substringAfter(':') == session.userId.substringAfter(':'))
+        val query = JSONObject().put("device_keys",JSONObject()
+            .put(session.userId,org.json.JSONArray()).put(peer,org.json.JSONArray()))
+        val response = request("$matrix/keys/query","POST",query)
+        require(directoryContactCode(session.userId,peer,response).qr == current.qr)
+        return checkedProtectedPair(session.userId,session.deviceId,peer,room,current.digits,response)
+    }
+
     fun list(): List<SafetyDevice> {
         val values = request("$matrix/devices", "GET").getJSONArray("devices")
         return (0 until values.length()).map { index ->

@@ -350,6 +350,82 @@ class MessengerGroupSynapseTest {
         assertEquals(2, privateThreads(listOf(other, response)).getValue(thread).size)
         assertEquals(initialRooms, clients.map { c -> c.state.value.rooms.map { it.id }.toSet() })
         paceSynapseWrites(start, 2)
+        checkProtectedChats(clients, ab, ac, bc, fixture, token, run)
+    }
+
+    private suspend fun checkProtectedChats(clients: List<MatrixRepository>, ab: String, ac: String, bc: String,
+        fixture: LocalSynapseFixture, token: String, run: String) {
+        val (alice, bob, carol) = clients
+        suspend fun step(client: MatrixRepository, id: String, action: ProtectedAction): ProtectedView? {
+            val room = client.state.value.rooms.single { it.id == id }
+            return client.protectedExchange(client.userId, room, action) { true }
+        }
+        suspend fun see(client: MatrixRepository, id: String, label: String, ready: (ProtectedView) -> Boolean): ProtectedView {
+            var latest: ProtectedView? = null
+            val result = withTimeoutOrNull(45_000L) {
+                do {
+                    latest = step(client, id, ProtectedAction.Refresh)
+                    val seen = latest
+                    if (seen != null && !seen.incomplete && ready(seen)) return@withTimeoutOrNull seen
+                    delay(900L)
+                } while (isActive)
+                null
+            }
+            return checkNotNull(result) { "Protected $label timed out at " + latest?.stage + ", partial " + latest?.incomplete }
+        }
+        suspend fun pair(a: MatrixRepository, b: MatrixRepository, id: String) {
+            val started = SystemClock.elapsedRealtime()
+            val first = if (a.userId < b.userId) a else b
+            val second = if (first === a) b else a
+            val new = see(first, id, "fresh inbox") { it.stage == ProtectedStage.New }
+            assertNull(step(first, id, ProtectedAction.Write(new.identity, "premature")))
+            checkNotNull(step(first, id, ProtectedAction.Start)) { "First protected request failed" }
+            checkNotNull(step(second, id, ProtectedAction.Start)) { "Second protected request failed" }
+            val l = see(first, id, "first comparison") { it.stage == ProtectedStage.Compare }
+            val r = see(second, id, "second comparison") { it.stage == ProtectedStage.Compare }
+            val pin = checkNotNull(l.pin)
+            assertTrue("Paired phones disagree", pin == r.pin && pin.length == 60)
+            checkNotNull(step(first, id, ProtectedAction.Approve(l.identity, pin))) { "First comparison failed" }
+            checkNotNull(step(second, id, ProtectedAction.Approve(r.identity, pin))) { "Second comparison failed" }
+            see(second, id, "pre-key receipt") { it.stage == ProtectedStage.Confirm }
+            checkNotNull(step(second, id, ProtectedAction.Finish)) { "Confirmation did not send" }
+            for (client in listOf(first, second)) see(client, id, "pairing") { it.stage == ProtectedStage.Active }
+            paceSynapseWrites(started, 2)
+        }
+        suspend fun send(from: MatrixRepository, to: MatrixRepository, id: String, text: String, post: PrivateThreadPost?) {
+            val live = see(from, id, "ready") { it.stage == ProtectedStage.Active && it.pending == null }
+            val request = ProtectedAction.Write(live.identity, text, post)
+            val room = from.state.value.rooms.single { it.id == id }
+            assertNull(from.protectedExchange(from.userId, room, request) { false })
+            checkNotNull(step(from, id, request)) { "Protected text failed" }
+            val result = see(to, id, "reply") { v ->
+                v.lines.any { !it.event.own && it.text == text && it.group == post }
+            }
+            val line = result.lines.single { it.text == text }
+            assertTrue(line.expires > System.currentTimeMillis())
+            see(from, id, "own receipt") { v -> v.lines.count { it.event.own && it.text == text && it.group == post } == 1 }
+            if (id == ab || id == ac) {
+                val raw = fixture.readEvent(token, id, line.event.id)
+                assertEquals("m.room.encrypted", raw.getString("type"))
+                assertFalse("Protected information in room envelope", raw.toString().contains(text) ||
+                    raw.toString().contains(PROTECTED_FIELD) || raw.toString().contains(PROTECTED_NOTICE))
+            }
+        }
+        pair(alice, bob, ab)
+        pair(alice, carol, ac)
+        pair(bob, carol, bc)
+        val writing = SystemClock.elapsedRealtime()
+        send(alice, bob, ab, "New protected direct $run", null)
+        send(bob, alice, ab, "New protected reply $run", null)
+        val targets = listOf(ab, ac).map { id -> alice.state.value.rooms.single { it.id == id } }
+        val thread = checkNotNull(PrivateThread.create(alice.userId, "Friends", targets))
+        val post = PrivateThreadPost(thread)
+        send(alice, bob, ab, "First group text $run", post)
+        send(alice, carol, ac, "First group text $run", post)
+        val reply = PrivateThreadPost(thread)
+        send(bob, alice, ab, "Group response $run", reply)
+        send(bob, carol, bc, "Group response $run", reply)
+        paceSynapseWrites(writing, 3)
     }
 
     private suspend fun checkEncryptedGroupProfile(

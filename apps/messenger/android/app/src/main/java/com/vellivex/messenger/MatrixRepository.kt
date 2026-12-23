@@ -370,6 +370,15 @@ class MatrixRepository internal constructor(
 
     private suspend fun createOrFindDirect(c: Connection, peer: String): String {
         if (peer in c.safety.policy.blocked) fail("Unblock this contact in your profile before sending an invitation.")
+        // A replacement encrypted conversation can coexist with a legacy SDK entry.
+        val current = state.value.rooms.singleOrNull {
+            !it.isGroup && it.encrypted && it.peerId == peer && it.membership == MessengerMembership.Joined
+        }
+        if (current != null) {
+            requireRoom(c,current.id).use { prior ->
+                if (roomSnapshot(c,prior)?.peerId == peer) return current.id
+            }
+        }
         c.client.getDmRoom(peer)?.use { prior ->
             if (roomSnapshot(c, prior)?.let { !it.isGroup && it.encrypted && it.peerId == peer } == true) {
                 refresh(c)
@@ -2528,7 +2537,7 @@ class MatrixRepository internal constructor(
                 val sync = builder.withOfflineMode().withRoomListTimelineLimit(40u).use { it.finish() }
                 try {
                     val c = Connection(client, sync, client.getSessionVerificationController(), saved.storeId, recoveryConfirmed,
-                        MessengerSafetyStore(directory, userId, saved.storeKey))
+                        MessengerSafetyStore(directory, userId, saved.storeKey), sessionStore.establishConversationStart(saved))
                     connection = c
                     challenge = null
                     mutableState.update {
@@ -3217,6 +3226,16 @@ class MatrixRepository internal constructor(
                 Membership.INVITED -> MessengerMembership.Invited
                 Membership.JOINED -> MessengerMembership.Joined
                 else -> return null
+            }
+            // Ignore rooms created before this test generation. The immutable
+            // creation event gates joined rooms, including SDK-restored history.
+            // Invitations can carry stripped state. A request cannot open
+            // history, and joining always requires the full creation check.
+            if (membership == MessengerMembership.Joined && room.id() !in c.currentRooms) {
+                val created = room.stateEvents(StateEventType.RoomCreate).singleOrNull { it.stateKey.isEmpty() }
+                    ?.timestamp?.toLong() ?: return null
+                if (created <= c.conversationStart) return null
+                c.currentRooms.add(room.id())
             }
             val snapshot = if (!info.isDirect && !info.isDm) groupSnapshot(c, room, info, membership)
                 else directSnapshot(c, room, info, membership)
@@ -4228,6 +4247,10 @@ class MatrixRepository internal constructor(
     // Group copies are excluded from general search, backup and previews. This
     // foreground-only, local reader never opens a chat or pages older messages.
     internal suspend fun localThreadRows(owner: String, room: MessengerRoom): List<PrivateThreadRow>? =
+        directSnapshotRows(owner,room,false) { c,slot -> threadSnapshot(c,slot,owner) }
+
+    private suspend fun <T> directSnapshotRows(owner: String, room: MessengerRoom, protectedMode: Boolean,
+        finish: (Connection,OpenTimeline) -> T?): T? =
         withContext(Dispatchers.IO) {
             fun allowed(c: Connection) = connection === c && !closed && c.recoveryConfirmed && c.blocksReady &&
                 !timerRefreshPending(room.id) && erasure.permitsSessionAccess() && state.value.matchesPrivateCopy(owner, room) &&
@@ -4239,7 +4262,8 @@ class MatrixRepository internal constructor(
                     val timeline = requireRoom(c, room.id).use { it.timeline() }
                     c to OpenTimeline(room, owner, timeline, c.groupCallOrigins, receipts).apply {
                         historyScan = true
-                        collectThreads = true
+                        collectThreads = !protectedMode
+                        collectProtected = protectedMode
                         visibleLimit = INBOX_RECENT_MESSAGES
                     }
                 }
@@ -4252,11 +4276,98 @@ class MatrixRepository internal constructor(
                         }
                     })
                     withTimeoutOrNull(1_500L) { initial.await() } ?: return@withContext null
-                    gate.withLock { if (allowed(c)) threadSnapshot(c, slot, owner) else null }
+                    gate.withLock { if (allowed(c)) finish(c,slot) else null }
                 } finally { closeInboxSnapshot(slot) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { null }
         }
+
+    private suspend fun protectedEvents(owner: String, room: MessengerRoom): List<ProtectedEvent>? =
+        directSnapshotRows(owner,room,true) { c,slot ->
+            synchronized(slot) {
+                slot.closed = true
+                if (slot.historyFailed) return@synchronized null
+                val visible = visibleMessages(slot).takeLast(200)
+                val entries = slot.items.filterNotNull().filter { it.fromServer && it.visible }.groupBy { it.message.id }
+                val now = System.currentTimeMillis()
+                visible.mapNotNull { row ->
+                    val packet = entries[row.id]?.singleOrNull()?.protectedPacket ?: return@mapNotNull null
+                    val expires = row.expiresAt ?: return@mapNotNull null
+                    if (row.edited || row.forwarded || row.bodyCovered || row.attachment!=null || row.replyToId!=null ||
+                        !row.id.startsWith('$') || expires<=now || row.text!=PROTECTED_NOTICE ||
+                        row.own!=(row.sender==owner) || (row.sender!=owner && row.sender!=room.peerId) ||
+                        !c.safety.policy.allows(room.id,row.sender,row.id,row.timestampMillis)) return@mapNotNull null
+                    ProtectedEvent(packet,row.id,row.timestampMillis,expires,row.own)
+                }
+            }
+        }
+
+    // A protected message can only reach sendRaw as a sealed packet. It never
+    // enters drafts, ordinary send, forwarding, notifications or scheduled send.
+    internal suspend fun protectedExchange(owner: String, room: MessengerRoom, action: ProtectedAction,
+        stillOpen: () -> Boolean): ProtectedView? {
+        val initial = connection ?: return null
+        val events = protectedEvents(owner,room) ?: return null
+        return operation<ProtectedView?>(null,"Protected chat paused. Check both phones, the contact and the connection.") {
+            val c = safetySession(owner)
+            val peer = checkNotNull(room.peerId)
+            fun allowed() = c===initial && c===connection && !closed && erasure.permitsSessionAccess() &&
+                c.recoveryConfirmed && c.blocksReady && stillOpen() && isOtherLocalUser(c,peer) &&
+                state.value.matchesPrivateCopy(owner,room) && !timerRefreshPending(room.id) &&
+                c.safety.policy.visibleRoom(room)==room &&
+                state.value.rooms.singleOrNull { it.id==room.id }?.sharedTimerUnavailable==false
+            if (!allowed()) return@operation null
+            checkCanSendTo(c,room,requireJoinedPeer=true)
+            val code = sdkContactCode(c,peer,true) ?: return@operation null
+            val directory = MessengerSafetyHttp(auth,c.client.session())
+            val pair = directory.protectedPair(peer,room.id,code)
+            if (!allowed() || sdkContactCode(c,peer,false)?.qr!=code.qr) return@operation null
+            val persistence = sessionStore.protectedStore(c.storeId,room.id)
+            val prior = persistence.read(pair)
+            if (prior == null && action != ProtectedAction.Start) {
+                if (action != ProtectedAction.Refresh || events.any { it.own }) return@operation null
+                return@operation ProtectedView(ProtectedStage.New,null,pair.tag,emptyList(),null,false)
+            }
+            if (prior==null && events.any { it.own }) return@operation null
+            val protected = prior ?: ProtectedConversation.start(pair)
+            val lifetime = earlierTextTimer(ChatExpiry.Day,outgoingTextTimer(c,room)) ?: return@operation null
+            val policy = c.safety.policy
+            fun current() = allowed() && c.safety.policy===policy
+            if (!current()) return@operation null
+            val now = System.currentTimeMillis()
+            protected.ingest(events,now)
+            val send = when (action) {
+                ProtectedAction.Refresh -> null
+                ProtectedAction.Start -> { check(prior==null); protected.offer() }
+                ProtectedAction.Finish -> protected.acknowledge()
+                is ProtectedAction.Approve -> protected.confirm(action)
+                is ProtectedAction.Resend -> protected.resume(action.reference)
+                is ProtectedAction.Write -> {
+                    check(action.group?.thread?.members?.none { it in policy.blocked }!=false)
+                    protected.write(action,lifetime,now)
+                }
+            }
+            val outgoing = send?.content(lifetime)
+            if (!current()) return@operation null
+            if (protected.changed) persistence.save(protected)
+            if (send!=null && outgoing!=null) {
+                checkCanSendTo(c,room,requireJoinedPeer=true)
+                if (directory.protectedPair(peer,room.id,code).tag!=pair.tag ||
+                    sdkContactCode(c,peer,false)?.qr!=code.qr || !current()) return@operation null
+                requireRoom(c,room.id).use { direct ->
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!current()) return@operation null
+                    direct.sendRaw("m.room.message",outgoing,RequestConfigOverride(retryLimit=0uL,timeout=null))
+                }
+                protected.delivered(send)
+                persistence.save(protected)
+            }
+            if (!current()) return@operation null
+            val result = protected.view(events,System.currentTimeMillis())
+            if (protected.changed) persistence.save(protected)
+            result.takeIf { current() }
+        }
+    }
 
     private fun threadSnapshot(c: Connection, slot: OpenTimeline, owner: String): List<PrivateThreadRow>? =
         synchronized(slot) {
@@ -4918,8 +5029,13 @@ class MatrixRepository internal constructor(
                     event.eventOrTransactionId is EventOrTransactionId.EventId &&
                     slot.room.peerId != null && !slot.room.isGroup && originalContent(event) != null)
                     readThreadPost(original, slot.ownUserId, slot.room.peerId, event.sender, timed.text) else null
+                val protected = if (slot.collectProtected && original.has(PROTECTED_FIELD) &&
+                    type is MessageType.Text && !kind.content.isEdited && replyToId==null &&
+                    event.isRemote && event.eventOrTransactionId is EventOrTransactionId.EventId &&
+                    !slot.room.isGroup && slot.room.peerId!=null && originalContent(event)!=null)
+                    ProtectedPacket.read(original) else null
                 return TimelineEntry(MessengerMessage(id, event.sender, timed.text, event.timestamp.toLong(), event.isOwn,
-                    delivery, replyToId = replyToId, expiresAt = timed.expiresAt, forwarded = forwarded), threadPost = post)
+                    delivery, replyToId = replyToId, expiresAt = timed.expiresAt, forwarded = forwarded), threadPost = post, protectedPacket = protected)
             }
             if (type is MessageType.Text) {
                 val raw = type.content.body
@@ -5549,7 +5665,9 @@ class MatrixRepository internal constructor(
         val storeId: String,
         var recoveryConfirmed: Boolean,
         val safety: MessengerSafetyStore,
+        val conversationStart: Long,
     ) {
+        val currentRooms = mutableSetOf<String>()
         var pendingRecoveryKey: SecretStorageKey? = null
         val backgroundSubscriptions = mutableMapOf<String, TaskHandle>()
         val inboxRedactions = mutableMapOf<String, TaskHandle>()
@@ -5610,6 +5728,7 @@ class MatrixRepository internal constructor(
         val pin: MessagePin? = null,
         val pollEnd: String? = null,
         val threadPost: PrivateThreadPost? = null,
+        val protectedPacket: ProtectedPacket? = null,
     ) {
         var fromServer = false
         val visible get() = deliveryTargets == null && reaction == null && ballot == null && pin == null && pollEnd == null
@@ -5630,6 +5749,7 @@ class MatrixRepository internal constructor(
 
         var historyScan = false
         var collectThreads = false
+        var collectProtected = false
         var historyKeys: HistoryKeyWait? = null
         var historyObserver: ((String) -> Unit)? = null
         var restoredGuard: RestoredCopyGuard? = null

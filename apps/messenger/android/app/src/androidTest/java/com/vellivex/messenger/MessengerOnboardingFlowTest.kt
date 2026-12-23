@@ -289,7 +289,7 @@ class MessengerOnboardingRestartTest {
                 else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 45")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
-            assertEquals("Restore original history on the exact selected update", expectedVersion, installedVersionCode())
+            assertEquals("Install the exact selected update", expectedVersion, installedVersionCode())
             if (upgradeFromVersion == 2L) {
                 compose.createRecoveryThroughUi(device, compose.activity).fill('\u0000')
             }
@@ -312,6 +312,29 @@ class MessengerOnboardingRestartTest {
                 .assertIsDisplayed().assertIsEnabled().assertHasClickAction()
             reportUiStage("Confirmed the original session, device and local key survived the update")
         }
+        if (upgradeFromVersion != null && installedVersionCode() == 45L) {
+            reportUiStage("Checking the new conversation boundary and retained login")
+            compose.waitUntil(60_000) {
+                device.state.value.connection == MessengerConnection.Synced && !device.state.value.busy
+            }
+            runBlocking { device.refreshRooms() }
+            val settled = device.state.value
+            assertEquals(MessengerConnection.Synced,settled.connection)
+            assertEquals(MessengerRecovery.Ready,settled.recovery)
+            assertTrue("A legacy room reached the new inbox",settled.rooms.isEmpty())
+            assertTrue(settled.messages.isEmpty())
+            val saved = checkNotNull(MessengerSessionStore(compose.activity,"default").read())
+            try {
+                assertTrue("The fresh inbox boundary did not persist",saved.conversationStart>0L)
+                val local = runBlocking { checkNotNull(device.readPersonalInbox(saved.session.userId)) }
+                assertTrue(local.folders.isEmpty() && local.folderRules.isEmpty())
+            } finally { saved.storeKey.fill(0) }
+            compose.onNodeWithText(PEER_REPLY).assertDoesNotExist()
+            compose.onNodeWithText(UI_MESSAGE).assertDoesNotExist()
+            compose.onNodeWithContentDescription("New conversation").assertIsEnabled().assertHasClickAction()
+            compose.signOutThroughUi()
+            return
+        }
         compose.openVerifiedConversation()
         if (upgradeFromVersion != null) {
             compose.waitForText(PEER_REPLY)
@@ -319,7 +342,7 @@ class MessengerOnboardingRestartTest {
             compose.waitForText(UI_MESSAGE)
             compose.onNodeWithText(UI_MESSAGE).assertIsDisplayed()
             compose.onNodeWithText(RECOVERED_HISTORY_NOTE).assertDoesNotExist()
-            if (upgradeFromVersion == 31L || upgradeFromVersion == 32L || upgradeFromVersion == 33L || upgradeFromVersion == 34L || upgradeFromVersion == 35L || upgradeFromVersion == 36L || upgradeFromVersion == 37L || upgradeFromVersion == 38L) {
+            if (upgradeFromVersion in 31L..38L) {
                 runBlocking { verifyLocalUpgradeData(device, withRules = upgradeFromVersion != 31L) }
             }
         } else {

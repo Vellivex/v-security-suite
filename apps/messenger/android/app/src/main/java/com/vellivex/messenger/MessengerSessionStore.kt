@@ -23,6 +23,7 @@ internal data class StoredMessengerSession(
     val storeKey: ByteArray,
     val recoveryConfirmed: Boolean = false,
     val recoveredWithKey: Boolean = false,
+    val conversationStart: Long = minOf(System.currentTimeMillis() - 86_400_000L, 1_798_047_480_000L),
 )
 
 internal class MessengerSessionStore(context: Context, private val namespace: String) {
@@ -84,7 +85,10 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
             check(storeKey.size == 32)
             return StoredMessengerSession(session, storeId, storeKey,
                 recoveryConfirmed = json.optBoolean("recoveryConfirmed", false),
-                recoveredWithKey = json.optBoolean("recoveredWithKey", false))
+                recoveredWithKey = json.optBoolean("recoveredWithKey", false),
+                conversationStart = if (json.has("conversationStart")) json.getLong("conversationStart").also {
+                    require(it > 0)
+                } else 0L)
         } finally {
             clear.fill(0)
         }
@@ -107,6 +111,7 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
             .put("sdkKey", Base64.encodeToString(value.storeKey, Base64.NO_WRAP))
             .put("recoveryConfirmed", value.recoveryConfirmed)
             .put("recoveredWithKey", value.recoveredWithKey)
+            .apply { if (value.conversationStart>0) put("conversationStart",value.conversationStart) }
             .toString().encodeToByteArray()
         val encoded = try {
             byteArrayOf(FORMAT_VERSION) + cipher.iv + cipher.doFinal(clear)
@@ -157,10 +162,20 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         check(records.sameRecords(loadComparisons(storeId)))
     }
 
-    fun loadInbox(storeId: String): PersonalInbox =
-        readRecord(storeId, "inbox") { PersonalInbox.parse(it) } ?: PersonalInbox()
+    // The account, contact holds, identity and block rules survive the reset.
+    // Version the chat index independently so no earlier draft or folder is imported.
+    fun establishConversationStart(saved: StoredMessengerSession): Long {
+        if (saved.conversationStart > 0) return saved.conversationStart
+        val now = System.currentTimeMillis()
+        require(now > 0)
+        write(saved.copy(conversationStart = now))
+        return now
+    }
 
-    fun saveInbox(storeId: String, value: PersonalInbox) = writeRecord(storeId, "inbox", value.serialize())
+    fun loadInbox(storeId: String): PersonalInbox =
+        readRecord(storeId, "inbox45") { PersonalInbox.parse(it) } ?: PersonalInbox()
+
+    fun saveInbox(storeId: String, value: PersonalInbox) = writeRecord(storeId, "inbox45", value.serialize())
 
     // The initial name stays in the account's encrypted no-backup store until the first
     // joined, verified recipient is available and the encrypted event pointer has synced.
@@ -209,10 +224,16 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         }
     }
 
+    fun protectedStore(store: String, room: String): MessengerProtectedStore {
+        require(UUID.fromString(store).toString()==store)
+        return MessengerProtectedStore(File(directory,store),namespace,store,room)
+    }
+
     fun clear() {
         record.delete()
         keyStore.deleteEntry(keyAlias)
         check(!directory.exists() || directory.deleteRecursively())
+        MessengerProtectedStore.clear(keyStore,namespace)
         check(!directory.exists() && !keyStore.containsAlias(keyAlias))
         if (namespace == "default") MessengerGuardGate.clear(app)
     }

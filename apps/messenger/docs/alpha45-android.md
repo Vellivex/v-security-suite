@@ -4,7 +4,17 @@ This is the test checklist for a development build. Use synthetic conversations.
 
 ## Update both phones
 
-Save an encrypted copy under **Your profile → Chat backups** and keep your recovery key and backup code separately. Open the signed installer and choose **Update**. Stop if Android asks you to uninstall Messenger or clear its data. Use test conversations.
+**The Alpha 45 inbox starts empty on upgrade. Old chats, folders and drafts will no longer appear.** Use test messages only. Update both phones before either starts a conversation. Open the signed installer, choose **Update** and keep your account signed in. Stop if Android asks you to uninstall or clear data. This local reset does not erase server records, backups or copies held elsewhere.
+
+## Pair two phones
+
+1. Start a new direct chat. Each person accepts and verifies the contact. Use one signed-in phone per account.
+2. On both phones open the inbox menu, choose **Protected chats**, tap the contact and select **Send pairing request**. Tap **Refresh** on each phone.
+3. Compare all 60 digits in person or over a separately trusted channel. If they differ, close the screen. When they match, both people confirm. Refresh both screens, tap **Finish pairing** where offered, then refresh the other phone.
+4. Send a test text from this screen. Refresh on the other phone and reply. Only text sent inside **Protected chats** uses the additional hybrid session. A regular chat shows a generic notice. An interrupted send can be retried with the same sealed packet when offered. Check with the recipient first.
+5. For a group, pair each member directly with the others. Choose **Check all chats**, then **New protected group**. Select 2 to 99 contacts and check the full list before sending. Each copy can succeed or fail separately. To see replies, check all chats while a message from the creator is still available.
+
+Use short test texts. The screen shows recent messages only, for up to a day, subject to shorter timers. Pairing also needs to finish before the requests expire. A device change, lost local keys or a sign-out can interrupt a pair. Protected text and its session are excluded from backup. Expiration limits display and cannot ensure physical erasure or prevent another person making copies.
 
 ## Check delivery
 
@@ -50,4 +60,8 @@ Ordinary calls support up to three people. Where the separate conference is avai
 
 ## Security boundaries
 
-The existing Matrix messaging protocol and Android permissions are unchanged. Local checks and the service’s own key lookup cannot establish independent key transparency. Live messages have no post-quantum protection. Private group copies do not hide the traffic pattern. There has been no independent security audit. See the [contact and group checks](alpha44-security.md) for the underlying trust model.
+Protected chats use [libsignal 0.110.0](https://github.com/signalapp/libsignal/tree/v0.110.0) inside an encrypted Matrix direct chat. The client checks both account identities and device keys before using a locally paired session. Standard messages, calls and attachments keep their existing protection. The service sees connections and timing. It may infer group membership. Members receive the full list of IDs. The account directory is not independent key transparency. This integration has no independent audit or claim of Signal compatibility.
+
+## Build and licences
+
+The [Messenger source](https://github.com/Vellivex/v-security-suite/tree/qa/messenger-alpha45-protected-chats) includes the build script, pinned artifact hashes and licence. Building requires Python 3, curl and the Android NDK or LLVM strip. Gradle runs [prepare-protected.py](../android/prepare-protected.py) to package the official production Android JNI libraries and Java classes. The APK includes the [AGPLv3 licence](../android/app/src/main/assets/libsignal-AGPL-3.0.txt) and upstream dependency notices. Messenger source is distributed under its existing GPL terms. libsignal is distributed under the AGPLv3.

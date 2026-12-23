@@ -1,5 +1,7 @@
 # Vellivex Messenger Android alpha
 
+**Alpha 45 starts with an empty inbox.** Update both phones before starting new test chats. See the [Android test guide](docs/alpha45-android.md) for protected text, pairing, permissions, limits and build instructions.
+
 Messenger is an Android source alpha for one-to-one and private group text conversations. The core is free. Use fictional conversations when testing the app or the local server described below.
 
 The app signs in with an email code, lets you share a Vellivex ID as a QR code or Matrix link, and uses the ID to invite one contact. Accept the invitation, then compare the verification symbols or numbers over an independent channel before sending text. The verification dialog establishes trust separately from sharing an ID.
