@@ -816,7 +816,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                 Inbox(state, profile = { showProfile = true }, newChat = { showNewChat = true }, nearby = { showNearby = true },
                     open = { model.run { openRoom(it) } }, refresh = { model.run { refreshRooms() } },
                     decline = { id -> model.run { declineInvitation(id) } },
-                    newCallGroup = { showNewGroup = true }, startDirectCall = { outgoingCall = it })
+                    newCallGroup = { showNewGroup = true }, startDirectCall = { outgoingCall = it },
+                    backups = { showHistory = true })
             }
             if (!showNearby && (state.busy || model.authenticationPending)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
@@ -975,6 +976,7 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { if (enteredKey.isNotBlank()) recover() }))
                 Button(onClick = recover, enabled = !busy && enteredKey.isNotBlank()) { Text("Recover account") }
+                Text("Have a chat backup? After recovery, open Chat backups in your profile. You’ll need the file and its separate 64-character code.", color = Muted)
             }
             MessengerRecovery.NoRecovery -> {
                 Text("Recovery isn’t set up", style = MaterialTheme.typography.headlineLarge)
@@ -1191,15 +1193,16 @@ internal fun SavedSessionScreen(state: MessengerState, busy: Boolean, restore: (
 @Composable
 internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Unit, nearby: () -> Unit, open: (String) -> Unit, refresh: () -> Unit,
     decline: (String) -> Unit = {}, newCallGroup: () -> Unit = {}, startDirectCall: (MessengerCallInvite) -> Unit = {},
-    recent: Map<String, InboxRecent> = rememberInboxRecent(state, LocalInbox.current)) {
+    recent: Map<String, InboxRecent> = rememberInboxRecent(state, LocalInbox.current), backups: (() -> Unit)? = null) {
     var options by remember { mutableStateOf(false) }
     val searchSession = LocalTextDrafts.current?.generation
     var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
     var searchMessages by remember(state.userId, search != null) { mutableStateOf(false) }
+    var privateGroups by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var privateList by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var reviewingContacts by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     LifecycleResumeEffect(state.userId, searchSession) {
-        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false }
+        onPauseOrDispose { search = null; reviewingContacts = false; privateList = false; privateGroups = false }
     }
     var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
     val query = search.orEmpty().trim()
@@ -1208,6 +1211,9 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     var accountTimerOpen by remember(state.userId) { mutableStateOf(false) }
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
+    }
+    if (privateGroups && inbox != null && state.canReviewContacts(inbox.owner)) {
+        PrivateGroupsDialog(state, inbox.owner, inbox.repository) { privateGroups = false }
     }
     if (privateList && inbox != null && state.canReviewContacts(inbox.owner)) {
         PrivateListDialog(state, inbox.owner, inbox.repository) { privateList = false }
@@ -1311,6 +1317,7 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         text = { Text("Default disappearing timer") },
                         leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                         onClick = { options = false; accountTimerOpen = true })
+                    if (inbox != null) RestoredInboxMenu(state, inbox, backups) { options = false }
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact checks") },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
@@ -1318,11 +1325,15 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Private list") },
                             onClick = { options = false; privateList = true })
+                    if (inbox != null && state.canReviewContacts(inbox.owner))
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Private groups") },
+                            onClick = { options = false; privateGroups = true })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
                 }
             }
         }
+        if (inbox != null && !selection.active && search == null) RestoredInboxStatus(inbox)
         if (inbox?.previewWritePending == true && inbox.failure)
             Text("Previews hidden for now. Could not save this setting.", color = VxCoral,
                 modifier = Modifier.padding(horizontal = 18.dp), style = MaterialTheme.typography.bodySmall)
@@ -1908,7 +1919,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             } else if (msg.openWindowMillis > 0L) {
                                 PrivateTextButton(localReader, state, activityRepository, msg)
                             } else if (msg.location != null) {
-                                MessengerLocationCard(msg.location)
+                                MessengerLocationCard(msg.location, timed = msg.expiresAt != null)
                             } else if (msg.poll != null) {
                                 MessengerPollCard(msg.poll, enabled = polls != null && state.canSend && !state.busy &&
                                     state.connection == MessengerConnection.Synced,

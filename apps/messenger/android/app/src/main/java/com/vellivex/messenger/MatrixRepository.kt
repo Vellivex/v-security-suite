@@ -85,12 +85,12 @@ import org.matrix.rustcomponents.sdk.TimelineItem
 import org.matrix.rustcomponents.sdk.TimelineItemContent
 import org.matrix.rustcomponents.sdk.TimelineListener
 import org.matrix.rustcomponents.sdk.VerificationState
+import org.matrix.rustcomponents.sdk.VerificationStateListener
 import uniffi.matrix_sdk.BackupDownloadStrategy
 import uniffi.matrix_sdk_base.EncryptionState
 import uniffi.matrix_sdk_common.BackgroundTaskFailureReason
 import uniffi.matrix_sdk_crypto.CollectStrategy
 import uniffi.matrix_sdk_crypto.DecryptionSettings
-import uniffi.matrix_sdk_crypto.IdentityState
 import uniffi.matrix_sdk_crypto.TrustRequirement
 import uniffi.matrix_sdk_crypto.UtdCause
 import uniffi.ruma_events.StateEventType
@@ -98,6 +98,10 @@ import uniffi.ruma_events.MessageLikeEventType
 
 // The SDK retries the same encrypted event with its original Matrix transaction ID.
 private const val MEDIA_EVENT_RETRY_LIMIT = 3uL
+
+private fun releaseIdentityObserver(handle: TaskHandle) {
+    try { handle.cancel() } finally { handle.close() }
+}
 
 internal data class VerifiedMessageEvent(val id: String, val roomId: String, val preview: String? = null,
     val account: String, val sender: String, val timestamp: Long, val reply: QuickReplyTarget? = null,
@@ -1036,6 +1040,26 @@ class MatrixRepository internal constructor(
     // No common room ID, roster, batch ID, send queue or server-side distribution list.
     internal suspend fun sendPrivateCopy(owner: String, reviewed: MessengerRoom, body: String,
         maxAge: ChatExpiry, stillOpen: () -> Boolean): Boolean =
+        sendReviewedCopy(owner, reviewed, body, maxAge, null, stillOpen)
+
+    internal suspend fun sendThreadCopy(owner: String, audience: List<MessengerRoom>, reviewed: MessengerRoom,
+        post: PrivateThreadPost, body: String, maxAge: ChatExpiry, anchor: PrivateThreadRow?,
+        stillOpen: () -> Boolean): Boolean {
+        val targets = audience.toList()
+        if (reviewed !in targets || !post.thread.covers(owner, targets) || !post.allows(body)) return false
+        if (anchor == null && post.thread.creator != owner) return false
+        if (anchor != null && (anchor.info.thread != post.thread || anchor.message.sender != post.thread.creator)) return false
+        return sendReviewedCopy(owner, reviewed, body, maxAge, post) {
+            val state = state.value
+            val policy = safetyPolicy(owner)
+            stillOpen() && policy != null && state.privateListReady(owner, targets) &&
+                targets.all { policy.visibleRoom(it) == it && !timerRefreshPending(it.id) } &&
+                (anchor == null || anchor.visible(state, owner, policy, System.currentTimeMillis()))
+        }
+    }
+
+    private suspend fun sendReviewedCopy(owner: String, reviewed: MessengerRoom, body: String,
+        maxAge: ChatExpiry, thread: PrivateThreadPost?, stillOpen: () -> Boolean): Boolean =
         operation(false, "Could not send this copy. Check the chat and contact before trying again.") {
             val c = safetySession(owner)
             val peer = checkNotNull(reviewed.peerId)
@@ -1054,7 +1078,8 @@ class MatrixRepository internal constructor(
             }
             if (!allowed()) return@operation false
             val duration = earlierTextTimer(maxAge, outgoingTextTimer(c, reviewed)) ?: return@operation false
-            val content = timedTextContent(body, duration).toString()
+            val content = if (thread == null) timedTextContent(body, duration).toString()
+                else thread.content(owner, peer, body, duration)?.toString() ?: return@operation false
             checkCanSendTo(c, reviewed, requireJoinedPeer = true)
             requireRoom(c, reviewed.id).use { room ->
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -1117,7 +1142,7 @@ class MatrixRepository internal constructor(
                     target.matches(state.value) && target.fresh(System.currentTimeMillis()) &&
                     c.safety.policy.allows(target.room, target.sender, target.event, target.sentAt) &&
                     c.safety.policy.incomingTimers.deadline(target.room, target.sentAt) == null &&
-                    !c.timerPending(target.room) && c.safety.policy.sharedDeadline(target.room, target.sentAt) == null &&
+                    !timerRefreshPending(target.room) && c.safety.policy.sharedDeadline(target.room, target.sentAt) == null &&
                     chatPrivacy.enabled.value && chatPrivacy.quickRepliesAllowed(target.account, target.room) &&
                     chatPrivacy.messagesAllowedNow() &&
                     !chatPrivacy.isMuted(target.account, target.room) &&
@@ -1359,11 +1384,13 @@ class MatrixRepository internal constructor(
             val slot = opened?.takeIf { it.ownUserId == account && it.room.sameLocationAudience(audience) }
                 ?: fail("The recipients changed. Open the conversation and confirm again.")
             if (state.value.connection != MessengerConnection.Synced) fail("Connect before sharing a location.")
+            val shared = sharedTextTimer(c, slot.room)?.duration
             checkCanSend(c, slot, requireJoinedPeer = true)
             if (!appContext.permitsLocationFix(fix)) fail("Check Android location permission and find your location again.")
             if (!fix.fresh(android.os.SystemClock.elapsedRealtime())) fail("Find a recent location before sharing.")
             requireRoom(c, audience.id).use { room ->
-                room.sendRaw("m.room.message", fix.point.content().toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+                val content = shared?.let { timedLocationContent(fix.point, it) } ?: fix.point.content()
+                room.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
             }
         }
 
@@ -1453,13 +1480,16 @@ class MatrixRepository internal constructor(
             }
         }
 
+    private class ForwardPlan(val connection: Connection, val slot: OpenTimeline, val room: MessengerRoom,
+        val mediaLimit: SharedMediaLimit?)
+
     suspend fun forwardMessage(roomId: String, messageId: String, destinationId: String): Boolean {
         val message = state.value.messages.firstOrNull { it.id == messageId && it.canForward() } ?: return false
         val attachment = message.attachment
         val data = if (attachment != null) readAttachment(roomId, messageId) ?: return false else null
         return try {
             mediaTransfer(false, "Could not forward this message. Check both conversations and try again.") {
-                val target = operation<Triple<Connection, OpenTimeline, MessengerRoom>?>(null, "Verify the recipient before forwarding.") {
+                val target = operation<ForwardPlan?>(null, "Verify the recipient before forwarding.") {
                     val c = requireConnection()
                     val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the original conversation.")
                     requireMediaSend(c, slot)
@@ -1467,10 +1497,16 @@ class MatrixRepository internal constructor(
                     val info = requireRoom(c, destinationId).use { room -> roomSnapshot(c, room) }
                         ?.takeIf { it.isForwardDestination(roomId) } ?: fail("Choose another verified conversation.")
                     checkCanSendTo(c, info, requireJoinedPeer = true)
-                    if (attachment != null) requireUntimedMediaCopy(c, info)
-                    Triple(c, slot, info)
+                    val limit = if (attachment == null) null else SharedMediaLimit.beforeUpload(
+                        info.id, attachment, false, null, sharedTextTimer(c, info)?.duration)
+                        ?: fail("This file cannot disappear in the destination chat.")
+                    ForwardPlan(c, slot, info, limit)
                 } ?: return@mediaTransfer false
-                val (c, slot, destination) = target
+                val c = target.connection
+                val slot = target.slot
+                val destination = target.room
+                if (attachment != null && target.mediaLimit?.duration != null && attachment.kind == MessengerAttachmentKind.File)
+                    require(privateDocumentReady(attachment, requireNotNull(data), null))
                 val content = if (data != null && attachment != null) {
                     val upload = MatrixMediaUpload.seal(data)
                     val url = try {
@@ -1484,10 +1520,21 @@ class MatrixRepository internal constructor(
                     if (connection !== c || opened !== slot || state.value.messages.none { it == message && it.canForward() })
                         fail("The original conversation changed.")
                     requireMediaSend(c, slot)
-                    if (attachment != null) requireUntimedMediaCopy(c, destination)
-                    val duration = if (attachment == null) outgoingTextTimer(c, destination) else null
-                    val outgoing = duration?.let { timedTextContent(message.text, it).put(FORWARDED_FIELD, true) } ?: content
+                    val duration = if (attachment == null) outgoingTextTimer(c, destination) else {
+                        val limit = target.mediaLimit?.recheck(destination.id, sharedTextTimer(c, destination)?.duration)
+                            ?: fail("The shared timer changed. Review the attachment again.")
+                        limit.duration
+                    }
+                    val outgoing = when {
+                        duration == null -> content
+                        attachment == null -> timedTextContent(message.text, duration).put(FORWARDED_FIELD, true)
+                        else -> timedMediaContent(attachment, message.text, content.getJSONObject("file"), duration,
+                            c.client.userIdServerName(), forwarded = true)
+                    }
                     checkCanSendTo(c, destination, requireJoinedPeer = true)
+                    if ((!slot.room.selfNotes && timerRefreshPending(roomId)) ||
+                        state.value.messages.none { it == message && it.canForward() })
+                        fail("The original message changed.")
                     requireRoom(c, destination.id).use { room ->
                         val retries = if (attachment == null) 0uL else MEDIA_EVENT_RETRY_LIMIT
                         room.sendRaw("m.room.message", outgoing.toString(), RequestConfigOverride(retryLimit = retries, timeout = null))
@@ -1537,10 +1584,17 @@ class MatrixRepository internal constructor(
         val slot = opened?.takeIf { it.room.id == roomId && it.room.isGroup } ?: fail("Open a private group to use polls.")
         if (state.value.connection != MessengerConnection.Synced) fail("Connect before sending a poll or vote.")
         if (slot.ownUserId !in slot.pollVoters) fail("Verify this group before voting.")
+        val shared = sharedTextTimer(c, slot.room)?.duration
+        val poll = readPollStart(content)
+        val outgoing = if (poll != null && shared != null) timedPollContent(poll, shared) else content
         checkCanSend(c, slot, requireJoinedPeer = true)
         return requireRoom(c, roomId).use { room ->
+            val target = readPollVote(content)?.target ?: readPollEnd(content)
+            if (target != null && state.value.messages.none {
+                    it.id == target && it.poll?.closed == false && it.isReplyTargetAt(System.currentTimeMillis())
+                }) fail("This poll is no longer available.")
             // Put the ballot and target together inside the encrypted content. Do not queue votes for a later roster.
-            room.sendRaw("m.room.message", content.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
+            room.sendRaw("m.room.message", outgoing.toString(), RequestConfigOverride(retryLimit = 0uL, timeout = null))
         }
     }
 
@@ -1769,8 +1823,7 @@ class MatrixRepository internal constructor(
             true
         }
 
-    // Profile-photo and forwarded-media controls cannot be added to the
-    // strict timed envelope. Do not silently strip them or send a permanent copy.
+    // A profile photo has separate controls. Never silently strip them or send a permanent copy.
     private suspend fun requireUntimedMediaCopy(c: Connection, destination: MessengerRoom) {
         if (state.value.connection != MessengerConnection.Synced ||
             sharedTextTimer(c, destination)?.duration != null)
@@ -1937,6 +1990,8 @@ class MatrixRepository internal constructor(
             if (current == null || !slot.matches(current) || room.latestEncryptionState() != EncryptionState.ENCRYPTED ||
                 !current.allowsMediaRead() || current.contactKeyRevision != slot.room.contactKeyRevision
             ) fail("Verify the conversation before downloading attachments.")
+            if (!current.selfNotes && timerRefreshPending(current.id))
+                fail("Check the shared timer before downloading this attachment.")
         }
         return synchronized(slot) {
             val entry = slot.items.lastOrNull { it?.message?.id == messageId && it.file != null } ?: return@synchronized null
@@ -2000,7 +2055,10 @@ class MatrixRepository internal constructor(
 
     private fun flagContacts(c: Connection, peers: Set<String>, reason: ContactComparison) {
         val before = comparisons(c) ?: return
-        val flagged = before.flagAll(peers, reason)
+        storeContactWarnings(c, before, before.flagAll(peers, reason))
+    }
+
+    private fun storeContactWarnings(c: Connection, before: ComparedContactCodes, flagged: ComparedContactCodes) {
         if (flagged === before && c.comparisonWriteRetryAt == 0L) return
         c.comparisons = flagged
         val now = android.os.SystemClock.elapsedRealtime()
@@ -2015,6 +2073,10 @@ class MatrixRepository internal constructor(
 
     private suspend fun contactComparison(c: Connection, encryption: Encryption, peer: String,
         peerKey: String?, verifiedDirect: Boolean = false): ContactComparison {
+        // A send can acquire the gate before the callback's refresh. Apply a
+        // pending violation here too, even if the SDK already has the old key.
+        if (peer !in c.safety.policy.blocked && c.contactMonitor.interrupted(peer))
+            flagContact(c, peer, ContactComparison.Changed)
         var baseline = comparisons(c) ?: return ContactComparison.Unavailable
         val hold = c.comparisonHolds[peer]
         val first = peer !in baseline
@@ -2124,7 +2186,7 @@ class MatrixRepository internal constructor(
             if (code == null || !eligible() || !requireRoom(c, roomId).use { hasJoinedPair(it) } ||
                 sdkContactCode(c, peer, false)?.qr != code.qr) return@operation null
             if (remember != null) {
-                if (remember.qr != code.qr) return@operation null
+                if (remember.qr != code.qr || c.contactMonitor.interrupted(peer)) return@operation null
                 val records = requireNotNull(comparisons(c)).remember(peer, remember, code)
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!eligible()) return@operation null
@@ -2477,6 +2539,7 @@ class MatrixRepository internal constructor(
                     })
                     c.syncObserver = sync.state(object : SyncServiceStateObserver {
                         override fun onUpdate(state: SyncServiceState) {
+                            if (state != SyncServiceState.RUNNING) c.timerReconnect.set(true)
                             c.syncState = state
                             updateSyncState(c)
                         }
@@ -2539,7 +2602,22 @@ class MatrixRepository internal constructor(
                     latest == SyncServiceState.IDLE -> MessengerConnection.Syncing
                     else -> MessengerConnection.Offline
                 }
-                if (phase == MessengerConnection.Synced && mutableState.value.connection != phase) c.nextBlockRead = 0L
+                if (phase == MessengerConnection.Synced &&
+                    (c.timerReconnect.getAndSet(false) || mutableState.value.connection != phase)) {
+                    c.nextBlockRead = 0L
+                    c.timerEpoch = Any()
+                    c.checkedTimers.clear()
+                    c.timerRetryAt.clear()
+                    mutableState.update { screen ->
+                        val hold = screen.selectedRoom?.let { !it.selfNotes && isNotificationRoom(it) } == true
+                        screen.copy(rooms = screen.rooms.map { withTimerStatus(c, it) },
+                            messages = if (hold) screen.messages.filterNot { it.sharedTimerEligible() } else screen.messages)
+                    }
+                    if (primarySession) synchronized(chatPrivacy) {
+                        MessengerQuickReply.invalidate()
+                        runCatching { cancelSafetyPreview() }
+                    }
+                }
                 if (phase != MessengerConnection.Synced) mutableBlockSync.update { it.copy(current = false) }
                 val rejected = health == AlertSyncHealth.AuthRejected && mutableAlertSync.value != health
                 mutableAlertSync.value = health
@@ -2568,12 +2646,63 @@ class MatrixRepository internal constructor(
         }
     }
 
+    // The SDK can deliver a cached value. Only wake a fresh read, never
+    // promote a session from a callback. Keep local checks running if this
+    // optional listener cannot attach during a cold restore.
+    private fun watchAccountIdentity(c: Connection, encryption: Encryption) {
+        if (c.accountIdentityObserver != null) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < c.retryAccountObserverAt) return
+        try {
+            c.accountIdentityObserver = encryption.verificationStateListener(object : VerificationStateListener {
+                override fun onUpdate(status: VerificationState) = identitySignal(c)
+            })
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { c.retryAccountObserverAt = now + 30_000L }
+    }
+
+    private fun identitySignal(c: Connection) {
+        if (!c.contactMonitor.schedule()) return
+        scope.launch {
+            gate.withLock {
+                if (closed || connection !== c || !erasure.permitsSessionAccess()) return@withLock
+                val peers = c.contactMonitor.take(c.safety.policy.blocked)
+                if (peers.isNotEmpty()) flagContacts(c, peers, ContactComparison.Changed)
+                refreshStoredRooms(c)
+            }
+        }
+    }
+
+    // Read this account's public identity only from the SDK's existing local
+    // store. A missing key pauses access. A change invalidates every saved pair,
+    // even if the previous key returns before recovery becomes usable again.
+    private suspend fun accountIdentityReady(c: Connection, encryption: Encryption, verified: VerificationState): Boolean {
+        if (!c.recoveryConfirmed) return false
+        val identity = try {
+            encryption.userIdentity(c.client.userId(), false)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { return false }
+        return identity?.use {
+            val key = it.masterKey()?.takeIf { key -> key.isNotBlank() } ?: return@use false
+            val trusted = verified == VerificationState.VERIFIED && it.isVerified() && !it.hasVerificationViolation()
+            val changed = c.accountIdentity.changed(ContactKeyRevision(key), trusted)
+            if (changed || c.comparisonWriteRetryAt != 0L) {
+                val before = comparisons(c) ?: return@use false
+                storeContactWarnings(c, before, if (changed) before.accountChanged() else before)
+                if (changed) c.accountIdentity.recorded()
+            }
+            trusted
+        } ?: false
+    }
+
     private suspend fun refreshStoredRooms(c: Connection) {
         try {
             val recovery = c.client.encryption().use { encryption ->
+                watchAccountIdentity(c, encryption)
                 val verified = encryption.verificationState()
                 val sdkRecovery = encryption.recoveryState()
-                when (sdkRecovery) {
+                val accountReady = accountIdentityReady(c, encryption, verified)
+                val candidate = when (sdkRecovery) {
                     RecoveryState.UNKNOWN -> if (c.recoveryConfirmed && verified == VerificationState.VERIFIED)
                         MessengerRecovery.Ready else MessengerRecovery.Checking
                     RecoveryState.DISABLED -> when (verified) {
@@ -2585,6 +2714,7 @@ class MatrixRepository internal constructor(
                         if (c.recoveryConfirmed && encryption.recoveryIsUsable()) MessengerRecovery.Ready
                         else MessengerRecovery.KeyRequired
                 }
+                if (candidate == MessengerRecovery.Ready && !accountReady) MessengerRecovery.Checking else candidate
             }
             // A newly recovered device must not display messages or ring before reading existing account blocks.
             if (recovery == MessengerRecovery.Ready && !initialBlocksReady(c)) {
@@ -2776,7 +2906,12 @@ class MatrixRepository internal constructor(
     private suspend fun updateBackgroundSubscriptions(c: Connection, rooms: List<MessengerRoom>) {
         incomingCalls.retainOnly(rooms)
         groupInvitations.retainOnly(rooms)
+        c.contactMonitor.update(c.client.userId(), rooms, c.safety.policy.blocked,
+            android.os.SystemClock.elapsedRealtime(), wake = { identitySignal(c) }) { roomId, notify ->
+            watchEnrolledContact(c, roomId, notify)
+        }
         updateLinkedDeletions(c, rooms)
+        scheduleTimerCheck(c, rooms)
         val eligible = rooms.filter(::isNotificationRoom).associateBy { it.id }
         for (roomId in c.backgroundSubscriptions.keys - eligible.keys) {
             c.backgroundSubscriptions.remove(roomId)?.apply { cancel(); close() }
@@ -2929,7 +3064,7 @@ class MatrixRepository internal constructor(
         val locationMessage = content.optString("msgtype") == "m.location" && MessengerLocation.parse(content.optString("geo_uri")) != null
         if (!textMessage && !locationMessage && content.optString("msgtype") !in setOf("m.image", "m.video", "m.audio", "m.file")) return
 
-        val pendingAtReceipt = c.timerPending(roomId)
+        val pendingAtReceipt = timerRefreshPending(roomId)
         val eventId = event.eventId
         scope.launch {
             gate.withLock {
@@ -2976,15 +3111,16 @@ class MatrixRepository internal constructor(
                 val senderExpiry = if (content.has(EXPIRY_FIELD)) {
                     parseTimedText(content, sentAt)?.expiresAt
                         ?: parseTimedMedia(content, sentAt, c.client.userIdServerName(), now)?.expiresAt
+                        ?: parseTimedCard(content, sentAt, now)?.expiresAt
                         ?: return@withLock
                 } else null
-                val sharedExpiry = if (attachment || textMessage && !content.has(GROUP_REQUEST_FIELD) &&
-                    !content.has(POLL_FIELD) && messengerTransferName(text) == null)
+                val sharedExpiry = if (attachment || locationMessage ||
+                    textMessage && !content.has(GROUP_REQUEST_FIELD) && messengerTransferName(text) == null)
                     c.safety.policy.sharedDeadline(roomId, sentAt) else null
                 val expiresAt = listOfNotNull(localExpiry, senderExpiry, sharedExpiry).minOrNull()
                 if (expiresAt != null && expiresAt <= now) return@withLock
                 val account = c.client.userId()
-                val timerPending = pendingAtReceipt || c.timerPending(roomId)
+                val timerPending = pendingAtReceipt || timerRefreshPending(roomId)
                 val preview = if (!timerPending && textMessage && !content.has(PROFILE_SHARE_FIELD) && expiresAt == null && !text.contains("||") && !content.has(VIEW_ONCE_FIELD) && !content.has(EXPIRY_FIELD) && primarySession && !groupControl && !content.has("com.vellivex.call") &&
                     messengerTransferName(text) == null) chatPrivacy.previewForVerifiedText(account, roomId, text, app.emergency.lock.enabled)
                 else null
@@ -3046,7 +3182,7 @@ class MatrixRepository internal constructor(
             item.eligible(verified, self) && item.eligible(info, self) &&
                 item.current(if (item.attachment) mediaSince else textSince) &&
                 !c.safety.policy.incomingTimers.protectedAt(item.room, item.at, item.attachment) &&
-                !c.timerPending(item.room) && c.safety.policy.sharedDeadline(item.room, item.at) == null &&
+                !timerRefreshPending(item.room) && c.safety.policy.sharedDeadline(item.room, item.at) == null &&
                 c.safety.policy.allows(item.room, item.peer, item.event, item.at)
         }.map { it.event }
         if (ids.isEmpty() || closed || !erasure.permitsSessionAccess()) return
@@ -3096,6 +3232,8 @@ class MatrixRepository internal constructor(
                     val key = it?.masterKey()
                     val changed = it?.hasVerificationViolation() == true ||
                         (it != null && !it.isVerified() && it.wasPreviouslyVerified())
+                    if (changed && state.value.lostVerifiedContact(c.client.userId(), info.id, peer, c.safety.policy.blocked))
+                        flagContact(c, peer, ContactComparison.Changed)
                     val trusted = it?.isVerified() == true && !changed &&
                         info.encryptionState == EncryptionState.ENCRYPTED && info.joinedMembersCount == 2uL &&
                         info.invitedMembersCount == 0uL && info.activeServiceMembersCount == 0uL
@@ -3361,10 +3499,61 @@ class MatrixRepository internal constructor(
         return if (review == null) earlierTextTimer(current.duration, shared) else checkedDuration(review, current, shared)
     }
 
-    private fun Connection.timerPending(id: String): Boolean =
-        synchronized(timerRefreshes) { timerRefreshes.keys.any { it.first == id } }
+    private fun Connection.timerPendingSince(id: String): Long? = synchronized(timerRefreshes) {
+        val applied = safety.policy.sharedTimers[id]?.sentAt ?: 0L
+        timerRefreshes.entries.asSequence().filter { it.key.first == id && it.value.sentAt > applied }
+            .minOfOrNull { it.value.sentAt }
+    }
 
-    internal fun timerRefreshPending(id: String): Boolean = connection?.timerPending(id) != false
+    private fun Connection.timerPending(id: String): Boolean = timerPendingSince(id) != null
+
+    private fun Connection.timerReady(id: String) = id in checkedTimers && id !in unavailableTimers
+
+    internal fun timerRefreshPending(id: String): Boolean =
+        connection?.let { !it.timerReady(id) || it.timerPending(id) } != false
+
+    // On a cold sync or reconnect the SDK may already have consumed all timer
+    // notices. Check joined, trusted rooms independently of opening or searching
+    // them. One outstanding state request, outside the account gate. A foreground
+    // check, a newer sync or a changed audience supersedes the result.
+    private fun scheduleTimerCheck(c: Connection, rooms: List<MessengerRoom>) {
+        val eligible = rooms.filter { !it.selfNotes && isNotificationRoom(it) }
+        val ids = eligible.mapTo(hashSetOf()) { it.id }
+        c.checkedTimers.retainAll(ids)
+        c.timerRetryAt.keys.retainAll(ids)
+        c.timerReplay.keys.retainAll(ids)
+        if (c.timerCheck?.isActive == true || closed || !erasure.permitsSessionAccess() ||
+            state.value.connection != MessengerConnection.Synced || state.value.recovery != MessengerRecovery.Ready) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val target = eligible.asSequence().filter { !c.timerReady(it.id) && !c.timerPending(it.id) &&
+            (c.timerRetryAt[it.id] ?: 0L) <= now }.minByOrNull {
+            when {
+                it.id == state.value.selectedRoomId -> 0
+                it.unread -> 1
+                it.id in c.safety.policy.sharedTimers -> 2
+                else -> 3
+            }
+        } ?: return
+        val id = target.id
+        val epoch = c.timerEpoch
+        val http = MessengerSafetyHttp(auth, c.client.session())
+        c.timerCheck = scope.launch {
+            if (closed || connection !== c || !erasure.permitsSessionAccess()) return@launch
+            val stateEvent = runCatching { http.sharedTimerEvent(id) }
+            gate.withLock {
+                if (closed || connection !== c || c.timerEpoch !== epoch || !erasure.permitsSessionAccess() ||
+                    c.timerReady(id) || c.timerPending(id) || state.value.connection != MessengerConnection.Synced ||
+                    state.value.recovery != MessengerRecovery.Ready) return@withLock
+                val latest = state.value.rooms.firstOrNull { it.id == id } ?: return@withLock
+                if (!isNotificationRoom(latest) || !sameRoomRoster(target, latest) ||
+                    target.contactKeyRevision != latest.contactKeyRevision) return@withLock
+                try {
+                    sharedTextTimer(c, latest, stateEvent)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* The next eligible check uses the retry delay below. */ }
+            }
+        }
+    }
 
     // Hold previews synchronously. A notice only triggers verification, never
     // a policy change by itself. A different sender cannot displace the creator.
@@ -3382,6 +3571,7 @@ class MatrixRepository internal constructor(
         scope.launch {
             try {
                 withTimeoutOrNull(15_000L) {
+                    gate.withLock { publishTimerStatus(c, id, redraw = true) }
                     for (pause in listOf(600L, 2_400L)) {
                         delay(pause)
                         gate.withLock {
@@ -3396,67 +3586,119 @@ class MatrixRepository internal constructor(
                                 val creator = room.stateEvents(StateEventType.RoomCreate).singleOrNull { it.stateKey.isEmpty() }?.sender
                                 info.takeIf { creator == sender }
                             } ?: return@withTimeoutOrNull
-                            if ((sharedTextTimer(c, target)?.sentAt ?: 0L) >= hint.sentAt) return@withTimeoutOrNull
+                            val checked = sharedTextTimer(c, target, verifyingNotice = true)
+                            if ((checked?.sentAt ?: 0L) >= hint.sentAt) return@withTimeoutOrNull
+                            if (pause == 2_400L) {
+                                // Retry a slow second write even when nobody opens the room.
+                                c.checkedTimers.remove(id)
+                                c.timerRetryAt[id] = android.os.SystemClock.elapsedRealtime() + 5_000L
+                            }
                         }
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* Opening a room and sending still recheck the shared setting. */ }
         }.invokeOnCompletion {
-            synchronized(c.timerRefreshes) {
-                if (c.timerRefreshes[key] === hint) c.timerRefreshes.remove(key)
+            val removed = synchronized(c.timerRefreshes) {
+                if (c.timerRefreshes[key] === hint) c.timerRefreshes.remove(key) else null
+            }
+            if (removed != null) scope.launch {
+                gate.withLock { publishTimerStatus(c, id, redraw = true) }
             }
         }
     }
 
     // Keep the timer with this account's encrypted safety policy. Never trust a
     // duration, a disable flag or a message body supplied in plaintext room state.
-    private suspend fun sharedTextTimer(c: Connection, target: MessengerRoom): SharedTextTimer? {
+    private suspend fun sharedTextTimer(c: Connection, target: MessengerRoom,
+        prefetched: Result<JSONObject?>? = null, verifyingNotice: Boolean = false): SharedTextTimer? {
         if (target.selfNotes) return null
         if (!target.encrypted || !target.peerVerified || target.membership != MessengerMembership.Joined)
             fail("Verify the conversation before checking its shared timer.")
         val id = target.id
-        val previous = c.safety.policy.sharedTimers[id]
+        val policy = c.safety.policy
+        val previous = policy.sharedTimers[id]
         if (state.value.connection != MessengerConnection.Synced) {
-            if (id in c.unavailableTimers || previous != null || id !in c.checkedTimers)
+            if (!c.timerReady(id) || c.timerPending(id) || previous != null)
                 fail("Reconnect to check the shared timer before sending.")
             return null // Only queue offline for a chat last checked with no shared setting.
         }
-        try {
-            val stateEvent = MessengerSafetyHttp(auth, c.client.session()).sharedTimerEvent(id)
-            val next = if (stateEvent == null) null else requireRoom(c, id).use { room ->
+        val ready = c.timerReady(id)
+        var more = false
+        val confirmed = try {
+            val http = MessengerSafetyHttp(auth, c.client.session())
+            val stateEvent = if (prefetched == null) http.sharedTimerEvent(id) else prefetched.getOrThrow()
+            val verified = if (stateEvent == null) {
+                checkedTimerUpdate(previous, null)
+                policy
+            } else requireRoom(c, id).use { room ->
                 val creator = room.stateEvents(StateEventType.RoomCreate).single { it.stateKey.isEmpty() }.sender
-                val ref = sharedTimerReference(stateEvent, id, creator)
-                if (previous?.reference == ref) previous
-                else requireNotNull(room.fetchSharedTimer(id, ref, creator))
+                val replay = c.timerReplay.getOrPut(id) { SharedTimerReplay() }
+                val update = withTimeoutOrNull(12_000L) {
+                    replay.read(policy, id, creator, stateEvent, { key ->
+                        ensureActive()
+                        check(!closed && connection === c && erasure.permitsSessionAccess())
+                        http.previousTimerEvent(id, key)
+                    }, { reference ->
+                        try { room.fetchSharedTimer(id, reference, creator) }
+                        catch (_: ClientException) { null }
+                    }, group = target.isGroup, retryMissing = (c.timerRetryAt[id] ?: 0L) <= android.os.SystemClock.elapsedRealtime())
+                }
+                if (update == null) more = true
+                requireNotNull(update)
             }
-            checkedTimerUpdate(previous, next)
-            if (next != null && next != previous) {
-                val policy = c.safety.policy
-                val slot = opened?.takeIf { it.room.id == id }
-                saveTimelinePolicy(c, policy.withSharedTimer(id, next), slot)
+            check(connection === c && !closed && erasure.permitsSessionAccess() && c.safety.policy === policy)
+            val next = verified.sharedTimers[id]
+            if (verified != policy) {
+                saveTimelinePolicy(c, verified, opened?.takeIf { it.room.id == id })
                 mutableInboxChanges.tryEmit(id)
             }
+            c.timerReplay.remove(id)
+            if (verified.sharedTimerHeads[id]?.missing == null) c.timerRetryAt.remove(id)
+            else if ((c.timerRetryAt[id] ?: 0L) <= android.os.SystemClock.elapsedRealtime())
+                c.timerRetryAt[id] = android.os.SystemClock.elapsedRealtime() + 300_000L
             c.checkedTimers.add(id)
             c.unavailableTimers.remove(id)
-            return next
+            next
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
             c.unavailableTimers.add(id)
-            fail("Couldn’t verify the shared timer. Reconnect or ask the creator to set it again.")
+            c.timerRetryAt[id] = android.os.SystemClock.elapsedRealtime() + if (more) 1_500L else 30_000L
+            fail("Couldn’t verify the shared timer. Reconnect and check the conversation.")
         } finally {
-            mutableState.update { screen -> screen.copy(rooms = screen.rooms.map {
-                if (it.id == id) withTimerStatus(c, it) else it
-            }) }
+            publishTimerStatus(c, id, redraw = ready != c.timerReady(id))
         }
+        // State can still point to the prior cap while an encrypted notice
+        // is being committed. Do not send a permanent row in that window.
+        if (!verifyingNotice && c.timerPending(id)) fail("The shared timer is changing. Try again in a moment.")
+        return confirmed
+    }
+
+    private fun publishTimerStatus(c: Connection, id: String, redraw: Boolean) {
+        if (closed || connection !== c || !erasure.permitsSessionAccess()) return
+        mutableState.update { screen -> screen.copy(rooms = screen.rooms.map {
+            if (it.id == id) withTimerStatus(c, it) else it
+        }) }
+        if (!redraw) return
+        opened?.takeIf { it.room.id == id }?.let { slot ->
+            synchronized(slot) {
+                if (!slot.closed) {
+                    val rows = visibleMessages(slot)
+                    mutableState.update { if (it.selectedRoomId == id) it.copy(messages = rows) else it }
+                }
+            }
+        }
+        mutableInboxChanges.tryEmit(id)
     }
 
     private fun withTimerStatus(c: Connection, room: MessengerRoom): MessengerRoom {
-        if (!room.peerVerified || !room.encrypted || room.selfNotes || room.membership != MessengerMembership.Joined)
-            return room.copy(sharedTextMillis = 0L, canSetSharedTimer = false, sharedTimerUnavailable = false)
+        if (!isNotificationRoom(room) || room.selfNotes)
+            return room.copy(sharedTextMillis = 0L, canSetSharedTimer = false, sharedTimerUnavailable = false,
+                earlierTimersUnavailable = false)
         return room.copy(sharedTextMillis = c.safety.policy.sharedTimers[room.id]?.duration?.millis ?: 0L,
             canSetSharedTimer = room.id in c.timerCreators && room.canPost,
-            sharedTimerUnavailable = room.id in c.unavailableTimers)
+            sharedTimerUnavailable = !c.timerReady(room.id) || c.timerPending(room.id),
+            earlierTimersUnavailable = c.safety.policy.sharedTimerHeads[room.id]?.missing != null)
     }
 
     internal suspend fun refreshSharedTimer(account: String, id: String) = withContext(Dispatchers.IO) {
@@ -3489,11 +3731,16 @@ class MatrixRepository internal constructor(
             val reference = requireRoom(c, id).use { room ->
                 if (room.stateEvents(StateEventType.RoomCreate).single { it.stateKey.isEmpty() }.sender != account)
                     fail("Only the conversation creator can change the shared timer.")
+                // Preserve a verified predecessor even if the homeserver omits
+                // optional unsigned state metadata on another device.
+                sharedTextTimer(c, slot.room)
+                val preceding = c.safety.policy.sharedTimerHeads[id]?.id
+                requireMediaSend(c, slot)
                 val ref = room.sendRaw("m.room.message", sharedTimerNotice(id, choice.duration).toString(), config)
                 check(validPollEventId(ref))
                 requireMediaSend(c, slot)
                 c.unavailableTimers.add(id)
-                room.sendStateEventRaw(SHARED_TIMER_STATE, "", JSONObject().put("reference", ref).toString(), config)
+                room.sendStateEventRaw(SHARED_TIMER_STATE, "", sharedTimerState(ref, preceding).toString(), config)
                 ref
             }
             val result = sharedTextTimer(c, slot.room)
@@ -3889,12 +4136,17 @@ class MatrixRepository internal constructor(
      */
     internal suspend fun localInboxMessages(owner: String, room: MessengerRoom, preview: Boolean = false,
         depth: InboxSearchDepth = InboxSearchDepth.Recent):
-        List<MessengerMessage>? = withContext(Dispatchers.IO) {
+        List<MessengerMessage>? = localInboxSnapshot(owner, room, preview, depth, null)?.messages
+
+    internal suspend fun localInboxSnapshot(owner: String, room: MessengerRoom, preview: Boolean,
+        depth: InboxSearchDepth, restoredStore: String?): LocalInboxSnapshot? = withContext(Dispatchers.IO) {
         fun current(c: Connection): Boolean {
             val state = this@MatrixRepository.state.value
             if (closed || connection !== c || !c.recoveryConfirmed || !c.blocksReady || !erasure.permitsSessionAccess() ||
                 state.selectedRoomId != null || state.userId != owner || state.recovery != MessengerRecovery.Ready ||
-                state.connection == MessengerConnection.SignedOut) return false
+                state.connection == MessengerConnection.SignedOut ||
+                (restoredStore != null && (preview || c.storeId != restoredStore ||
+                    state.connection != MessengerConnection.Synced))) return false
             val latest = state.rooms.firstOrNull { it.id == room.id } ?: return false
             return latest.contactKeyRevision == room.contactKeyRevision && sameRoomRoster(room, latest) &&
                 room.inboxReadable(owner, state.verification?.userId) &&
@@ -3908,6 +4160,8 @@ class MatrixRepository internal constructor(
                 val timeline = requireRoom(c, room.id).use { it.timeline() }
                 c to OpenTimeline(room, owner, timeline, c.groupCallOrigins, receipts).apply {
                     historyScan = true
+                    if (restoredStore != null) restoredGuard =
+                        RestoredCopyGuard(owner, restoredStore, room.id, includeLive = true)
                     if (!preview) visibleLimit = depth.limit
                 }
             }
@@ -3938,7 +4192,7 @@ class MatrixRepository internal constructor(
     // The caller still holds the account gate and has rechecked the session.
     private fun CoroutineScope.inboxSnapshot(
         c: Connection, slot: OpenTimeline, owner: String, room: MessengerRoom, preview: Boolean,
-    ): List<MessengerMessage>? = synchronized(slot) {
+    ): LocalInboxSnapshot? = synchronized(slot) {
         slot.closed = true
         if (slot.historyFailed) return@synchronized null
         val visible = visibleMessages(slot)
@@ -3950,12 +4204,60 @@ class MatrixRepository internal constructor(
         for (entry in slot.items) if (entry != null && entry.visible) {
             if (entry.fromServer) server.add(entry.message.id) else local.add(entry.message.id)
         }
-        candidates.mapNotNull { message ->
+        val messages = candidates.mapNotNull { message ->
             ensureActive()
             if (message.id !in server || message.id in local) null
             else inboxProjection(owner, room, message, c.safety.policy, preview)
         }
+        LocalInboxSnapshot(messages, slot.restoredGuard?.snapshot())
     }
+
+    // Group copies are excluded from general search, backup and previews. This
+    // foreground-only, local reader never opens a chat or pages older messages.
+    internal suspend fun localThreadRows(owner: String, room: MessengerRoom): List<PrivateThreadRow>? =
+        withContext(Dispatchers.IO) {
+            fun allowed(c: Connection) = connection === c && !closed && c.recoveryConfirmed && c.blocksReady &&
+                !timerRefreshPending(room.id) && erasure.permitsSessionAccess() && state.value.matchesPrivateCopy(owner, room) &&
+                c.safety.policy.visibleRoom(room) == room && state.value.rooms.singleOrNull { it.id == room.id }?.sharedTimerUnavailable == false
+            try {
+                val (c, slot) = gate.withLock {
+                    val c = connection?.takeIf(::allowed) ?: return@withContext null
+                    val receipts = sessionStore.viewOnceReceipts(c.storeId)
+                    val timeline = requireRoom(c, room.id).use { it.timeline() }
+                    c to OpenTimeline(room, owner, timeline, c.groupCallOrigins, receipts).apply {
+                        historyScan = true
+                        collectThreads = true
+                        visibleLimit = INBOX_RECENT_MESSAGES
+                    }
+                }
+                try {
+                    val initial = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    slot.listener = slot.timeline.addListener(object : TimelineListener {
+                        override fun onUpdate(diff: List<TimelineDiff>) {
+                            applyTimelineDiffs(c, slot, diff)
+                            initial.complete(Unit)
+                        }
+                    })
+                    withTimeoutOrNull(1_500L) { initial.await() } ?: return@withContext null
+                    gate.withLock { if (allowed(c)) threadSnapshot(c, slot, owner) else null }
+                } finally { closeInboxSnapshot(slot) }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+        }
+
+    private fun threadSnapshot(c: Connection, slot: OpenTimeline, owner: String): List<PrivateThreadRow>? =
+        synchronized(slot) {
+            slot.closed = true
+            if (slot.historyFailed) return@synchronized null
+            val messages = visibleMessages(slot).takeLast(INBOX_RECENT_MESSAGES)
+            val byId = slot.items.filterNotNull().filter { it.visible }.groupBy { it.message.id }
+            val now = System.currentTimeMillis()
+            messages.mapNotNull { row ->
+                val entry = byId[row.id]?.singleOrNull()?.takeIf { it.fromServer } ?: return@mapNotNull null
+                val post = entry.threadPost ?: return@mapNotNull null
+                PrivateThreadRow(post, slot.room, row).takeIf { it.visible(state.value, owner, c.safety.policy, now) }
+            }
+        }
 
     private fun closeInboxSnapshot(slot: OpenTimeline) {
         synchronized(slot) {
@@ -3972,6 +4274,7 @@ class MatrixRepository internal constructor(
         val room = now.rooms.firstOrNull { it.id == line.room && it.canArchiveHistory() } ?: return false
         // Archives can come from another phone. Old rows have no type beyond text vs attachment.
         val policy = safetyPolicy(owner) ?: return false
+        if (!room.selfNotes && timerRefreshPending(room.id)) return false
         if (policy.sharedDeadline(line.room, line.time) != null || room.timerIncoming(owner, line.sender) &&
             policy.incomingTimers.protectedAt(line.room, line.time, line.attachment != null)) return false
         return (line.sender == owner || room.acceptsSender(line.sender)) &&
@@ -4027,6 +4330,7 @@ class MatrixRepository internal constructor(
                     requireRoom(c, chat.id).use { room ->
                         val current = checkNotNull(roomSnapshot(c, room))
                         check(current.canArchiveHistory() && sameRoomRoster(chat, current))
+                        sharedTextTimer(c, current)
                         OpenTimeline(current, owner, room.timeline(), c.groupCallOrigins,
                             sessionStore.viewOnceReceipts(c.storeId)).apply {
                             historyScan = true
@@ -4142,6 +4446,8 @@ class MatrixRepository internal constructor(
                         requireRoom(c, chat.id).use { room ->
                             val current = checkNotNull(roomSnapshot(c, room))
                             check(current.canArchiveHistory() && slot.matches(current))
+                            if (!current.selfNotes && timerRefreshPending(current.id))
+                                throw HistoryExportStopped(HistoryProblem.Rooms)
                         }
                     }
                     synchronized(slot) {
@@ -4179,15 +4485,35 @@ class MatrixRepository internal constructor(
             writer.finish(unavailable)
         }
 
+    private suspend fun watchEnrolledContact(c: Connection, roomId: String, notify: (Sequence<String>) -> Unit): TaskHandle? {
+        val observer = object : IdentityStatusChangeListener {
+            override fun call(identityStatusChange: List<IdentityStatusChange>) = notify(identityViolations(identityStatusChange))
+        }
+        var handle: TaskHandle? = null
+        try {
+            c.client.getRoom(roomId)?.use { room ->
+                // Never let an optional subscription monopolise the operation gate.
+                withTimeoutOrNull(250L) { handle = room.subscribeToIdentityStatusChanges(observer) }
+            }
+            return handle
+        } catch (cancelled: CancellationException) {
+            handle?.let(::releaseIdentityObserver)
+            throw cancelled
+        } catch (_: Exception) {
+            handle?.let(::releaseIdentityObserver)
+            return null
+        }
+    }
+
     private suspend fun watchContactWarnings(c: Connection, room: Room, slot: OpenTimeline) {
+        // Keep the timeline listener for groups and for direct chats still
+        // waiting on a subscription. Do not double-subscribe an enrolled room.
+        if (!slot.room.isGroup && c.contactMonitor.covers(slot.room)) return
         val watch = ContactWarningWatch(slot.ownUserId, slot.room)
         if (!watch.active) return
         val observer = object : IdentityStatusChangeListener {
             override fun call(identityStatusChange: List<IdentityStatusChange>) {
-                val affected = identityStatusChange.asSequence().filter {
-                    it.changedTo == IdentityState.VERIFICATION_VIOLATION || it.changedTo == IdentityState.PIN_VIOLATION
-                }.map { it.userId }
-                if (!watch.enqueue(affected)) return
+                if (!watch.enqueue(identityViolations(identityStatusChange))) return
                 scope.launch {
                     gate.withLock {
                         if (closed || connection !== c || opened !== slot || slot.closed || !erasure.permitsSessionAccess())
@@ -4385,7 +4711,12 @@ class MatrixRepository internal constructor(
         for (entry in entries) entry.deliveryTargets?.forEach { id ->
             delivered.getOrPut(id) { mutableSetOf() }.add(entry.message.sender)
         }
-        val visible = entries.filter { it.visible }
+        val holdFrom = if (slot.room.selfNotes || !isNotificationRoom(slot.room)) null
+            else if (connection?.timerReady(slot.room.id) != true) 0L
+            else connection?.timerPendingSince(slot.room.id)
+        val visible = entries.filter {
+            it.visible && (holdFrom == null || it.message.timestampMillis < holdFrom || !it.message.sharedTimerEligible())
+        }
         val messages = visible.filterIndexed { index, entry ->
             index >= visible.size - slot.visibleLimit || pins.contains(entry.message.id)
         }.map { entry ->
@@ -4499,13 +4830,24 @@ class MatrixRepository internal constructor(
                 is EventOrTransactionId.TransactionId -> value.transactionId
             }
             val original = if (event.isRemote) originalContent(event, allowEdited = true) else null
+            if (original?.optJSONObject(EXPIRY_FIELD)?.has("card") == true) {
+                if (type !is MessageType.Text || kind.content.isEdited || replyToId != null ||
+                    event.eventOrTransactionId !is EventOrTransactionId.EventId || originalContent(event) == null ||
+                    !slot.room.peerVerified || (slot.room.isGroup && !slot.room.canReadHistory)) return null
+                val timed = parseTimedCard(original, event.timestamp.toLong(), System.currentTimeMillis()) ?: return null
+                if (timed.poll != null && event.sender !in slot.pollVoters) return null
+                return TimelineEntry(MessengerMessage(id, event.sender, timed.poll?.question ?: "Shared location",
+                    event.timestamp.toLong(), event.isOwn, delivery, poll = timed.poll, location = timed.point,
+                    expiresAt = timed.expiresAt))
+            }
             if (original?.optJSONObject(EXPIRY_FIELD)?.has("media") == true) {
                 if (type !is MessageType.Text || kind.content.isEdited || replyToId != null ||
                     event.eventOrTransactionId !is EventOrTransactionId.EventId || originalContent(event) == null) return null
                 val timed = parseTimedMedia(original, event.timestamp.toLong(), slot.ownUserId.substringAfter(':'),
                     System.currentTimeMillis()) ?: return null
                 return TimelineEntry(MessengerMessage(id, event.sender, timed.media.caption, event.timestamp.toLong(),
-                    event.isOwn, delivery, timed.media.meta, expiresAt = timed.expiresAt), timed.media.file)
+                    event.isOwn, delivery, timed.media.meta, expiresAt = timed.expiresAt,
+                    forwarded = timed.forwarded), timed.media.file)
             }
             if (original?.has(GROUP_PROFILE_FIELD) == true || original?.has(GROUP_LABEL_FIELD) == true || original?.has(SHARED_TIMER_FIELD) == true) return null
             if (original?.has(GROUP_REQUEST_FIELD) == true) {
@@ -4558,8 +4900,13 @@ class MatrixRepository internal constructor(
             if (original?.has(EXPIRY_FIELD) == true) {
                 val timed = parseTimedText(original, event.timestamp.toLong()) ?: return null
                 if (timed.expiresAt <= System.currentTimeMillis()) return null
+                val post = if (slot.collectThreads && original.has(PRIVATE_THREAD_FIELD) &&
+                    type is MessageType.Text && !kind.content.isEdited && replyToId == null &&
+                    event.eventOrTransactionId is EventOrTransactionId.EventId &&
+                    slot.room.peerId != null && !slot.room.isGroup && originalContent(event) != null)
+                    readThreadPost(original, slot.ownUserId, slot.room.peerId, event.sender, timed.text) else null
                 return TimelineEntry(MessengerMessage(id, event.sender, timed.text, event.timestamp.toLong(), event.isOwn,
-                    delivery, replyToId = replyToId, expiresAt = timed.expiresAt, forwarded = forwarded))
+                    delivery, replyToId = replyToId, expiresAt = timed.expiresAt, forwarded = forwarded), threadPost = post)
             }
             if (type is MessageType.Text) {
                 val raw = type.content.body
@@ -4749,9 +5096,12 @@ class MatrixRepository internal constructor(
         if (old != null) {
             old.blockWatch?.cancel()
             old.ignoreObserver?.apply { cancel(); close() }
+            old.contactMonitor.close()
+            old.accountIdentityObserver?.let(::releaseIdentityObserver)
             mutableBlockSync.value = BlockSyncStatus()
             old.safety.close()
             old.pendingRecoveryKey?.close()
+            old.timerCheck?.cancel()
             old.roomWatch?.cancel()
             old.historyRoomObserver?.apply { cancel(); close() }
             old.syncObserver?.apply { cancel(); close() }
@@ -4819,6 +5169,7 @@ class MatrixRepository internal constructor(
         c.safety.save(next)
         mutableBlockSync.update { it.copy(revision = it.revision + 1) }
         if (old.blocked == next.blocked && old.blockedGroups == next.blockedGroups) return
+        c.contactMonitor.block(next.blocked, next.blockedGroups)
         val rooms = state.value.rooms.mapNotNull(next::visibleRoom)
         val selected = rooms.firstOrNull { it.id == state.value.selectedRoomId }
         // These rooms may already have been masked by a previous block. Only a new SDK
@@ -5197,10 +5548,19 @@ class MatrixRepository internal constructor(
         val labels = GroupLabelCache()
         val conferenceSession = Any()
         val timerRefreshes = mutableMapOf<Pair<String, String>, SharedTextTimer>()
-        val checkedTimers = mutableSetOf<String>()
-        val unavailableTimers = mutableSetOf<String>()
+        val checkedTimers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val unavailableTimers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val timerRetryAt = mutableMapOf<String, Long>()
+        val timerReplay = mutableMapOf<String, SharedTimerReplay>()
+        val timerReconnect = java.util.concurrent.atomic.AtomicBoolean(false)
+        var timerEpoch = Any()
+        var timerCheck: Job? = null
         val timerCreators = mutableSetOf<String>()
         var pendingNames: Map<String, String>? = null
+        var accountIdentityObserver: TaskHandle? = null
+        var retryAccountObserverAt = 0L
+        val accountIdentity = AccountIdentityCheck()
+        val contactMonitor = ContactIdentityMonitor<TaskHandle>(::releaseIdentityObserver)
         var comparisons: ComparedContactCodes? = null
         val comparisonHolds = mutableMapOf<String, ContactComparison>()
         var comparisonRetryAt = 0L
@@ -5236,6 +5596,7 @@ class MatrixRepository internal constructor(
         val groupCall: MessengerGroupCallEvent? = null,
         val pin: MessagePin? = null,
         val pollEnd: String? = null,
+        val threadPost: PrivateThreadPost? = null,
     ) {
         var fromServer = false
         val visible get() = deliveryTargets == null && reaction == null && ballot == null && pin == null && pollEnd == null
@@ -5255,6 +5616,7 @@ class MatrixRepository internal constructor(
         fun matches(current: MessengerRoom) = sameRoomRoster(room, current)
 
         var historyScan = false
+        var collectThreads = false
         var historyKeys: HistoryKeyWait? = null
         var historyObserver: ((String) -> Unit)? = null
         var restoredGuard: RestoredCopyGuard? = null

@@ -148,6 +148,7 @@ class MessengerGroupSynapseTest {
             assertFalse(bob.sendAttachment(group, "private.mp4", "video/mp4", binary))
             assertNull("An unverified participant became eligible for group calls", bob.checkedGroupCallRoom(group))
             verifyPair(bob, carol, bobCarol)
+            checkPrivateReplies(context, namespaces.first(), fixture, clients, aliceBob, aliceCarol, bobCarol, run)
             for (member in clients) {
                 assertTrue("Could not open joined group", member.openRoom(group))
                 member.await("verified encrypted group") {
@@ -279,6 +280,69 @@ class MessengerGroupSynapseTest {
                 MessengerSessionStore(context, namespaces[index]).clear()
             }
         }
+    }
+
+    private suspend fun checkPrivateReplies(context: Context, namespace: String, fixture: LocalSynapseFixture,
+        clients: List<MatrixRepository>, ab: String, ac: String, bc: String, run: String) {
+        val (alice, bob, carol) = clients
+        for (member in clients) {
+            if (member.state.value.verification != null)
+                member.await("completed comparisons") { it.verification?.stage == MessengerVerificationStage.Done || it.verification == null }
+            member.cancelVerification()
+            member.closeRoom()
+            member.refreshRooms()
+            member.await("ready for private replies") { s -> s.canReviewContacts(member.userId) &&
+                s.contactChecks(member.userId).count { s.matchesPrivateCopy(member.userId, it) &&
+                    !it.sharedTimerUnavailable && !member.timerRefreshPending(it.id) } == 2 }
+        }
+        val initialRooms = clients.map { c -> c.state.value.rooms.map { it.id }.toSet() }
+        val audience = listOf(ab, ac).map { room -> alice.state.value.rooms.single { it.id == room } }
+        val thread = requireNotNull(PrivateThread.create(alice.userId, "Trip", audience))
+        val original = PrivateThreadPost(thread)
+        val copy = "Encrypted group $run"
+        assertFalse(alice.sendThreadCopy(alice.userId, audience.take(1), audience.first(), original, copy,
+            ChatExpiry.Hour, null) { true })
+        assertFalse(alice.sendThreadCopy(alice.userId, audience, audience.first(), original, copy,
+            ChatExpiry.Hour, null) { false })
+        suspend fun read(client: MatrixRepository, room: String, expected: PrivateThreadPost): PrivateThreadRow {
+            var row: PrivateThreadRow? = null
+            withTimeoutOrNull(45_000L) {
+                while (row == null) {
+                    val reviewed = client.state.value.rooms.single { it.id == room }
+                    row = client.localThreadRows(client.userId, reviewed)?.singleOrNull { it.info == expected }
+                    if (row == null) delay(400L)
+                }
+            }
+            return requireNotNull(row) { "Private reply missing from verified local timeline" }
+        }
+        val start = SystemClock.elapsedRealtime()
+        for (target in audience) {
+            assertTrue("Private group copy failed", alice.sendThreadCopy(alice.userId, audience, target,
+                original, copy, ChatExpiry.Hour, null) { true })
+        }
+        val anchor = read(bob, ab, original)
+        assertEquals(copy, anchor.text)
+        val other = read(carol, ac, original)
+        assertEquals(copy, other.text)
+        val record = checkNotNull(MessengerSessionStore(context, namespace).read())
+        val token = record.session.accessToken
+        record.storeKey.fill(0)
+        val event = fixture.readEvent(token, ab, anchor.message.id)
+        assertEquals("m.room.encrypted", event.getString("type"))
+        for (privateValue in listOf(thread.id, original.post, PRIVATE_THREAD_FIELD, copy, carol.userId))
+            assertFalse("Private thread details leaked into the room event", event.toString().contains(privateValue))
+        val reply = PrivateThreadPost(thread)
+        val targets = requireNotNull(bob.state.value.threadRecipients(bob.userId, thread))
+        assertEquals(setOf(ab, bc), targets.map { it.id }.toSet())
+        assertFalse(bob.sendThreadCopy(bob.userId, targets, targets.first(), reply, "Reply", ChatExpiry.Hour, null) { true })
+        for (target in targets) assertTrue("Reply to all failed",
+            bob.sendThreadCopy(bob.userId, targets, target, reply, "Reply", ChatExpiry.Hour, anchor) { true })
+        val response = read(carol, bc, reply)
+        assertEquals(bob.userId, response.message.sender)
+        assertEquals("Reply", read(alice, ab, reply).text)
+        assertEquals(2, privateThreads(listOf(other, response)).getValue(thread).size)
+        assertEquals(initialRooms, clients.map { c -> c.state.value.rooms.map { it.id }.toSet() })
+        paceSynapseWrites(start, 2)
     }
 
     private suspend fun checkEncryptedGroupProfile(

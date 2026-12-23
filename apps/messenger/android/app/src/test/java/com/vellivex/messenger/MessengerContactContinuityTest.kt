@@ -86,4 +86,40 @@ class MessengerContactContinuityTest {
         for (start in ContactComparison.entries) for (current in ContactComparison.entries)
             assertEquals(current in warnings && start != current, current.invalidatesContactReview(start))
     }
+
+    @Test fun accountChecksOnlyInvalidateAnEstablishedVerificationAndCannotAcceptARollback() {
+        val previous = ContactKeyRevision(key(1))
+        val replacement = ContactKeyRevision(key(5))
+        val check = AccountIdentityCheck()
+        assertFalse(check.changed(replacement, trusted = false))
+        assertFalse(check.changed(null, trusted = true))
+        assertFalse(check.changed(previous, trusted = true))
+        assertFalse(check.changed(null, trusted = false))
+        assertFalse(check.changed(ContactKeyRevision(key(1)), trusted = true))
+        assertTrue(check.changed(replacement, trusted = false))
+        assertTrue(check.changed(previous, trusted = true))
+        assertTrue(check.changed(replacement, trusted = true))
+        assertTrue(check.changed(replacement, trusted = true))
+        check.recorded()
+        assertFalse(check.changed(replacement, trusted = true))
+        assertTrue(check.changed(previous, trusted = true))
+
+        val other = "@second:example.test"
+        val second = MessengerContactCode.from(owner, key(1), other, key(4))
+        val saved = local.remember(other, second, second)
+        val reopened = ComparedContactCodes.decode(saved.accountChanged().encode())
+        for (user in listOf(peer, other)) {
+            assertFalse(reopened.automatic(user))
+            assertFalse(reopened.permitsDirectoryRefresh(user))
+            assertEquals(ContactComparison.Changed, reopened.compare(user, if (user == peer) code else second))
+        }
+        assertSame(reopened, reopened.accountChanged())
+        assertSame(fresh, fresh.accountChanged())
+        assertEquals(ContactComparison.Disagreement,
+            saved.flag(other, ContactComparison.Disagreement).accountChanged().compare(other, second))
+        val rechecked = reopened.remember(peer, code, code)
+        assertEquals(ContactComparison.Same, rechecked.compare(peer, code))
+        assertEquals(ContactComparison.Changed, rechecked.compare(other, second))
+    }
+
 }

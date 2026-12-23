@@ -6,7 +6,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import org.json.JSONObject
 
-/** Used for UI invalidation only, including a second unverified-to-unverified key change. */
+/** Used only to invalidate prior work on key changes, never to authorise a replacement. */
 class ContactKeyRevision internal constructor(key: String) {
     private val digest = MessageDigest.getInstance("SHA-256").digest(key.encodeToByteArray())
     override fun equals(other: Any?) = other is ContactKeyRevision && MessageDigest.isEqual(digest, other.digest)
@@ -178,6 +178,10 @@ internal class ComparedContactCodes private constructor(private val records: Map
     // An offline lookup is recoverable. A conflicting result must survive a return to
     // the old key, a subsequent matching lookup and a restart until explicit comparison.
     fun flag(peer: String, problem: ContactComparison) = flagAll(setOf(peer), problem)
+
+    // Each enrolled comparison binds both people. A different local master key
+    // affects every existing pair, even if its room is absent from this sync.
+    fun accountChanged(): ComparedContactCodes = flagAll(records.keys, ContactComparison.Changed)
 
     fun flagAll(peers: Set<String>, problem: ContactComparison): ComparedContactCodes {
         require(problem == ContactComparison.Changed || problem == ContactComparison.Disagreement)

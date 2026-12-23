@@ -53,6 +53,9 @@ class MessengerHistoryIntegrationTest {
             assertFalse(source.restoredAccess(owner, store).containsKey(room))
             source.cancelVerification()
             assertNull(source.state.value.verification)
+            withTimeout(60_000L) {
+                source.state.first { it.rooms.any { item -> item.id == room && !item.sharedTimerUnavailable } }
+            }
             assertTrue(source.restoredAccess(owner, store).containsKey(room))
             val regular = "Ordinary $id"
             val timed = "Timed $id"
@@ -108,7 +111,7 @@ class MessengerHistoryIntegrationTest {
             assertTrue(target.recoverWithKey(recovery.concatToString()))
             withTimeout(60_000L) {
                 target.state.first { it.connection == MessengerConnection.Synced &&
-                    it.rooms.any { record -> record.id == room && record.canArchiveHistory() } }
+                    it.rooms.any { record -> record.id == room && record.canArchiveHistory() && !record.sharedTimerUnavailable } }
                 target.blockSync.first { it.current }
             }
             val local = target.historyFile(owner)
@@ -166,6 +169,7 @@ class MessengerHistoryIntegrationTest {
                 assertArrayEquals(attachment, target.historyPreview(owner, historyCode, after.rows.single { it.attachment != null }))
                 assertTrue(runCatching { readHistoryIndex(local, owner, secondCode) }.isFailure)
                 assertNull(target.state.value.selectedRoomId)
+                verifyLocalSearch(target, owner, room, historyCode, after, extra.id, extra.body)
             } finally { incoming.delete() }
             target.signOut()
             assertFalse(target.consentCurrent(grant))
@@ -178,6 +182,49 @@ class MessengerHistoryIntegrationTest {
             clients.forEach { it.close() }
             names.forEach { MessengerSessionStore(context, it).clear() }
         }
+    }
+
+    private suspend fun verifyLocalSearch(
+        repository: MatrixRepository, owner: String, room: String, code: String, index: HistoryIndex,
+        event: String, text: String,
+    ) {
+        val current = repository.state.value
+        val chat = current.rooms.single { it.id == room }
+        val store = requireNotNull(repository.historyStoreId(owner))
+        val policy = requireNotNull(repository.safetyPolicy(owner))
+        val consent = requireNotNull(RestoredChatScope.verifiedChats(current, store, policy,
+            repository.blockSync.value.current))
+        val unlock = requireNotNull(UnlockedHistory.prepare(repository, consent, index, code))
+        var result = InboxMessagePage()
+        searchInboxPage(owner, listOf(chat), policy, null, text, ChatSearchFilter.All,
+            InboxSearchDepth.Recent, null, unlock.copies, read = { source, requestedStore ->
+                assertEquals(store, requestedStore)
+                repository.localInboxSnapshot(owner, source, false, InboxSearchDepth.Recent, requestedStore)
+            }, progress = { result = it })
+        assertEquals(0, result.unavailable)
+        assertEquals(1, result.total)
+        assertNull(repository.state.value.selectedRoomId)
+        assertNull(repository.restoredGuard.value)
+        val hit = result.results.single() as InboxRestoredHit
+        assertEquals(event, hit.cursor.event)
+        assertNull(hit.resolve(null, owner, chat, policy, null))
+        val line = requireNotNull(hit.resolve(unlock.copies, owner, chat, policy, null))
+        val target = requireNotNull(RestoredChatTarget.from(unlock.index, line, repository.state.value, store,
+            policy, repository.blockSync.value.current))
+        assertTrue(repository.openRestoredChat(target))
+        try {
+            val hidden = withTimeout(10_000L) {
+                repository.restoredGuard.first { it?.hiddenFor(owner, store, room) != null }
+            }?.hiddenFor(owner, store, room)
+            val live = repository.state.value.messages
+            assertFalse(live.any { it.text == text || it.id == event })
+            val rows = RestoredTimelineRows(unlock.index.chatRows(owner, store, chat, policy))
+            val visible = unlock.copies.merge(room, rows, live, requireNotNull(hidden))
+            val position = target.match(unlock.index, visible)
+            assertTrue(position >= 0)
+            assertSame(line, (visible[position] as ChatTimelineItem.Restored).line)
+            assertEquals(-1, target.match(index, visible))
+        } finally { repository.closeRoom() }
     }
 
     /** Exercise the real read-only provider from a second recovered store.

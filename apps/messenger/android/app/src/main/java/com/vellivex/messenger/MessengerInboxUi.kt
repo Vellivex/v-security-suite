@@ -94,6 +94,37 @@ internal class InboxController(
         }
     }
 
+    fun openRestoredMessage(hit: InboxRestoredHit, access: ChatArchiveAccess) {
+        val archive = access.unlocked ?: return
+        val state = repository.state.value
+        if (searchJump != null || access.opening != null || archive.pending != null ||
+            state.busy || state.selectedRoomId != null || state.userId != owner ||
+            !repository.consentCurrent(archive.consent)) return
+        val room = state.rooms.singleOrNull { it.id == hit.cursor.room } ?: return
+        val policy = repository.safetyPolicy(owner) ?: return
+        val line = hit.resolve(archive.copies, owner, room, policy, state.verification?.userId) ?: return
+        val target = RestoredChatTarget.from(archive.index, line, state, repository.historyStoreId(owner),
+            policy, repository.blockSync.value.current) ?: return
+        access.opening = target
+        archive.pending = target
+        launch {
+            try {
+                if (access.unlocked !== archive || access.opening !== target ||
+                    repository.state.value.selectedRoomId != null || !repository.consentCurrent(archive.consent) ||
+                    !archive.copies.available(line) || !repository.restoredTargetCurrent(target)) return@launch
+                access.searchNavigation = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                repository.openRestoredChat(target)
+            } finally {
+                if (access.opening === target) {
+                    access.opening = null
+                    access.searchNavigation = null
+                }
+                if (repository.state.value.selectedRoomId != target.room && archive.pending === target)
+                    archive.pending = null
+            }
+        }
+    }
+
     fun consumeJump(target: InboxJump) {
         if (searchJump === target) searchJump = null
     }

@@ -37,8 +37,18 @@ internal fun ContactChecksDialog(state: MessengerState, owner: String, open: (Me
         text = {
             LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
-                    Text("Your unarchived direct chats, with key warnings first. This list uses the latest checks on this phone. Tap a chat to open it.",
+                    val warnings = contacts.count { it.contactWarning() }
+                    Text(when (warnings) {
+                        0 -> "No local warnings in these chats"
+                        1 -> "1 chat needs attention"
+                        else -> "$warnings chats need attention"
+                    }, color = if (warnings > 0) VxCoral else VxWhite, fontWeight = FontWeight.SemiBold)
+                    Text("This phone checks both account keys in verified direct chats during sync, even when chats are closed. Archived chats are hidden here.",
                         color = VxMuted, style = MaterialTheme.typography.bodyMedium)
+                    Text("Local checks can miss changes hidden by the server. Compare codes in person or through another trusted channel to confirm who you’re talking to.",
+                        color = VxMuted, style = MaterialTheme.typography.bodySmall)
+                    if (state.connection != MessengerConnection.Synced)
+                        Text("Waiting for sync · These checks use keys already on this phone.", color = VxCoral)
                 }
                 if (contacts.isEmpty()) item { Text("No direct chats to review.", color = VxWhite) }
                 items(contacts, key = { it.id }) { room ->
@@ -52,8 +62,12 @@ internal fun ContactChecksDialog(state: MessengerState, owner: String, open: (Me
                                     else -> VxWhite
                                 })
                             Text(room.peerId.orEmpty(), color = VxWhite)
-                            if (room.contactWarning()) Text("Compare the contact security code before sending.",
-                                color = VxMuted, style = MaterialTheme.typography.bodySmall)
+                            if (room.contactWarning()) {
+                                val help = if (room.contactComparison == ContactComparison.Unavailable)
+                                    "Open this chat when connected to retry."
+                                else "Compare and save the contact security code before sending."
+                                Text(help, color = VxMuted, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                 }

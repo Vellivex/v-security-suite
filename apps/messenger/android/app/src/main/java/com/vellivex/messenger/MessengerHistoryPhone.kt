@@ -18,7 +18,7 @@ internal class HistoryPhoneAccess private constructor(
         val byId = state.rooms.associateBy { it.id }
         return rooms.all { (id, room) ->
             val current = byId[id] ?: return@all false
-            current.canArchiveHistory() && current.historyTrustCurrent(owner, state.verification?.userId) &&
+            !current.sharedTimerUnavailable && current.canArchiveHistory() && current.historyTrustCurrent(owner, state.verification?.userId) &&
                 current.peerId == room.peerId && current.contactKeyRevision == room.contactKeyRevision &&
                 current.isGroup == room.isGroup && current.selfNotes == room.selfNotes && current.members == room.members
         }

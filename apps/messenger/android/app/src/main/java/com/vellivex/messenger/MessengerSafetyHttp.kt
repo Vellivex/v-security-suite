@@ -71,6 +71,13 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
         catch (_: MissingAccountEvent) { null }
     }
 
+    fun previousTimerEvent(room: String, stateId: String): JSONObject {
+        require(validPollEventId(stateId))
+        fun segment(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+        return try { request("$matrix/rooms/${segment(room)}/event/${segment(stateId)}", "GET", accountData = true) }
+        catch (_: MissingAccountEvent) { throw TimerHistoryUnavailable() }
+    }
+
     private class MissingAccountEvent : Exception()
 
     private fun validDevice(id: String) = id.length in 1..256 && id.all { it.code in 33..126 }
@@ -97,6 +104,12 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
             }
             when (http.responseCode) {
                 200 -> Unit
+                403 -> {
+                    if (accountData && method == "GET" && path.startsWith("$matrix/rooms/") && "/event/" in path &&
+                        http.errorStream?.use { readJson(it) }?.optString("errcode") == "M_FORBIDDEN")
+                        throw TimerHistoryUnavailable()
+                    throw MessengerFailure("The server could not confirm the request. Refresh before trying again.")
+                }
                 429 -> throw MessengerFailure("Too many attempts. Please try again later.")
                 404 -> {
                     if (accountData && method == "GET" && http.errorStream?.use { readJson(it) }?.optString("errcode") == "M_NOT_FOUND")

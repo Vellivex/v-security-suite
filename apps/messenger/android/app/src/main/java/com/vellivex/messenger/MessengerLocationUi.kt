@@ -174,17 +174,17 @@ private fun LocationCoordinates(point: MessengerLocation) {
 }
 
 @Composable
-internal fun MessengerLocationCard(point: MessengerLocation) {
+internal fun MessengerLocationCard(point: MessengerLocation, timed: Boolean = false) {
     val context = LocalContext.current
-    var confirm by remember { mutableStateOf(false) }
+    var confirm by remember(point, timed) { mutableStateOf(false) }
     var unavailable by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Shared location", fontWeight = FontWeight.SemiBold)
         LocationCoordinates(point)
-        TextButton(onClick = { confirm = true }) { Text("Open in maps") }
+        if (!timed) TextButton(onClick = { confirm = true }) { Text("Open in maps") }
         if (unavailable) Text("No map app could open these coordinates.", style = MaterialTheme.typography.bodySmall)
     }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Open in a map app?") },
+    if (confirm && !timed) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Open in a map app?") },
         text = { Text("The map app will receive these coordinates.") },
         confirmButton = { TextButton(onClick = {
             confirm = false

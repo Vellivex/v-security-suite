@@ -2,7 +2,7 @@ package com.vellivex.messenger
 
 /**
  * An in-memory consent for the current sign-in. The chat menu and a jump from the
- * browser grant one room. Only the separate all-chats button may grant a wider set.
+ * browser grant one room. Showing copies in multiple chats requires explicit consent.
  * Later joins and newly verified contacts cannot inherit an earlier unlock.
  */
 internal class RestoredChatScope private constructor(
@@ -10,6 +10,19 @@ internal class RestoredChatScope private constructor(
     private val approved: Map<String, MessengerRoom>,
 ) {
     fun includes(room: String) = room in approved
+
+    private fun unchanged(chat: MessengerRoom, source: MessengerRoom) =
+        chat.peerId == source.peerId && chat.selfNotes == source.selfNotes &&
+            chat.isGroup == source.isGroup && chat.members == source.members &&
+            chat.contactKeyRevision == source.contactKeyRevision && chat.contactComparison == source.contactComparison
+
+    fun inboxAccess(account: String, chat: MessengerRoom, policy: MessengerSafetyPolicy,
+        verifying: String?): RestoredRoomAccess? {
+        val source = approved[chat.id] ?: return null
+        if (onlyRoom != null || account != owner || !unchanged(chat, source) ||
+            !chat.inboxReadable(account, verifying)) return null
+        return RestoredRoomAccess.verified(account, chat, policy, verifying)
+    }
 
     fun current(state: MessengerState, currentStore: String?, policy: MessengerSafetyPolicy?,
         blocksCurrent: Boolean): Boolean {
@@ -19,10 +32,7 @@ internal class RestoredChatScope private constructor(
         val checked = hashSetOf<String>()
         for (chat in state.rooms) {
             val source = approved[chat.id] ?: continue
-            if (!checked.add(chat.id) || chat.peerId != source.peerId || chat.selfNotes != source.selfNotes ||
-                chat.isGroup != source.isGroup || chat.members != source.members ||
-                chat.contactKeyRevision != source.contactKeyRevision ||
-                chat.contactComparison != source.contactComparison ||
+            if (!checked.add(chat.id) || !unchanged(chat, source) ||
                 !eligible(owner, chat, policy, state.verification?.userId)) return false
         }
         return checked.size == approved.size
@@ -76,4 +86,51 @@ internal class RestoredChatScope private constructor(
                 .takeIf { it.current(state, store, policy, blocksCurrent) }
         }
     }
+}
+
+// One bounded, in-memory index per explicit unlock. UI and background searches
+// share only suppression IDs. No backup item becomes a live Matrix message.
+internal class RestoredChatCopies(index: HistoryIndex, val consent: RestoredChatScope) {
+    val unlock = index.unlock
+    private val linesByRoom = mutableMapOf<String, MutableMap<String, HistoryLine>>()
+    private val seen = mutableMapOf<String, MutableSet<String>>()
+    private var lastHidden: java.lang.ref.WeakReference<Set<String>>? = null
+    private var lastRoom: String? = null
+
+    init {
+        require(index.owner == consent.owner && index.storeId == consent.store)
+        for (line in index.rows) {
+            require(consent.includes(line.room))
+            val rows = linesByRoom.getOrPut(line.room) { linkedMapOf() }
+            require(rows.put(line.id, line) == null)
+        }
+    }
+
+    fun find(room: String, event: String) = linesByRoom[room]?.get(event)
+    fun lines(room: String): Collection<HistoryLine> = linesByRoom[room]?.values.orEmpty()
+
+    @Synchronized
+    fun observe(room: String, live: List<MessengerMessage>, hidden: Set<String>) {
+        val rows = linesByRoom[room] ?: return
+        val observed = seen.getOrPut(room) { hashSetOf() }
+        for (message in live) if (message.id in rows) observed.add(message.id)
+        if (lastRoom != room || lastHidden?.get() !== hidden) {
+            for (id in hidden) if (id in rows) observed.add(id)
+            lastRoom = room
+            lastHidden = java.lang.ref.WeakReference(hidden)
+        }
+    }
+
+    @Synchronized
+    fun hasAdditionalCopies(room: String) = lines(room).size > seen[room].orEmpty().size
+
+    @Synchronized
+    fun available(line: HistoryLine) = linesByRoom[line.room]?.get(line.id) === line &&
+        line.id !in seen[line.room].orEmpty()
+
+    @Synchronized
+    fun merge(room: String, rows: RestoredTimelineRows, live: List<MessengerMessage>, hidden: Set<String>) =
+        rows.merge(live, seen[room].orEmpty(), hidden)
+
+    override fun toString() = "RestoredChatCopies(private)"
 }

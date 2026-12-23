@@ -38,7 +38,7 @@ internal class RestoredRoomAccess private constructor(
     companion object {
         fun verified(owner: String, room: MessengerRoom, policy: MessengerSafetyPolicy,
             verifying: String? = null): RestoredRoomAccess? {
-            if (!room.historyTrustCurrent(owner, verifying) ||
+            if (room.sharedTimerUnavailable || !room.historyTrustCurrent(owner, verifying) ||
                 policy.visibleRoom(room)?.canArchiveHistory() != true) return null
             val senders = when {
                 room.selfNotes && !room.isGroup -> setOf(owner)
@@ -74,14 +74,19 @@ internal fun HistoryIndex.chatRows(
  * One writer under the open timeline's lock. No message bodies or media are
  * retained. Exceeding either bound disables the overlay for this visit.
  */
-internal class RestoredCopyGuard(private val owner: String, private val store: String, private val room: String) {
+internal class RestoredCopyGuard(
+    private val owner: String, private val store: String, private val room: String,
+    // Search filters and pagination discard live rows. Track their IDs before
+    // filtering so the backup cannot supply an old text or filename instead.
+    private val includeLive: Boolean = false,
+) {
     private val hidden = hashSetOf<String>()
     private var characters = 0
     private var failed = false
-    private var published = Snapshot(owner, store, room, emptySet())
+    private var published = Snapshot(owner, store, room, emptySet(), includeLive)
 
     fun observe(id: String, unavailableKeys: Boolean, edited: Boolean, message: MessengerMessage?) {
-        if (unavailableKeys || (!edited && message != null && !message.edited &&
+        if (unavailableKeys || (!includeLive && !edited && message != null && !message.edited &&
             message.eligibleForHistory() && !message.waitingForRead && message.openWindowMillis == 0L)) return
         remove(id)
     }
@@ -105,15 +110,18 @@ internal class RestoredCopyGuard(private val owner: String, private val store: S
     fun snapshot(): Snapshot {
         val before = published.hiddenFor(owner, store, room)
         if (before != null && (failed || before.size != hidden.size)) {
-            published = Snapshot(owner, store, room, if (failed) null else hidden.toSet())
+            published = Snapshot(owner, store, room, if (failed) null else hidden.toSet(), includeLive)
         }
         return published
     }
 
     internal class Snapshot(
         private val owner: String, private val store: String, private val room: String,
-        private val hidden: Set<String>?,
+        private val hidden: Set<String>?, private val includeLive: Boolean,
     ) {
+        fun hiddenForInbox(account: String, currentStore: String?, selected: String): Set<String>? =
+            if (includeLive) hiddenFor(account, currentStore, selected) else null
+
         fun hiddenFor(account: String, currentStore: String?, selected: String): Set<String>? =
             if (account == owner && currentStore == store && selected == room) hidden else null
         override fun toString() = "RestoredCopyGuard.Snapshot(private)"
@@ -232,7 +240,7 @@ internal fun HistoryLine.matchesHistory(query: String): Boolean =
     query.isEmpty() || sender.contains(query, true) || attachment?.name?.contains(query, true) == true ||
         parseChatDisplay(body).text.contains(query, true)
 
-private fun ChatSearchFilter.acceptsCopy(line: HistoryLine, account: String?): Boolean = when (this) {
+internal fun ChatSearchFilter.acceptsCopy(line: HistoryLine, account: String?): Boolean = when (this) {
     ChatSearchFilter.All -> true
     ChatSearchFilter.Sent -> line.sender == account
     ChatSearchFilter.Received -> line.sender != account

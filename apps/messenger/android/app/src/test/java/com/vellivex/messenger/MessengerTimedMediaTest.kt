@@ -312,4 +312,24 @@ class MessengerTimedMediaTest {
             assertFalse(replySummary(event).contains(event.text))
         }
     }
+
+    @Test fun forwardedPermanentMediaBecomesARestrictedCopyAtTheDestination() {
+        for (item in listOf(meta(), meta("audio/ogg"), meta("text/plain"), meta("application/pdf").copy(size = 4096L))) {
+            val encoded = timedMediaContent(item, "private caption", file(), duration, server, forwarded = true)
+            assertFalse(encoded.has("file") || encoded.has(FORWARDED_FIELD))
+            assertFalse(isOrdinaryDeliveryText(encoded) || isOrdinaryDeliveryMedia(encoded, server))
+            val decoded = checkNotNull(read(JSONObject(encoded.toString())))
+            assertTrue(decoded.forwarded)
+            assertEquals(item, decoded.media.meta)
+            assertEquals("private caption", decoded.media.caption)
+            assertEquals(31_000L, decoded.expiresAt)
+            assertNull(read(encoded, 31_000L))
+            for (value in listOf(false, "true", 1, JSONObject.NULL)) {
+                val invalid = JSONObject(encoded.toString())
+                invalid.getJSONObject(EXPIRY_FIELD).put(FORWARDED_FIELD, value)
+                assertNull(read(invalid))
+            }
+        }
+        assertFalse(checkNotNull(read(outgoing())).forwarded)
+    }
 }

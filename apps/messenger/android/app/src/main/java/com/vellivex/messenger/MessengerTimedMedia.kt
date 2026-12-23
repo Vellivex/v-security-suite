@@ -65,15 +65,19 @@ internal fun MessengerMessage.canExportAttachment(): Boolean =
 internal fun MessengerMessage.liveAttachment(at: Long = System.currentTimeMillis()): Boolean =
     attachment != null && mediaDeadlineOpen(expiresAt, at)
 
-internal class TimedMedia(val media: IncomingMedia, val expiresAt: Long)
+internal class TimedMedia(val media: IncomingMedia, val expiresAt: Long, val forwarded: Boolean)
 
-internal fun timedMediaContent(meta: MessengerAttachment, caption: String, file: JSONObject, expiry: ChatExpiry, server: String): JSONObject {
+internal fun timedMediaContent(meta: MessengerAttachment, caption: String, file: JSONObject, expiry: ChatExpiry,
+    server: String, forwarded: Boolean = false): JSONObject {
     require(meta.supportsMediaTimer())
     val nested = mediaContent(meta, caption, file)
     require(parseOrdinaryMedia(nested, server)?.meta == meta)
     val version = meta.timerVersion()
     val timed = JSONObject().put("version", version)
         .put("duration_ms", expiry.millis).put("media", nested)
+    // Preserve the provenance inside the strict timed envelope. An older
+    // reader rejects the extra member instead of displaying a permanent file.
+    if (forwarded) timed.put(FORWARDED_FIELD, true)
     return JSONObject().put("msgtype", "m.text").put("body", TIMED_FALLBACK).put(EXPIRY_FIELD, timed)
 }
 
@@ -83,7 +87,8 @@ internal fun parseTimedMedia(content: JSONObject, sentAt: Long, server: String, 
     if (sentAt <= 0L || now < 0L || content.opt("msgtype") != "m.text" || content.opt("body") != TIMED_FALLBACK ||
         content.keys().asSequence().any { it !in setOf("msgtype", "body", EXPIRY_FIELD, "m.mentions") }) return null
     val timed = content.optJSONObject(EXPIRY_FIELD) ?: return null
-    if (timed.length() != 3) return null
+    val forwarded = timed.opt(FORWARDED_FIELD) == true
+    if (timed.length() != (if (forwarded) 4 else 3)) return null
     val millis = timed.opt("duration_ms")
     if (millis !is Int && millis !is Long) return null
     val lifetime = ChatExpiry.fromMillis((millis as Number).toLong()) ?: return null
@@ -95,5 +100,5 @@ internal fun parseTimedMedia(content: JSONObject, sentAt: Long, server: String, 
     if (!media.meta.supportsMediaTimer()) return null
     val version = media.meta.timerVersion()
     if (timed.opt("version") != version) return null
-    return TimedMedia(media, deadline)
+    return TimedMedia(media, deadline, forwarded)
 }

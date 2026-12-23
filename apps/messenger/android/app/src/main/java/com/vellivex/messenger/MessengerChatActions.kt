@@ -205,7 +205,7 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
     val recipient = rooms.find { it.id == selected }
     AlertDialog(onDismissRequest = close, title = { Text("Forward message") }, text = { Column {
         Text(replySummary(message))
-        if (message.attachment != null) Text("Forwarding downloads and encrypts a new copy. If the destination uses a shared timer, send the file as a new attachment there instead.")
+        if (message.attachment != null) Text("Forwarding encrypts a new copy. The destination’s shared timer applies to supported attachments.")
         if (rooms.isEmpty()) Text("No other verified conversations.")
         LazyColumn(Modifier.heightIn(max = 230.dp)) {
             items(rooms, key = { it.id }) { room ->
@@ -282,9 +282,9 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (shared) {
                 sharedStatus?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                Text("The creator sets a maximum for new texts, replies and supported attachments. Update every phone. Older versions can keep permanent files.")
-                Text("With a shared timer, send files as new attachments. View once, forwarded files and profile photos use different formats and cannot be sent with this timer. Existing messages and V Cipher packages stay unchanged.")
-                Text("The timer starts when the server receives a message. Changing it keeps earlier deadlines. This phone also limits older senders’ messages for periods it verified. A missed setting, signing out or an old backup can leave copies. The server sees when settings change.")
+                Text("The creator sets a maximum for new texts, replies, locations, polls and supported attachments. Update every phone. Older versions can keep copies.")
+                Text("A permanent file can be forwarded here if it supports this timer. Disappearing messages cannot be forwarded. View once and profile photos are unavailable with this timer. Calls and V Cipher packages stay unchanged.")
+                Text("The timer starts when the server receives a message. Earlier deadlines stay in place. After reconnecting, Messenger checks available timer changes before showing messages. Older apps or backups may keep copies. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incomingMedia) {
                 val source = if (group) "other members of this group" else "this contact"
@@ -345,8 +345,9 @@ internal fun SharedTimerDialog(repository: MatrixRepository, account: String, ro
     var error by remember(account, room.id) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val status = when {
-        room.sharedTimerUnavailable -> "Timer unconfirmed. The creator can set it again for everyone."
-        else -> "Shared timer · " + (current?.label ?: "Off")
+        room.sharedTimerUnavailable -> "Checking the shared timer. Messages stay hidden until the check finishes. Reconnect if needed."
+        else -> "Shared timer · " + (current?.label ?: "Off") +
+            if (room.earlierTimersUnavailable) ". Earlier messages are hidden because their timers could not be verified." else ""
     }
     ChatExpiryDialog(current, true, saving, error, select = { choice ->
         if (!saving) {

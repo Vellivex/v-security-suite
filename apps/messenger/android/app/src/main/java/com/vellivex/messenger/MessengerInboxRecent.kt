@@ -9,7 +9,7 @@ import java.util.Locale
 // Reading a chat list must never join, verify or send a read receipt. Asking
 // the SDK for a snippet requires the same audience as a trusted conversation.
 internal fun MessengerRoom.inboxReadable(account: String, verifying: String? = null): Boolean {
-    if (account.isBlank() || id.isBlank() || verifying == account || membership != MessengerMembership.Joined ||
+    if (sharedTimerUnavailable || account.isBlank() || id.isBlank() || verifying == account || membership != MessengerMembership.Joined ||
         !encrypted || !peerVerified || contactKeyChanged || contactComparison.requiresCheck) return false
     if (selfNotes) return !isGroup && peerId == null && canReadHistory && members.isEmpty()
     if (!isGroup) return !peerId.isNullOrBlank() && peerId != account && peerId != verifying && contactKeyRevision != null

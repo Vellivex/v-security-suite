@@ -220,4 +220,51 @@ class MessengerSharedTimerSynapseTest {
             assertNull(reader.readAttachment(room, id))
         } finally { bytes.fill(0) }
     }
+
+    @Test fun reconnectCatchesMissedTimerChangesWithoutOpeningTheChat() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString().take(12)
+        val creatorKey = "timercreator-$suffix"
+        val readerKey = "timerreader-$suffix"
+        val owner = MatrixRepository(context, creatorKey)
+        var reader = MatrixRepository(context, readerKey)
+        try {
+            for ((client, key) in listOf(owner to creatorKey, reader to readerKey)) {
+                fixture.signIn(client, "$key@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+            }
+            val id = directRoom(owner, reader)
+            verifyPair(owner, reader, id)
+            val creator = requireNotNull(owner.state.value.userId)
+            val member = requireNotNull(reader.state.value.userId)
+            reader.close()
+            val enabled = ChatTimerChoice(ChatExpiry.Hour)
+            assertTrue(owner.setSharedTimer(creator, id, enabled))
+            val first = checkNotNull(owner.safetyPolicy(creator)?.sharedTimers?.get(id))
+            delay(10_500L)
+            assertTrue(owner.setSharedTimer(creator, id, ChatTimerChoice(ChatExpiry.Day)))
+            val second = checkNotNull(owner.safetyPolicy(creator)?.sharedTimers?.get(id))
+            delay(10_500L)
+            assertTrue(owner.setSharedTimer(creator, id, ChatTimerChoice(null)))
+            val last = checkNotNull(owner.safetyPolicy(creator)?.sharedTimers?.get(id))
+            assertTrue(first.sentAt < second.sentAt && second.sentAt < last.sentAt)
+            reader = MatrixRepository(context, readerKey)
+            assertTrue(reader.restore())
+            withTimeout(60_000L) {
+                while (reader.safetyPolicy(member)?.sharedTimers?.get(id) != last) delay(250L)
+            }
+            assertNull(reader.state.value.selectedRoomId)
+            val recovered = checkNotNull(reader.safetyPolicy(member))
+            assertEquals(first.sentAt + ChatExpiry.Hour.millis, recovered.sharedDeadline(id, first.sentAt))
+            assertEquals(second.sentAt + ChatExpiry.Day.millis, recovered.sharedDeadline(id, second.sentAt))
+            assertNull(recovered.sharedDeadline(id, last.sentAt))
+            assertEquals(owner.safetyPolicy(creator)?.sharedPeriods?.get(id), recovered.sharedPeriods[id])
+        } finally {
+            owner.close()
+            reader.close()
+            MessengerSessionStore(context, creatorKey).clear()
+            MessengerSessionStore(context, readerKey).clear()
+        }
+    }
 }

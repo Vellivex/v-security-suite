@@ -1,6 +1,7 @@
 package com.vellivex.messenger
 
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -200,5 +201,197 @@ class MessengerSharedTimerTest {
         val earlier = item.copy(sharedTimerId = null)
         assertEquals(ScheduleAction.Hold, earlier.action(1000L, true, 0L, ref))
         assertEquals(ScheduleAction.Send, earlier.action(1000L, true, 0L))
+    }
+
+    private fun stateChange(id: String, notice: String, prior: String? = null): JSONObject =
+        JSONObject().put("type", SHARED_TIMER_STATE).put("state_key", "").put("sender", creator)
+            .put("room_id", room).put("event_id", id).put("content", sharedTimerState(notice, prior))
+
+    @Test fun reconnectRecoversMissedChangesAndOffGapsFromVerifiedStateOnly() = runBlocking<Unit> {
+        val settings = listOf(original, SharedTextTimer(second, 200L, null),
+            SharedTextTimer("\$third", 300L, ChatExpiry.Hour), SharedTextTimer("\$last", 500L, null))
+        val events = settings.mapIndexed { i, change ->
+            val prior = if (i == 0) null else "\$state${i - 1}"
+            // Support both the Matrix replacement link and the explicit predecessor.
+            stateChange("\$state$i", change.reference, if (i % 2 == 0) prior else null).apply {
+                if (i % 2 == 1) put("unsigned", JSONObject().put("replaces_state", prior))
+            }
+        }
+        val states = events.associateBy { it.getString("event_id") }
+        val encrypted = settings.associateBy { it.reference }
+        for (event in events) {
+            assertFalse(event.toString().contains("duration"))
+            assertFalse(event.toString().contains("3600000"))
+        }
+        val cold = MessengerSafetyPolicy()
+        val partial = checkNotNull(SharedTimerReplay().read(cold, room, creator, events.first(),
+            { error("First event has no predecessor") }, encrypted::get))
+        for (device in listOf(cold, partial, MessengerSafetyPolicy.decode(partial.encode()))) {
+            val current = checkNotNull(SharedTimerReplay().read(device, room, creator, events.last(),
+                states::getValue, encrypted::get))
+            val stored = MessengerSafetyPolicy.decode(current.encode())
+            assertEquals(current, stored)
+            assertEquals("\$state3", stored.sharedTimerHeads[room]?.id)
+            for (time in 1L..550L) {
+                val duration = settings.lastOrNull { it.sentAt <= time }?.duration
+                assertEquals(duration?.millis?.plus(time), stored.sharedDeadline(room, time))
+            }
+            assertSame(stored, SharedTimerReplay().read(stored, room, creator, events.last(),
+                { error("Already checked this history") }, { error("Already verified the notice") }))
+        }
+    }
+
+    @Test fun replayResumesInBoundedBatchesAndDoesNotApplyPartialChanges() = runBlocking<Unit> {
+        val sequence = List(26) { n -> SharedTextTimer("\$notice$n", 100L + n * 10L,
+            if (n % 3 == 0) null else if (n % 3 == 1) short else ChatExpiry.Hour) }
+        val events = sequence.mapIndexed { i, timer ->
+            stateChange("\$event$i", timer.reference, if (i == 0) null else "\$event${i - 1}")
+        }
+        val index = events.associateBy { it.getString("event_id") }
+        val verified = sequence.associateBy { it.reference }
+        val policy = MessengerSafetyPolicy()
+        val recovery = SharedTimerReplay()
+        var total = 0
+        var finished: MessengerSafetyPolicy? = null
+        repeat(5) {
+            var reads = 0
+            finished = recovery.read(policy, room, creator, events.last(), {
+                reads++
+                index.getValue(it)
+            }, verified::get)
+            assertTrue(reads in 1..6)
+            total += reads
+            if (total < sequence.lastIndex) assertNull(finished)
+            assertNull(policy.sharedTimers[room])
+        }
+        assertEquals(sequence.lastIndex, total)
+        for (change in sequence) assertEquals(change.duration?.millis?.plus(change.sentAt),
+            checkNotNull(finished).sharedDeadline(room, change.sentAt))
+    }
+
+    @Test fun invalidPredecessorsAndEditedOrUnavailableNoticesCannotUndoProtection() = runBlocking<Unit> {
+        val installed = MessengerSafetyPolicy().withSharedTimer(room, original)
+        val head = stateChange("\$new", "\$off", "\$old")
+        val old = stateChange("\$old", ref)
+        val off = SharedTextTimer("\$off", 200L, null)
+        for (bad in listOf(stateChange("\$forged", ref), stateChange("\$old", ref).put("sender", "@other:test"),
+            stateChange("\$old", ref).put("room_id", "!other:test"), stateChange("\$old", ref).put("state_key", "x"),
+            stateChange("\$old", ref).put("type", "m.room.message"), stateChange("\$old", ref, "\$new"),
+            stateChange("\$old", "\$off"), stateChange("\$old", "\$unknown"))) {
+            assertTrue(runCatching {
+                SharedTimerReplay().read(installed, room, creator, head, { bad }, { if (it == off.reference) off else null })
+            }.isFailure)
+            assertEquals(3_150L, installed.sharedDeadline(room, 150L))
+        }
+        for (untrusted in listOf(null, off.copy(sentAt = 95L), off.copy(reference = "\$unrelated"))) {
+            assertTrue(runCatching {
+                SharedTimerReplay().read(installed, room, creator, head, { old }, { untrusted })
+            }.isFailure)
+        }
+        assertTrue(runCatching {
+            SharedTimerReplay().read(installed, room, creator, head, { error("Unavailable") }, { off })
+        }.isFailure)
+        val invalid = JSONObject(installed.encode().decodeToString()).put("sharedTimerHeads",
+            JSONObject().put("!other:test", "\$event"))
+        assertThrows(IllegalArgumentException::class.java) {
+            MessengerSafetyPolicy.decode(invalid.toString().encodeToByteArray())
+        }
+    }
+
+    @Test fun upgradingAnOlderCacheCanAddProtectionButNeverRestorePreviouslyExpiredRows() = runBlocking<Unit> {
+        val start = SharedTextTimer("\$start", 50L, ChatExpiry.Hour)
+        val off = SharedTextTimer("\$off", 200L, null)
+        val end = SharedTextTimer("\$end", 300L, null)
+        val settings = listOf(start, original, off, end)
+        val encrypted = settings.associateBy { it.reference }
+        val events = settings.mapIndexed { i, item ->
+            stateChange("\$s$i", item.reference, if (i == 0) null else "\$s${i - 1}")
+        }
+        val states = events.associateBy { it.getString("event_id") }
+        val upgraded = MessengerSafetyPolicy().withSharedTimer(room, original).withSharedTimer(room, end)
+        val changed = checkNotNull(SharedTimerReplay().read(upgraded, room, creator, events.last(),
+            states::getValue, encrypted::get))
+        assertEquals(ChatExpiry.Hour.millis + 55L, changed.sharedDeadline(room, 55L))
+        assertEquals(3_150L, changed.sharedDeadline(room, 150L))
+        assertEquals(3_250L, changed.sharedDeadline(room, 250L))
+        assertNull(changed.sharedDeadline(room, 301L))
+        assertEquals(changed, MessengerSafetyPolicy.decode(changed.encode()))
+    }
+
+    @Test fun timedLocationAndPollHaveNoOrdinaryFallbackAndRespectTheOriginalDeadline() {
+        val point = MessengerLocation(51.123, -0.125, 75)
+        val poll = checkNotNull(newMessengerPoll("Private question", listOf("A", "B"), false))
+        val location = timedLocationContent(point, short)
+        val survey = timedPollContent(poll, short)
+        assertEquals(point, parseTimedCard(location, 100L, 101L)?.point)
+        assertEquals(poll, parseTimedCard(survey, 100L, 101L)?.poll)
+        for (content in listOf(location, survey)) {
+            assertEquals("m.text", content.getString("msgtype"))
+            assertEquals(TIMED_FALLBACK, content.getString("body"))
+            assertFalse(content.has("geo_uri") || content.has(POLL_FIELD))
+            assertNull(parseTimedText(content, 100L))
+            assertNull(readPollStart(content))
+            assertEquals(3_100L, parseTimedCard(content, 100L, 3099L)?.expiresAt)
+            assertNull(parseTimedCard(content, 100L, 3100L))
+            assertNull(parseTimedCard(content, Long.MAX_VALUE, 10L))
+            assertNull(parseTimedCard(content, 0L, 1L))
+            for (field in listOf("m.new_content", "m.relates_to", FORWARDED_FIELD, "file", "geo_uri")) {
+                assertNull(parseTimedCard(JSONObject(content.toString()).put(field, true), 100L, 150L))
+            }
+            for (value in listOf(0L, 1.1, true, "3000", 999, JSONObject.NULL)) {
+                val invalid = JSONObject(content.toString())
+                invalid.getJSONObject(EXPIRY_FIELD).put("duration_ms", value)
+                assertNull(parseTimedCard(invalid, 100L, 150L))
+            }
+            val mixed = JSONObject(content.toString())
+            mixed.getJSONObject(EXPIRY_FIELD).getJSONObject("card").put("file", JSONObject())
+            assertNull(parseTimedCard(mixed, 100L, 150L))
+        }
+        val direct = MessengerRoom(room, "Verified", creator, MessengerMembership.Joined, true, true)
+        assertFalse(direct.copy(sharedTimerUnavailable = true).inboxReadable("@another:test"))
+        val capped = MessengerSafetyPolicy().withSharedTimer(room, original)
+        val row = MessengerMessage("\$item", creator, "Original", 110L, false, MessengerDelivery.Received)
+        for (legacy in listOf(row.copy(location = point), row.copy(poll = poll))) {
+            val limited = capped.messageDeadline(direct, legacy)
+            assertEquals(3_110L, limited.expiresAt)
+            assertFalse(limited.eligibleForHistory() || limited.canForward() || limited.canPinMessage())
+            assertTrue(MessengerState(messages = listOf(limited)).withoutExpiredTexts(3110L).messages.isEmpty())
+        }
+    }
+
+    @Test fun missingPreJoinKeysKeepOlderRowsClosedUntilTheSameLinkIsAuthenticated() = runBlocking<Unit> {
+        val active = SharedTextTimer("\$enabled", 300L, ChatExpiry.Day)
+        val off = SharedTextTimer("\$disabled", 500L, null)
+        val values = listOf(original, active, off).associateBy { it.reference }
+        val previous = stateChange("\$before", ref)
+        val middle = stateChange("\$middle", active.reference, "\$before")
+        val current = stateChange("\$latest", off.reference, "\$middle")
+        val states = listOf(previous, middle, current).associateBy { it.getString("event_id") }
+        val cold = MessengerSafetyPolicy()
+        val partial = checkNotNull(SharedTimerReplay().read(cold, room, creator, current, states::getValue,
+            { if (it == ref) null else values[it] }, group = true))
+        val reopened = MessengerSafetyPolicy.decode(partial.encode())
+        assertEquals(partial, reopened)
+        assertEquals(0L, reopened.sharedDeadline(room, 60L))
+        assertEquals(0L, reopened.sharedDeadline(room, 120L))
+        assertEquals(ChatExpiry.Day.millis + 310L, reopened.sharedDeadline(room, 310L))
+        assertNull(reopened.sharedDeadline(room, 500L))
+        assertEquals("\$before", reopened.sharedTimerHeads[room]?.missing)
+        assertSame(reopened, SharedTimerReplay().read(reopened, room, creator, current, { error("Not due yet") },
+            { error("Already verified") }, group = true, retryMissing = false))
+        val bypass = stateChange("\$latest", off.reference)
+        assertTrue(runCatching {
+            SharedTimerReplay().read(reopened, room, creator, bypass, states::getValue, values::get, group = true)
+        }.isFailure)
+        val resumed = checkNotNull(SharedTimerReplay().read(reopened, room, creator, current, states::getValue,
+            values::get, group = true))
+        assertNull(resumed.sharedTimerHeads[room]?.missing)
+        assertNull(resumed.sharedDeadline(room, 60L))
+        assertEquals(3_120L, resumed.sharedDeadline(room, 120L))
+        assertEquals(ChatExpiry.Day.millis + 310L, resumed.sharedDeadline(room, 310L))
+        assertNull(resumed.sharedDeadline(room, 500L))
+        assertTrue(runCatching {
+            SharedTimerReplay().read(cold, room, creator, current, states::getValue, { null }, group = true)
+        }.isFailure)
     }
 }

@@ -12,6 +12,10 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
@@ -30,6 +34,37 @@ class MessengerContactCodeReviewTest {
     private val room = MessengerRoom("!direct:example.test", "Contact", peer, MessengerMembership.Joined, true, true)
     private fun sample(seed: Int) = Base64.getEncoder().withoutPadding().encodeToString(ByteArray(32) { (seed + it).toByte() })
     private val code = MessengerContactCode.from(owner, sample(1), peer, sample(2))
+
+    @Test fun privateGroupComposerKeepsTheReviewedRosterSeparateFromTheDraft() {
+        val contacts = listOf(room.copy(contactKeyRevision = ContactKeyRevision("first")),
+            room.copy(id = "!second:example.test", peerId = "@second:example.test",
+                contactKeyRevision = ContactKeyRevision("second")))
+        var chosen by mutableStateOf(emptyList<MessengerRoom>())
+        var name by mutableStateOf("")
+        var body by mutableStateOf("")
+        var expiry by mutableStateOf(ChatExpiry.Day)
+        var changed by mutableStateOf(false)
+        compose.setContent { VxTheme {
+            PrivateGroupComposer(null, emptyList(), name, { name = it }, body, { body = it },
+                contacts, chosen, { chosen = it }, expiry, { expiry = it }, changed, false)
+        } }
+        compose.onNodeWithText("Group name").performTextInput("Friends")
+        compose.onNodeWithText("First message").performTextInput("See you soon")
+        compose.onNodeWithText("Maximum time · 24 hours").performScrollTo().performClick()
+        compose.onNodeWithTag("private-group-composer").performScrollToNode(hasText(peer))
+        compose.onNodeWithText(peer).performClick()
+        compose.onNodeWithTag("private-group-composer").performScrollToNode(hasText("@second:example.test"))
+        compose.onNodeWithText("@second:example.test").performClick()
+        compose.runOnIdle {
+            assertEquals("Friends", name)
+            assertEquals("See you soon", body)
+            assertEquals(ChatExpiry.Week, expiry)
+            assertEquals(contacts, chosen)
+            changed = true
+        }
+        compose.onNodeWithTag("private-group-composer").performScrollToNode(hasText("A contact changed. Go back and check the members again."))
+        compose.onNodeWithText("A contact changed. Go back and check the members again.").assertIsDisplayed()
+    }
 
     @Test fun localMonitoringAndManualComparisonAreDifferentFromContactApproval() {
         var current by mutableStateOf(room.copy(automaticContactCheck = true))

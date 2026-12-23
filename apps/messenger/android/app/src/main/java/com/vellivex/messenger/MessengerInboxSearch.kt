@@ -18,7 +18,7 @@ internal enum class InboxSearchDepth(val limit: Int) {
 // between messages arriving at the same millisecond, even across chats.
 internal class InboxPageCursor(val timestamp: Long, val room: String, val event: String)
 private val pageOrder = compareByDescending<InboxPageCursor> { it.timestamp }.thenBy { it.room }.thenBy { it.event }
-private val hitOrder = Comparator<InboxMessageHit> { left, right -> pageOrder.compare(left.cursor, right.cursor) }
+private val hitOrder = Comparator<InboxSearchResult> { left, right -> pageOrder.compare(left.cursor, right.cursor) }
 
 /** Only the existing trusted timeline can supply these rows. Never retain a sensitive
  * body for an inbox preview or make a disappearing or view-once message searchable. */
@@ -58,19 +58,51 @@ internal class InboxJump(
     }
 }
 
-internal class InboxMessageHit(val target: InboxJump, val excerpt: String) {
-    val sender get() = target.sender
-    val timestamp get() = target.timestamp
-    val cursor = InboxPageCursor(timestamp, target.room, target.event)
+internal class LocalInboxSnapshot(
+    val messages: List<MessengerMessage>, val guard: RestoredCopyGuard.Snapshot? = null,
+)
+
+internal sealed interface InboxSearchResult {
+    val excerpt: String
+    val sender: String
+    val cursor: InboxPageCursor
+    val timestamp get() = cursor.timestamp
+}
+
+internal class InboxMessageHit(val target: InboxJump, override val excerpt: String) : InboxSearchResult {
+    override val sender get() = target.sender
+    override val cursor = InboxPageCursor(target.timestamp, target.room, target.event)
     fun current(owner: String, room: MessengerRoom, policy: MessengerSafetyPolicy, verifying: String?): Boolean =
         target.current(owner, room, policy, verifying)
 }
 
+// A result never owns the backup code, full message, file or unlock. It can
+// resolve only against this particular projection, never a replacement file.
+internal class InboxRestoredHit(
+    private val token: Any, row: HistoryLine, override val excerpt: String,
+) : InboxSearchResult {
+    override val sender = row.sender
+    override val cursor = InboxPageCursor(row.time, row.room, row.id)
+
+    fun resolve(copies: RestoredChatCopies?, owner: String, room: MessengerRoom,
+        policy: MessengerSafetyPolicy, verifying: String?): HistoryLine? {
+        if (copies == null || copies.unlock !== token || cursor.room != room.id) return null
+        val row = copies.find(room.id, cursor.event) ?: return null
+        return row.takeIf { it.time == timestamp && it.sender == sender && copies.available(it) &&
+            copies.consent.inboxAccess(owner, room, policy, verifying)?.allows(it) == true }
+    }
+}
+
 internal class InboxMessagePage(
-    val hits: List<InboxMessageHit> = emptyList(), val scanned: Int = 0,
+    val results: List<InboxSearchResult> = emptyList(), val scanned: Int = 0,
     val unavailable: Int = 0, val total: Int = 0,
-    val next: InboxPageCursor? = null,
-)
+    val next: InboxPageCursor? = null, private val token: Any? = null,
+) {
+    val hits get() = results.filterIsInstance<InboxMessageHit>()
+
+    // Drop totals and page boundaries together with excerpts when history locks.
+    fun forUnlock(copies: RestoredChatCopies?) = if (copies?.unlock === token) this else InboxMessagePage()
+}
 
 private val breaks = Regex("[\\s\\p{Cc}\\u2028-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]+")
 
@@ -105,34 +137,61 @@ internal suspend fun searchInboxMessages(
     depth: InboxSearchDepth = InboxSearchDepth.Recent, after: InboxPageCursor? = null,
     progress: (InboxMessagePage) -> Unit,
 ) {
+    searchInboxPage(owner, rooms, policy, verifying, query, filter, depth, after, null,
+        read = { room, _ -> read(room)?.let { LocalInboxSnapshot(it) } }, progress = progress)
+}
+
+internal suspend fun searchInboxPage(
+    owner: String, rooms: List<MessengerRoom>, policy: MessengerSafetyPolicy, verifying: String?,
+    query: String, filter: ChatSearchFilter, depth: InboxSearchDepth, after: InboxPageCursor?,
+    copies: RestoredChatCopies?, read: suspend (MessengerRoom, String?) -> LocalInboxSnapshot?,
+    progress: (InboxMessagePage) -> Unit,
+) {
     val needle = inboxSearchNeedle(query)
     if (needle.isEmpty()) return
-    // Keep only the current page, even if a very broad term matches every row.
+    // Only hold one page of excerpts across both sources, with one cursor
+    // order. A live event always wins, whether or not it matches the query.
     val results = PriorityQueue(INBOX_SEARCH_LIMIT, hitOrder.reversed())
     var unavailable = 0
     var total = 0
     var remaining = 0
+    fun add(hit: InboxSearchResult) {
+        total++
+        if (after != null && pageOrder.compare(hit.cursor, after) <= 0) return
+        remaining++
+        results.add(hit)
+        if (results.size > INBOX_SEARCH_LIMIT) results.poll()
+    }
     val eligible = rooms.distinctBy { it.id }.filter { policy.visibleRoom(it)?.inboxReadable(owner, verifying) == true }
     for ((index, room) in eligible.withIndex()) {
         currentCoroutineContext().ensureActive()
-        val rows = read(room)
-        if (rows == null) unavailable++ else {
+        val access = copies?.consent?.inboxAccess(owner, room, policy, verifying)
+        val store = if (copies != null && access != null && copies.hasAdditionalCopies(room.id)) copies.consent.store else null
+        val snapshot = read(room, store)
+        if (snapshot == null) unavailable++ else {
             withContext(Dispatchers.Default) {
                 val seen = hashSetOf<String>()
-                for (row in rows.takeLast(depth.limit).asReversed()) {
+                for (row in snapshot.messages.takeLast(depth.limit).asReversed()) {
                     ensureActive()
                     val text = row.matchInbox(needle, filter) ?: continue
-                    val access = InboxRecent.from(owner, room, row, policy, showText = false) ?: continue
-                    if (access.expiresAt != null || !seen.add(row.id)) continue
-                    total++
-                    val target = InboxJump(room.id, row.id, row.sender, row.timestampMillis, depth, access,
+                    val current = InboxRecent.from(owner, room, row, policy, showText = false) ?: continue
+                    if (current.expiresAt != null || !seen.add(row.id)) continue
+                    val target = InboxJump(room.id, row.id, row.sender, row.timestampMillis, depth, current,
                         incomingText = room.timerIncoming(owner, row.sender) && row.attachment == null && row.poll == null,
                         incomingMedia = room.timerIncoming(owner, row.sender) && row.attachment != null)
-                    val hit = InboxMessageHit(target, text)
-                    if (after != null && pageOrder.compare(hit.cursor, after) <= 0) continue
-                    remaining++
-                    results.add(hit)
-                    if (results.size > INBOX_SEARCH_LIMIT) results.poll()
+                    add(InboxMessageHit(target, text))
+                }
+                if (store != null && copies != null && access != null) {
+                    val hidden = snapshot.guard?.hiddenForInbox(owner, store, room.id)
+                    if (hidden == null) { unavailable++; return@withContext }
+                    copies.observe(room.id, snapshot.messages, hidden)
+                    for (line in copies.lines(room.id)) {
+                        ensureActive()
+                        if (!copies.available(line) || !access.allows(line) || !filter.acceptsCopy(line, owner)) continue
+                        val text = excerpt(parseChatDisplay(line.body).text, needle)
+                            ?: line.attachment?.let { excerpt(safeMediaName(it.name), needle) } ?: continue
+                        add(InboxRestoredHit(copies.unlock, line, text))
+                    }
                 }
             }
         }
@@ -140,7 +199,7 @@ internal suspend fun searchInboxMessages(
         if (index == eligible.lastIndex || index % 4 == 0) {
             val hits = results.sortedWith(hitOrder)
             val next = if (index == eligible.lastIndex && remaining > INBOX_SEARCH_LIMIT) hits.last().cursor else null
-            progress(InboxMessagePage(hits, index + 1, unavailable, total, next))
+            progress(InboxMessagePage(hits, index + 1, unavailable, total, next, copies?.unlock))
         }
     }
 }

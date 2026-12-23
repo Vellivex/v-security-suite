@@ -27,24 +27,12 @@ internal class UnlockedHistory private constructor(
     val index: HistoryIndex, val code: String, val consent: RestoredChatScope, focus: RestoredChatTarget?,
 ) {
     var pending by mutableStateOf(focus)
-    // Bound remembered live IDs to archived events. A live edit, pagination or
-    // observed deletion must never uncover the older local copy in this unlock.
-    private val ids = index.rows.groupBy { it.room }.mapValues { (_, rows) -> rows.mapTo(hashSetOf()) { it.id } }
-    val seen = mutableMapOf<String, MutableSet<String>>()
+    val copies = RestoredChatCopies(index, consent)
 
-    private var lastHidden: Set<String>? = null
+    fun observe(room: String, live: List<MessengerMessage>, hidden: Set<String>) =
+        copies.observe(room, live, hidden)
 
-    fun observe(room: String, live: List<MessengerMessage>, hidden: Set<String>) {
-        val eligible = ids[room] ?: return
-        val observed = seen.getOrPut(room) { hashSetOf() }
-        for (message in live) if (message.id in eligible) observed.add(message.id)
-        if (lastHidden !== hidden) {
-            for (id in hidden) if (id in eligible) observed.add(id)
-            lastHidden = hidden
-        }
-    }
-
-    fun hasAdditionalCopies(room: String) = ids[room].orEmpty().size > seen[room].orEmpty().size
+    fun hasAdditionalCopies(room: String) = copies.hasAdditionalCopies(room)
 
     companion object {
         suspend fun prepare(repository: MatrixRepository, consent: RestoredChatScope, history: HistoryIndex,
@@ -86,11 +74,14 @@ internal class ChatArchiveAccess {
     var requestedChat by mutableStateOf<RestoredChatScope?>(null)
     var opening by mutableStateOf<RestoredChatTarget?>(null)
     var unlocked by mutableStateOf<UnlockedHistory?>(null)
+    var searchNavigation: kotlinx.coroutines.Job? = null
     var window = Any()
         private set
 
     fun lock() {
         window = Any()
+        searchNavigation?.cancel()
+        searchNavigation = null
         requestedChat = null
         opening = null
         unlocked = null
@@ -125,6 +116,45 @@ internal fun rememberChatArchive(repository: MatrixRepository, owner: String?): 
     return access
 }
 
+// This route is separate from a single-chat unlock. Capture the approved
+// audience before asking for the code, even if verification changes meanwhile.
+@Composable
+internal fun RestoredInboxMenu(state: MessengerState, inbox: InboxController, backups: (() -> Unit)?, dismiss: () -> Unit) {
+    val access = LocalChatArchive.current ?: return
+    if (access.unlocked != null || state.userId != inbox.owner || state.recovery != MessengerRecovery.Ready ||
+        state.selectedRoomId != null || state.verification != null) return
+    if (!access.available) {
+        if (backups != null && state.recoveredWithKey)
+            DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat backups") },
+                enabled = !state.busy, onClick = { dismiss(); backups() })
+        return
+    }
+    val repository = inbox.repository
+    val status by repository.blockSync.collectAsState()
+    val consent = remember(inbox, state.rooms, state.userId, state.connection, state.recovery, status) {
+        RestoredChatScope.verifiedChats(state, repository.historyStoreId(inbox.owner),
+            repository.safetyPolicy(inbox.owner), status.current)
+    }
+    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Unlock restored chats") },
+        enabled = consent != null && !state.busy, onClick = {
+            dismiss()
+            if (consent != null && repository.consentCurrent(consent)) access.requestedChat = consent
+        })
+}
+
+@Composable
+internal fun RestoredInboxStatus(inbox: InboxController) {
+    val access = LocalChatArchive.current ?: return
+    val consent = access.unlocked?.consent ?: return
+    if (consent.onlyRoom != null || consent.owner != inbox.owner || !inbox.repository.consentCurrent(consent)) return
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Text("Restored copies · Read only", modifier = Modifier.weight(1f),
+            color = VxMuted, style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { access.lock() }) { Text("Lock history", color = VxBlue) }
+    }
+}
+
 @Composable
 internal fun rememberChatTimeline(
     state: MessengerState, repository: MatrixRepository?, archive: UnlockedHistory?,
@@ -155,17 +185,20 @@ internal fun rememberChatTimeline(
     var rows by remember(archive, owner, store, room, policy, status, verifying) { mutableStateOf<RestoredTimelineRows?>(null) }
     LaunchedEffect(archive, owner, store, room, policy, status, verifying) {
         rows = withContext(Dispatchers.Default) {
-            val lines = archive.index.chatRows(owner, store, room, policy, verifying) { ensureActive() }
+            val access = RestoredRoomAccess.verified(owner, room, policy, verifying)
+            val lines = archive.copies.lines(room.id).filter {
+                ensureActive()
+                access?.allows(it) == true
+            }.sortedBy { it.time }
             RestoredTimelineRows(lines) { ensureActive() }
         }
     }
     val guard by repository.restoredGuard.collectAsState()
     val hidden = guard?.hiddenFor(owner, store, room.id)
     if (hidden == null) return remember(live) { chatTimeline(live, emptyList()) }
-    val seen = remember(archive, room.id) { archive.seen.getOrPut(room.id) { hashSetOf() } }
     SideEffect { archive.observe(room.id, live, hidden) }
     return remember(live, rows, archive, room.id, guard) {
-        rows?.merge(live, seen, hidden) ?: chatTimeline(live, emptyList())
+        rows?.let { archive.copies.merge(room.id, it, live, hidden) } ?: chatTimeline(live, emptyList())
     }
 }
 

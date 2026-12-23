@@ -256,4 +256,129 @@ class MessengerInboxSearchTest {
         assertEquals("", stub.attachment?.name)
         assertNull(inboxProjection(owner, group, file, safety, true, time + 12L + ChatExpiry.Hour.millis))
     }
+
+    private fun archived(n: Int, room: MessengerRoom = direct, body: String = "Station $n",
+        file: MessengerAttachment? = null) =
+        HistoryLine(room.id, "Former title", "\$id$n", if (room.selfNotes) owner else contact,
+            time + n, body, file)
+
+    private fun unlocked(lines: List<HistoryLine>, chats: List<MessengerRoom> = listOf(direct),
+        single: Boolean = false): RestoredChatCopies {
+        val state = MessengerState(owner, rooms = chats, connection = MessengerConnection.Synced,
+            recovery = MessengerRecovery.Ready, selectedRoomId = if (single) chats.first().id else null)
+        val grant = checkNotNull(if (single) RestoredChatScope.active(state, "store", policy, true)
+            else RestoredChatScope.verifiedChats(state, "store", policy, true))
+        val index = HistoryIndex(lines, HistoryCount(lines.size, lines.count { it.attachment != null }, 0), owner, "store")
+        return RestoredChatCopies(checkNotNull(grant.project(index, policy)), grant)
+    }
+
+    private suspend fun merged(copies: RestoredChatCopies?, query: String = "station",
+        chats: List<MessengerRoom> = listOf(direct), safety: MessengerSafetyPolicy = policy,
+        filter: ChatSearchFilter = ChatSearchFilter.All, after: InboxPageCursor? = null,
+        read: suspend (MessengerRoom, String?) -> LocalInboxSnapshot? = { room, store ->
+            LocalInboxSnapshot(emptyList(), store?.let { RestoredCopyGuard(owner, it, room.id, true).snapshot() })
+        }): InboxMessagePage {
+        var result = InboxMessagePage()
+        searchInboxPage(owner, chats, safety, null, query, filter, InboxSearchDepth.Recent,
+            after, copies, read) { result = it }
+        return result
+    }
+
+    @Test fun verifiedCopiesAndLiveRowsShareOneStableNewestFirstPageAcrossChats() = runBlocking {
+        val rooms = listOf(direct, group, notes)
+        val copies = unlocked(rooms.flatMap { room -> (1..84).map { archived(it, room) } }, rooms)
+        val pages = mutableListOf<InboxSearchResult>()
+        var cursor: InboxPageCursor? = null
+        do {
+            val page = merged(copies, chats = rooms, after = cursor) { room, store ->
+                val live = row(42, "Station live", mine = room.selfNotes)
+                LocalInboxSnapshot(listOf(live), RestoredCopyGuard(owner, checkNotNull(store), room.id, true).snapshot())
+            }
+            assertEquals(252, page.total)
+            assertTrue(page.results.size in 1..INBOX_SEARCH_LIMIT)
+            pages.addAll(page.results)
+            cursor = page.next
+        } while (cursor != null)
+        assertEquals(252, pages.map { it.cursor.room to it.cursor.event }.toSet().size)
+        assertEquals(3, pages.filterIsInstance<InboxMessageHit>().size)
+        assertEquals(249, pages.filterIsInstance<InboxRestoredHit>().size)
+        assertTrue(pages.zipWithNext().all { (a, b) ->
+            a.timestamp > b.timestamp || a.timestamp == b.timestamp && a.cursor.room < b.cursor.room
+        })
+        assertTrue(pages.filter { it.cursor.event == row(42).id }.all { it.excerpt == "Station live" })
+        assertFalse(copies.toString().contains(contact))
+    }
+
+    @Test fun sdkEditsHiddenRowsTimersAndNonMatchingLiveMessagesCannotRevealReplacedCopies() = runBlocking {
+        val lines = (1..8).map { archived(it) }
+        val copies = unlocked(lines)
+        val guard = RestoredCopyGuard(owner, "store", direct.id, includeLive = true)
+        guard.observe(row(1).id, false, true, row(1).copy(edited = true))
+        guard.observe(row(2).id, false, false, null)
+        guard.observe(row(3).id, false, false, row(3).copy(expiresAt = time + 500))
+        guard.observe(row(4).id, false, false, row(4))
+        guard.remove(row(5).id)
+        guard.observe(row(6).id, true, false, null)
+        val matches = merged(copies) { _, _ -> LocalInboxSnapshot(listOf(row(7)), guard.snapshot()) }
+        assertEquals(listOf(row(8).id, row(6).id), matches.results.map { it.cursor.event })
+        // Neither leaving a chat nor requesting another page re-enables known stale items.
+        assertEquals(2, merged(copies).total)
+        val timeline = copies.merge(direct.id, RestoredTimelineRows(lines), emptyList(), emptySet())
+        assertEquals(listOf(row(6).id, row(8).id), timeline.map { (it as ChatTimelineItem.Restored).line.id })
+        val hit = matches.results.first() as InboxRestoredHit
+        assertTrue(hit.resolve(copies, owner, direct, policy, null) === lines.last())
+        copies.observe(direct.id, emptyList(), setOf(row(8).id))
+        assertNull(hit.resolve(copies, owner, direct, policy, null))
+        assertEquals(1, merged(copies).total)
+    }
+
+    @Test fun failedSdkSnapshotsAndSingleChatGrantsNeverEnableGlobalSearch() = runBlocking {
+        val lines = listOf(archived(1))
+        val copies = unlocked(lines)
+        val failed = RestoredCopyGuard(owner, "store", direct.id, true).apply { fail() }
+        val invalid = listOf(null, failed, RestoredCopyGuard(owner, "store", direct.id),
+            RestoredCopyGuard(contact, "store", direct.id, true),
+            RestoredCopyGuard(owner, "old", direct.id, true), RestoredCopyGuard(owner, "store", group.id, true))
+        for (guard in invalid) {
+            val page = merged(copies) { _, _ -> LocalInboxSnapshot(emptyList(), guard?.snapshot()) }
+            assertEquals(0, page.total)
+            assertEquals(1, page.unavailable)
+        }
+        assertEquals(0, merged(copies) { _, _ -> null }.total)
+        assertEquals(0, merged(null).total)
+        assertEquals(0, merged(unlocked(lines, single = true)) { _, store ->
+            assertNull(store)
+            LocalInboxSnapshot(emptyList())
+        }.total)
+        assertEquals(0, merged(copies, chats = listOf(direct.copy(sharedTimerUnavailable = true))).total)
+        assertEquals(0, merged(copies, chats = listOf(direct.copy(contactKeyRevision = ContactKeyRevision("changed")))).total)
+    }
+
+    @Test fun restoredSearchConcealsSpoilersAndKeepsFileAndSenderFiltersOnTheCurrentUnlock() = runBlocking {
+        val file = MessengerAttachment(MessengerAttachmentKind.File, "station.pdf", "application/pdf", 42)
+        val lines = listOf(archived(1, body = "||station||"), archived(2, body = "File", file = file))
+        val copies = unlocked(lines)
+        assertEquals(0, merged(copies, filter = ChatSearchFilter.Sent).total)
+        assertEquals(1, merged(copies, filter = ChatSearchFilter.Received).total)
+        assertEquals(0, merged(copies, filter = ChatSearchFilter.Media).total)
+        val page = merged(copies, filter = ChatSearchFilter.Files)
+        assertEquals(0, page.forUnlock(null).total)
+        assertTrue(page.forUnlock(unlocked(lines)).results.isEmpty())
+        val hit = page.forUnlock(copies).results.single() as InboxRestoredHit
+        assertEquals(file.name, hit.excerpt)
+        assertFalse(hit.toString().contains(file.name))
+        assertNull(hit.resolve(null, owner, direct, policy, null))
+        assertNull(hit.resolve(unlocked(lines), owner, direct, policy, null))
+        assertNull(hit.resolve(copies, contact, direct, policy, null))
+        assertNull(hit.resolve(copies, owner, direct, policy, contact))
+        val limited = listOf(policy.hide(direct.id, lines.last().id), policy.clear(direct.id, time + 2),
+            policy.phoneBlock(contact, false, true),
+            policy.copy(incomingTimers = IncomingTimers().changeMedia(direct.id, ChatExpiry.Hour, time)),
+            policy.withSharedTimer(direct.id, SharedTextTimer("\$on", time, ChatExpiry.Hour))
+                .withSharedTimer(direct.id, SharedTextTimer("\$off", time + 5, null)))
+        for (rule in limited) {
+            assertNull(hit.resolve(copies, owner, direct, rule, null))
+            assertEquals(0, merged(copies, safety = rule).total)
+        }
+    }
 }

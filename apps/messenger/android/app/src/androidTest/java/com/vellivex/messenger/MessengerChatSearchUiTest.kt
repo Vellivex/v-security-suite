@@ -130,6 +130,44 @@ class MessengerChatSearchUiTest {
         waitFor("1 of 1")
     }
 
+    @Test fun restoredInboxResultIsLabelledAndCannotOpenAfterHistoryLocks() {
+        val owner = "@me:test.invalid"
+        val peer = "@other:test.invalid"
+        val room = MessengerRoom("!chat:test.invalid", "Weekend plans", peer, MessengerMembership.Joined,
+            true, true, contactKeyRevision = ContactKeyRevision("key"))
+        val policy = MessengerSafetyPolicy()
+        val state = MessengerState(userId = owner, rooms = listOf(room), connection = MessengerConnection.Synced,
+            recovery = MessengerRecovery.Ready)
+        val row = HistoryLine(room.id, "Old", "\$backup", peer, 1_620_000_000_000L, "London station")
+        val grant = requireNotNull(RestoredChatScope.verifiedChats(state, "store", policy, true))
+        val index = HistoryIndex(listOf(row), HistoryCount(1, 0, 0), owner, "store")
+        val copies = mutableStateOf<RestoredChatCopies?>(RestoredChatCopies(index, grant))
+        var results = InboxMessagePage()
+        runBlocking {
+            searchInboxPage(owner, state.rooms, policy, null, "station", ChatSearchFilter.All,
+                InboxSearchDepth.Recent, null, copies.value, read = { _, _ ->
+                    LocalInboxSnapshot(emptyList(), RestoredCopyGuard(owner, "store", room.id, true).snapshot())
+                }, progress = { results = it })
+        }
+        var selected: HistoryLine? = null
+        compose.setContent {
+            VxTheme {
+                InboxMessageResults(state, state.rooms, emptyMap(), policy, "station", ChatSearchFilter.All,
+                    {}, false, {}, results, copies = copies.value, openCopy = {
+                        selected = it.resolve(copies.value, owner, room, policy, null)
+                    }, retry = {}, open = { error("A backup cannot open as a live message") })
+            }
+        }
+        compose.onNodeWithText("Local backup · Recorded sender · $peer").assertIsDisplayed()
+        compose.onNodeWithText(row.body).performClick()
+        compose.runOnIdle {
+            assertEquals(row, selected)
+            copies.value = null
+        }
+        compose.onNodeWithText(row.body).assertDoesNotExist()
+        compose.onNodeWithText("1 matching message").assertDoesNotExist()
+    }
+
     @Test fun olderSearchIsOptInAndPreviousPageContainsTheOriginalLiveResult() {
         val owner = "@me:test.invalid"
         val peer = "@other:test.invalid"

@@ -92,6 +92,14 @@ class MessengerRestoredChatTargetTest {
 
     @Test fun verificationAndMediaRulesRestrictSearchJumpAndTransferTogether() {
         val grant = HistoryPhoneAccess.verified(history, state, policy, 7, 1) {}
+        val pendingTimer = room.copy(sharedTimerUnavailable = true)
+        val pending = state.copy(rooms = state.rooms.map { if (it.id == room.id) pendingTimer else it })
+        assertFalse(grant.current(pending, "store", policy, 7, 10))
+        assertFalse(target().current(pending, "store", policy, true))
+        assertTrue(history.chatRows(owner, "store", pendingTimer, policy).isEmpty())
+        assertThrows(IllegalStateException::class.java) {
+            HistoryPhoneAccess.verified(history, pending, policy, 7, 1) {}
+        }
         for (who in listOf(owner, peer)) {
             val verifying = state.copy(verification = MessengerVerification(who, MessengerVerificationStage.Compare))
             assertFalse(target().current(verifying, "store", policy, true))

@@ -36,6 +36,7 @@ internal data class MessengerSafetyPolicy(
     val accountBlocks: AccountBlocks? = null,
     val incomingTimers: IncomingTimers = IncomingTimers(),
     val sharedTimers: Map<String, SharedTextTimer> = emptyMap(),
+    val sharedTimerHeads: Map<String, SharedTimerHead> = emptyMap(),
     val sharedPeriods: Map<String, List<SharedTimerPeriod>> = emptyMap(),
 ) {
     // A remote unblock never removes a separate phone-only rule.
@@ -89,6 +90,7 @@ internal data class MessengerSafetyPolicy(
             }
             .put("groups", JSONArray(phoneGroups.toList())).put("times", times)
             .put("sharedTimers", packSharedTimers(sharedTimers))
+            .apply { if (sharedTimerHeads.isNotEmpty()) put("sharedTimerHeads", packTimerHeads(sharedTimerHeads)) }
             .apply { if (sharedPeriods.isNotEmpty()) put("sharedPeriods", packSharedPeriods(sharedPeriods)) }
             .put("hidden", markers).put("incomingTimers", incomingTimers.encode())
             .apply { incomingTimers.mediaRules().takeIf { it.length() > 0 }?.let { put("incomingMediaTimers", it) } }
@@ -116,6 +118,7 @@ internal data class MessengerSafetyPolicy(
                 } else null,
                 incomingTimers = IncomingTimers.decode(json),
                 sharedTimers = shared,
+                sharedTimerHeads = unpackTimerHeads(json, shared),
                 sharedPeriods = unpackSharedPeriods(json, shared),
             )
         }
