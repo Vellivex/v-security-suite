@@ -64,6 +64,12 @@ internal class MessengerLiveCallEvents {
 
 @Composable
 internal fun CallGestures(events: MessengerLiveCallEvents, peers: List<String>, send: (String) -> Unit) {
+    CallFeedback(events, peers)
+    CallReactionButtons(events, peers, send)
+}
+
+@Composable
+internal fun CallFeedback(events: MessengerLiveCallEvents, peers: List<String>) {
     for (seat in events.hands) peers.getOrNull(seat)?.let { Text("$it raised a hand") }
     for ((seat, event) in events.feedback) {
         LaunchedEffect(seat, event.first) {
@@ -74,6 +80,10 @@ internal fun CallGestures(events: MessengerLiveCallEvents, peers: List<String>, 
         if (event.second in callEmoji.values) Text("${sender.orEmpty()} ${event.second}")
         else Text(event.second, style = MaterialTheme.typography.bodySmall)
     }
+}
+
+@Composable
+internal fun CallReactionButtons(events: MessengerLiveCallEvents, peers: List<String>, send: (String) -> Unit) {
     if (events.ready.isEmpty()) return
     if (events.ready.size < peers.size) Text("Reactions reach updated phones only.", style = MaterialTheme.typography.bodySmall)
     Row(Modifier.horizontalScroll(rememberScrollState())) {

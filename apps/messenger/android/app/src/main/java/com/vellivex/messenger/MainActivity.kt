@@ -871,10 +871,12 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
             dismissButton = { TextButton(onClick = { signOut = false }) { Text("Keep signed in") } })
         state.verification?.takeIf { canUseMessages }?.let { v -> VerificationDialog(v, state.busy,
             checkCode = state.rooms.any { it.peerId == v.userId && it.contactComparison.requiresCheck },
-            accept = { model.run { acceptVerification() } },
-            confirm = { model.run { confirmVerification() } },
-            reject = { model.run { rejectVerification() } },
-            cancel = { model.run { cancelVerification() } }) }
+            confirmed = state.rooms.any { it.peerId == v.userId && it.membership == MessengerMembership.Joined &&
+                it.encrypted && !it.isGroup && !it.selfNotes && it.peerVerified && !it.contactKeyChanged && it.canPost },
+            accept = { model.run { acceptVerification(v) } },
+            confirm = { model.run { confirmVerification(v) } },
+            reject = { model.run { rejectVerification(v) } },
+            cancel = { model.run { cancelVerification(v) } }) }
     }
     }
     val account = state.userId
@@ -1164,8 +1166,9 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val searchSession = LocalTextDrafts.current?.generation
     var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
     var searchMessages by remember(state.userId, search != null) { mutableStateOf(false) }
+    var reviewingContacts by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     LifecycleResumeEffect(state.userId, searchSession) {
-        onPauseOrDispose { search = null }
+        onPauseOrDispose { search = null; reviewingContacts = false }
     }
     var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
     val query = search.orEmpty().trim()
@@ -1174,6 +1177,16 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     var accountTimerOpen by remember(state.userId) { mutableStateOf(false) }
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
+    }
+    if (reviewingContacts && inbox != null) {
+        ContactChecksDialog(state, inbox.owner, open = { shown ->
+            val latest = inbox.repository.state.value
+            if (reviewingContacts && !latest.busy && shown in latest.contactChecks(inbox.owner) &&
+                inbox.repository.safetyPolicy(inbox.owner)?.visibleRoom(shown) == shown) {
+                reviewingContacts = false
+                open(shown.id)
+            }
+        }, close = { reviewingContacts = false })
     }
     val mode = inbox?.view ?: InboxView.All
     val folder = inbox?.value?.folders?.get(inbox.selectedFolder).orEmpty()
@@ -1264,6 +1277,10 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         text = { Text("Default disappearing timer") },
                         leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                         onClick = { options = false; accountTimerOpen = true })
+                    if (inbox != null && state.canReviewContacts(inbox.owner))
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact checks") },
+                            leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
+                            onClick = { options = false; reviewingContacts = true })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
                 }
@@ -2386,32 +2403,43 @@ private fun VxProfileTile(title: String, tint: Color, modifier: Modifier, action
 }
 
 @Composable
-private fun VerificationDialog(v: MessengerVerification, busy: Boolean, checkCode: Boolean, accept: () -> Unit, confirm: () -> Unit, reject: () -> Unit, cancel: () -> Unit) {
+private fun VerificationDialog(v: MessengerVerification, busy: Boolean, checkCode: Boolean, confirmed: Boolean,
+    accept: () -> Unit, confirm: () -> Unit, reject: () -> Unit, cancel: () -> Unit) {
     AlertDialog(onDismissRequest = cancel, title = { Text("Verify your contact") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(v.userId, color = Muted, fontSize = 12.sp)
             when (v.stage) {
-                MessengerVerificationStage.Incoming -> Text("Your contact wants to verify this conversation. Compare the code in person or over a call you trust.")
-                MessengerVerificationStage.Waiting -> Text("Waiting for your contact to open verification…")
+                MessengerVerificationStage.Incoming -> Text(if (checkCode)
+                    "Check the contact security code together before starting a fresh verification."
+                    else "Your contact wants to verify this conversation. Compare the code in person or over a call you trust.")
+                MessengerVerificationStage.Waiting -> Text("Waiting for your contact…")
                 MessengerVerificationStage.Compare -> {
                     Text("Do these symbols or numbers match exactly on both phones?")
                     if (v.symbols.isNotEmpty()) Text(v.symbols.joinToString("  "), fontSize = 28.sp, textAlign = TextAlign.Center, lineHeight = 42.sp)
                     if (v.numbers.isNotEmpty()) Text(v.numbers.joinToString("  "), fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Text("Only confirm after you have compared them with the other person.", color = Muted, fontSize = 13.sp)
+                    Text("Compare every item in order with the other person. If either account key changes, start again.",
+                        color = Muted, fontSize = 13.sp)
                 }
-                MessengerVerificationStage.Done -> Text(if (checkCode) "Verification complete. Check the saved contact code before sending."
-                    else "Contact verified. You can now send private messages.")
-                MessengerVerificationStage.Failed -> Text("Verification did not complete. Try again with your contact.")
+                MessengerVerificationStage.Done -> Text(when {
+                    checkCode -> "Check the saved contact code before sending."
+                    confirmed -> "Contact verified. You can now send private messages."
+                    else -> "Waiting for this phone to confirm your contact. Check the conversation before sending."
+                })
+                MessengerVerificationStage.Failed -> Text(if (checkCode)
+                    "Verification stopped. Open Contact security code and check both phones in person."
+                    else "Verification did not complete. Try again with your contact.")
             }
         } },
         confirmButton = {
             when (v.stage) {
-                MessengerVerificationStage.Incoming -> TextButton(onClick = accept, enabled = !busy) { Text("Compare codes") }
-                MessengerVerificationStage.Compare -> TextButton(onClick = confirm, enabled = !busy) { Text("They match") }
+                MessengerVerificationStage.Incoming -> TextButton(onClick = accept, enabled = !busy && !checkCode) { Text("Compare codes") }
+                MessengerVerificationStage.Compare -> TextButton(onClick = confirm,
+                    enabled = !busy && !checkCode && v.completeChallenge()) { Text("They match") }
                 MessengerVerificationStage.Done, MessengerVerificationStage.Failed -> TextButton(onClick = cancel) { Text("Done") }
                 else -> Unit
             }
-        }, dismissButton = { if (v.stage != MessengerVerificationStage.Done) TextButton(
+        }, dismissButton = { if (v.stage != MessengerVerificationStage.Done && v.stage != MessengerVerificationStage.Failed) TextButton(
             onClick = if (v.stage == MessengerVerificationStage.Compare) reject else cancel,
             enabled = !busy,
         ) {

@@ -252,7 +252,10 @@ class MessengerIncomingCallTest {
                         mark(if (video) "both endpoints received audio and decoded video frames" else "both endpoints received audio")
                         awaitText("Connected")
                         awaitText("Mute")
-                        if (video) awaitText("Camera off")
+                        if (video) {
+                            awaitText("Camera off")
+                            checkFullscreenVideo(receivingWeb)
+                        }
                         scenario.onActivity { assertFalse("A direct call already owns the media devices", app.calls.claimGroupCall()) }
                         verifyBackgroundMedia(scenario, peerWeb, receivingWeb, video)
                         if (video) compose.onNodeWithText("End call").performClick()
@@ -1157,6 +1160,48 @@ class MessengerIncomingCallTest {
     }
 
     private fun hasTextOnScreen(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+
+    private fun checkFullscreenVideo(web: WebView) {
+        instrumentation.runOnMainSync {
+            val window = web.rootView
+            assertTrue("Video should fill the call window", web.width >= window.width * .95 &&
+                web.height >= window.height * .90)
+        }
+        assertEquals("The remote feed fills the screen and self view stays live while minimised", "true", evaluate(web, """
+            (() => {
+                const local = document.getElementById('local');
+                const track = local.srcObject?.getVideoTracks()[0];
+                const remote = document.getElementById('picture');
+                const box = remote.getBoundingClientRect();
+                const tile = document.getElementById('self-view');
+                const toggle = document.getElementById('toggle-self-view');
+                const live = () => track && track.readyState === 'live' && track.enabled &&
+                    local.srcObject.getVideoTracks()[0] === track;
+                if (!live() || tile.hidden || box.width < innerWidth - 1 || box.height < innerHeight - 1 ||
+                    getComputedStyle(remote).objectFit !== 'cover') return false;
+                const before = tile.getBoundingClientRect();
+                document.getElementById('move-self-view').click();
+                const after = tile.getBoundingClientRect();
+                if (before.left === after.left && before.top === after.top) return false;
+                toggle.click();
+                if (!tile.classList.contains('minimised') || tile.offsetWidth !== 48 || !live()) return false;
+                toggle.click();
+                return !tile.classList.contains('minimised') && tile.offsetWidth === before.width && live();
+            })()
+        """.trimIndent()))
+        evaluate(web, "document.getElementById('picture').click()")
+        awaitText("Show controls")
+        compose.onNodeWithText("Show controls").performClick()
+        awaitText("Camera off")
+        compose.onNodeWithText("More").performClick()
+        awaitText("Hide controls")
+        compose.onNodeWithText("Hide controls").performClick()
+        awaitText("Show controls")
+        evaluate(web, "document.getElementById('picture').click()")
+        awaitText("End call")
+        assertEquals("true", evaluate(web, "document.getElementById('local').srcObject.getVideoTracks()[0].readyState === 'live'"))
+        mark("full-window video, preview movement, minimise, restore and controls retained the live camera")
+    }
 
     private fun observeRecipient(peer: WebView): WebView {
         val deadline = SystemClock.elapsedRealtime() + 10_000

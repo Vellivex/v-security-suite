@@ -130,7 +130,9 @@ data class MessengerVerification(
     val stage: MessengerVerificationStage,
     val symbols: List<String> = emptyList(),
     val numbers: List<Int> = emptyList(),
-)
+) {
+    override fun toString() = "MessengerVerification($stage, redacted)"
+}
 
 enum class MessengerRecovery { Checking, SetupRequired, KeyRequired, NoRecovery, Ready }
 

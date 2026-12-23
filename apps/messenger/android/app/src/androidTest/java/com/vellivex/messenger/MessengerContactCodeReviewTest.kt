@@ -80,4 +80,25 @@ class MessengerContactCodeReviewTest {
         compose.onNodeWithText("Codes match, remember on this phone").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1, saved) }
     }
+
+    @Test fun contactChecksLeaveUnreadChatClosedUntilTappedAndHideWhenRecoveryChanges() {
+        val changed = room.copy(contactComparison = ContactComparison.Changed, peerVerified = false, unread = true)
+        val archive = room.copy(id = "!archive:example.test", peerId = "@archived:example.test", archived = true)
+        var state by mutableStateOf(MessengerState(userId = owner, recovery = MessengerRecovery.Ready,
+            connection = MessengerConnection.Synced, rooms = listOf(archive, changed)))
+        var opened: MessengerRoom? = null
+        compose.setContent { VxTheme {
+            ContactChecksDialog(state, owner, open = { opened = it }, close = {})
+        } }
+        compose.onNodeWithText("Contact code changed").assertIsDisplayed()
+        compose.onNodeWithText("@archived:example.test").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(null, opened) }
+        compose.onNodeWithText("Contact code changed").performClick()
+        compose.runOnIdle {
+            assertEquals(changed, opened)
+            state = state.copy(recovery = MessengerRecovery.KeyRequired)
+        }
+        compose.onNodeWithText(peer).assertDoesNotExist()
+        compose.onNodeWithText("Contact checks").assertDoesNotExist()
+    }
 }

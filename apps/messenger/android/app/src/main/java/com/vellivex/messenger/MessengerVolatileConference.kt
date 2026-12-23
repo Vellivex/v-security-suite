@@ -47,15 +47,46 @@ internal class MessengerVolatileConference(
         return rooms.length() == 1 && rooms.opt(0) == room && data.opt("state_key") == true
     }
 
+    // The widget still needs membership IDs. Keep legacy profile fields, invitation details and
+    // unsigned previous state out of its local copy. This does not change what the homeserver sees.
+    private fun widgetState(event: JSONObject): JSONObject? {
+        val type = event.opt("type") as? String ?: return null
+        val key = event.opt("state_key") as? String ?: return null
+        if (event.opt("room_id") != room || type !in conferenceRoomReads) return null
+        val source = event.optJSONObject("content") ?: return null
+        val content = JSONObject()
+        when (type) {
+            "m.room.member" -> {
+                val membership = source.opt("membership") as? String ?: return null
+                if (membership !in setOf("join", "invite", "leave", "ban", "knock")) return null
+                content.put("membership", membership)
+            }
+            "m.room.name" -> content.put("name", PRIVATE_GROUP_NAME)
+            "m.room.encryption" -> {
+                if (source.opt("algorithm") != "m.megolm.v1.aes-sha2") return null
+                content.put("algorithm", "m.megolm.v1.aes-sha2")
+            }
+            "m.room.create" -> {
+                (source.opt("room_version") as? String)?.let { content.put("room_version", it) }
+                (source.opt("creator") as? String)?.takeIf { it == event.opt("sender") }
+                    ?.let { content.put("creator", it) }
+            }
+            else -> return null
+        }
+        val clean = JSONObject().put("room_id", room).put("type", type).put("state_key", key).put("content", content)
+        (event.opt("event_id") as? String)?.let { clean.put("event_id", it) }
+        (event.opt("sender") as? String)?.let { clean.put("sender", it) }
+        (event.opt("origin_server_ts") as? Number)?.let { clean.put("origin_server_ts", it) }
+        return clean
+    }
+
     // Keep the initial update, even when empty. The embedded client's initial sync awaits it.
     fun filterDriver(message: JSONObject) {
         fun filter(data: JSONObject, field: String) {
             val list = data.getJSONArray(field)
             val allowed = JSONArray()
             for (i in 0 until list.length()) {
-                val event = list.getJSONObject(i)
-                if (event.opt("room_id") == room && event.optString("type") in conferenceRoomReads &&
-                    event.opt("state_key") is String) allowed.put(event)
+                widgetState(list.getJSONObject(i))?.let { allowed.put(it) }
             }
             data.put(field, allowed)
         }

@@ -24,7 +24,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun HistoryScheduleSettings(repository: MatrixRepository, owner: String, chooseFolder: () -> Unit) {
+internal fun HistoryScheduleSettings(
+    repository: MatrixRepository, owner: String, openDaily: (HistorySelection) -> Unit, chooseFolder: () -> Unit,
+) {
     val revision by AutomaticHistory.revision.collectAsState()
     var setting by remember(owner) { mutableStateOf<HistoryScheduleStatus?>(null) }
     var problem by remember(owner) { mutableStateOf(false) }
@@ -51,6 +53,9 @@ internal fun HistoryScheduleSettings(repository: MatrixRepository, owner: String
             DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(status.verifiedAt)))
         else Text("Waiting for the first verified copy.")
         status.latestName?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        status.daily?.takeIf { !problem && it.revision == revision }?.let { daily ->
+            HistoryDailyRecovery(daily, !saving, openDaily)
+        }
         if (status.failed) Text("The last attempt failed or scheduling was interrupted. Check your connection, media and storage. If the folder moved or backups stopped, turn them off and set them up again.",
             color = MaterialTheme.colorScheme.error)
         if (status.needsCleanup) Text("An older copy could not be removed safely. Check your folder for extra files.")
@@ -72,6 +77,17 @@ internal fun HistoryScheduleSettings(repository: MatrixRepository, owner: String
     } else if (status != null) {
         Text("Off. Choose a dedicated folder on this phone or from a cloud provider that supports Android folder access.")
         OutlinedButton(onClick = chooseFolder) { Text("Choose a backup folder") }
+    }
+}
+
+@Composable
+internal fun HistoryDailyRecovery(daily: DailyHistoryCopies, enabled: Boolean, open: (HistorySelection) -> Unit) {
+    Text("Use your saved code to check a daily backup before restoring. Messenger checks only the files it recorded in this folder.")
+    OutlinedButton(enabled = enabled, onClick = { open(daily.selection(all = false)) }) { Text("Check latest backup") }
+    if (daily.count > 1) {
+        TextButton(enabled = enabled, onClick = { open(daily.selection(all = true)) }) {
+            Text("Check all ${daily.count} daily backups")
+        }
     }
 }
 

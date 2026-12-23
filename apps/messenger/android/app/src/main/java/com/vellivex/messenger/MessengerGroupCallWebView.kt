@@ -27,9 +27,12 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
     private val page=MessengerGroupCallPage(video,"messenger-group-call","group.html",setOf("group.mjs","protocol.mjs","mesh.mjs"),
         "MessengerGroupCall",{captureAllowed},{failed()})
 
+    val overlay = VideoOverlay(ready, page::run)
+
     @Keep
     internal inner class Bridge {
         private fun whenOpen(block:()->Unit){main.post { if(!closed) block() }}
+        @JavascriptInterface fun toggleVideoControls() = whenOpen { if (captureAllowed) overlay.tap() }
         @JavascriptInterface fun callActivity(seat:Int,value:String) {
             if (seat in 0..1 && value.length <= 6) whenOpen { if (captureAllowed) events.receive(seat, value) }
         }

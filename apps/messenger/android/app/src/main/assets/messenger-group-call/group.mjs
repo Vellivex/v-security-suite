@@ -1,6 +1,11 @@
 import {GroupCallSeat} from './protocol.mjs';
 import {GroupCallMesh} from './mesh.mjs';
 const host=window.MessengerGroupCall;
+const preview=document.getElementById('self');
+window.VellivexSelfView?.(preview, document.querySelector('main'), () => host.toggleVideoControls?.());
+function syncPreview(){
+  preview.hidden=stopped || !video || !preview.srcObject?.getVideoTracks().some(t=>t.enabled && t.readyState==='live');
+}
 let seat, mesh, snapshot, updated=0, queue=Promise.resolve(), stopped=false, video=false;
 let mediaRelay, relayOnly = false;
 const streams=new Map();
@@ -17,6 +22,7 @@ function stop(){
   mesh?.stop();
   seat?.close();
   for(const node of document.querySelectorAll('video'))node.srcObject=null;
+  syncPreview();
   streams.clear();
 }
 function failed(){if(!stopped){stop();host.failed();}}
@@ -32,6 +38,7 @@ function streamFor(user,stream){
     const name=document.createElement('figcaption');name.textContent=user;
     figure.append(player,name);document.querySelector('main').append(figure);
     figure.style.order=String(index);
+    figure.dataset.seat=String(index);
     tile={figure,player,index};streams.set(user,tile);
     focusSeat(focus);
   }
@@ -68,7 +75,7 @@ async function handle(cmd){
         read:async()=>{if(stopped || performance.now()-updated>4200)throw Error();return snapshot;},
         subscribe:()=>()=>{},
       },send:box=>host.send(JSON.stringify(box)),onRemote:streamFor,
-        onLocal:stream=>{if(video){const preview=document.getElementById('self');preview.srcObject=stream;preview.hidden=false;}},
+        onLocal:stream=>{if(video){preview.srcObject=stream;syncPreview();}},
         onState:value=>host.status(value),onClose:()=>{if(!stopped){stop();host.failed();}}});
       await mesh.start();if(!stopped)host.linksReady();
       break;
@@ -88,11 +95,11 @@ window.groupCommand = raw=>{
     if(cmd.op==='gesture'){window.VellivexCallControls?.share(cmd.value);return;}
     if(cmd.op==='switchCamera'){
       mesh?.switchCamera().then(rear=>{
-        if (!stopped) document.getElementById('self').style.transform=rear?'none':'scaleX(-1)';
+        if (!stopped) preview.style.transform=rear?'none':'scaleX(-1)';
       }).catch(()=>{if(!stopped)host.callActivity(0,'camerr');});
       return;
     }
-    if(cmd.op==='camera'){mesh?.setCamera(cmd.value===true);return;}
+    if(cmd.op==='camera'){mesh?.setCamera(cmd.value===true);syncPreview();return;}
     queue=queue.then(()=>handle(cmd)).catch(failed);
   } catch {failed();}
 };

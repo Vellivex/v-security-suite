@@ -169,6 +169,9 @@ class MessengerHistoryIntegrationTest {
         val choice = source.checkHistoryCopies(resolver, request, code) {}.single()
         assertNotNull(choice.check)
         assertTrue(runCatching { source.transferHistory(resolver, request, code) {} }.isFailure)
+        assertTrue(runCatching {
+            source.transferHistory(resolver, request, code, localCode = code, choice = choice) {}
+        }.isFailure)
         val copy = requireNotNull(source.transferHistory(resolver, request, code, choice = choice) {}.phoneFile)
         val uri = copy.uri
         fun unreadable(handle: Uri, mode: String = "r") =
@@ -254,7 +257,19 @@ class MessengerHistoryIntegrationTest {
             assertTrue(runCatching {
                 target.transferHistory(resolver, selection, code, choice = checks[2]) {}
             }.isFailure)
+            assertTrue(runCatching {
+                target.transferHistory(resolver, selection, code, localCode = code, choice = checks[2]) {}
+            }.isFailure)
+            assertTrue(runCatching {
+                target.transferHistory(resolver, selection, code, localCode = newHistoryCode(), choice = checks[1]) {}
+            }.isFailure)
             assertArrayEquals(before, local.readBytes())
+            val combined = target.transferHistory(resolver, selection, code, localCode = code, choice = checks[1]) {}
+            val combinedRows = requireNotNull(combined.history).rows
+            assertEquals(requireNotNull(checks[1].check).counts.messages + 1, combinedRows.size)
+            assertEquals(1, combinedRows.count { it.id == "\$other" })
+            assertEquals(1, readHistoryIndex(local, owner, code).counts.attachments)
+            assertArrayEquals(original, saved.readBytes())
             val result = target.transferHistory(resolver, selection, code, choice = checks[1]) {}
             assertEquals(store, requireNotNull(result.history).storeId)
             assertArrayEquals(original, local.readBytes())

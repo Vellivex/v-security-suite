@@ -223,6 +223,94 @@ class MessengerHistoryScheduleTest {
         compose.runOnIdle { assertSame(good, restored) }
     }
 
+    @Test fun dailyRecoveryAcceptsOnlyTheRecordedCopiesAndRequiresTheExistingCodeToCombine() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val owner = "@archive:chat.example"
+        val store = UUID.randomUUID().toString()
+        val folder = "content://documents.test/tree/fixture"
+        val code = newHistoryCode()
+        fun receipt(number: Int): Pair<HistoryReceipt, CheckedHistory> {
+            val fixture = File.createTempFile("daily-", ".vxh", context.cacheDir)
+            return try {
+                HistoryWriter(fixture.outputStream(), owner, code).use { writer ->
+                    writer.append(HistoryLine("!daily:chat.example", "Chat", "\$daily", owner,
+                        100L, "Private daily body"), null)
+                    writer.finish(0)
+                }
+                val digest = fixture.inputStream().use { copyHistory(it, null) {} }
+                val name = "Vellivex-auto-$number-" + UUID.randomUUID() + ".vxh"
+                HistoryReceipt("$folder/document/$number", name, digest) to
+                    CheckedHistory.inspect(context.cacheDir, owner, code, fixture::inputStream) {}
+            } finally { fixture.delete() }
+        }
+        val (older, first) = receipt(1)
+        val (recent, second) = receipt(2)
+        val original = HistoryPlan(UUID.randomUUID(), owner, folder, code)
+        val plan = original.verified(older, older.digest, 1).first.verified(recent, recent.digest, 2).first
+        val revision = AutomaticHistory.revision.value
+        assertNull(DailyHistoryCopies.from(original, store, revision))
+        val daily = requireNotNull(DailyHistoryCopies.from(plan, store, revision))
+        val newest = Uri.parse(recent.document)
+        val previous = Uri.parse(older.document)
+        assertTrue(daily.matches(newest, second))
+        // Both files authenticate using the same code and contain the same message. The bytes still matter.
+        assertFalse(daily.matches(newest, first))
+        assertFalse(daily.matches(Uri.parse("$folder/document/3"), first))
+        assertFalse(daily.toString().contains(code))
+        val all = daily.selection(true)
+        assertTrue(all.valid())
+        assertFalse(requireNotNull(DailyHistoryCopies.from(plan, store, revision + 1)).selection(true).valid())
+        assertTrue(runCatching { daily.requireAccess(all, context.contentResolver) }.isFailure)
+        fun fake(account: String = owner, session: String = store, file: Uri = newest, send: Boolean = false) =
+            HistorySelection(account, HistoryAction.Import, store = session, copies = listOf(file),
+                toPhone = send, daily = daily)
+        assertFalse(fake(account = "@other:chat.example").valid())
+        assertFalse(fake(session = UUID.randomUUID().toString()).valid())
+        assertFalse(fake(file = Uri.parse("$folder/document/3")).valid())
+        assertFalse(fake(send = true).valid())
+        for (uri in listOf("content://documents.test/tree/other/document/2",
+            "$folder/document/fixture", "$folder/document/2?other=1")) {
+            val foreign = HistoryReceipt(uri, recent.name, recent.digest)
+            val altered = original.verified(foreign, foreign.digest, 3).first
+            assertTrue(runCatching { DailyHistoryCopies.from(altered, store, revision) }.isFailure)
+        }
+
+        val choices = listOf(HistoryChoice(all, newest, recent.name, null),
+            HistoryChoice(all, previous, older.name, first))
+        var request: HistorySelection? = null
+        var review by mutableStateOf(false)
+        var chosen: HistoryChoice? = null
+        var merged = false
+        val existing = newHistoryCode()
+        compose.setContent {
+            VxTheme {
+                if (review) {
+                    HistoryRecoveryResults(choices, {}, {}, combine = { choice, supplied ->
+                        chosen = choice
+                        merged = confirmedHistoryCode(existing, supplied)
+                    }) { fail("Combine must never submit a replacement") }
+                } else Column { HistoryDailyRecovery(daily, true) { request = it } }
+            }
+        }
+        compose.onNodeWithText("Check latest backup").performClick()
+        compose.runOnIdle { assertEquals(listOf(newest), request?.copies) }
+        compose.onNodeWithText("Check all 2 daily backups").performClick()
+        compose.runOnIdle { assertEquals(listOf(newest, previous), request?.copies); review = true }
+        compose.onNodeWithText("Private daily body").assertDoesNotExist()
+        compose.onNodeWithText("Combine copy 1").assertDoesNotExist()
+        compose.onNodeWithText("Combine copy 2").performScrollTo().performClick()
+        val field = compose.onNode(hasSetTextAction() and hasText("Current local archive code"))
+        field.performScrollTo().performTextReplacement("z".repeat(64))
+        compose.onNodeWithText("Combine now").assertIsNotEnabled()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertNull(chosen) }
+        compose.onNodeWithText("Combine copy 2").performScrollTo().performClick()
+        compose.onNodeWithText("Combine now").assertIsNotEnabled()
+        field.performScrollTo().performTextReplacement(existing.uppercase().chunked(8).joinToString("-"))
+        compose.onNodeWithText("Combine now").performClick()
+        compose.runOnIdle { assertSame(choices.last(), chosen); assertTrue(merged) }
+    }
+
     @Test fun includingARestoredArchiveIsExplicitAndCannotOutliveTheSelection() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as MessengerApplication
         val request = HistorySelection("@archive:chat.example", HistoryAction.Schedule,

@@ -4,6 +4,7 @@
   const picture = document.getElementById('picture');
   const local = document.getElementById('local');
   const bridge = window.MessengerCall;
+  window.VellivexSelfView?.(local, picture, () => bridge.toggleVideoControls?.());
   let pc, stream, ready = false, closed = false, video = false, caller = false, useStun = false, stage = 'new';
   let watchdog, deadline, videoSender, mediaRelay, backupRelay, retryTimer, stopGathering;
   let restartAllowed = false, restarted = false, established = false, localNamesOnly = false, lastRoute;
@@ -46,6 +47,7 @@
     if (pc) pc.close();
     mediaRelay = backupRelay = undefined;
     detachOutput();
+    local.hidden = true;
     local.srcObject = null;
   }
   function fail(reason) {
@@ -196,6 +198,7 @@
       if (cameraWanted) pauseVideo();
     }
     local.srcObject = acquired;
+    local.hidden = !cameraWanted || !acquired.getVideoTracks().length;
     deadline = setTimeout(() => fail(stage !== 'negotiated' ? 'negotiation' : routeFailure()), 35000);
     buildTransport();
   }
@@ -758,7 +761,6 @@
     // turn a receive-only track into a local capture.
     audioOnly = !caller && video && answerWithoutCamera === true;
     cameraWanted = cameraWanted && video && enableCamera === true && !audioOnly;
-    local.hidden = !cameraWanted;
     picture.hidden = !video;
     if (!caller) {
       stage = 'awaitOffer';

@@ -607,27 +607,52 @@ private fun CallConnection(stage: DirectCallStage, relayOnly: Boolean) {
 
 @Composable
 private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) {
-    CallStage(
-        title = if (call.invite.video) "Video call" else "Voice call",
-        video = call.invite.video, onDismiss = { call.end() }, connectedAt = call.connectedAt,
-        controls = {
+    if (call.invite.video) {
+        val stage = call.stage
+        val who = if (restricted) "Chats stay locked" else call.peer
+        val status = if (call.relayOnly) "${stage.title} · Relay only" else stage.title
+        VideoStage(overlay = call.browser.overlay, attach = call.browser::attach, title = who, status = status,
+            connectedAt = call.connectedAt, connected = stage == DirectCallStage.Connected, end = call::end,
+            notice = {
+                stage.detail?.let { VideoNotice(it) }
+                if (stage == DirectCallStage.PlaybackPaused) {
+                    VideoNotice(if (call.muted) "Your microphone is muted." else "Your microphone is still on.")
+                    Button(onClick = call::resumeAudio) { Text("Resume audio") }
+                }
+                if (call.withoutCamera) VideoNotice("Your camera stays off for this call.")
+                call.cameraMessage?.let { VideoNotice(it) }
+                if (call.connected && !restricted) CallFeedback(call.browser.events, listOf(call.peer))
+            },
+            details = {
+                if (android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput(call.output) { call.connected }
+                if (!restricted) CallReactionButtons(call.browser.events, listOf(call.peer), call.browser::gesture)
+                if (!call.withoutCamera) Text("Drag your preview to move it. Tap its minus to minimise it. Your camera stays on.")
+            },
+        ) {
             // During a network interruption allow capture to stop, but never restart it.
-            if (call.connectedAt != null) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (call.connectedAt != null) {
                 CallAction(if (call.muted) "Unmute" else "Mute", CallSymbol.Mic, Modifier.weight(1f),
                     enabled = call.connected || !call.muted, solid = call.muted, stacked = true, onClick = call::toggleMute)
-                if (call.invite.video && !call.withoutCamera) CallAction(
+                if (!call.withoutCamera) CallAction(
                     if (call.camera) "Camera off" else "Camera on", CallSymbol.Video, Modifier.weight(1f),
                     tint = CallColors.sky, enabled = call.connected || call.camera, solid = !call.camera,
                     stacked = true, onClick = call::toggleCamera)
-                if (call.connected && call.invite.video && call.camera) CallAction("Flip", CallSymbol.Flip,
+                if (call.connected && call.camera) CallAction("Flip", CallSymbol.Flip,
                     Modifier.weight(1f), tint = CallColors.white, stacked = true, onClick = call::switchCamera)
             }
+        }
+        return
+    }
+    CallStage(
+        title = "Voice call", video = false, onDismiss = call::end, connectedAt = call.connectedAt,
+        controls = {
+            if (call.connectedAt != null) CallAction(if (call.muted) "Unmute" else "Mute", CallSymbol.Mic,
+                Modifier.fillMaxWidth(), enabled = call.connected || !call.muted, solid = call.muted,
+                stacked = true, onClick = call::toggleMute)
             EndCallAction(call::end)
         },
     ) {
-        if (!call.invite.video) {
-            if (restricted) CallPortrait(null, null) else CallPortrait(call.peer, call.invite.roomId)
-        }
+        if (restricted) CallPortrait(null, null) else CallPortrait(call.peer, call.invite.roomId)
         Text(if (restricted) "Chats stay locked" else call.peer, style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         CallConnection(call.stage, call.relayOnly)
@@ -636,10 +661,8 @@ private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) 
                 color = CallColors.white, style = MaterialTheme.typography.bodyMedium)
             Button(onClick = call::resumeAudio) { Text("Resume audio") }
         }
-        if (call.withoutCamera) Text("Your camera stays off for this call.", style = MaterialTheme.typography.bodySmall)
-        call.cameraMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         AndroidView(factory = { call.browser.attach(it) }, onRelease = { it.removeAllViews() },
-            modifier = Modifier.fillMaxWidth().height(if (call.invite.video) 248.dp else 1.dp).clip(RoundedCornerShape(22.dp)))
+            modifier = Modifier.fillMaxWidth().height(1.dp))
         if (call.connected && android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput(call.output) { call.connected }
         if (call.connected && !restricted) CallGestures(call.browser.events, listOf(call.peer), call.browser::gesture)
     }

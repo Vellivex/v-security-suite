@@ -153,6 +153,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     private val onCameraUnavailable: () -> Unit = {}) {
     val events = MessengerLiveCallEvents()
     val ready = CompletableDeferred<Unit>()
+    val overlay = VideoOverlay(ready) { script -> run(script) }
     val outgoing = Channel<String>(4)
     private val handler = Handler(Looper.getMainLooper())
     private var view: WebView? = null
@@ -169,6 +170,9 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         // trail completion of the initial permission request on the renderer thread.
         @JavascriptInterface fun canCaptureCamera(): Boolean =
             !closed && started && cameraAllowed && callScreenUnlocked(app)
+        @JavascriptInterface fun toggleVideoControls() {
+            handler.post { if (video && !closed && started) overlay.tap() }
+        }
         @JavascriptInterface fun callActivity(seat: Int, value: String) {
             if (seat == 0 && value.length <= 6) handler.post { if (!closed && started) events.receive(seat, value) }
         }

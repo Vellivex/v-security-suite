@@ -47,9 +47,9 @@ internal class HistorySelection(
     val owner: String, val action: HistoryAction, val uri: Uri? = null,
     val room: String? = null, val event: String? = null, val at: Long = SystemClock.elapsedRealtime(),
     val store: String? = null, val copies: List<Uri> = emptyList(),
-    val toPhone: Boolean = false,
+    val toPhone: Boolean = false, val daily: DailyHistoryCopies? = null,
 ) {
-    fun valid() = SystemClock.elapsedRealtime() - at in 0L..900_000L
+    fun valid() = SystemClock.elapsedRealtime() - at in 0L..900_000L && daily?.current(this) != false
 }
 
 // Android can return data, ClipData, or both. Never quietly truncate an oversized
@@ -153,8 +153,9 @@ internal suspend fun MatrixRepository.checkHistoryCopies(
     check(directory.name == request.store)
     request.copies.mapIndexed { index, uri ->
         active()
+        request.daily?.requireAccess(request, resolver)
         progress("Checking backup " + (index + 1) + " of " + request.copies.size + "…")
-        val label = try {
+        val label = request.daily?.label(uri) ?: try {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0)?.take(256)?.let(::safeMediaName) else null
             }
@@ -164,11 +165,13 @@ internal suspend fun MatrixRepository.checkHistoryCopies(
         val checked = try {
             CheckedHistory.inspect(directory, request.owner, code,
                 { checkNotNull(resolver.openInputStream(uri)) }, ::active)
+                .takeIf { request.daily?.matches(uri, it) != false }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { null }
         // Session loss and erasure invalidate every result, including earlier successes.
         active()
         check(local == historyFile(request.owner))
+        request.daily?.requireAccess(request, resolver)
         active()
         HistoryChoice(request, uri, label, checked)
     }
@@ -186,6 +189,8 @@ internal suspend fun MatrixRepository.transferHistory(
     if (request.action == HistoryAction.Import) {
         require(choice != null && choice.check != null && choice.request === request)
         require(request.store != null && choice.source in request.copies && background == null)
+        require(!request.toPhone || localCode == null)
+        require(request.daily?.matches(choice.source, choice.check) != false)
     } else require(choice == null)
     if (request.action == HistoryAction.ExportWithRestored) {
         // A manual export cannot grant a future worker access. Only an explicitly
@@ -212,7 +217,9 @@ private suspend fun MatrixRepository.transferCheckedHistory(
     // Pin this consent and safety snapshot until the provider's final readback completes.
     val erasureRevision = MessengerErasure.revision.value
     val phonePolicy = if (request.toPhone) checkNotNull(safetyPolicy(owner)) else null
-    val combining = request.action == HistoryAction.Combine
+    // The checked-copy route uses the same two-code merge and the user's exact verified document.
+    val combining = request.action == HistoryAction.Combine ||
+        (request.action == HistoryAction.Import && localCode != null)
     val includeRestored = request.action == HistoryAction.ExportWithRestored
     val exporting = request.action == HistoryAction.Export || includeRestored
     val export = if (exporting || combining)
@@ -223,12 +230,14 @@ private suspend fun MatrixRepository.transferCheckedHistory(
         val current = state.value
         check(current.userId == owner && current.recovery == MessengerRecovery.Ready && historyStoreId(owner) == store)
         check(MessengerErasure.revision.value == erasureRevision)
+        if (choice != null) check(request.valid())
         if (phonePolicy != null) check(request.valid() && safetyPolicy(owner) === phonePolicy)
         export?.checkActive(safetyPolicy(owner), blockSync.value.current, current.connection)
     }
     suspend fun checkSession() {
         active()
         check(saved == historyFile(owner))
+        request.daily?.requireAccess(request, resolver)
         active()
     }
     check(request.valid() && request.action != HistoryAction.Schedule)
@@ -276,6 +285,7 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             restoredExcluded = restored?.excluded ?: 0
         } else {
             val source = choice?.source ?: checkNotNull(request.uri)
+            request.daily?.requireAccess(request, resolver)
             val digest = checkNotNull(resolver.openInputStream(source)).use { input ->
                 stage.outputStream().use { copyHistory(input, it, ::active) }
             }

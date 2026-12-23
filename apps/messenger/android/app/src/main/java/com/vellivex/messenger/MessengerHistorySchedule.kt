@@ -89,7 +89,7 @@ internal class HistoryPlanStore(context: Context, val storeId: String, private v
 internal class HistoryScheduleStatus(
     val enabled: Boolean = false, val verifiedAt: Long = 0L, val failed: Boolean = false,
     val needsCleanup: Boolean = false, val provider: String = "", val latestName: String? = null,
-    val includesArchive: Boolean = false,
+    val includesArchive: Boolean = false, val daily: DailyHistoryCopies? = null,
 )
 
 internal class HistoryRun(val storage: HistoryPlanStore, val plan: HistoryPlan, val generation: Long)
@@ -106,6 +106,49 @@ private fun historyFolder(tree: Uri): Uri {
 private fun ContentResolver.hasHistoryGrant(tree: Uri) =
     persistedUriPermissions.any { it.uri == tree && it.isReadPermission && it.isWritePermission }
 
+/**
+ * Only the receipts from the active sign-in. Neither backup code is retained here. No directory
+ * listing, persistent picker state or access to documents outside the original tree is needed.
+ */
+internal class DailyHistoryCopies private constructor(
+    private val owner: String, private val store: String, private val tree: Uri,
+    private val files: Map<Uri, HistoryReceipt>, val revision: Long,
+) {
+    val count get() = files.size
+
+    fun selection(all: Boolean) = HistorySelection(owner, HistoryAction.Import, store = store,
+        copies = files.keys.take(if (all) count else 1), daily = this)
+
+    fun current(request: HistorySelection) =
+        request.daily === this && request.owner == owner && request.store == store &&
+            request.action == HistoryAction.Import && !request.toPhone && request.uri == null &&
+            request.copies.size in 1..count && request.copies.all { it in files } &&
+            AutomaticHistory.revision.value == revision
+
+    fun requireAccess(request: HistorySelection, resolver: ContentResolver) {
+        check(current(request) && resolver.hasHistoryGrant(tree))
+    }
+
+    fun label(uri: Uri) = files.getValue(uri).name
+    fun matches(uri: Uri, checked: CheckedHistory) = files[uri]?.let { checked.matches(it.digest) } == true
+    override fun toString() = "DailyHistoryCopies(redacted)"
+
+    companion object {
+        fun from(plan: HistoryPlan, store: String, revision: Long): DailyHistoryCopies? {
+            if (plan.receipts.isEmpty()) return null
+            val tree = Uri.parse(plan.folder)
+            val root = historyFolder(tree)
+            val files = plan.receipts.associate { receipt ->
+                val uri = Uri.parse(receipt.document)
+                require(uri != root && uri == DocumentsContract.buildDocumentUriUsingTree(
+                    tree, DocumentsContract.getDocumentId(uri)))
+                uri to HistoryReceipt(receipt.document, receipt.name, receipt.digest.copyOf())
+            }
+            return DailyHistoryCopies(plan.owner, store, tree, files, revision)
+        }
+    }
+}
+
 /** A matching worker ID and store must both be present before a cold start can connect to Matrix. */
 internal object AutomaticHistory {
     private val writes = Any()
@@ -115,15 +158,16 @@ internal object AutomaticHistory {
     @Volatile private var generation = 0L
 
     fun status(context: Context, store: HistoryPlanStore, owner: String): HistoryScheduleStatus {
-        val saved = synchronized(writes) { store.load() } ?: return HistoryScheduleStatus()
+        val (saved, revision) = synchronized(writes) { (store.load() ?: return HistoryScheduleStatus()) to updates.value }
         check(saved.owner == owner)
         val tree = Uri.parse(saved.folder)
         // A process death between saving the encrypted plan and scheduling work must be visible.
         val scheduled = WorkManager.getInstance(context).getWorkInfoById(saved.job)
             .get(5, TimeUnit.SECONDS)?.state?.isFinished == false
-        return HistoryScheduleStatus(true, saved.verifiedAt,
-            saved.failed || !scheduled || !context.contentResolver.hasHistoryGrant(tree),
-            saved.needsCleanup, tree.authority.orEmpty(), saved.receipts.firstOrNull()?.name, saved.archive != null)
+        val granted = context.contentResolver.hasHistoryGrant(tree)
+        return HistoryScheduleStatus(true, saved.verifiedAt, saved.failed || !scheduled || !granted,
+            saved.needsCleanup, tree.authority.orEmpty(), saved.receipts.firstOrNull()?.name, saved.archive != null,
+            if (granted) DailyHistoryCopies.from(saved, store.storeId, revision) else null)
     }
 
     fun requireWritable(context: Context, tree: Uri) {

@@ -2049,15 +2049,71 @@ class MatrixRepository internal constructor(
             code
         }
 
+    private suspend fun verificationRoom(c: Connection, roomId: String, peer: String): Pair<MessengerRoom, VerificationPair>? {
+        if (closed || connection !== c || !c.recoveryConfirmed || !c.blocksReady ||
+            !erasure.permitsSessionAccess() || state.value.userId != c.client.userId() ||
+            state.value.recovery != MessengerRecovery.Ready || peer in c.safety.policy.blocked || !isOtherLocalUser(c, peer))
+            return null
+        return c.client.getRoom(roomId)?.use { room ->
+            val info = room.roomInfo()
+            val pair = try {
+                verificationPair(info.joinedMembersCount, info.invitedMembersCount, info.activeServiceMembersCount)
+            } finally { info.destroy() }
+            if (pair == VerificationPair.Invalid || room.latestEncryptionState() != EncryptionState.ENCRYPTED) null
+            else roomSnapshot(c, room)?.let { it to pair }
+        }
+    }
+
+    private suspend fun startReview(c: Connection, roomId: String, peer: String): MessengerVerificationReview {
+        val (room, pair) = verificationRoom(c, roomId, peer)
+            ?: fail("Open a joined encrypted conversation with this contact first.")
+        val review = MessengerVerificationReview.start(c.client.userId(), peer, room, sdkContactCode(c, peer, false))
+            ?: fail("Check both account keys in Contact security code before verifying.")
+        if (pair == VerificationPair.Joined) return review
+
+        // ACTIVE in Matrix includes invitations. The peer may have accepted
+        // while this SDK still lists one invite. Never start SAS on that alone.
+        val pending = c.incoming
+        val ready = withTimeoutOrNull(4_000L) {
+            var membership = pair
+            while (membership == VerificationPair.Joining) {
+                delay(200)
+                val (fresh, latest) = verificationRoom(c, roomId, peer) ?: return@withTimeoutOrNull false
+                if (c.review != null || c.incoming !== pending || (pending == null && state.value.selectedRoomId != roomId) ||
+                    !review.current(c.client.userId(), fresh, sdkContactCode(c, peer, false))) return@withTimeoutOrNull false
+                membership = latest
+            }
+            membership == VerificationPair.Joined
+        }
+        if (ready != true) fail("Wait for this contact to join, then check their identity and try again.")
+        return review
+    }
+
+    // Check the SDK's current local identities under the operation gate. No new
+    // directory queries, signatures or comparison records are created here.
+    private suspend fun reviewCurrent(c: Connection, review: MessengerVerificationReview): Boolean =
+        try {
+            val room = verificationRoom(c, review.roomId, review.peer)
+            room != null && room.second == VerificationPair.Joined &&
+                review.current(c.client.userId(), room.first, sdkContactCode(c, review.peer, false)) &&
+                !c.verification.activeRequestIsCancelled()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { false }
+
+    private suspend fun stopReview(c: Connection) {
+        // Revoke the local action even when the remote cancellation cannot be delivered.
+        finishVerification(c, MessengerVerificationStage.Failed)
+        try { c.verification.cancelVerification() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* A late callback cannot restore the discarded review. */ }
+    }
+
     suspend fun beginVerification(): Unit = operation(Unit, "Could not start verification.") {
         val c = requireConnection()
         val selected = state.value.selectedRoom
         val peer = selected?.peerId ?: fail("Open a conversation before verifying its contact.")
-        if (!selected.encrypted || selected.membership != MessengerMembership.Joined) {
-            fail("Open a joined encrypted conversation before verifying its contact.")
-        }
-        if (c.verificationPeer != null) fail("Finish or cancel the current verification first.")
-        c.verificationPeer = peer
+        if (c.review != null || c.incoming != null) fail("Finish or cancel the current verification first.")
+        c.review = startReview(c, selected.id, peer)
         mutableState.update { it.copy(verification = MessengerVerification(peer, MessengerVerificationStage.Waiting)) }
         try {
             c.verification.requestPeerDeviceVerification(peer)
@@ -2067,62 +2123,83 @@ class MatrixRepository internal constructor(
         }
     }
 
-    suspend fun acceptVerification(): Unit = operation(Unit, "Could not accept the verification request.") {
-        val c = requireConnection()
-        val incoming = c.incoming ?: fail("No verification request is pending.")
-        if (state.value.rooms.none { it.peerId == incoming.userId && it.encrypted && it.membership == MessengerMembership.Joined }) {
-            fail("Open a joined encrypted conversation with this contact first.")
+    suspend fun acceptVerification() = acceptVerification(state.value.verification)
+
+    internal suspend fun acceptVerification(displayed: MessengerVerification?): Unit =
+        operation(Unit, "Could not accept the verification request.") {
+            val c = requireConnection()
+            val screen = state.value
+            if (displayed !== screen.verification || displayed?.stage != MessengerVerificationStage.Incoming)
+                return@operation
+            val incoming = c.incoming ?: fail("No verification request is pending.")
+            if (c.review != null || incoming.userId != displayed.userId) return@operation
+            val contact = screen.rooms.filter { it.peerId == incoming.userId && it.encrypted && !it.isGroup &&
+                !it.selfNotes && it.membership == MessengerMembership.Joined }
+            val room = contact.firstOrNull { it.id == screen.selectedRoomId } ?: contact.firstOrNull()
+                ?: fail("Open a joined encrypted conversation with this contact first.")
+            c.review = startReview(c, room.id, incoming.userId)
+            c.incoming = null
+            mutableState.update {
+                it.copy(verification = MessengerVerification(incoming.userId, MessengerVerificationStage.Waiting))
+            }
+            try {
+                c.verification.acknowledgeVerificationRequest(incoming.userId, incoming.flowId)
+                c.verification.acceptVerificationRequest()
+            } catch (e: Exception) {
+                finishVerification(c, MessengerVerificationStage.Failed)
+                throw e
+            }
         }
-        c.verificationPeer = incoming.userId
-        c.incoming = null
-        mutableState.update {
-            it.copy(verification = MessengerVerification(incoming.userId, MessengerVerificationStage.Waiting))
+
+    suspend fun confirmVerification() = confirmVerification(state.value.verification)
+
+    internal suspend fun confirmVerification(displayed: MessengerVerification?): Unit =
+        operation(Unit, "Could not confirm verification.") {
+            val c = requireConnection()
+            val review = c.review ?: return@operation
+            // An earlier dialog's callback must never act on a replacement request.
+            if (displayed !== state.value.verification || displayed?.stage != MessengerVerificationStage.Compare)
+                return@operation
+            if (!reviewCurrent(c, review) || !review.approve(displayed, state.value.verification)) {
+                stopReview(c)
+                return@operation
+            }
+            mutableState.update {
+                it.copy(verification = MessengerVerification(review.peer, MessengerVerificationStage.Waiting))
+            }
+            try {
+                c.verification.approveVerification()
+            } catch (e: Exception) {
+                finishVerification(c, MessengerVerificationStage.Failed)
+                throw e
+            }
         }
-        try {
-            c.verification.acknowledgeVerificationRequest(incoming.userId, incoming.flowId)
-            c.verification.acceptVerificationRequest()
-        } catch (e: Exception) {
+
+    suspend fun rejectVerification() = rejectVerification(state.value.verification)
+
+    internal suspend fun rejectVerification(displayed: MessengerVerification?): Unit =
+        operation(Unit, "Could not reject the verification codes.") {
+            val c = requireConnection()
+            if (displayed !== state.value.verification || displayed?.stage != MessengerVerificationStage.Compare ||
+                c.review?.peer != displayed.userId) return@operation
             finishVerification(c, MessengerVerificationStage.Failed)
-            throw e
+            c.verification.declineVerification()
         }
-    }
 
-    suspend fun confirmVerification(): Unit = operation(Unit, "Could not confirm verification.") {
-        val c = requireConnection()
-        val verification = state.value.verification
-        if (verification?.stage != MessengerVerificationStage.Compare || c.verificationPeer != verification.userId) {
-            fail("Compare the verification symbols on both devices first.")
-        }
-        mutableState.update {
-            it.copy(verification = MessengerVerification(verification.userId, MessengerVerificationStage.Waiting))
-        }
-        try {
-            c.verification.approveVerification()
-        } catch (e: Exception) {
-            finishVerification(c, MessengerVerificationStage.Failed)
-            throw e
-        }
-    }
+    suspend fun cancelVerification() = cancelVerification(state.value.verification)
 
-    suspend fun rejectVerification(): Unit = operation(Unit, "Could not reject the verification codes.") {
-        val c = requireConnection()
-        val verification = state.value.verification
-        if (verification?.stage != MessengerVerificationStage.Compare || c.verificationPeer != verification.userId) {
-            fail("There are no verification codes to compare.")
+    internal suspend fun cancelVerification(displayed: MessengerVerification?): Unit =
+        operation(Unit, "Could not cancel verification.") {
+            val c = requireConnection()
+            if (displayed !== state.value.verification) return@operation
+            val pending = c.incoming
+            val active = c.review != null
+            c.incoming = null
+            c.review = null
+            mutableState.update { it.copy(verification = null) }
+            if (pending != null) c.verification.acknowledgeVerificationRequest(pending.userId, pending.flowId)
+            if (pending != null || active) c.verification.cancelVerification()
         }
-        c.verification.declineVerification()
-        finishVerification(c, MessengerVerificationStage.Failed)
-    }
-
-    suspend fun cancelVerification(): Unit = operation(Unit, "Could not cancel verification.") {
-        val c = requireConnection()
-        val pending = c.incoming
-        if (pending != null) c.verification.acknowledgeVerificationRequest(pending.userId, pending.flowId)
-        if (pending != null || c.verificationPeer != null) c.verification.cancelVerification()
-        c.incoming = null
-        c.verificationPeer = null
-        mutableState.update { it.copy(verification = null) }
-    }
 
     fun clearError() {
         mutableState.update { it.copy(error = null) }
@@ -2433,6 +2510,8 @@ class MatrixRepository internal constructor(
                         messages = emptyList(), verification = null)
                 }
                 if (previous == MessengerRecovery.Ready) {
+                    c.review = null
+                    c.incoming = null
                     closeTimeline()
                     updateBackgroundSubscriptions(c, emptyList())
                 }
@@ -2486,6 +2565,13 @@ class MatrixRepository internal constructor(
             }.sortedWith(compareByDescending<MessengerRoom> { it.pinned }.thenBy { it.title.lowercase() }.thenBy { it.id })
         } finally {
             all.forEach(Room::close)
+        }
+        // Discard a comparison that no longer belongs to the two identities on
+        // screen. A return to the old key must not revive a dismissed challenge.
+        c.review?.takeIf { state.value.verification?.stage == MessengerVerificationStage.Compare }?.let { review ->
+            val currentRoom = visible.firstOrNull { it.id == review.roomId }
+            if (currentRoom == null || !review.current(c.client.userId(), currentRoom,
+                    sdkContactCode(c, review.peer, false))) stopReview(c)
         }
         val current = opened
         val selectedRoom = visible.firstOrNull { it.id == state.value.selectedRoomId }
@@ -4304,7 +4390,7 @@ class MatrixRepository internal constructor(
             val peer = details.senderProfile.userId
             val request = IncomingVerification(peer, details.flowId)
             then {
-                if (peer !in c.safety.policy.blocked && c.verificationPeer == null && c.incoming == null && isOtherLocalUser(c, peer) &&
+                if (peer !in c.safety.policy.blocked && c.review == null && c.incoming == null && isOtherLocalUser(c, peer) &&
                     state.value.rooms.any { it.peerId == peer && it.encrypted && it.membership == MessengerMembership.Joined }
                 ) {
                     c.incoming = request
@@ -4313,8 +4399,8 @@ class MatrixRepository internal constructor(
             }
         }
 
-        override fun didAcceptVerificationRequest() = then {
-            if (c.verificationPeer != null) c.verification.startSasVerification()
+        override fun didAcceptVerificationRequest() = forReview {
+            c.verification.startSasVerification()
         }
 
         override fun didStartSasVerification() = Unit
@@ -4328,24 +4414,32 @@ class MatrixRepository internal constructor(
             } finally {
                 data.destroy()
             }
-            then {
-                c.verificationPeer?.let { peer ->
-                    mutableState.update {
-                        it.copy(verification = MessengerVerification(peer, MessengerVerificationStage.Compare, symbols, numbers))
-                    }
+            forReview { review ->
+                val challenge = MessengerVerification(review.peer, MessengerVerificationStage.Compare, symbols, numbers)
+                if (!reviewCurrent(c, review)) stopReview(c)
+                else when (review.observe(challenge)) {
+                    ChallengeUpdate.Display -> mutableState.update { it.copy(verification = challenge) }
+                    ChallengeUpdate.Repeat -> Unit
+                    ChallengeUpdate.Reject -> stopReview(c)
                 }
             }
         }
 
-        override fun didFail() = then { finishVerification(c, MessengerVerificationStage.Failed) }
-        override fun didCancel() = then {
-            if (c.incoming == null && c.verificationPeer != null && c.verification.activeRequestIsCancelled()) {
-                finishVerification(c, MessengerVerificationStage.Failed)
-            }
+        override fun didFail() = forReview { finishVerification(c, MessengerVerificationStage.Failed) }
+        override fun didCancel() = forReview {
+            if (c.verification.activeRequestIsCancelled()) finishVerification(c, MessengerVerificationStage.Failed)
         }
-        override fun didFinish() = then {
-            finishVerification(c, MessengerVerificationStage.Done)
+        override fun didFinish() = forReview { review ->
+            val complete = review.approved && reviewCurrent(c, review)
+            finishVerification(c, if (complete) MessengerVerificationStage.Done else MessengerVerificationStage.Failed)
             refresh(c)
+        }
+
+        // A callback that was queued for a previous request must not act on a
+        // new one, including a repeat request for the same contact.
+        private fun forReview(action: suspend (MessengerVerificationReview) -> Unit) {
+            val request = c.review ?: return
+            then { if (c.review === request) action(request) }
         }
 
         private fun then(action: suspend () -> Unit) {
@@ -4365,8 +4459,8 @@ class MatrixRepository internal constructor(
     }
 
     private fun finishVerification(c: Connection, stage: MessengerVerificationStage) {
-        val peer = c.verificationPeer ?: c.incoming?.userId ?: return
-        c.verificationPeer = null
+        val peer = c.review?.peer ?: c.incoming?.userId ?: return
+        c.review = null
         c.incoming = null
         mutableState.update { it.copy(verification = MessengerVerification(peer, stage)) }
     }
@@ -4480,8 +4574,8 @@ class MatrixRepository internal constructor(
         }
         incomingCalls.retainOnly(rooms)
         groupInvitations.retainOnly(rooms)
-        if (c.verificationPeer in next.blocked || c.incoming?.userId in next.blocked) {
-            c.verificationPeer = null
+        if (c.review?.peer in next.blocked || c.incoming?.userId in next.blocked) {
+            c.review = null
             c.incoming = null
             mutableState.update { it.copy(verification = null) }
         }
@@ -4868,7 +4962,7 @@ class MatrixRepository internal constructor(
         @Volatile var nextBlockRead = 0L
         var blockRevision = 0L
         var roomWatch: Job? = null
-        var verificationPeer: String? = null
+        @Volatile var review: MessengerVerificationReview? = null
         var incoming: IncomingVerification? = null
     }
 

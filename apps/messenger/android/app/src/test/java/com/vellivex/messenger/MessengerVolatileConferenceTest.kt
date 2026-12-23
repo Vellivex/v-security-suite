@@ -171,6 +171,46 @@ class MessengerVolatileConferenceTest {
         assertEquals(0, result.getJSONObject("response").getJSONArray("events").length())
     }
 
+    @Test fun bothDriverPathsKeepMembershipButOmitCurrentAndPreviousProfileData() {
+        fun entry(type: String, content: JSONObject, key: String = "") = JSONObject()
+            .put("type", type).put("room_id", room).put("sender", peer.user).put("state_key", key)
+            .put("event_id", "\$event").put("origin_server_ts", 123L)
+            .put("unsigned", JSONObject().put("prev_content", JSONObject().put("displayname", "private-before")))
+            .put("content", content.put("unknown", "private-extra"))
+        val member = entry("m.room.member", JSONObject().put("membership", "join")
+            .put("displayname", "private-label").put("avatar_url", "mxc://private-avatar")
+            .put("reason", "private-reason").put("invite_room_state", JSONArray().put("private-invite")), peer.user)
+        val original = JSONArray().put(member)
+            .put(entry("m.room.name", JSONObject().put("name", "private-title")))
+            .put(entry("m.room.encryption", JSONObject().put("algorithm", "m.megolm.v1.aes-sha2")))
+            .put(entry("m.room.create", JSONObject().put("room_version", "11").put("creator", peer.user)
+                .put("predecessor", JSONObject().put("room_id", "private-predecessor"))))
+            .put(entry("m.room.member", JSONObject().put("membership", JSONObject().put("bad", "private")), peer.user))
+        for (push in listOf(true, false)) {
+            val field = if (push) "state" else "events"
+            val data = JSONObject().put(field, original)
+            val envelope = if (push) JSONObject().put("action", "update_state").put("data", data)
+                else JSONObject().put("action", "org.matrix.msc2876.read_events").put("response", data)
+            adapter.filterDriver(envelope)
+            val rows = data.getJSONArray(field)
+            assertEquals(4, rows.length())
+            assertFalse(envelope.toString().contains("private"))
+            val row = rows.getJSONObject(0)
+            assertEquals(peer.user, row.getString("state_key"))
+            assertEquals(peer.user, row.getString("sender"))
+            assertEquals("\$event", row.getString("event_id"))
+            assertEquals(123L, row.getLong("origin_server_ts"))
+            assertEquals(1, row.getJSONObject("content").length())
+            assertEquals("join", row.getJSONObject("content").getString("membership"))
+            assertEquals(PRIVATE_GROUP_NAME, rows.getJSONObject(1).getJSONObject("content").getString("name"))
+            assertEquals("m.megolm.v1.aes-sha2", rows.getJSONObject(2).getJSONObject("content").getString("algorithm"))
+            assertEquals("11", rows.getJSONObject(3).getJSONObject("content").getString("room_version"))
+            assertEquals(peer.user, rows.getJSONObject(3).getJSONObject("content").getString("creator"))
+            assertTrue(member.has("unsigned"))
+            assertEquals("private-label", member.getJSONObject("content").getString("displayname"))
+        }
+    }
+
     @Test fun localEchoCannotForgeALeaseAndIsBoundToTheExactRoomDeviceAndTransport() {
         denied(reply(issued = false))
         denied(reply(leaving = true))

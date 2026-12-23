@@ -115,6 +115,7 @@ class MessengerLocalSynapseTest {
             assertTrue(alice.contactCode(aliceUserId, roomId, aliceUserId) == null)
 
             compareSas(alice, bob, "first attempt")
+            val rejected = checkNotNull(alice.state.value.verification)
             // Model one participant reporting a mismatch after reaching the actual SDK comparison state.
             bob.rejectVerification()
             awaitState(alice, "Alice's rejected comparison") {
@@ -127,6 +128,12 @@ class MessengerLocalSynapseTest {
             assertFalse("Bob can send after a rejected SAS", bob.sendMessage(refusedAfterMismatch))
 
             compareSas(bob, alice, "fresh reverse-direction attempt after rejection")
+            // A delayed tap from an old dialog cannot confirm or cancel this new SDK request.
+            val fresh = checkNotNull(alice.state.value.verification)
+            alice.confirmVerification(rejected)
+            alice.cancelVerification(rejected)
+            assertTrue("A stale tap changed the new review", alice.state.value.verification === fresh)
+            assertFalse(alice.state.value.canSend)
             confirmSas(alice, bob)
             awaitState(alice, "Alice's verified room") { it.canSend && it.selectedRoom?.peerVerified == true }
             val checkedRoom = requireNotNull(awaitState(alice, "Automatic local contact check") {
