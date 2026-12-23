@@ -1,375 +1,961 @@
-name: Vellivex Messenger alpha checks
-
+name: Messenger Alpha45 migration restart checks
 on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
   push:
-    branches: [main, feat/vellivex-messenger-alpha]
-    paths:
-      - 'apps/messenger/**'
-      - '.github/workflows/messenger-android.yml'
-
-permissions: {}
-
-concurrency:
-  group: messenger-alpha-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  # A new source push replaces obsolete checks; a delayed PR event must not cancel that push.
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
+    branches: [qa/messenger-alpha45-migration-restarts]
+permissions:
+  contents: read
 env:
-  CHECK_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-  MATRIX_RUST_VERSION: '1.96.0'
-  MATRIX_CARGO_NDK_VERSION: '4.1.2'
-  MATRIX_ANDROID_NDK_VERSION: '29.0.14206865'
+  PRODUCT_COMMIT: "ccfc97ca7d5b001f198fb6776b0272b62ba5a3bc"
 
 jobs:
-  matrix-native:
+  build:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/qa/messenger-alpha45-migration-restarts'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-linux-android, x86_64-linux-android]
-    env:
-      NATIVE_TARGET: ${{ matrix.target }}
+    timeout-minutes: 35
     steps:
-      - name: Fetch public source without repository credentials
+      - name: Fetch the exact Vellivex source commit
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
           git init .
           git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
+          git fetch --depth=4 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Restore matching Matrix native output
-        id: native-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: messenger-matrix-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('apps/messenger/sdk/build.sh', 'apps/messenger/sdk/sources.json', 'apps/messenger/sdk/peer-device-verification.patch') }}
-      - name: Compile the pinned Matrix SDK for ${{ matrix.target }}
-        id: native
-        if: steps.native-cache.outputs.cache-hit != 'true'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/messenger-android.yml"
+          test "$(git rev-parse HEAD^^{tree})" = "137703bcc39ed472eabeb930dcd6e11e815ebbb5"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/messenger-android.yml'
+          git checkout --detach "$PRODUCT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_COMMIT"
+          test "$(git show -s --format='%an|%ae|%cn|%ce')" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          echo "CHECK_SHA=$PRODUCT_COMMIT" >> "$GITHUB_ENV"
+      - name: Exercise local group membership and messaging migration on Android without network permission
         shell: bash
         run: |
           set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          rustup toolchain install "$MATRIX_RUST_VERSION" --profile minimal --no-self-update
-          rustup target add --toolchain "$MATRIX_RUST_VERSION" "$NATIVE_TARGET"
-          cargo "+$MATRIX_RUST_VERSION" install --locked --version "$MATRIX_CARGO_NDK_VERSION" cargo-ndk
-          export RUSTUP_TOOLCHAIN="$MATRIX_RUST_VERSION"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          rm -rf -- "$RUNNER_TEMP/messenger-native"
-          mkdir -p "$RUNNER_TEMP/messenger-native" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --native-only --target "$NATIVE_TARGET" \
-            --output-dir "$RUNNER_TEMP/messenger-native" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/$NATIVE_TARGET.log"
-      - name: Share the native SDK build output with packaging
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-${{ matrix.target }}-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
-      - name: Cache the successful Matrix native output
-        if: steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/messenger-native
-          key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Retain the native SDK build log
-        if: ${{ !cancelled() && steps.native.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-native-log-${{ matrix.target }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/${{ matrix.target }}.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  matrix-sdk:
-    needs: matrix-native
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      aar_id: ${{ steps.upload-sdk.outputs.artifact-id }}
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the arm64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-aarch64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/aarch64-linux-android
-          digest-mismatch: error
-      - name: Download the x86-64 native SDK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: messenger-native-x86_64-linux-android-${{ env.CHECK_SHA }}
-          path: ${{ runner.temp }}/messenger-native/x86_64-linux-android
-          digest-mismatch: error
-      - name: Generate SDK bindings and package both native libraries
-        id: package
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platforms;android-34' "ndk;$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$MATRIX_ANDROID_NDK_VERSION"
-          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
-          export VELLIVEX_SDK_BUILD_DIR="$RUNNER_TEMP/messenger-sdk-work"
-          bundle="$RUNNER_TEMP/messenger-sdk"
-          mkdir -p "$bundle" "$RUNNER_TEMP/messenger-sdk-logs"
-          bash apps/messenger/sdk/build.sh --assemble-from "$RUNNER_TEMP/messenger-native" \
-            --output "$bundle/vellivex-matrix-sdk.aar" \
-            2>&1 | tee "$RUNNER_TEMP/messenger-sdk-logs/assemble.log"
-          cd -- "$bundle"
-          unzip -tq vellivex-matrix-sdk.aar
-          sha256sum --check --strict vellivex-matrix-sdk.aar.sha256
-          test -s vellivex-matrix-sdk.aar.provenance.json
-          printf '%s\n' "$CHECK_SHA" > source-commit.txt
-      - name: Upload the complete Matrix SDK AAR for reuse
-        id: upload-sdk
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - name: Require the SDK artifact ID
-        shell: bash
-        env:
-          SDK_ARTIFACT_ID: ${{ steps.upload-sdk.outputs.artifact-id }}
-        run: '[[ "$SDK_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
-      - name: Retain the SDK packaging log
-        if: ${{ !cancelled() && steps.package.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-matrix-sdk-assembly-log-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/messenger-sdk-logs/assemble.log
-          if-no-files-found: warn
-          retention-days: 7
-
-  android-build:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Install Android platform and build tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          javac -version
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platform-tools' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
-          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
-      - name: Check debug and release builds and assemble the universal Messenger APK
-        working-directory: apps/messenger/android
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
-          ./gradlew --no-daemon --console=plain "-PmatrixSdkAar=$sdk_bundle/vellivex-matrix-sdk.aar" \
-            -PmessengerUniversalApk=true -PmessengerProductionServerUrl=https://messenger.vellivex.com \
-            testReleaseUnitTest lintRelease assembleRelease
-      - name: Retain unsigned universal APK for offline release signing
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vellivex-messenger-unsigned-universal-${{ env.CHECK_SHA }}
-          path: apps/messenger/android/app/build/outputs/apk/release/app-release-unsigned.apk
-          if-no-files-found: error
-          retention-days: 3
-
-  backend-test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install pinned Synapse dependency and run backend unit tests
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          python3.12 -m venv .venv
-          . .venv/bin/activate
-          python -m pip install -r requirements.txt
-          python -m unittest discover -s tests -p 'test_*.py'
-      - name: Exercise email login through loopback Synapse
-        shell: bash
-        working-directory: apps/messenger/server
-        run: |
-          set -euo pipefail
-          state_dir=$(mktemp -d)
-          .venv/bin/python dev_server.py \
-            --state-dir "$state_dir" --port 8008 --mailbox-port 8025 &
-          server_pid=$!
+          umask 077
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          platform="$ANDROID_HOME/platforms/android-36/android.jar"
+          src="$PWD/apps/messenger/android/app/src/main/java/com/vellivex/messenger"
+          work=$(mktemp -d "$RUNNER_TEMP/vx-conversation-XXXXXXXX")
           cleanup() {
-            kill "$server_pid" 2>/dev/null || true
-            wait "$server_pid" || true
-            rm -rf -- "$state_dir"
+            if [[ -n "$emulator_pid" ]]; then kill "$emulator_pid" 2>/dev/null || true; fi
+            rm -rf -- "$work"
           }
+          emulator_pid=""
           trap cleanup EXIT
-          curl --noproxy '*' --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
-            --max-time 3 http://127.0.0.1:8008/_matrix/client/versions >/dev/null
-          .venv/bin/python tests/smoke.py --port 8008 --mailbox-port 8025 \
-            --mailbox-key-file "$state_dir/mailbox-key"
+          cd "$work"
+          mkdir kotlin inputs dex
+          export VX_SOURCE="$src"
+          download() {
+            local path=$1 digest=$2 target=$3
+            curl -qfsSL --retry 3 --max-time 180 -o "$target" "$path"
+            printf '%s  %s\n' "$digest" "$target" | sha256sum --check --status
+          }
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/annotations/23.0.0/annotations-23.0.0.jar' 7b0f19724082cbfcbc66e5abea2b9bc92cf08a1ea11e191933ed43801eb3cd05 inputs/annotations-23.0.0.jar
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/2.2.21/kotlin-compiler-embeddable-2.2.21.jar' 9588fa696ac5507af764fd5660df6894185e12704ec1bc3f5cb772af4987f295 inputs/kotlin-compiler-embeddable-2.2.21.jar
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-daemon-embeddable/2.2.21/kotlin-daemon-embeddable-2.2.21.jar' 91c0673c22e44b054ae0314d323860ebe1f3aff3f0ebc74fff82c4733dde09be inputs/kotlin-daemon-embeddable-2.2.21.jar
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-reflect/1.6.10/kotlin-reflect-1.6.10.jar' 3277ac102ae17aad10a55abec75ff5696c8d109790396434b496e75087854203 inputs/kotlin-reflect-1.6.10.jar
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-script-runtime/2.2.21/kotlin-script-runtime-2.2.21.jar' 2b1519b427b514d1536c1b425674b03fe914af637924028e9959c6625442df51 inputs/kotlin-script-runtime-2.2.21.jar
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.2.21/kotlin-stdlib-2.2.21.jar' 6558a3d233da56a20934b32159f9db5f86ed5816ef098f78a2c223dc6abb79dd inputs/kotlin-stdlib-2.2.21.jar
+          download 'https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar' 5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd inputs/kotlinx-coroutines-core-jvm-1.10.2.jar
+          download 'https://build-artifacts.signal.org/libraries/maven/org/signal/libsignal-client/0.110.0/libsignal-client-0.110.0.jar' '00dfa25701212d82dae1e9f42341a856190d9316e36433124dcacedfe28854e8' client.jar
+          download 'https://build-artifacts.signal.org/libraries/maven/org/signal/libsignal-android/0.110.0/libsignal-android-0.110.0.aar' 'e1befd95c7f77a991d0b39238348d12f16b74530bafb376d6add9b4070c5e73d' android.aar
+          download 'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/1aa691352a5e0c215210dfc9a3c2f2078639dc91/android-release-support/maven/org/rustls/rustls-platform-verifier/0.2.0/rustls-platform-verifier-0.2.0.aar' aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b rustls.aar
+          cat > kotlin/SessionCompatibility.kt <<'KOTLIN'
+          package com.vellivex.messenger
+          // Synthetic local functional compatibility check only. No application keys or transport.
+          // SPDX-License-Identifier: AGPL-3.0-only
+          import org.signal.libsignal.protocol.*
+          import org.signal.libsignal.protocol.ecc.ECKeyPair
+          import org.signal.libsignal.protocol.kem.KEMKeyPair
+          import org.signal.libsignal.protocol.kem.KEMKeyType
+          import org.signal.libsignal.protocol.message.*
+          import org.signal.libsignal.protocol.state.*
+          import org.signal.libsignal.protocol.state.impl.InMemorySignalProtocolStore
+          import java.util.UUID
 
-  deployment-smoke:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Install encrypted backup tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y age
-      - name: Exercise private deployment and encrypted restore with disposable Docker volumes
-        shell: bash
-        run: python3 apps/messenger/server/tests/deploy_smoke.py
+          private typealias Store = InMemorySignalProtocolStore
 
-  android-integration:
-    needs: matrix-sdk
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - name: Fetch public source without repository credentials
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CHECK_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git init .
-          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth=1 origin "$CHECK_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Use the public Maven Central mirror for verification
-        run: install -D -m 0644 apps/messenger/scripts/ci-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/vellivex-central.gradle"
-      - name: Download the SDK AAR from this workflow
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.matrix-sdk.outputs.aar_id }}
-          path: ${{ runner.temp }}/messenger-sdk
-          merge-multiple: true
-          digest-mismatch: error
-      - name: Enable hardware acceleration on the hosted runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -c /dev/kvm ]]; then
-            echo '::error::This runner has no KVM device for the Android integration test.'
-            exit 1
-          fi
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            sudo chown "$(id -u):$(id -g)" /dev/kvm
-            sudo chmod u+rw /dev/kvm
-          fi
-      - name: Install the local virtual audio backend
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg pulseaudio pulseaudio-utils
-      - name: Run native production HTTPS and local Synapse instrumentation
-        id: instrumentation
-        shell: bash
-        run: |
-          set -euo pipefail
-          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          sdk_bundle="$RUNNER_TEMP/messenger-sdk"
-          test "$(<"$sdk_bundle/source-commit.txt")" = "$CHECK_SHA"
-          (cd -- "$sdk_bundle" && sha256sum --check --strict vellivex-matrix-sdk.aar.sha256)
-          export ORG_GRADLE_PROJECT_matrixSdkAar="$sdk_bundle/vellivex-matrix-sdk.aar"
-          bash apps/messenger/scripts/run-android-integration.sh "$RUNNER_TEMP/messenger-evidence"
-      - name: Upload Android test reports and the empty-onboarding screenshot
-        if: ${{ !cancelled() && steps.instrumentation.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: messenger-android-test-evidence-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/messenger-evidence/MessengerProductionHttpsTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerChatLayoutTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingSmokeTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerSavedSessionTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockSettingsFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAppLockStoreTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNotificationPreferencesTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCallWebViewTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerMediaUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerAttachmentGalleryTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerNearbyTextTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerCipherRelayTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerGroupSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLockedMediaOpenTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUiTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerErasureTransportTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyDeviceTest*.log
-            ${{ runner.temp }}/messenger-evidence/MessengerEmergencyUninstall.log
-            ${{ runner.temp }}/messenger-evidence/MessengerLocalSynapseTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingFlowTest.log
-            ${{ runner.temp }}/messenger-evidence/MessengerOnboardingRestartTest.log
-            ${{ runner.temp }}/messenger-evidence/vellivex-alpha-onboarding.png
-          if-no-files-found: warn
-          retention-days: 7
+          internal fun bundle(store: Store): PreKeyBundle {
+              val pair = store.identityKeyPair
+              val signed = ECKeyPair.generate()
+              val oneTime = ECKeyPair.generate()
+              val kem = KEMKeyPair.generate(KEMKeyType.KYBER_1024)
+              val capture = System.currentTimeMillis()
+              val ecSignature = pair.privateKey.calculateSignature(signed.publicKey.serialize())
+              val kemSignature = pair.privateKey.calculateSignature(kem.publicKey.serialize())
+              store.storePreKey(1, PreKeyRecord(1, oneTime))
+              store.storeSignedPreKey(2, SignedPreKeyRecord(2, capture, signed, ecSignature))
+              store.storeKyberPreKey(3, KyberPreKeyRecord(3, capture, kem, kemSignature))
+              return PreKeyBundle(store.localRegistrationId, 1, 1, oneTime.publicKey, 2, signed.publicKey,
+                  ecSignature, pair.publicKey, 3, kem.publicKey, kemSignature)
+          }
+
+          private fun reopenEstablished(store: Store, peer: SignalProtocolAddress): Store {
+              val replacement = Store(IdentityKeyPair(store.identityKeyPair.serialize()), store.localRegistrationId)
+              replacement.saveIdentity(peer, requireNotNull(store.getIdentity(peer)))
+              replacement.storeSession(peer, SessionRecord(store.loadSession(peer).serialize()))
+              return replacement
+          }
+
+          fun checkSessions() {
+              val a = SignalProtocolAddress(UUID.randomUUID().toString(), 1)
+              val b = SignalProtocolAddress(UUID.randomUUID().toString(), 1)
+              var sender = Store(IdentityKeyPair.generate(), 101)
+              var recipient = Store(IdentityKeyPair.generate(), 102)
+              sender.saveIdentity(b, recipient.identityKeyPair.publicKey)
+              recipient.saveIdentity(a, sender.identityKeyPair.publicKey)
+              SessionBuilder(sender, b, a).process(bundle(recipient))
+              val initial = SessionCipher(sender, a, b).encrypt("first".encodeToByteArray())
+              check(initial is PreKeySignalMessage)
+              val delivered = SessionCipher(recipient, b, a).decrypt(PreKeySignalMessage(initial.serialize()))
+              check(delivered.decodeToString() == "first" && !recipient.containsPreKey(1) && recipient.hasKyberPreKeyBeenUsed(3))
+              println("PASS signed hybrid prekey and first offline delivery")
+              var observed = 0
+              fun deliver(from: SessionCipher, to: SessionCipher, body: String) {
+                  val wire = SignalMessage(from.encrypt(body.encodeToByteArray()).serialize())
+                  if ((wire.pqRatchet?.size ?: 0) > 0) observed++
+                  check(to.decrypt(wire).decodeToString() == body)
+              }
+              repeat(100) { i ->
+                  deliver(SessionCipher(recipient, b, a), SessionCipher(sender, a, b), "reply $i")
+                  deliver(SessionCipher(sender, a, b), SessionCipher(recipient, b, a), "message $i")
+                  if (i == 49) {
+                      sender = reopenEstablished(sender, b)
+                      recipient = reopenEstablished(recipient, a)
+                  }
+              }
+              check(observed > 0)
+              println("PASS 200 replies across session serialization and reopen, PQ ratchet fields observed")
+              val pending = (0..7).map { SessionCipher(sender, a, b).encrypt("queue $it".encodeToByteArray()).serialize() }
+              for (i in listOf(2, 4, 1, 0, 3, 7, 6, 5)) {
+                  check(SessionCipher(recipient, b, a).decrypt(SignalMessage(pending[i])).decodeToString() == "queue $i")
+              }
+              println("PASS out of order delivery")
+              try {
+                  SessionBuilder(sender, b, a).process(bundle(Store(IdentityKeyPair.generate(), 103)))
+                  error("Fresh identity requires review")
+              } catch (_: UntrustedIdentityException) {
+                  println("PASS new device identity requires separate trust")
+              }
+          }
+          KOTLIN
+          cat > kotlin/GroupCompatibility.kt <<'KOTLIN'
+          package com.vellivex.messenger
+          // Synthetic membership and access-control compatibility, never live account data.
+          // SPDX-License-Identifier: AGPL-3.0-only
+          import org.signal.libsignal.protocol.ServiceId
+          import org.signal.libsignal.zkgroup.ServerSecretParams
+          import org.signal.libsignal.zkgroup.VerificationFailedException
+          import org.signal.libsignal.zkgroup.auth.*
+          import org.signal.libsignal.zkgroup.groups.*
+          import java.security.SecureRandom
+          import java.time.Instant
+          import java.time.temporal.ChronoUnit
+          import java.util.UUID
+
+          // This interface has no access to plain member IDs or the client's group master key.
+          private class Membership(private val verify: ServerZkAuthOperations, private val params: GroupPublicParams,
+              initial: List<UuidCiphertext>) {
+              private val members = initial.toMutableSet()
+              init { require(initial.size in 3..100 && members.size == initial.size) }
+
+              fun containsAt(proof: ByteArray, at: Instant): Boolean {
+                  val presentation = AuthCredentialPresentation(proof)
+                  try {
+                      verify.verifyAuthCredentialPresentation(params, presentation, at)
+                  } catch (_: VerificationFailedException) { return false }
+                  return presentation.uuidCiphertext in members
+              }
+
+              fun remove(ciphertext: UuidCiphertext) { check(members.remove(ciphertext)) }
+          }
+
+          fun checkMembership() {
+              val redemption = Instant.now().truncatedTo(ChronoUnit.DAYS)
+              val issuer = ServerSecretParams.generate()
+              val verifier = ServerZkAuthOperations(issuer)
+              val client = ClientZkAuthOperations(issuer.publicParams)
+              val group = GroupSecretParams.generate()
+              val cipher = ClientZkGroupCipher(group)
+              val restored = ClientZkGroupCipher(GroupSecretParams.deriveFromMasterKey(group.masterKey))
+              val random = SecureRandom()
+              val accounts = List(101) { ServiceId.Aci(UUID.randomUUID()) }
+              val roster = accounts.take(100).map { cipher.encrypt(it) }
+              val service = Membership(verifier, GroupPublicParams(group.publicParams.serialize()), roster)
+              val unrelated = GroupSecretParams.generate()
+              val other = Membership(verifier, unrelated.publicParams, accounts.take(100).map { ClientZkGroupCipher(unrelated).encrypt(it) })
+              val presentations = accounts.map { id ->
+                  val salt = ByteArray(32).also { random.nextBytes(it) }
+                  val response = verifier.issueAuthCredentialZkcWithoutPni(id, salt, redemption)
+                  val credential = client.receiveAuthCredentialWithoutPni(id, salt, redemption.epochSecond, response)
+                  client.createAuthCredentialPresentation(group, credential).serialize()
+              }
+              val now = redemption.plusSeconds(60)
+              check(presentations.map { service.containsAt(it, now) } == List(100) { true } + false)
+              check(roster.map { restored.decrypt(UuidCiphertext(it.serialize())) } == accounts.take(100))
+              println("PASS 100 encrypted membership credentials, client recovery, valid non-member denied")
+              check(!other.containsAt(presentations.first(), now))
+              check(!service.containsAt(presentations.first(), now.plus(5, ChronoUnit.DAYS)))
+              service.remove(roster.first())
+              check(!service.containsAt(presentations.first(), now))
+              check(service.containsAt(presentations[1], now))
+              println("PASS unrelated group, expired credential and removed member denied")
+              val next = GroupSecretParams.generate()
+              val rotated = ClientZkGroupCipher(next)
+              val nextGroup = Membership(verifier, next.publicParams, accounts.subList(1, 100).map { rotated.encrypt(it) })
+              check(!nextGroup.containsAt(presentations[1], now))
+              val name = "Synthetic group title".encodeToByteArray()
+              check(rotated.decryptBlob(rotated.encryptBlob(name)).contentEquals(name))
+              println("PASS new group requires fresh presentation, encrypted profile round trip")
+          }
+          KOTLIN
+          cat > kotlin/AndroidMigrationRecords.kt <<'KOTLIN'
+          // SPDX-License-Identifier: AGPL-3.0-only
+          // Local, single-installation persistence for the isolated migration runner.
+          // No fallback, key import, network access, automatic enrolment or recovery.
+          package com.vellivex.messenger
+
+          import android.content.Context
+          import android.security.keystore.KeyGenParameterSpec
+          import android.security.keystore.KeyProperties
+          import android.util.AtomicFile
+          import java.io.ByteArrayInputStream
+          import java.io.ByteArrayOutputStream
+          import java.io.DataInputStream
+          import java.io.DataOutputStream
+          import java.io.File
+          import java.io.RandomAccessFile
+          import java.security.KeyStore
+          import java.util.UUID
+          import javax.crypto.Cipher
+          import javax.crypto.KeyGenerator
+          import javax.crypto.SecretKey
+          import javax.crypto.spec.GCMParameterSpec
+
+          // Use one opaque local handle per already authenticated account and conversation.
+          // The caller must obtain this handle from a separate trusted installation record.
+          // An absent index MUST NOT cause enrolment. A second device needs a separate
+          // authenticated transfer of the high-water mark before it is allowed to send.
+          internal class AndroidMigrationRecords(
+              context: Context, handle: UUID, private val chat: ChatAddress,
+              private val checkpoint: (Int) -> Unit = {},
+          ) : MigrationRecords {
+              companion object {
+                  private val gate = Any()
+                  private const val VERSION = 1
+                  private const val MAX_BYTES = 2 * 1024 * 1024
+                  private const val MAX_DEVICES = 2000
+                  private const val MODE = "AES/GCM/NoPadding"
+              }
+
+              private val base = context.noBackupFilesDir
+              private val record = AtomicFile(File(base, "conversation-" + handle + ".bin"))
+              private val mutex = File(base, "conversation-" + handle + ".lock")
+              private val prefix = "com.vellivex.migration." + handle + "."
+              private val keyStore get() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+              private fun <T> locked(action: () -> T): T = synchronized(gate) {
+                  RandomAccessFile(mutex, "rw").use { file ->
+                      file.channel.lock().use { action() }
+                  }
+              }
+
+              private fun liveKeys(): List<String> = keyStore.aliases().toList().filter { it.startsWith(prefix) }
+
+              // The rotation deliberately fails closed. If Android kills the process after
+              // creation of the new key, two keys may exist. Neither record authorises a
+              // send until recovery has been performed. Only a fully committed record with
+              // a single remaining generation is eligible on process restart.
+              private fun createKey(alias: String): SecretKey {
+                  check(!keyStore.containsAlias(alias))
+                  return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                      init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .setKeySize(256).setRandomizedEncryptionRequired(true).build())
+                      generateKey()
+                  }
+              }
+
+              private fun DataOutputStream.field(v: String) {
+                  require(v.isNotBlank() && v.length <= 1024 && v.toByteArray().toString(Charsets.UTF_8) == v)
+                  writeUTF(v)
+              }
+              private fun DataInputStream.field(): String = readUTF().also { check(it.isNotBlank() && it.length <= 1024) }
+
+              private fun encode(row: ConversationRecord): ByteArray {
+                  require(row.chat == chat && row.approved().size in 2..MAX_DEVICES)
+                  val buffer = ByteArrayOutputStream()
+                  DataOutputStream(buffer).use { out ->
+                      out.writeInt(VERSION)
+                      out.field(chat.owner)
+                      out.field(chat.room)
+                      out.writeLong(row.revision)
+                      out.writeBoolean(row.format == SendFormat.Hybrid)
+                      val entries = row.approved().sortedWith(compareBy({ it.address.user }, { it.address.device }))
+                      check(entries.map { it.address }.toSet().size == entries.size)
+                      check(entries.any { it.address.user == chat.owner })
+                      check(entries.map { it.address.user }.toSet().size in 2..100)
+                      out.writeInt(entries.size)
+                      for (entry in entries) {
+                          out.field(entry.address.user)
+                          out.field(entry.address.device)
+                          out.field(entry.matrixKey)
+                          out.writeBoolean(entry.protocolKey != null)
+                          entry.protocolKey?.let { out.field(it) }
+                          check(buffer.size() <= MAX_BYTES - 28)
+                      }
+                  }
+                  return buffer.toByteArray()
+              }
+
+              private fun decode(clear: ByteArray): ConversationRecord =
+                  DataInputStream(ByteArrayInputStream(clear)).use { input ->
+                      check(input.readInt() == VERSION)
+                      check(ChatAddress(input.field(), input.field()) == chat)
+                      val revision = input.readLong()
+                      val format = if (input.readBoolean()) SendFormat.Hybrid else SendFormat.Matrix
+                      val count = input.readInt()
+                      check(count in 2..MAX_DEVICES)
+                      val items = List(count) {
+                          ReviewedIdentity(DeviceAddress(input.field(), input.field()), input.field(),
+                              if (input.readBoolean()) input.field() else null)
+                      }
+                      check(input.read() == -1 && items.map { it.address }.toSet().size == count)
+                      check(items.any { it.address.user == chat.owner } && items.map { it.address.user }.toSet().size in 2..100)
+                      ConversationRecord(chat, revision, format, items.toSet())
+                  }
+
+              private fun readCurrent(): ConversationRecord {
+                  val alias = liveKeys().single()
+                  val key = checkNotNull(keyStore.getKey(alias, null) as? SecretKey)
+                  val bytes = record.openRead().use { stream ->
+                      val size = stream.channel.size()
+                      check(size in 29L..MAX_BYTES.toLong())
+                      ByteArray(size.toInt()).also {
+                          DataInputStream(stream).readFully(it)
+                          check(stream.read() == -1)
+                      }
+                  }
+                  val cipher = Cipher.getInstance(MODE)
+                  cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
+                  cipher.updateAAD(alias.encodeToByteArray())
+                  val clear = cipher.doFinal(bytes, 12, bytes.size - 12)
+                  return try {
+                      decode(clear).also { check(prefix + it.revision == alias) }
+                  } finally { clear.fill(0) }
+              }
+
+              private fun same(a: ConversationRecord, b: ConversationRecord): Boolean =
+                  a.chat == b.chat && a.revision == b.revision && a.format == b.format && a.approved() == b.approved()
+
+              private fun write(row: ConversationRecord, old: ConversationRecord?): Boolean {
+                  val clear = encode(row)
+                  try {
+                      val alias = prefix + row.revision
+                      val cipher = Cipher.getInstance(MODE)
+                      cipher.init(Cipher.ENCRYPT_MODE, createKey(alias))
+                      checkpoint(1)
+                      check(cipher.iv.size == 12)
+                      cipher.updateAAD(alias.encodeToByteArray())
+                      val encrypted = cipher.doFinal(clear)
+                      val out = record.startWrite()
+                      try {
+                          out.write(cipher.iv)
+                          out.write(encrypted)
+                          out.fd.sync()
+                          record.finishWrite(out)
+                      } catch (error: Throwable) {
+                          record.failWrite(out)
+                          throw error
+                      }
+                      checkpoint(2)
+                      if (old != null) keyStore.deleteEntry(prefix + old.revision)
+                      checkpoint(3)
+                      return same(row, readCurrent())
+                  } finally { clear.fill(0) }
+              }
+
+              // The test runner provisions this once. Live account registration and the
+              // independent assurance that the chat has never been upgraded are out of scope.
+              fun provisionFixture(initial: VerifiedConversation): Boolean = try {
+                  locked {
+                      if (chat != initial.chat || !initial.current || initial.everyoneReady() ||
+                          liveKeys().isNotEmpty() || record.baseFile.exists() ||
+                          File(record.baseFile.path + ".bak").exists()) return@locked false
+                      write(ConversationRecord(chat, 0, SendFormat.Matrix, initial.roster()), null)
+                  }
+              } catch (_: Exception) { false }
+
+              override fun read(chat: ChatAddress): ConversationRecord? = try {
+                  if (chat == this.chat) locked { readCurrent() } else null
+              } catch (_: Exception) { null }
+
+              override fun replaceIfCurrent(expected: ConversationRecord, next: ConversationRecord): Boolean = try {
+                  locked {
+                      if (expected.chat != chat || next.chat != chat || expected.revision == Long.MAX_VALUE ||
+                          next.revision != expected.revision + 1 ||
+                          (expected.format == SendFormat.Hybrid && next.format != SendFormat.Hybrid) ||
+                          !same(readCurrent(), expected)) return@locked false
+                      write(next, expected)
+                  }
+              } catch (_: Exception) { false }
+          }
+          KOTLIN
+          cat > kotlin/RestartCompatibility.kt <<'KOTLIN'
+          // SPDX-License-Identifier: AGPL-3.0-only
+          // Offline instrumentation only. Never access a live application or its keys.
+          package com.vellivex.messenger
+
+          import android.content.Context
+          import java.io.File
+          import java.util.UUID
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.concurrent.thread
+
+          internal fun checkRestart(context: Context, phase: String) {
+              val chat = ChatAddress("owner-fixture", "room-fixture")
+              val people = setOf(chat.owner, "second-fixture")
+              val all = listOf(DeviceAddress(chat.owner, "local"), DeviceAddress("second-fixture", "phone"),
+                  DeviceAddress("second-fixture", "other")).mapIndexed { index, address ->
+                  ReviewedIdentity(address, "identity-fixture-" + index, "updated-fixture-" + index)
+              }
+              val old = all.map { it.copy(protocolKey = null) }
+              fun state(devices: List<ReviewedIdentity>) = VerifiedConversation(chat, people, devices, true, true, true)
+              val mixed = state(all.dropLast(1) + old.last())
+              val ready = state(all)
+              val prior = state(old)
+              fun id(index: Int) = UUID(32123L, 4500L + index)
+              fun store(i: Int, point: (Int) -> Unit = {}) = AndroidMigrationRecords(context, id(i), chat, point)
+              fun primary(i: Int) = File(context.noBackupFilesDir, "conversation-" + id(i) + ".bin")
+              fun saved(i: Int) = File(context.noBackupFilesDir, "fixture-" + i + ".bak")
+              fun seed(i: Int) {
+                  val s = store(i)
+                  check(s.read(chat) == null)
+                  check(s.provisionFixture(prior))
+                  check(!s.provisionFixture(prior))
+                  val machine = ConversationMigration(s)
+                  val request = checkNotNull(machine.review(prior))
+                  check(machine.confirm(request, mixed, mixed.roster()))
+                  check(machine.dispatch(request, prior) == SendFormat.Hold)
+                  val bytes = primary(i).readBytes()
+                  check(!bytes.decodeToString().contains("fixture"))
+                  saved(i).writeBytes(bytes)
+              }
+              when (phase) {
+                  "mixed" -> {
+                      for (i in 0..5) seed(i)
+                      // Simulate a cut after each key and file boundary. After a crash,
+                      // a new process must either see Hybrid or require recovery.
+                      for (i in 1..3) {
+                          val cut = ConversationMigration(store(i) { if (it == i) error("synthetic interruption") })
+                          check(!cut.confirm(checkNotNull(cut.review(mixed)), ready, ready.roster()))
+                      }
+                  }
+                  "upgrade" -> {
+                      val machine = ConversationMigration(store(0))
+                      val review = checkNotNull(machine.review(mixed))
+                      check(machine.dispatch(review, mixed) == SendFormat.Matrix)
+                      check(machine.dispatch(review, ready) == SendFormat.Hold)
+                      check(!machine.confirm(review, ready, ready.roster().dropLastDevice()))
+                      val gate = CountDownLatch(1)
+                      val writes = AtomicInteger()
+                      val workers = List(2) {
+                          thread {
+                              gate.await()
+                              if (ConversationMigration(store(0)).confirm(review, ready, ready.roster())) writes.incrementAndGet()
+                          }
+                      }
+                      gate.countDown()
+                      workers.forEach { it.join() }
+                      check(writes.get() == 1)
+                      check(machine.dispatch(review, mixed) == SendFormat.Hold)
+                      check(machine.dispatch(machine.review(ready), ready) == SendFormat.Hybrid)
+                      for (i in 1..2) {
+                          check(store(i).read(chat) == null)
+                          check(!store(i).provisionFixture(prior))
+                      }
+                      check(store(3).read(chat)?.format == SendFormat.Hybrid)
+                      check(store(3).read(chat)?.revision == 2L)
+                      val collision = ChatAddress("other-account", chat.room)
+                      check(AndroidMigrationRecords(context, id(0), collision).read(collision) == null)
+                      primary(4).writeBytes(primary(5).readBytes())
+                      check(primary(5).delete())
+                  }
+                  "verify" -> {
+                      val s = store(0)
+                      val machine = ConversationMigration(s)
+                      val latest = checkNotNull(machine.review(ready))
+                      check(machine.dispatch(latest, ready) == SendFormat.Hybrid)
+                      check(machine.dispatch(latest, prior) == SendFormat.Hold)
+                      check(!machine.confirm(latest, mixed, mixed.roster()))
+                      check(!machine.confirm(latest, prior, prior.roster()))
+                      check(!s.provisionFixture(prior))
+                      check(store(4).read(chat) == null && store(5).read(chat) == null)
+                      check(!store(5).provisionFixture(prior))
+                      val valid = primary(0).readBytes()
+                      // Restore a genuine previous file without erasing the Android key store.
+                      primary(0).writeBytes(saved(0).readBytes())
+                      check(machine.review(mixed) == null && machine.dispatch(latest, ready) == SendFormat.Hold)
+                      check(!s.provisionFixture(prior))
+                      val damage = valid.copyOf()
+                      damage[damage.lastIndex] = (damage.last().toInt() xor 1).toByte()
+                      primary(0).writeBytes(damage)
+                      check(machine.dispatch(latest, ready) == SendFormat.Hold)
+                      primary(0).writeBytes(valid)
+                      check(machine.dispatch(latest, ready) == SendFormat.Hybrid)
+                      val changed = state(all.dropLast(1) + all.last().copy(matrixKey = "changed-identity"))
+                      check(machine.dispatch(latest, changed) == SendFormat.Hold)
+                  }
+                  else -> error("Unknown test phase")
+              }
+          }
+
+          private fun Set<ReviewedIdentity>.dropLastDevice() = toList().dropLast(1).toSet()
+          KOTLIN
+          cat > kotlin/ConversationMigration.kt <<'KOTLIN'
+          // Local transition policy for the Vellivex synthetic migration runner.
+          // SPDX-License-Identifier: AGPL-3.0-only
+          package com.vellivex.messenger
+
+          // Device keys here are public, independently checked identity references, never secrets.
+          // A client cannot authorise a migration just by advertising a protocol version.
+          internal data class DeviceAddress(val user: String, val device: String) {
+              init { require(user.isNotBlank() && device.isNotBlank()) }
+              override fun toString() = "DeviceAddress(private)"
+          }
+
+          internal data class ReviewedIdentity(val address: DeviceAddress, val matrixKey: String, val protocolKey: String?) {
+              init { require(matrixKey.isNotBlank() && (protocolKey == null || protocolKey.isNotBlank())) }
+              override fun toString() = "ReviewedIdentity(private)"
+          }
+
+          internal data class ChatAddress(val owner: String, val room: String) {
+              init { require(owner.isNotBlank() && room.isNotBlank()) }
+              override fun toString() = "ChatAddress(private)"
+          }
+
+          internal enum class SendFormat { Matrix, Hybrid, Hold }
+
+          // The application must obtain the complete verified device list, not a server's
+          // unauthenticated claim about an individual account. Missing information stops sends.
+          internal class VerifiedConversation(
+              val chat: ChatAddress, members: Set<String>, identities: List<ReviewedIdentity>,
+              val complete: Boolean, val synchronised: Boolean, val trustCurrent: Boolean,
+          ) {
+              private val people = members.toSet()
+              private val records = identities.toList()
+              val current: Boolean get() = complete && synchronised && trustCurrent &&
+                  people.size in 2..100 && chat.owner in people &&
+                  records.map { it.address.user }.toSet() == people &&
+                  records.map { it.address }.toSet().size == records.size
+
+              fun roster(): Set<ReviewedIdentity> = records.toSet()
+              fun everyoneReady() = current && records.all { it.protocolKey != null }
+              fun matches(approved: Set<ReviewedIdentity>) = current && approved == records.toSet()
+              override fun toString() = "VerifiedConversation(private)"
+          }
+
+          internal class ConversationRecord(val chat: ChatAddress, val revision: Long, val format: SendFormat,
+              identities: Set<ReviewedIdentity>) {
+              private val members = identities.toSet()
+              init {
+                  require(revision >= 0 && format != SendFormat.Hold && members.isNotEmpty())
+                  require(format != SendFormat.Hybrid || members.all { it.protocolKey != null })
+              }
+              fun approved() = members.toSet()
+              override fun toString() = "ConversationRecord(private)"
+          }
+
+          // Implement this interface using an authenticated local record and cross-device
+          // consistency checks. A missing or stale record is never permission to send in
+          // an older format. The fixture starts only from explicitly checked existing chats.
+          internal interface MigrationRecords {
+              fun read(chat: ChatAddress): ConversationRecord?
+              fun replaceIfCurrent(expected: ConversationRecord, next: ConversationRecord): Boolean
+          }
+
+          internal class OutgoingReview internal constructor(val chat: ChatAddress, val revision: Long,
+              val format: SendFormat, devices: Set<ReviewedIdentity>) {
+              private val exact = devices.toSet()
+              fun boundTo(record: ConversationRecord) = chat == record.chat && revision == record.revision &&
+                  format == record.format && exact == record.approved()
+              fun sameAs(now: VerifiedConversation) = now.chat == chat && now.matches(exact)
+              override fun toString() = "OutgoingReview(private)"
+          }
+
+          internal class ConversationMigration(private val records: MigrationRecords) {
+              private fun current(chat: ChatAddress): ConversationRecord? = try {
+                  records.read(chat)?.takeIf { it.chat == chat }
+              } catch (_: Exception) { null }
+
+              fun review(now: VerifiedConversation): OutgoingReview? {
+                  if (!now.current) return null
+                  val stored = current(now.chat) ?: return null
+                  if (!now.matches(stored.approved())) return null
+                  return when (stored.format) {
+                      SendFormat.Matrix -> OutgoingReview(now.chat, stored.revision, stored.format, now.roster())
+                      SendFormat.Hybrid -> if (now.everyoneReady()) OutgoingReview(now.chat, stored.revision, stored.format, now.roster()) else null
+                      SendFormat.Hold -> null
+                  }
+              }
+
+              // Refreshing the confirmed roster is a separate authenticated action. Require
+              // every linked device, the reviewed revision and an unambiguous unanimous
+              // record. The caller must use a shared send lock and a current verified sync.
+              fun confirm(expected: OutgoingReview, now: VerifiedConversation, approvals: Set<ReviewedIdentity>): Boolean {
+                  if (!now.current || now.chat != expected.chat || approvals != now.roster()) return false
+                  val old = current(expected.chat) ?: return false
+                  if (!expected.boundTo(old) || old.revision == Long.MAX_VALUE) return false
+                  val upgraded = now.everyoneReady()
+                  if (!upgraded && old.format == SendFormat.Hybrid) return false
+                  val next = ConversationRecord(now.chat, old.revision + 1, if (upgraded) SendFormat.Hybrid else SendFormat.Matrix,
+                      now.roster())
+                  return try {
+                      if (!records.replaceIfCurrent(old, next)) return false
+                      val saved = current(now.chat) ?: return false
+                      saved.revision == next.revision && saved.format == next.format && saved.approved() == next.approved()
+                  } catch (_: Exception) { false }
+              }
+
+              // Bind queued items to the exact view reviewed by the sender, including
+              // the format. A changed conversation must be reviewed again before retry.
+              fun dispatch(reviewed: OutgoingReview?, now: VerifiedConversation): SendFormat {
+                  if (reviewed == null || !reviewed.sameAs(now)) return SendFormat.Hold
+                  val latest = review(now) ?: return SendFormat.Hold
+                  if (reviewed.revision != latest.revision || latest.format != reviewed.format) return SendFormat.Hold
+                  return latest.format
+              }
+          }
+          KOTLIN
+          cat > kotlin/MigrationCompatibility.kt <<'KOTLIN'
+          // Only synthetic records. This deliberately contains no network or service code.
+          // SPDX-License-Identifier: AGPL-3.0-only
+          package com.vellivex.messenger
+
+          private class TestStore(initial: ConversationRecord) : MigrationRecords {
+              private var row: ConversationRecord? = initial
+              var offline = false
+              var refuse = false
+              @Synchronized
+              override fun read(chat: ChatAddress): ConversationRecord? {
+                  check(!offline)
+                  return row?.takeIf { it.chat == chat }
+              }
+              @Synchronized
+              override fun replaceIfCurrent(expected: ConversationRecord, next: ConversationRecord): Boolean {
+                  if (refuse || read(expected.chat) !== expected || next.chat != expected.chat ||
+                      next.revision != expected.revision + 1 ||
+                      expected.format == SendFormat.Hybrid && next.format != SendFormat.Hybrid) return false
+                  row = next
+                  return true
+              }
+              fun removeLocalRecord() { row = null }
+          }
+
+          private fun checkConversation(count: Int) {
+              val people = (1..count).map { "member$it" }.toSet()
+              val chat = ChatAddress(people.first(), "synthetic$count")
+              val all = (people.map { DeviceAddress(it, "phone") } + DeviceAddress("member2", "second")).mapIndexed { i, address ->
+                  ReviewedIdentity(address, "account$i", "upgraded$i")
+              }
+              val old = all.map { it.copy(protocolKey = null) }
+              fun snapshot(items: List<ReviewedIdentity>, complete: Boolean = true, synced: Boolean = true, trusted: Boolean = true) =
+                  VerifiedConversation(chat, people, items, complete, synced, trusted)
+              val start = snapshot(old)
+              val store = TestStore(ConversationRecord(chat, 0L, SendFormat.Matrix, start.roster()))
+              val policy = ConversationMigration(store)
+              val pending = requireNotNull(policy.review(start))
+              check(policy.dispatch(pending, start) == SendFormat.Matrix)
+              val partial = snapshot(all.dropLast(1) + old.last())
+              check(policy.dispatch(pending, partial) == SendFormat.Hold)
+              check(policy.confirm(pending, partial, partial.roster()))
+              val mixed = requireNotNull(policy.review(partial))
+              check(policy.dispatch(mixed, partial) == SendFormat.Matrix)
+              check(policy.dispatch(pending, start) == SendFormat.Hold)
+              val ready = snapshot(all)
+              check(!policy.confirm(mixed, ready, partial.roster()))
+              check(!policy.confirm(mixed, ready, all.dropLast(1).toSet()))
+              check(!policy.confirm(mixed, snapshot(all + all.last()), all.toSet()))
+              check(!policy.confirm(mixed, snapshot(all, complete = false), all.toSet()))
+              check(!policy.confirm(mixed, snapshot(all, trusted = false), all.toSet()))
+              store.refuse = true
+              check(!policy.confirm(mixed, ready, all.toSet()))
+              check(policy.dispatch(mixed, ready) == SendFormat.Hold)
+              store.refuse = false
+              check(policy.confirm(mixed, ready, ready.roster()))
+              check(!policy.confirm(mixed, ready, ready.roster()))
+              val reopened = ConversationMigration(store)
+              val new = requireNotNull(reopened.review(ready))
+              check(reopened.dispatch(new, ready) == SendFormat.Hybrid)
+              check(reopened.dispatch(mixed, partial) == SendFormat.Hold)
+              check(!reopened.confirm(new, partial, partial.roster()))
+              check(!reopened.confirm(new, start, start.roster()))
+              val switched = snapshot(all.dropLast(1) + all.last().copy(matrixKey = "replacement"))
+              val lost = snapshot(all.dropLast(1))
+              val extra = snapshot(all + ReviewedIdentity(DeviceAddress("member2", "added"), "other", "other"))
+              for (unsafe in listOf(start, partial, switched, lost, extra, snapshot(all, synced = false),
+                  snapshot(all, trusted = false), snapshot(all, complete = false))) {
+                  check(reopened.review(unsafe) == null && reopened.dispatch(new, unsafe) == SendFormat.Hold)
+              }
+              store.offline = true
+              check(reopened.dispatch(new, ready) == SendFormat.Hold)
+              store.offline = false
+              check(reopened.confirm(new, switched, switched.roster()))
+              check(reopened.dispatch(new, ready) == SendFormat.Hold)
+              val changed = requireNotNull(reopened.review(switched))
+              check(reopened.dispatch(changed, switched) == SendFormat.Hybrid)
+              store.removeLocalRecord()
+              check(reopened.dispatch(changed, switched) == SendFormat.Hold)
+          }
+
+          fun checkTransition() {
+              for (n in 2..100) checkConversation(n)
+              println("PASS mixed versions, secondary device, all-member upgrade and reopen across 2 to 100 users")
+              println("PASS incomplete roster, queued old send, account change, service outage, missing state and silent fallback blocked")
+          }
+          KOTLIN
+          cat > kotlin/ConversationCompatibility.kt <<'KOTLIN'
+          // Local migration check. No network, account data, service keys or user messages.
+          // SPDX-License-Identifier: AGPL-3.0-only
+          package com.vellivex.messenger
+
+          import java.util.UUID
+          import org.json.JSONObject
+          import org.signal.libsignal.protocol.*
+          import org.signal.libsignal.protocol.message.*
+          import org.signal.libsignal.protocol.state.PreKeyBundle
+          import org.signal.libsignal.protocol.state.impl.InMemorySignalProtocolStore
+
+          // A capability announcement by itself cannot enrol a recipient. The identity
+          // and device route come from the synthetic in-person verification fixture.
+          private data class Confirmed(val user: String, val device: SignalProtocolAddress, val identity: IdentityKey)
+          private class Endpoint(number: Int) {
+              val user = "@contact$number:example.test"
+              val device = SignalProtocolAddress(ServiceId.Aci(UUID.randomUUID()), 1)
+              val local = InMemorySignalProtocolStore(IdentityKeyPair.generate(), number + 1)
+              fun reviewed() = Confirmed(user, device, local.identityKeyPair.publicKey)
+              fun room(number: Int) = MessengerRoom("!dm$number:example.test", "Verified contact", user,
+                  MessengerMembership.Joined, true, true, contactKeyRevision = ContactKeyRevision("synthetic$number"))
+          }
+
+          private class VerifiedPath(private val local: Endpoint, private val peer: Confirmed) {
+              fun accept(remote: Confirmed, offer: PreKeyBundle?): Boolean {
+                  if (remote != peer || offer == null || offer.identityKey != peer.identity ||
+                      offer.deviceId != peer.device.deviceId || offer.preKey == null) return false
+                  local.local.saveIdentity(peer.device, peer.identity)
+                  SessionBuilder(local.local, peer.device, local.device).process(offer)
+                  return local.local.containsSession(peer.device)
+              }
+              fun open() = SessionCipher(local.local, local.device, peer.device)
+              fun send(post: PrivateThreadPost, text: String): ByteArray {
+                  check(local.local.getIdentity(peer.device) == peer.identity && local.local.containsSession(peer.device))
+                  val body = requireNotNull(post.content(local.user, peer.user, text, ChatExpiry.Hour))
+                  val clear = body.toString().encodeToByteArray()
+                  try { return open().encrypt(clear).serialize() } finally { clear.fill(0) }
+              }
+              fun checkIncoming(data: ByteArray, first: Boolean, expected: PrivateThreadPost, value: String) {
+                  check(local.local.getIdentity(peer.device) == peer.identity)
+                  val content = if (first) open().decrypt(PreKeySignalMessage(data)) else open().decrypt(SignalMessage(data))
+                  try {
+                      val json = JSONObject(content.decodeToString(throwOnInvalidSequence = true))
+                      val row = requireNotNull(parseTimedText(json, 5_000L))
+                      check(row.expiresAt == 5_000L + ChatExpiry.Hour.millis)
+                      check(row.text == expected.thread.prefix() + value)
+                      val tag = readThreadPost(json, local.user, peer.user, peer.user, row.text)
+                      check(expected == tag)
+                  } finally { content.fill(0) }
+              }
+          }
+
+          fun checkCopies() {
+              val owner = Endpoint(0)
+              val contacts = (1..99).map(::Endpoint)
+              val targets = contacts.mapIndexed { index, other -> other.room(index + 1) }
+              val group = requireNotNull(PrivateThread.create(owner.user, "Synthetic group", targets))
+              check(group.members.size == 100)
+              val post = PrivateThreadPost(group)
+              val offered = contacts.map { bundle(it.local) }
+              val paths = contacts.map { VerifiedPath(owner, it.reviewed()) }
+              check(!paths[0].accept(contacts[0].reviewed(), null))
+              check(!paths[0].accept(contacts[0].reviewed(), offered[1]))
+              check(!paths[0].accept(Endpoint(1).reviewed(), offered[0]))
+              check(!owner.local.containsSession(contacts[0].device))
+              println("PASS unsupported client, wrong identity and changed device all stop before session creation")
+              // No automatic fallback. Finish all device checks before creating the first copy.
+              for (i in paths.indices) {
+                  val other = contacts[i]
+                  other.local.saveIdentity(owner.device, owner.local.identityKeyPair.publicKey)
+                  check(paths[i].accept(other.reviewed(), offered[i]))
+              }
+              val outgoing = paths.map { it.send(post, "Synthetic text") }
+              check(outgoing.size == 99)
+              val reply = PrivateThreadPost(group)
+              val returnPaths = contacts.map { VerifiedPath(it, owner.reviewed()) }
+              for (i in contacts.indices.reversed()) {
+                  val path = returnPaths[i]
+                  path.checkIncoming(outgoing[i], true, post, "Synthetic text")
+                  check(contacts[i].local.hasKyberPreKeyBeenUsed(3))
+                  paths[i].checkIncoming(path.send(reply, "Response $i"), false, reply, "Response $i")
+              }
+              println("PASS 100 synthetic accounts, 99 hybrid sessions, 99 timed group copies, 99 replies to creator")
+              val note = PrivateThreadPost(group)
+              val unicode = "Message #2 · € · hello 👋"
+              for (i in contacts.indices) returnPaths[i].checkIncoming(paths[i].send(note, unicode), false, note, unicode)
+              println("PASS 99 follow-up messages preserve recipient set, exact UTF-8 text and timer")
+          }
+          KOTLIN
+          python3 -I - <<'EXTRACT'
+          from pathlib import Path
+          from zipfile import ZipFile
+          from io import BytesIO
+          import os,hashlib
+          source = Path(os.environ["VX_SOURCE"])
+          work = Path("kotlin")
+          assert hashlib.sha256((source/"MessengerPrivateGroups.kt").read_bytes()).hexdigest() == "29cdf40fb4fba319f0735c7d2caf8c920bd9be12bf42afcd4b406692b9f7e678"
+          assert hashlib.sha256((source/"MessengerChatFeatures.kt").read_bytes()).hexdigest() == "be517114647301520d0f3ed2edbe8e142af0431729f40b52e69a91e4663c2558"
+          assert hashlib.sha256((source/"MatrixUserId.kt").read_bytes()).hexdigest() == "cbaa395298ef2a86bc9f996855de140e239d1d9e660553519fe2aba16545ccbd"
+          assert hashlib.sha256((source/"MessengerContactWarnings.kt").read_bytes()).hexdigest() == "f612b1e445bb4a25f6544a9b7fb79df941d75631ed603b8e3db68958ecc5abe4"
+          def text(name): return (source/(name+'.kt')).read_text()
+          def excerpt(name, start, end):
+              s=text(name)
+              return s[s.index(start):s.index(end,s.index(start))]+'\n'
+          intro='package com.vellivex.messenger\n'
+          (work/'Wire.kt').write_text(excerpt('MessengerPrivateGroups','package ','internal class PrivateThreadRow'))
+          (work/'Timing.kt').write_text(excerpt('MessengerChatFeatures','package ','// A choice')+
+                  excerpt('MessengerChatFeatures','internal const val EXPIRY_FIELD','internal fun MessengerState.withoutExpiredTexts'))
+          (work/'MatrixUserId.kt').write_text(text('MatrixUserId'))
+          (work/'Fixture.kt').write_text(intro+'''
+          internal const val GROUP_MAX_MEMBERS = 100
+          internal const val VIEW_ONCE_FIELD = "com.vellivex.view_once"
+          internal class ContactKeyRevision(val label: String)
+          internal enum class MessengerMembership { Joined }
+          internal class MessengerRoom(val id: String, val title: String, val peerId: String?, val membership: MessengerMembership,
+              val encrypted: Boolean, val verified: Boolean, val contactKeyRevision: ContactKeyRevision)
+          private fun messengerTransferName(text: String): String? = null
+          ''' + excerpt('MessengerContactWarnings','internal fun privateCopyTextAllowed','internal fun MessengerState.matchesPrivateCopy'))
+          with ZipFile("android.aar") as android, ZipFile("rustls.aar") as matrix:
+              prod = android.read("jni/x86_64/libsignal_jni.so")
+              assert hashlib.sha256(prod).hexdigest() == "4b51fb18885819f5449a76a2de9818fbace47c48e34ffa546135ec6da6ce7f91"
+              Path("libsignal_jni.so").write_bytes(prod)
+              with ZipFile(BytesIO(matrix.read("classes.jar"))) as original, ZipFile(BytesIO(android.read("classes.jar"))) as other, ZipFile("client.jar") as client, ZipFile("api.jar","x") as api:
+                  # Preserve Messenger's pinned verifier. This fixture never uses any networking API.
+                  both = {n for n in original.namelist() if n.endswith(".class") and n in other.namelist()}
+                  assert len(both)==3 and all(n.startswith("org/rustls/platformverifier/") for n in both)
+                  seen=set()
+                  for jar in [original, other, client]:
+                      for n in jar.namelist():
+                          if not n.endswith(".class") or n.startswith("META-INF/"): continue
+                          if jar is other and n.startswith("org/rustls/"): continue
+                          assert n not in seen
+                          seen.add(n)
+                          api.writestr(n,jar.read(n))
+                  assert all(api.read(n)==original.read(n) for n in both)
+          EXTRACT
+          cat > AndroidManifest.xml <<'MANIFEST'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.vellivex.offlinecheck" android:versionName="1.0" android:versionCode="1">
+            <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+            <application android:allowBackup="false" android:extractNativeLibs="true" android:label="Offline check" android:usesCleartextTraffic="false" />
+            <instrumentation android:name="com.vellivex.messenger.OfflineProof" android:targetPackage="com.vellivex.offlinecheck" />
+          </manifest>
+          MANIFEST
+          cat > kotlin/OfflineProof.kt <<'KOTLIN'
+          package com.vellivex.messenger
+
+          import android.app.Activity
+          import android.app.Instrumentation
+          import android.content.pm.PackageManager
+          import android.os.Bundle
+          import android.os.Process
+
+          class OfflineProof : Instrumentation() {
+              private var phase = ""
+              override fun onCreate(arguments: Bundle?) {
+                  phase = checkNotNull(arguments?.getString("phase"))
+                  super.onCreate(arguments)
+                  start()
+              }
+              override fun onStart() {
+                  var step = 0
+                  try {
+                      check(targetContext.checkPermission("android.permission.INTERNET", Process.myPid(), Process.myUid()) ==
+                          PackageManager.PERMISSION_DENIED)
+                      if (phase == "mixed") {
+                          step = 1
+                          checkSessions()
+                          step = 2
+                          checkMembership()
+                          step = 3
+                          checkTransition()
+                          step = 4
+                          checkCopies()
+                      }
+                      step = 5
+                      checkRestart(targetContext, phase)
+                      finish(Activity.RESULT_OK, Bundle().apply { putString("offline", phase + "_passed") })
+                  } catch (error: Throwable) {
+                      finish(Activity.RESULT_CANCELED, Bundle().apply {
+                          putInt("failed_stage", step)
+                          putString("error_class", error.javaClass.simpleName)
+                          putString("cause_class", error.cause?.javaClass?.simpleName ?: "none")
+                          putString("location", error.stackTrace.firstOrNull()?.let { it.fileName + "/" + it.lineNumber })
+                      })
+                  }
+              }
+          }
+          KOTLIN
+          cp=api.jar:inputs/kotlin-stdlib-2.2.21.jar:inputs/kotlinx-coroutines-core-jvm-1.10.2.jar:inputs/annotations-23.0.0.jar
+          java -Xmx1200m -cp "inputs/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 \
+            -classpath "$platform:$cp" -d tests.jar kotlin/*.kt
+          "$bt/d8" --release --min-api 26 --lib "$platform" --output dex tests.jar api.jar inputs/kotlin-stdlib-2.2.21.jar inputs/kotlinx-coroutines-core-jvm-1.10.2.jar inputs/annotations-23.0.0.jar
+          "$bt/aapt" package -f -M AndroidManifest.xml -I "$platform" -F empty.apk
+          python3 -I - <<'PACK'
+          from pathlib import Path
+          from zipfile import ZipFile,ZIP_DEFLATED
+          with ZipFile("empty.apk","a",compression=ZIP_DEFLATED) as apk:
+              assert Path("dex/classes.dex").is_file()
+              for name in Path("dex").glob("*.dex"): apk.write(name,name.name)
+              apk.write("libsignal_jni.so","lib/x86_64/libsignal_jni.so")
+          PACK
+          "$bt/zipalign" -f 4 empty.apk aligned.apk
+          openssl rand -hex 32 > local.pass
+          keytool -genkeypair -keystore temporary.p12 -storetype PKCS12 -alias offline -dname 'CN=Vellivex Offline Test' -keyalg RSA -keysize 2048 -validity 1 -storepass:file local.pass -keypass:file local.pass
+          "$bt/apksigner" sign --ks temporary.p12 --ks-key-alias offline --ks-pass file:local.pass --out isolated.apk aligned.apk
+          rm -f local.pass temporary.p12
+          "$bt/apksigner" verify isolated.apk
+          "$bt/aapt" dump permissions isolated.apk > permissions.txt
+          if grep 'uses-permission' permissions.txt; then exit 1; fi
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then sudo chown "$(id -u):$(id -g)" /dev/kvm; sudo chmod u+rw /dev/kvm; fi
+          image='system-images;android-35;default;x86_64'
+          setup=false
+          for pause in 0 10 25; do
+            sleep "$pause"
+            if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$image"; then setup=true; break; fi
+          done
+          test "$setup" = true
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n vx-offline -k "$image"
+          "$ANDROID_HOME/emulator/emulator" -avd vx-offline -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          emulator_pid=$!
+          export ANDROID_SERIAL=emulator-5554
+          timeout 360 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
+          adb shell wm dismiss-keyguard
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = '35'
+          adb install -t isolated.apk
+          for phase in mixed upgrade verify; do
+            adb shell am force-stop com.vellivex.offlinecheck
+            timeout 300 adb shell am instrument -w -r -e phase "$phase" com.vellivex.offlinecheck/com.vellivex.messenger.OfflineProof | tr -d '\r' > proof.txt
+            grep -E '^INSTRUMENTATION_(RESULT: (failed_stage|error_class|cause_class|location|offline)=|CODE: )' proof.txt || true
+            grep -Fxq "INSTRUMENTATION_RESULT: offline=${phase}_passed" proof.txt
+            grep -Fxq 'INSTRUMENTATION_CODE: -1' proof.txt
+          done
+          adb uninstall com.vellivex.offlinecheck
+          echo 'PASS Android 15 synthetic sessions, group credentials, migration rules and 99 timed group copies without network permission'
+          echo 'PASS Android Keystore and atomic records across three process starts with concurrent writers, interrupted updates, missing state and old-file restore'
