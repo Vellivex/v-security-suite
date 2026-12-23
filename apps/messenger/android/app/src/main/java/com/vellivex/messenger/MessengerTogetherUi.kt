@@ -45,6 +45,8 @@ internal class TogetherSession(val revision: TextDraftRevision?, val original: S
     var dayRoot by mutableStateOf<String?>(null)
     var expectedDay by mutableStateOf<DayPost?>(null)
     var dayImport by mutableStateOf<DayItem?>(null)
+    var dayDraft by mutableStateOf<DayItem?>(null)
+    var pendingRows by mutableStateOf<List<DayRow>?>(null)
     var dayPick by mutableStateOf<String?>(null)
     var replaces by mutableStateOf(false)
     fun openDay(day: SharedDay) {
@@ -75,6 +77,8 @@ internal class TogetherSession(val revision: TextDraftRevision?, val original: S
         root = null
         dayRoot = null
         dayImport = null
+        dayDraft = null
+        pendingRows = null
         dayPick = null
         expectedDay = null
         prepared = ""
@@ -185,9 +189,10 @@ internal fun TogetherDialog(
                         else when (session.page) {
                             TogetherPage.Home -> TogetherHome(session, threads, timed, days, destination, showGames)
                             TogetherPage.DayEdit -> {
-                                val newItem = remember(session.dayKind) { blankDay(session.dayKind) }
+                                val newItem = remember(session.dayKind) { session.dayDraft ?: blankDay(session.dayKind) }
                                 TogetherHeading(session.dayKind.label)
                                 DayEditor(newItem, destination) { item ->
+                                    session.dayDraft = item
                                     item.forChat(session.key)?.let { session.review(it.text()) }
                                 }
                             }
@@ -258,6 +263,7 @@ private fun TogetherHome(s: TogetherSession, threads: List<TogetherThread>, time
         else "Finish your draft before posting a separate activity.")
     TogetherHint("In " + destination)
     DayChoices(true) { choice ->
+        s.dayDraft = null
         s.dayKind = choice
         s.key = roundKey()
         s.page = TogetherPage.DayEdit

@@ -25,12 +25,14 @@ internal data class DayItem(
     val time: Long = 0L,
     val alarm: String? = null,
     val done: Boolean = false,
+    val repeatDays: Int = 0,
 ) {
     val complete get() = if (kind.list) rows.isNotEmpty() && rows.all { it.checked } else done
     val summary get() = if (kind.list) rows.count { it.checked }.toString() + " of " + rows.size + " done"
         else localStamp(time)
     fun valid(): Boolean = runCatching {
         UUID.fromString(id).toString() == id && togetherLabel(title) &&
+            (repeatDays == 0 || (repeatDays in setOf(1, 7) && kind == DayKind.Alert && alarm != null)) &&
             (alarm == null || (UUID.fromString(alarm).toString() == alarm && !kind.list && !done)) &&
             if (kind.list) !done && time == 0L && note.isEmpty() && validDayRows(rows)
             else rows.isEmpty() && time in 1L..253402300799999L &&
@@ -38,7 +40,7 @@ internal data class DayItem(
                     (it.isISOControl() && it != '\n') || it in '\u202a'..'\u202e' || it in '\u2066'..'\u2069'
                 }
     }.getOrDefault(false)
-    fun newCopy() = copy(id = UUID.randomUUID().toString(), alarm = null, done = false)
+    fun newCopy() = copy(id = UUID.randomUUID().toString(), alarm = null, done = false, repeatDays = 0)
     override fun toString() = "DayItem(private)"
 }
 
@@ -67,7 +69,7 @@ internal data class DayBook(val entries: List<DayItem> = emptyList()) {
             item.rows.forEach { rows.put(JSONArray().put(it.label).put(it.checked)) }
             list.put(JSONObject().put("kind", item.kind.name).put("id", item.id).put("title", item.title)
                 .put("rows", rows).put("note", item.note).put("time", item.time)
-                .put("alarm", item.alarm.orEmpty()).put("done", item.done))
+                .put("alarm", item.alarm.orEmpty()).put("done", item.done).put("repeat", item.repeatDays))
         }
         return JSONObject().put("version", 1).put("entries", list).toString().encodeToByteArray()
             .also { require(it.size <= 1024 * 1024) }
@@ -90,7 +92,7 @@ internal data class DayBook(val entries: List<DayItem> = emptyList()) {
                         val r = rows.getJSONArray(n)
                         DayRow(r.getString(0), r.get(1) as Boolean)
                     }, v.getString("note"), v.getLong("time"), v.getString("alarm").ifEmpty { null },
-                    v.get("done") as Boolean)
+                    v.get("done") as Boolean, v.optInt("repeat", 0))
             })
         }
     }
@@ -98,6 +100,18 @@ internal data class DayBook(val entries: List<DayItem> = emptyList()) {
 
 internal fun DayItem.shouldNotify(job: UUID, now: Long): Boolean =
     !kind.list && alarm == job.toString() && !done && time in 1..now
+
+// Move forward by calendar days and skip missed occurrences instead of firing a backlog.
+internal fun DayItem.nextOccurrence(now: Long, zone: ZoneId = ZoneId.systemDefault()): DayItem? {
+    if (repeatDays !in setOf(1,7) || done || time > now || alarm == null || kind != DayKind.Alert) return null
+    val previous = Instant.ofEpochMilli(time).atZone(zone)
+    val today = Instant.ofEpochMilli(now).atZone(zone)
+    val gap = java.time.temporal.ChronoUnit.DAYS.between(previous.toLocalDate(), today.toLocalDate())
+    val intervals = (gap / repeatDays).coerceAtLeast(1L)
+    var next = previous.plusDays(intervals * repeatDays)
+    if (next.toInstant().toEpochMilli() <= now) next = next.plusDays(repeatDays.toLong())
+    return copy(time = next.toInstant().toEpochMilli(), alarm = UUID.randomUUID().toString()).takeIf { it.valid() }
+}
 
 // One public invitation ID per share. Never put the personal record or work ID on the wire.
 internal data class DayPost(

@@ -117,4 +117,21 @@ class MessengerDayTest {
             assertFalse(name.startsWith("vx_"))
         }
     }
+
+    @Test fun recurrenceUsesCalendarDaysAndNeverSendsRepeatChoicesToOtherPeople() {
+        val zone = ZoneId.of("Europe/London")
+        val start = java.time.ZonedDateTime.of(2027,3,27,8,0,0,0,zone)
+        val entry = alert.copy(time = start.toInstant().toEpochMilli(), repeatDays = 1)
+        val next = requireNotNull(entry.nextOccurrence(entry.time,zone))
+        assertEquals(8, java.time.Instant.ofEpochMilli(next.time).atZone(zone).hour)
+        assertEquals(23L * 60L * 60L * 1000L, next.time - entry.time)
+        assertNotEquals(entry.alarm, next.alarm)
+        val late = start.plusDays(17).toInstant().toEpochMilli()
+        val weekly = requireNotNull(entry.copy(repeatDays = 7).nextOccurrence(late,zone))
+        assertEquals(start.plusWeeks(3).toInstant().toEpochMilli(), weekly.time)
+        assertNull(entry.copy(done = true).nextOccurrence(entry.time,zone))
+        assertEquals(0, entry.forChat(key,zone)!!.localCopy().repeatDays)
+        val stored = DayBook(listOf(entry))
+        assertEquals(stored, DayBook.decode(stored.encode()))
+    }
 }

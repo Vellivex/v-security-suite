@@ -79,12 +79,15 @@ class MessengerTogetherUiTest {
         start()
         ui.onNodeWithText("Play challenge").performClick()
         choose("Take my turn")
+        ui.mainClock.autoAdvance = false
         choose("Start round")
+        ui.mainClock.advanceTimeBy(64)
         repeat(5) {
             ui.onNodeWithTag("vx_pitch").performTouchInput { click(center) }
             ui.mainClock.advanceTimeBy(720)
             ui.waitForIdle()
         }
+        ui.mainClock.autoAdvance = true
         choose("Review score")
         ui.onNodeWithText("Use in chat").assertIsEnabled()
         ui.runOnIdle { chat.value = chat.value.copy(messages = emptyList()) }
@@ -179,6 +182,56 @@ class MessengerTogetherUiTest {
             assertEquals(listOf(DayRow("Clean", true)), saved?.rows)
             assertNull(saved?.alarm)
             assertTrue(sent.isEmpty())
+        }
+    }
+
+    @Test fun accountStorageRoundTripsAndSignOutRemovesLocalEntries() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val namespace = "day_" + java.util.UUID.randomUUID().toString()
+        val account = MessengerSessionStore(context, namespace)
+        val fixture = account.newSession(org.matrix.rustcomponents.sdk.Session(
+            accessToken = "synthetic-only", refreshToken = null, userId = owner, deviceId = "SYNTHETIC",
+            homeserverUrl = "https://example.invalid", oauthData = null,
+            slidingSyncVersion = org.matrix.rustcomponents.sdk.SlidingSyncVersion.NATIVE
+        ))
+        try {
+            account.write(fixture)
+            account.sdkDirectory(fixture)
+            val item = DayItem(DayKind.Buy, title = "Weekend shop", rows = listOf(DayRow("Green apples", true)))
+            val job = DayItem(DayKind.Alert, title = "Leave for meeting", time = 1_800_000_000_000L,
+                alarm = java.util.UUID.randomUUID().toString())
+            val book = DayBook(listOf(item,job))
+            account.saveDay(fixture.storeId,book)
+            val reopened = MessengerSessionStore(context,namespace)
+            assertEquals(book,reopened.loadDay(fixture.storeId))
+            assertTrue(reopened.loadDay(java.util.UUID.randomUUID().toString()).entries.isEmpty())
+            val updated = book.updating(job, null)
+            reopened.saveDay(fixture.storeId,updated)
+            assertEquals(updated, account.loadDay(fixture.storeId))
+            reopened.clear()
+            assertFalse(account.exists())
+            assertTrue(account.loadDay(fixture.storeId).entries.isEmpty())
+        } finally {
+            fixture.storeKey.fill(0)
+            account.clear()
+        }
+    }
+
+    @Test fun aSharedListCanBeChangedAndSentFromInsideTheChat() {
+        val post = requireNotNull(DayItem(DayKind.Buy, title = "Food", rows = listOf(
+            DayRow("Apples"),DayRow("Potatoes"))).forChat("abcde0123456789f"))
+        chat.value = chat.value.copy(messages = listOf(received(post.text())))
+        start()
+        ui.onNodeWithText("Open shared list").performClick()
+        ui.onNodeWithText("Apples").performClick()
+        choose("Review changes")
+        choose("Use in chat")
+        ui.onNodeWithContentDescription("Send message").performClick()
+        ui.runOnIdle {
+            val delta = requireNotNull(dayPost(sent.single()))
+            assertTrue(delta.update)
+            assertEquals(post.key,delta.key)
+            assertEquals(listOf(DayRow("Apples",true)),delta.rows)
         }
     }
 }

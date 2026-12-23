@@ -488,7 +488,20 @@ class MatrixRepository internal constructor(
                     ?: return@withLock true
                 val now = System.currentTimeMillis()
                 if (item.time > now) return@withLock false
-                if (item.shouldNotify(id, now) && erasure.permitsSessionAccess()) showDayNotification(appContext, id)
+                if (item.shouldNotify(id, now) && erasure.permitsSessionAccess()) {
+                    if (showDayNotification(appContext, id)) {
+                        val next = item.nextOccurrence(now)
+                        if (next != null && erasure.permitsSessionAccess()) {
+                            val changes = sessionStore.loadDay(saved.storeId).updating(item, next)
+                            queueDayAlarm(appContext, next)
+                            try { sessionStore.saveDay(saved.storeId, changes) }
+                            catch (e: Exception) {
+                                retireDayAlarm(appContext, requireNotNull(next.alarm))
+                                throw e
+                            }
+                        }
+                    }
+                }
                 true
             } finally { saved.storeKey.fill(0) }
         }

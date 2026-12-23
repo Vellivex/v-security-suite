@@ -141,13 +141,12 @@ internal fun DayEditor(initial: DayItem, destination: String?, saving: Boolean =
     var item by remember(initial) { mutableStateOf(initial) }
     var notify by remember(initial) { mutableStateOf(!shared && (initial.alarm != null ||
         (initial.kind == DayKind.Alert && initial.title.isEmpty()))) }
-    var pending by remember(initial) { mutableStateOf("") }
+    var pending = ""
     val enabled = if (notify) remember(notify, context) { dayAlertsEnabled(context) } else true
     TogetherHeading(if (shared) "For $destination" else "Private on this phone")
     TogetherField("Title", item.title) { item = item.copy(title = it) }
     if (item.kind.list) {
-        val typed = DayRows(item.rows, true) { item = item.copy(rows = it) }
-        SideEffect { pending = typed }
+        pending = DayRows(item.rows, true) { item = item.copy(rows = it) }
         if (item.rows.isNotEmpty() && item.rows.any { it.checked }) {
             TextButton(onClick = { item = item.copy(rows = item.rows.map { it.copy(checked = false) }) }) { Text("Reset ticks") }
         }
@@ -159,6 +158,14 @@ internal fun DayEditor(initial: DayItem, destination: String?, saving: Boolean =
                 focusedLabelColor = faint, unfocusedLabelColor = faint))
         if (!shared && !item.done) {
             DayTick("Remind me on this phone", notify) { notify = it }
+            if (notify && item.kind == DayKind.Alert) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(0 to "Once", 1 to "Daily", 7 to "Weekly").forEach { (days, title) ->
+                        FilterChip(selected = item.repeatDays == days,
+                            onClick = { item = item.copy(repeatDays = days) }, label = { Text(title) })
+                    }
+                }
+            }
             if (notify) TogetherHint("Android may delay the alert. The notification hides the details.")
             if (notify && !enabled) {
                 TogetherHint("Enable notifications first or save without an alert. Leaving closes unsaved edits.")
@@ -171,7 +178,7 @@ internal fun DayEditor(initial: DayItem, destination: String?, saving: Boolean =
     }
     val readyTime = (!notify && !(shared && item.kind == DayKind.Alert)) || item.time > System.currentTimeMillis()
     if (!readyTime) TogetherHint("Pick a future time for an alert.")
-    val cleaned = item.copy(title = item.title.trim(), note = item.note.trim(), alarm = null)
+    val cleaned = item.copy(title = item.title.trim(), note = item.note.trim(), alarm = null, repeatDays = 0)
     val valid = cleaned.valid() && pending.isBlank() && (!shared || cleaned.forChat("0".repeat(16)) != null)
     if (pending.isNotBlank()) TogetherHint("Press Add to include the last item.")
     if (cleaned.title.isNotBlank() && !valid && pending.isBlank()) TogetherHint(
@@ -183,7 +190,7 @@ internal fun DayEditor(initial: DayItem, destination: String?, saving: Boolean =
         if (readyTime && valid && !saving) {
             val job = if (!notify || item.done) null else if (initial.alarm != null && initial.time == item.time)
                 initial.alarm else UUID.randomUUID().toString()
-            apply(cleaned.copy(alarm = job))
+            apply(cleaned.copy(alarm = job, repeatDays = if (job != null) item.repeatDays else 0))
         }
     }, enabled = !saving && valid && readyTime && enabled, modifier = Modifier.fillMaxWidth()) {
         Text(if (shared) "Review in chat" else if (saving) "Saving…" else "Save to My Day")
@@ -211,7 +218,7 @@ internal fun DayBubble(day: SharedDay, body: String, open: () -> Unit) {
 internal fun SharedDayPage(session: TogetherSession, shared: SharedDay, destination: String) {
     val post = shared.current
     var baseline by remember { mutableStateOf(post) }
-    var rows by remember { mutableStateOf(post.rows) }
+    var rows by remember { mutableStateOf(if (session.expectedDay == post) session.pendingRows ?: post.rows else post.rows) }
     val changed = baseline != post
     TogetherHeading("Shared in $destination")
     Text(post.title, fontSize = 21.sp, fontWeight = FontWeight.Bold, color = VxWhite)
@@ -225,6 +232,7 @@ internal fun SharedDayPage(session: TogetherSession, shared: SharedDay, destinat
             Button(enabled = pending.isBlank() && update != null, onClick = {
                 if (update != null) {
                     session.expectedDay = baseline
+                    session.pendingRows = rows
                     session.review(update.text())
                 }
             }, modifier = Modifier.fillMaxWidth()) { Text("Review changes") }
@@ -310,7 +318,17 @@ internal fun PersonalDay(
             if (selected.note.isNotBlank()) TogetherValue(selected.note)
             if (selected.alarm != null) TogetherHint(if (selected.time > System.currentTimeMillis())
                 "An alert is scheduled on this phone." else "The alert time has passed.")
-            DayTick("Completed", selected.done) { checked -> update(selected, selected.copy(done = checked, alarm = null)) }
+            if (selected.repeatDays > 0) TogetherHint(if (selected.repeatDays == 1)
+                "Repeats daily on this phone. Sharing sends just the next date."
+                else "Repeats weekly on this phone. Sharing sends just the next date.")
+            if (selected.kind == DayKind.Alert && !selected.done && selected.repeatDays == 0) {
+                TextButton(enabled = !busy, onClick = {
+                    edit = selected.copy(time = System.currentTimeMillis() + 600_000L, alarm = UUID.randomUUID().toString())
+                }) { Text("Set for 10 minutes from now") }
+            }
+            DayTick(if (selected.repeatDays > 0) "Complete and stop repeats" else "Completed", selected.done) { checked ->
+                update(selected, selected.copy(done = checked, alarm = null, repeatDays = 0))
+            }
         }
         if (deleting) {
             TogetherHint("Delete this personal item and cancel any alert? Copies you shared stay in their chats.")
@@ -334,8 +352,13 @@ internal fun PersonalDay(
     } else {
         if (focus != null) TogetherHint("That item is no longer available.")
         TogetherHint("Private on this phone. Signing out or deleting the app removes My Day and its reminders. Chat copies stay separate.")
-        DayChoices(false) { focus = null; edit = blankDay(it) }
         val today = LocalDate.now()
+        DayChoices(false) { kind ->
+            focus = null
+            val fresh = blankDay(kind)
+            edit = if (kind.list || day == null) fresh else fresh.copy(time = Instant.ofEpochMilli(fresh.time)
+                .atZone(ZoneId.systemDefault()).with(checkNotNull(day)).toInstant().toEpochMilli())
+        }
         val anchor = day ?: today
         val zone = ZoneId.systemDefault()
         fun localDate(item: DayItem) = Instant.ofEpochMilli(item.time).atZone(zone).toLocalDate()
