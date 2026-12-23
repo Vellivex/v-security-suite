@@ -1,5 +1,7 @@
 package com.vellivex.messenger
 
+import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -26,6 +28,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import java.time.ZonedDateTime
 
 internal enum class TogetherPage(val title: String) {
+    MyDay("My Day"), DayEdit("New entry"), DayView("Shared"), Controls("Chat controls"),
     Home("Together"), Game("Play a friend"), Thread("In this chat"), Compose("Plan together"),
     Catch("Catch up"), Find("Find & follow up"), Share("Share carefully"),
     Reader("Discreet reader"), Work("Business"), Review("Review draft"), Data("Data use")
@@ -38,7 +41,18 @@ internal class TogetherSession(val revision: TextDraftRevision?, val original: S
     var kind by mutableStateOf(TogetherKind.Arm)
     var key by mutableStateOf(roundKey())
     var prepared by mutableStateOf("")
+    var dayKind by mutableStateOf(DayKind.Todo)
+    var dayRoot by mutableStateOf<String?>(null)
+    var expectedDay by mutableStateOf<DayPost?>(null)
+    var dayImport by mutableStateOf<DayItem?>(null)
+    var dayPick by mutableStateOf<String?>(null)
     var replaces by mutableStateOf(false)
+    fun openDay(day: SharedDay) {
+        dayRoot = day.original
+        key = day.current.key
+        expectedDay = null
+        page = TogetherPage.DayView
+    }
     fun open(thread: TogetherThread) {
         kind = thread.card.kind
         key = thread.card.key
@@ -59,6 +73,10 @@ internal class TogetherSession(val revision: TextDraftRevision?, val original: S
     }
     fun home() {
         root = null
+        dayRoot = null
+        dayImport = null
+        dayPick = null
+        expectedDay = null
         prepared = ""
         page = TogetherPage.Home
     }
@@ -70,7 +88,7 @@ private val glow = Color(0xFF66F3C8)
 private val tile = RoundedCornerShape(18.dp)
 
 @Composable
-private fun TogetherTile(label: String, detail: String, featured: Boolean = false, action: () -> Unit) {
+internal fun TogetherTile(label: String, detail: String, featured: Boolean = false, action: () -> Unit) {
     val colours = if (featured) listOf(Color(0xFF164FA0), Color(0xFF15376D)) else
         listOf(Color(0xFF172F50), Color(0xFF12263F))
     Row(Modifier.fillMaxWidth().background(Brush.horizontalGradient(colours), tile)
@@ -86,23 +104,23 @@ private fun TogetherTile(label: String, detail: String, featured: Boolean = fals
 }
 
 @Composable
-private fun TogetherHeading(value: String) {
+internal fun TogetherHeading(value: String) {
     Text(value, Modifier.padding(top = 6.dp), color = glow, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
-private fun TogetherHint(value: String) {
+internal fun TogetherHint(value: String) {
     Text(value, color = light, fontSize = 14.sp, lineHeight = 19.sp)
 }
 
 @Composable
-private fun TogetherValue(value: String) {
+internal fun TogetherValue(value: String) {
     Text(value, Modifier.fillMaxWidth().background(Color(0xFF152A47), tile).padding(14.dp),
         color = VxWhite, fontSize = 16.sp, lineHeight = 22.sp)
 }
 
 @Composable
-private fun TogetherField(label: String, text: String, limit: Int = 100, change: (String) -> Unit) {
+internal fun TogetherField(label: String, text: String, limit: Int = 100, change: (String) -> Unit) {
     OutlinedTextField(text, { if (it.length <= limit) change(it) }, label = { Text(label) }, singleLine = true,
         colors = OutlinedTextFieldDefaults.colors(focusedTextColor = VxWhite, unfocusedTextColor = VxWhite,
             focusedLabelColor = light, unfocusedLabelColor = light, cursorColor = light),
@@ -110,7 +128,9 @@ private fun TogetherField(label: String, text: String, limit: Int = 100, change:
 }
 
 @Composable
-internal fun TogetherBubble(thread: TogetherThread, open: () -> Unit) {
+internal fun TogetherBubble(thread: TogetherThread, body: String, open: () -> Unit) {
+    Text(body.substringBeforeLast("\nVX1 "), color = VxWhite, fontWeight = FontWeight.SemiBold)
+    Text(thread.status, color = light, fontSize = 13.sp)
     val title = when {
         thread.card.kind.game && thread.mine == null -> "Play challenge"
         thread.card.kind.game -> "Scores & rematch"
@@ -125,11 +145,17 @@ internal fun TogetherBubble(thread: TogetherThread, open: () -> Unit) {
 @Composable
 internal fun TogetherDialog(
     session: TogetherSession, threads: List<TogetherThread>, messages: List<MessengerMessage>,
-    ready: Boolean, timed: Boolean, close: () -> Unit, jump: (String) -> Unit, place: (String) -> Unit,
+    ready: Boolean, timed: Boolean, days: List<SharedDay>, destination: String,
+    showGames: Boolean, toggleGames: () -> Unit, mute: (() -> Unit)?, privacy: (() -> Unit)?,
+    close: () -> Unit, jump: (String) -> Unit, place: (String) -> Unit,
 ) {
-    val thread = session.root?.let { root -> threads.firstOrNull { it.start == root } }
+    val thread = session.root?.let { root -> threads.firstOrNull {
+        it.start.message.id == root.message.id && it.start.message.sender == root.message.sender && it.card == root.card
+    } }
+    val inbox = LocalInbox.current
+    val activeDay = days.firstOrNull { it.original == session.dayRoot && it.current.key == session.key }
     val visible = remember(messages) { messages.filter { it.togetherVisible() } }
-    val valid = session.root == null || thread != null
+    val valid = (session.root == null || thread != null) && (session.dayRoot == null || activeDay != null)
     val playing = session.page == TogetherPage.Game
     fun back() {
         if (session.page == TogetherPage.Home) close()
@@ -157,7 +183,28 @@ internal fun TogetherDialog(
                         .padding(bottom = 22.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (!valid) TogetherHint("This activity has changed or left the chat. Close it and check the conversation.")
                         else when (session.page) {
-                            TogetherPage.Home -> TogetherHome(session, threads, timed)
+                            TogetherPage.Home -> TogetherHome(session, threads, timed, days, destination, showGames)
+                            TogetherPage.DayEdit -> {
+                                val newItem = remember(session.dayKind) { blankDay(session.dayKind) }
+                                TogetherHeading(session.dayKind.label)
+                                DayEditor(newItem, destination) { item ->
+                                    item.forChat(session.key)?.let { session.review(it.text()) }
+                                }
+                            }
+                            TogetherPage.DayView -> if (activeDay != null) SharedDayPage(session, activeDay, destination)
+                            TogetherPage.MyDay -> if (inbox != null) PersonalDay(inbox, destination,
+                                seed = session.dayImport, pick = session.dayPick, share = { item ->
+                                    session.dayRoot = null
+                                    session.expectedDay = null
+                                    item.forChat(roundKey())?.let { session.review(it.text()) }
+                                }, close = { session.home() })
+                            TogetherPage.Controls -> {
+                                TogetherTile(if (showGames) "Hide game shortcuts" else "Show game shortcuts",
+                                    "Applies while this chat stays open. Scores are still readable.", action = toggleGames)
+                                if (mute != null) TogetherTile("Notifications", "Mute or resume this conversation", action = mute)
+                                if (privacy != null) TogetherTile("Chat privacy", "Manage what this chat can see", action = privacy)
+                                TogetherTile("Discreet reader", "Cover messages while reading nearby") { session.page = TogetherPage.Reader }
+                            }
                             TogetherPage.Game -> TogetherPlay(session.kind, session.key, thread?.results?.firstOrNull()?.card?.score) {
                                 session.review(TogetherCard(session.kind, session.key, thread != null, it.toString()).body())
                             }
@@ -170,6 +217,7 @@ internal fun TogetherDialog(
                             TogetherPage.Work -> TogetherWork(session)
                             TogetherPage.Share -> TogetherShare(session)
                             TogetherPage.Review -> {
+                                TogetherHeading("To " + destination)
                                 TogetherValue(session.prepared)
                                 val card = togetherCard(session.prepared)
                                 val conflict = !session.replaces && session.original.isNotEmpty()
@@ -178,7 +226,9 @@ internal fun TogetherDialog(
                                     !ready -> "The chat or draft changed. Close and check it before continuing."
                                     answered -> "You’ve already posted a score. Start a rematch for a new round."
                                     conflict -> "Your existing draft is safe. Finish it before starting a new message."
-                                    timed && card != null -> "A message timer is active. Activities need ordinary messages. Your timer stays on."
+                                    session.expectedDay != null && activeDay?.current != session.expectedDay ->
+                                        "Someone updated this list. Reopen it to check the latest changes."
+                                    timed && (card != null || dayPost(session.prepared) != null) -> "A message timer is active. Activities need ordinary messages. Your timer stays on."
                                     session.prepared.isBlank() || session.prepared.encodeToByteArray().size > 4096 ->
                                         "This text won’t fit in one message."
                                     else -> null
@@ -198,19 +248,37 @@ internal fun TogetherDialog(
 }
 
 @Composable
-private fun TogetherHome(s: TogetherSession, threads: List<TogetherThread>, timed: Boolean) {
+private fun TogetherHome(s: TogetherSession, threads: List<TogetherThread>, timed: Boolean, days: List<SharedDay>,
+    destination: String, showGames: Boolean) {
     if (s.original.isNotEmpty()) TogetherTile("Check my draft", "Review contact details and tracking links", true) {
         s.page = TogetherPage.Share
     }
     if (s.original.isNotEmpty() || timed) TogetherHint(if (timed)
         "Your timer is on. You can practise games, but activity cards need an untimed message."
         else "Finish your draft before posting a separate activity.")
-    val due = threads.firstOrNull { it.mine == null && it.card.kind.game }
+    TogetherHint("In " + destination)
+    DayChoices(true) { choice ->
+        s.dayKind = choice
+        s.key = roundKey()
+        s.page = TogetherPage.DayEdit
+    }
+    if (LocalInbox.current != null) TogetherTile("My Day", "Your private organiser · choose an item to share") {
+        s.page = TogetherPage.MyDay
+    }
+    if (days.isNotEmpty()) {
+        TogetherHeading("Shared here")
+        days.take(12).forEach { day ->
+            TogetherTile(day.current.title, day.current.kind.label + " · " + day.current.localCopy().summary) { s.openDay(day) }
+        }
+    }
+    val due = threads.firstOrNull { showGames && it.mine == null && it.card.kind.game }
     if (due != null) TogetherTile("Your turn · " + due.card.kind.title, due.status, true) { s.open(due) }
+    if (showGames) {
     TogetherHeading("Play a friend")
     TogetherTile("Arm wrestling", "Time five pulls to take the table", true) { s.create(TogetherKind.Arm) }
     TogetherTile("Target range", "A race for eight bullseyes", true) { s.create(TogetherKind.Range) }
     TogetherTile("Penalty shootout", "Beat the keeper from the spot", true) { s.create(TogetherKind.Goal) }
+    }
     TogetherHeading("Make a plan")
     TogetherTile("Catch up", "Check who’s free or send a conversation starter") { s.page = TogetherPage.Catch }
     TogetherTile("Meet up", "Pick a time and collect replies") { s.create(TogetherKind.Meet) }
@@ -220,11 +288,12 @@ private fun TogetherHome(s: TogetherSession, threads: List<TogetherThread>, time
     TogetherTile("Find & follow up", "Questions, links and messages that still need a reply") { s.page = TogetherPage.Find }
     TogetherTile("Share carefully", "Preview a cleaned link or mask contact details") { s.page = TogetherPage.Share }
     TogetherTile("Discreet reader", "Replace sender names and peek at one message at a time") { s.page = TogetherPage.Reader }
+    TogetherTile("Chat controls", "Game shortcuts, privacy and notifications") { s.page = TogetherPage.Controls }
     TogetherTile("Business", "Itemised estimates and quick replies") { s.page = TogetherPage.Work }
     TogetherTile("Data use", "See attachment sizes and check the draft size") { s.page = TogetherPage.Data }
     if (threads.isNotEmpty()) {
         TogetherHeading("Recent activities in this chat")
-        threads.take(20).forEach { t ->
+        threads.filter { showGames || !it.card.kind.game }.take(20).forEach { t ->
             TogetherTile(t.card.kind.title, (if (t.card.kind.game) "" else t.card.value + " · ") + t.status) { s.open(t) }
         }
     }
@@ -414,4 +483,15 @@ private fun TogetherData(messages: List<MessengerMessage>, draft: String) {
     TogetherHeading("Current text")
     TogetherValue(draft.encodeToByteArray().size.toString() + " of 4096 bytes")
     TogetherHint("For a smaller JPEG, attach one photo and choose Data saver in the review. You’ll see the size before you send.")
+}
+
+@Composable
+internal fun TogetherShortcut(enabled: Boolean, games: Boolean, open: () -> Unit) {
+    IconButton(onClick = open, enabled = enabled,
+        modifier = Modifier.padding(bottom = 4.dp).size(48.dp),
+        colors = IconButtonDefaults.iconButtonColors(containerColor = Color(0xFF154278),
+            contentColor = Color(0xFFBEE2FF))) {
+        androidx.compose.material3.Icon(if (games) androidx.compose.material.icons.Icons.Outlined.Star
+            else androidx.compose.material.icons.Icons.Outlined.DateRange, "Together · play and plan", Modifier.size(24.dp))
+    }
 }

@@ -194,3 +194,9 @@ internal fun dataAmount(bytes: Long): String = when {
     bytes < 1024 * 1024 -> ((bytes + 1023) / 1024).toString() + " KiB"
     else -> String.format(Locale.UK, "%.1f MiB", bytes / 1048576.0)
 }
+
+internal fun suggestedContactName(): String {
+    val colour = listOf("cobalt", "silver", "indigo", "azure", "slate", "jade", "amber", "mint", "opal", "coral").random()
+    val thing = listOf("summit", "orbit", "harbour", "comet", "dune", "pine", "fern", "cloud", "lark", "cove").random()
+    return colour + "_" + thing + "_" + roundKey().take(6)
+}

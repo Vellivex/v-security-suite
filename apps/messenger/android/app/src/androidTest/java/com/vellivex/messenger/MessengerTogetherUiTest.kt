@@ -1,6 +1,8 @@
 package com.vellivex.messenger
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import android.graphics.BitmapFactory
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
@@ -104,5 +106,79 @@ class MessengerTogetherUiTest {
         val thumb = BitmapFactory.decodeByteArray(copy,0,copy.size)
         assertTrue(maxOf(thumb.width,thumb.height) <= 960)
         thumb.recycle()
+    }
+
+    @Test fun shoppingListCanStartDirectlyInAGroupWithoutALocalCopy() {
+        val group = room.copy(peerId = null, title = "Team", isGroup = true, members = listOf(
+            MessengerGroupMember(owner, MessengerMembership.Joined, true),
+            MessengerGroupMember(peer, MessengerMembership.Joined, true)))
+        chat.value = chat.value.copy(rooms = listOf(group))
+        start()
+        open()
+        ui.onNodeWithTag("new_Buy").performScrollTo().performClick()
+        ui.onNodeWithTag("Title").performTextInput("Groceries")
+        ui.onNodeWithTag("Add an item").performTextInput("Bread")
+        choose("Add")
+        choose("Review in chat")
+        ui.onNodeWithText("To Team").assertExists()
+        choose("Use in chat")
+        ui.runOnIdle { assertTrue(sent.isEmpty()) }
+        ui.onNodeWithContentDescription("Send message").performClick()
+        ui.runOnIdle {
+            val shared = requireNotNull(dayPost(sent.single()))
+            assertEquals(DayKind.Buy, shared.kind)
+            assertEquals(listOf(DayRow("Bread")), shared.rows)
+        }
+    }
+
+    @Test fun diaryAndReminderCanStartInsideADirectChat() {
+        start()
+        for (kind in listOf(DayKind.Diary,DayKind.Alert)) {
+            open()
+            ui.onNodeWithTag("new_" + kind.name).performScrollTo().performClick()
+            ui.onNodeWithTag("Title").performTextInput("Visit")
+            choose("Review in chat")
+            ui.onNodeWithText("To Weekend").assertExists()
+            choose("Use in chat")
+            ui.onNodeWithContentDescription("Send message").performClick()
+            ui.runOnIdle { assertEquals(kind, dayPost(sent.last())?.kind) }
+        }
+    }
+
+    @Test fun groupUpdateDuringReviewBlocksAStaleTick() {
+        val original = requireNotNull(DayItem(DayKind.Todo,title = "Jobs",rows = listOf(DayRow("Sweep"))).forChat("0".repeat(16)))
+        val initial = received(original.text())
+        chat.value = chat.value.copy(messages = listOf(initial))
+        start()
+        ui.onNodeWithText("Open shared list").performClick()
+        ui.onNodeWithText("Sweep").performClick()
+        choose("Review changes")
+        ui.onNodeWithText("Use in chat").assertIsEnabled()
+        ui.runOnIdle {
+            val changed = original.copy(update = true,rows = listOf(DayRow("Wash")))
+            chat.value = chat.value.copy(messages = listOf(initial, received(changed.text()).copy(id = "two")))
+        }
+        ui.onNodeWithText("Use in chat").assertIsNotEnabled()
+        ui.runOnIdle { assertTrue(sent.isEmpty()) }
+    }
+
+    @Test fun personalListEditorAllowsLocalSaveWithoutAChat() {
+        val item = blankDay(DayKind.Todo)
+        var saved: DayItem? = null
+        ui.setContent { VxTheme {
+            androidx.compose.foundation.layout.Column(androidx.compose.ui.Modifier.verticalScroll(rememberScrollState())) {
+                DayEditor(item, null) { saved = it }
+            }
+        } }
+        ui.onNodeWithTag("Title").performTextInput("Jobs")
+        ui.onNodeWithTag("Add an item").performTextInput("Clean")
+        choose("Add")
+        ui.onNodeWithText("Clean").performClick()
+        choose("Save to My Day")
+        ui.runOnIdle {
+            assertEquals(listOf(DayRow("Clean", true)), saved?.rows)
+            assertNull(saved?.alarm)
+            assertTrue(sent.isEmpty())
+        }
     }
 }

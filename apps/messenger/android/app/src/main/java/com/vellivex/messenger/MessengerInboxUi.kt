@@ -48,6 +48,7 @@ internal class InboxController(
     initial: PersonalInbox? = null,
     private val launch: (suspend () -> Unit) -> Unit,
 ) {
+    var dayRoute by mutableStateOf<DayRoute?>(null)
     var wallpaperPicker by mutableStateOf<(() -> Unit)?>(null)
     var value by mutableStateOf<PersonalInbox?>(initial)
         private set
