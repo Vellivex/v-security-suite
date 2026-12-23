@@ -12,13 +12,13 @@ New consent starts after the latest visible incoming event, even if the service 
 
 ## Send to a private list
 
-From the inbox menu, choose **Private list**. Select two to 99 verified direct contacts, set a maximum lifetime, review the exact IDs and send. Each recipient receives a separate encrypted text and replies privately. Leaving the screen clears the selection. Check individual chats after an interruption because some copies may have arrived.
+From the inbox menu, choose **Private list**. Select 2–99 verified direct contacts, set a maximum lifetime, review the exact IDs and send. Each recipient receives a separate encrypted text and replies privately. Leaving the screen clears the selection. Check individual chats after an interruption because some copies may have arrived.
 
 This action creates no shared group or shared roster. The service sees the individual connections and timing. Ordinary interactive groups still send membership to the service. This phone rechecks contact keys for each copy and compares the saved code with the service for manually compared contacts. Group actions also check the verified member identities when comparing the roster. A changed or unavailable key can stop an action. Compare keys independently before resuming.
 
 ## Recover several history files
 
-Under **Your profile → Chat backups → Cloud**, check up to three backups made with the same code and choose to combine the verified backups. If a local archive exists, confirm its code separately. Exact duplicates collapse into one record. Conflicts or changed files stop the import. Check the oldest and newest messages and sample an attachment before removing any old files. Recovered copies are read-only. A backup may contain earlier versions of edited or deleted messages.
+Under **Your profile → Chat backups → Files → Check or restore backups**, check up to three backups made with the same code and choose to combine the verified backups. If a local archive exists, confirm its code separately. Exact duplicates collapse into one record. Conflicts or changed files stop the import. Check the oldest and newest messages and sample an attachment before removing any old files. Recovered copies are read-only. A backup may contain earlier versions of edited or deleted messages.
 
 ## Try a shared timer
 

@@ -319,40 +319,9 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             restoredExcluded = restored?.excluded ?: 0
         } else if (batch == null) readSource(choice)
         progress("Checking the encrypted file…")
-        if (combining) return@withContext historyArchiveChanges.withLock {
-            checkSession()
-            val combined = File.createTempFile("history-check-", ".partial", checkNotNull(saved.parentFile))
-            try {
-                progress("Combining and verifying encrypted histories…")
-                val existing = if (batch == null || localCode != null) saved else null
-                check(saved.exists() == (existing != null))
-                val permissions = restoredAccess(owner, store)
-                val scope = checkNotNull(RestoredChatScope.verifiedChats(state.value, store, safetyPolicy(owner),
-                    blockSync.value.current))
-                val verified = stageHistorySet(existing, combined, owner, localCode ?: code, code, batch?.size ?: 1,
-                    checkedFile = { position ->
-                        if (batch != null) {
-                            progress("Recovering verified backup ${position + 1} of ${batch.size}…")
-                            readSource(batch[position])
-                        }
-                        stage
-                    },
-                    allowed = { row -> scope.includes(row.room) && permissions[row.room]?.allows(row) == true &&
-                        historyCopyAllowed(owner, row, store) },
-                    active = ::active)
-                // Recheck membership after reading every file. Never change the account or the source documents.
-                checkSession()
-                val latest = restoredAccess(owner, store)
-                check(verified.rows.all { row ->
-                    active()
-                    latest[row.room]?.allows(row) == true && historyCopyAllowed(owner, row, store)
-                })
-                checkSession()
-                check(saved.exists() == (existing != null) && consentCurrent(scope))
-                Files.move(combined.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                HistoryOutcome(verified.counts, verified)
-            } finally { combined.delete() }
-        }
+        if (combining) return@withContext combineCheckedHistories(
+            owner, store, saved, stage, code, localCode, batch, progress, ::readSource, ::active, ::checkSession,
+        )
         val index = readHistoryIndex(stage, owner, code, ::active)
         checkSession()
         if (exporting) {
@@ -414,6 +383,47 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             HistoryOutcome(index.counts, index)
         }
     } finally { stage.delete() }
+}
+
+// Keep the merge and its lock in one coroutine. The caller owns the input staging file.
+// Revalidate the same request, session and consent before the atomic replacement.
+private suspend fun MatrixRepository.combineCheckedHistories(
+    owner: String, store: String, saved: File, stage: File, code: String, localCode: String?,
+    batch: List<HistoryChoice>?, progress: (String) -> Unit, readSource: (HistoryChoice?) -> Unit,
+    active: () -> Unit, checkSession: suspend () -> Unit,
+): HistoryOutcome = historyArchiveChanges.withLock {
+    checkSession()
+    val combined = File.createTempFile("history-check-", ".partial", checkNotNull(saved.parentFile))
+    try {
+        progress("Combining and verifying encrypted histories…")
+        val existing = if (batch == null || localCode != null) saved else null
+        check(saved.exists() == (existing != null))
+        val permissions = restoredAccess(owner, store)
+        val scope = checkNotNull(RestoredChatScope.verifiedChats(state.value, store, safetyPolicy(owner),
+            blockSync.value.current))
+        val verified = stageHistorySet(existing, combined, owner, localCode ?: code, code, batch?.size ?: 1,
+            checkedFile = { position ->
+                if (batch != null) {
+                    progress("Recovering verified backup ${position + 1} of ${batch.size}…")
+                    readSource(batch[position])
+                }
+                stage
+            },
+            allowed = { row -> scope.includes(row.room) && permissions[row.room]?.allows(row) == true &&
+                historyCopyAllowed(owner, row, store) },
+            active = active)
+        // Recheck membership after reading every file. Never change the account or the source documents.
+        checkSession()
+        val latest = restoredAccess(owner, store)
+        check(verified.rows.all { row ->
+            active()
+            latest[row.room]?.allows(row) == true && historyCopyAllowed(owner, row, store)
+        })
+        checkSession()
+        check(saved.exists() == (existing != null) && consentCurrent(scope))
+        Files.move(combined.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        HistoryOutcome(verified.counts, verified)
+    } finally { combined.delete() }
 }
 
 internal suspend fun MatrixRepository.historyPreview(
