@@ -457,6 +457,65 @@ class MatrixRepository internal constructor(
             true
         }
 
+    internal suspend fun loadMyDay(owner: String, store: String): DayBook? =
+        operation(null, "Could not open My Day on this phone.") {
+            val c = requireConnection()
+            check(c.client.userId() == owner && c.storeId == store && historyStoreId(owner) == store)
+            sessionStore.loadDay(store)
+        }
+
+    internal suspend fun changeMyDay(owner: String, store: String, before: DayItem?, after: DayItem?): DayBook? =
+        operation(null, "Could not update My Day. Check this phone’s notification settings and reopen the item.") {
+            val c = requireConnection()
+            check(c.client.userId() == owner && c.storeId == store && historyStoreId(owner) == store)
+            val book = sessionStore.loadDay(store)
+            val next = book.updating(before, after)
+            val newJob = after?.alarm?.takeIf { it != before?.alarm }
+            if (after?.alarm != null && newJob == null) check(before?.time == after.time)
+            if (newJob != null) {
+                check(primarySession)
+                queueDayAlarm(appContext, checkNotNull(after))
+            }
+            try {
+                check(historyStoreId(owner) == store && erasure.permitsSessionAccess())
+                sessionStore.saveDay(store, next)
+            } catch (e: Exception) {
+                if (newJob != null) retireDayAlarm(appContext, newJob)
+                throw e
+            }
+            before?.alarm?.takeIf { it != after?.alarm }?.let { retireDayAlarm(appContext, it) }
+            next
+        }
+
+    internal suspend fun deliverDayAlarm(id: java.util.UUID): Boolean = withContext(Dispatchers.IO) {
+        gate.withLock {
+            if (closed || !primarySession || !erasure.permitsSessionAccess()) return@withLock true
+            val saved = sessionStore.read() ?: return@withLock true
+            try {
+                if (!saved.recoveryConfirmed) return@withLock true
+                val item = sessionStore.loadDay(saved.storeId).entries.singleOrNull { it.alarm == id.toString() }
+                    ?: return@withLock true
+                val now = System.currentTimeMillis()
+                if (item.time > now) return@withLock false
+                if (item.shouldNotify(id, now) && erasure.permitsSessionAccess()) {
+                    if (showDayNotification(appContext, id)) {
+                        val next = item.nextOccurrence(now)
+                        if (next != null && erasure.permitsSessionAccess()) {
+                            val changes = sessionStore.loadDay(saved.storeId).updating(item, next)
+                            queueDayAlarm(appContext, next)
+                            try { sessionStore.saveDay(saved.storeId, changes) }
+                            catch (e: Exception) {
+                                retireDayAlarm(appContext, requireNotNull(next.alarm))
+                                throw e
+                            }
+                        }
+                    }
+                }
+                true
+            } finally { saved.storeKey.fill(0) }
+        }
+    }
+
     internal suspend fun readPersonalInbox(account: String): PersonalInbox? =
         operation(null, "Could not unlock local folders and profile.") {
             val c = requireConnection()

@@ -172,6 +172,14 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return now
     }
 
+    fun loadDay(storeId: String): DayBook =
+        readRecord(storeId, "my-day") { DayBook.decode(it) } ?: DayBook()
+
+    fun saveDay(storeId: String, value: DayBook) {
+        writeRecord(storeId, "my-day", value.encode())
+        check(loadDay(storeId) == value)
+    }
+
     fun loadInbox(storeId: String): PersonalInbox =
         readRecord(storeId, "inbox45") { PersonalInbox.parse(it) } ?: PersonalInbox()
 
