@@ -24,9 +24,17 @@ class MessengerScheduledStorageTest {
             sessions.write(record)
             val dir = sessions.sdkDirectory(record)
             val queue = ScheduledStorage(context, namespace, record.storeId)
+            // Neither a legacy file nor a recovery copy may feed the new inbox or workers.
+            val marker = ByteArray(80) { (it + 1).toByte() }
+            for (legacy in listOf("scheduled.gcm", "inbox-v1.gcm", "group-drafts-v1.gcm")) {
+                dir.resolve(legacy).writeBytes(marker)
+                dir.resolve(legacy + ".bak").writeBytes(marker)
+            }
+            assertTrue(sessions.loadInbox(record.storeId).folders.isEmpty())
+            assertTrue(sessions.groupDrafts(record.storeId).isEmpty())
             assertTrue(queue.read().isEmpty())
             queue.write(listOf(row))
-            val file = dir.resolve("scheduled.gcm")
+            val file = dir.resolve("scheduled45.gcm")
             val data = file.readBytes()
             assertFalse(data.decodeToString().contains(row.body))
             assertFalse(data.decodeToString().contains(row.room))
@@ -61,15 +69,19 @@ class MessengerScheduledStorageTest {
             val restored = MessengerSessionStore(context, namespace).loadInbox(record.storeId)
             assertEquals(settings, restored)
             assertEquals(listOf(automatic, "Manual"), restored.folderOrder)
-            val local = dir.resolve("inbox-v1.gcm").readBytes()
+            val local = dir.resolve("inbox45-v1.gcm").readBytes()
             assertFalse(local.decodeToString().contains(automatic))
             assertFalse(local.decodeToString().contains(row.room))
+            for (legacy in listOf("scheduled.gcm", "inbox-v1.gcm", "group-drafts-v1.gcm")) {
+                assertArrayEquals(marker, dir.resolve(legacy).readBytes())
+                assertArrayEquals(marker, dir.resolve(legacy + ".bak").readBytes())
+            }
             val other = UUID.randomUUID().toString()
             val otherDir = dir.parentFile!!.resolve(other)
             assertTrue(otherDir.mkdirs())
-            otherDir.resolve("inbox-v1.gcm").writeBytes(local)
+            otherDir.resolve("inbox45-v1.gcm").writeBytes(local)
             assertTrue(runCatching { sessions.loadInbox(other) }.isFailure)
-            otherDir.resolve("scheduled.gcm").writeBytes(data)
+            otherDir.resolve("scheduled45.gcm").writeBytes(data)
             assertTrue(runCatching { ScheduledStorage(context, namespace, other).read() }.isFailure)
             queue.write(listOf(row.copy(status = OutboxStatus.Unconfirmed)))
             assertEquals(OutboxStatus.Unconfirmed, queue.read().single().status)

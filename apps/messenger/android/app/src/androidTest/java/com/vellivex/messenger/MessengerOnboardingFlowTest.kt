@@ -327,10 +327,21 @@ class MessengerOnboardingRestartTest {
             try {
                 assertTrue("The fresh inbox boundary did not persist",saved.conversationStart>0L)
                 val local = runBlocking { checkNotNull(device.readPersonalInbox(saved.session.userId)) }
+                assertEquals(saved.session.userId, settled.userId)
                 assertTrue(local.folders.isEmpty() && local.folderRules.isEmpty())
+                val pending = runBlocking { checkNotNull(device.scheduledTexts(saved.session.userId)) }
+                assertTrue("Scheduled texts from the old inbox were imported", pending.isEmpty())
             } finally { saved.storeKey.fill(0) }
             compose.onNodeWithText(PEER_REPLY).assertDoesNotExist()
             compose.onNodeWithText(UI_MESSAGE).assertDoesNotExist()
+            if (upgradeFromVersion == 44L) {
+                val notes = runBlocking { checkNotNull(device.personalNotesRoom()) { "New notes unavailable after update" } }
+                compose.waitUntil(30_000L) {
+                    device.state.value.rooms.singleOrNull()?.let { it.id == notes && it.selfNotes } == true
+                }
+                assertTrue(device.state.value.messages.isEmpty())
+                reportUiStage("Confirmed the fresh inbox accepts a new encrypted notes room")
+            }
             compose.onNodeWithContentDescription("New conversation").assertIsEnabled().assertHasClickAction()
             compose.signOutThroughUi()
             return

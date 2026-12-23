@@ -22,9 +22,11 @@ import kotlinx.coroutines.withContext
 /** All reads and writes run under MatrixRepository.gate. The session directory and key are
  * retired together on sign-out and during local emergency erasure. */
 internal class ScheduledStorage(context: Context, namespace: String, storeId: String) {
-    private val file = AtomicFile(File(context.noBackupFilesDir, "messenger/$namespace/$storeId/scheduled.gcm"))
+    // The fresh chat boundary applies to background workers as well as the inbox.
+    // Use a separate file and authenticated domain. Old work IDs have no new entry.
+    private val file = AtomicFile(File(context.noBackupFilesDir, "messenger/$namespace/$storeId/scheduled45.gcm"))
     private val alias = "com.vellivex.messenger.session.$namespace"
-    private val contextTag = "$alias/scheduled/v1/$storeId".encodeToByteArray()
+    private val contextTag = "$alias/scheduled/v2/$storeId".encodeToByteArray()
     private fun sessionKey(): SecretKey = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         .getKey(alias, null) as SecretKey
 

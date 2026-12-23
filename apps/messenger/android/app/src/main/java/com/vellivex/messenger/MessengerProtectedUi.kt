@@ -237,7 +237,7 @@ internal fun ProtectedChatsDialog(state: MessengerState, owner: String, reposito
                         }
                         item {
                             Text("Uses libsignal 0.110.0 under AGPLv3. Source and licences", color = VxMuted)
-                            SelectionContainer { Text("https://github.com/Vellivex/v-security-suite/tree/qa/messenger-alpha45-protected-chats\nhttps://github.com/signalapp/libsignal/tree/v0.110.0", color = VxBlue, style = MaterialTheme.typography.bodySmall) }
+                            SelectionContainer { Text("https://github.com/Vellivex/v-security-suite/tree/qa/messenger-alpha45-fresh-inbox\nhttps://github.com/signalapp/libsignal/tree/v0.110.0", color = VxBlue, style = MaterialTheme.typography.bodySmall) }
                         }
                     } else {
                         if (existing == null) {

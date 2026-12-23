@@ -179,16 +179,16 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
 
     // The initial name stays in the account's encrypted no-backup store until the first
     // joined, verified recipient is available and the encrypted event pointer has synced.
-    fun groupDrafts(storeId: String): Map<String, String> = readRecord(storeId, "group-drafts") { clear ->
+    fun groupDrafts(storeId: String): Map<String, String> = readRecord(storeId, "group-drafts45") { clear ->
         val json = JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
         json.keys().asSequence().associateWith { key -> json.getString(key).also { require(validPrivateGroupName(it)) } }
     }.orEmpty()
 
     fun saveGroupDrafts(storeId: String, names: Map<String, String>) {
-        if (names.isEmpty()) return localRecord(storeId, "group-drafts").delete()
+        if (names.isEmpty()) return localRecord(storeId, "group-drafts45").delete()
         val json = JSONObject()
         names.forEach { (id, name) -> require(validPrivateGroupName(name)); json.put(id, name) }
-        writeRecord(storeId, "group-drafts", json.toString().encodeToByteArray())
+        writeRecord(storeId, "group-drafts45", json.toString().encodeToByteArray())
     }
 
     private fun <T> readRecord(storeId: String, kind: String, decode: (ByteArray) -> T): T? {

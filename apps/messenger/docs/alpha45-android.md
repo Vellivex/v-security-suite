@@ -4,7 +4,7 @@ This is the test checklist for a development build. Use synthetic conversations.
 
 ## Update both phones
 
-**The Alpha 45 inbox starts empty on upgrade. Old chats, folders and drafts will no longer appear.** Use test messages only. Update both phones before either starts a conversation. Open the signed installer, choose **Update** and keep your account signed in. Stop if Android asks you to uninstall or clear data. This local reset does not erase server records, backups or copies held elsewhere.
+**The Alpha 45 inbox starts empty on upgrade. Old chats, folders, scheduled messages and drafts will no longer appear.** Use test messages only. Update both phones before either starts a conversation. Open the signed installer, choose **Update** and keep your account signed in. Stop if Android asks you to uninstall or clear data. This local reset does not erase server records, backups or copies held elsewhere.
 
 ## Pair two phones
 
@@ -64,4 +64,4 @@ Protected chats use [libsignal 0.110.0](https://github.com/signalapp/libsignal/t
 
 ## Build and licences
 
-The [Messenger source](https://github.com/Vellivex/v-security-suite/tree/qa/messenger-alpha45-protected-chats) includes the build script, pinned artifact hashes and licence. Building requires Python 3, curl and the Android NDK or LLVM strip. Gradle runs [prepare-protected.py](../android/prepare-protected.py) to package the official production Android JNI libraries and Java classes. The APK includes the [AGPLv3 licence](../android/app/src/main/assets/libsignal-AGPL-3.0.txt) and upstream dependency notices. Messenger source is distributed under its existing GPL terms. libsignal is distributed under the AGPLv3.
+The [Messenger source](https://github.com/Vellivex/v-security-suite/tree/qa/messenger-alpha45-fresh-inbox) includes the build script, pinned artifact hashes and licence. Building requires Python 3, curl and the Android NDK or LLVM strip. Gradle runs [prepare-protected.py](../android/prepare-protected.py) to package the official production Android JNI libraries and Java classes. The APK includes the [AGPLv3 licence](../android/app/src/main/assets/libsignal-AGPL-3.0.txt) and upstream dependency notices. Messenger source is distributed under its existing GPL terms. libsignal is distributed under the AGPLv3.
