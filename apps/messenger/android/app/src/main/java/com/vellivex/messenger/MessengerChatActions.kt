@@ -205,7 +205,7 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
     val recipient = rooms.find { it.id == selected }
     AlertDialog(onDismissRequest = close, title = { Text("Forward message") }, text = { Column {
         Text(replySummary(message))
-        if (message.attachment != null) Text("Forwarding downloads the attachment and uploads a newly encrypted copy.")
+        if (message.attachment != null) Text("Forwarding downloads and encrypts a new copy. If the destination uses a shared timer, send the file as a new attachment there instead.")
         if (rooms.isEmpty()) Text("No other verified conversations.")
         LazyColumn(Modifier.heightIn(max = 230.dp)) {
             items(rooms, key = { it.id }) { room ->
@@ -266,7 +266,7 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
     incomingMedia: Boolean = false, group: Boolean = false, openingOptions: (@Composable () -> Unit)? = null) {
     AlertDialog(onDismissRequest = { if (!saving) close() },
         title = { Text(when {
-            shared -> "Shared text timer"
+            shared -> "Shared message timer"
             incomingMedia -> "Incoming attachments"
             incoming -> "Timers for incoming messages"
             forAccount -> "Default disappearing timer"
@@ -282,8 +282,9 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (shared) {
                 sharedStatus?.let { Text(it, style = MaterialTheme.typography.titleMedium) }
-                Text("The conversation creator sets a limit for new texts and replies on updated phones. The shorter personal or shared timer also preselects a timer for new attachments during review. Senders can change it. Existing messages and V Cipher packages stay unchanged.")
-                Text("The timer starts when the server receives a text. Each updated phone hides it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
+                Text("The creator sets a maximum for new texts, replies and supported attachments. Update every sender first. Older senders can still send permanent files.")
+                Text("With a shared timer, send files as new attachments. View once, forwarded files and profile photos use different formats and cannot be sent with this timer. Existing messages and V Cipher packages stay unchanged.")
+                Text("The timer starts when the server receives a message. Updated phones hide it at expiry. Older apps, backups and saved copies can keep it. The server sees when settings change.")
                 if (!editable) Text("Only the creator can change this timer. Reconnect to check for updates.")
             } else if (incomingMedia) {
                 val source = if (group) "other members of this group" else "this contact"
@@ -329,7 +330,7 @@ internal fun ChatExpiryDialog(selected: ChatExpiry?, forConversation: Boolean, s
             }
             if (editable) CustomChatTimer(saving, select)
             if (!incoming && !incomingMedia && !shared) {
-                if (forConversation) Text("New attachments start with the shorter personal or shared timer. You can change it during review. V Cipher packages are unaffected.",
+                if (forConversation) Text("You can adjust the timer for a new attachment up to the shared limit. V Cipher packages are unaffected.",
                     style = MaterialTheme.typography.bodySmall)
                 Text("Timing starts when the server receives the message. Updated Messenger apps hide it at expiry. Older apps, encrypted history, backups and saved copies can keep it.",
                     style = MaterialTheme.typography.bodySmall)

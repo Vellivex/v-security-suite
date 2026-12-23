@@ -104,6 +104,27 @@ class MessengerPhotoBatchDeviceTest {
         compose.runOnIdle { assertEquals(30_000L, sent?.millis); batch.clear() }
     }
 
+    @Test fun changingTheSharedTimerCancelsConfirmationWithoutDowngradingViewOnce() {
+        val batch = PhotoBatch(target, listOf(BatchPhoto(jpeg(Color.GREEN))))
+        val shared = mutableStateOf<ChatExpiry?>(null)
+        var sends = 0
+        compose.setContent { MaterialTheme {
+            PhotoBatchReview(batch, online = true, send = { sends++ }, close = {},
+                expiry = shared.value, sharedDuration = shared.value, setExpiry = {})
+        } }
+        compose.onNodeWithText("View each photo once").performScrollTo().performClick()
+        compose.onNodeWithText("Send 1 photo").performScrollTo().performClick()
+        compose.onNodeWithText("Send now").assertExists()
+        compose.runOnIdle { shared.value = ChatExpiry.Hour }
+        compose.onNodeWithText("Send now").assertDoesNotExist()
+        compose.onNode(hasText("Send 1 photo") and isEnabled()).assertDoesNotExist()
+        compose.runOnIdle { assertTrue(batch.viewOnce); assertEquals(0, sends) }
+        compose.onNodeWithText("View each photo once").performScrollTo().performClick()
+        compose.onNodeWithText("Hide media after 1 hour").assertExists()
+        compose.onNodeWithText("View each photo once").assertDoesNotExist()
+        compose.runOnIdle { assertFalse(batch.viewOnce); assertEquals(0, sends); batch.clear() }
+    }
+
     @Test fun editingABatchPreservesTheOtherImageAndRequiresSeparateSendConfirmation() {
         val first = BatchPhoto(jpeg(Color.RED)).apply { updateCaption("Red") }
         val second = BatchPhoto(jpeg(Color.BLUE))

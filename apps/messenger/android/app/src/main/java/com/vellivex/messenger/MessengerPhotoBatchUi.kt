@@ -55,7 +55,8 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
     if (photos.isEmpty()) return
     var requested by remember(batch) { mutableIntStateOf(0) }
     val index = requested.coerceIn(photos.indices)
-    var confirm by remember(batch) { mutableStateOf(false) }
+    val incompatible = batch.viewOnce && expiry != null
+    var confirm by remember(batch, expiry, batch.viewOnce) { mutableStateOf(false) }
     val photo = photos[index]
     var editing by remember(batch) { mutableStateOf<BatchPhotoEdit?>(null) }
     val edit = editing
@@ -116,7 +117,7 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
         Text("Each photo sends as a separate still JPEG without the original filename or location tags.",
             style = MaterialTheme.typography.bodySmall)
         if (!batch.viewOnce && setExpiry != null) MediaTimerPicker(expiry, true, setExpiry, sharedDuration = sharedDuration)
-        if (!room.selfNotes && expiry == null) {
+        if (!room.selfNotes && (expiry == null || batch.viewOnce)) {
             val noCaptions = photos.all { it.caption.isEmpty() }
             Row(Modifier.fillMaxWidth().toggleable(batch.viewOnce, enabled = noCaptions, role = Role.Checkbox,
                 onValueChange = { if (photos.all { item -> item.caption.isEmpty() }) batch.setOnce(it) }), verticalAlignment = Alignment.CenterVertically) {
@@ -124,19 +125,20 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
                 Text("View each photo once")
             }
             if (!noCaptions) Text("Remove all captions to use view once.", style = MaterialTheme.typography.bodySmall)
-            if (batch.viewOnce) Text("Each recipient account can open each photo once within 30 days while online. Recipients can still capture a copy.",
+            if (incompatible) Text("A shared timer now applies. Clear View each photo once to review it, or discard these photos.")
+            else if (batch.viewOnce) Text("Each recipient account can open each photo once within 30 days while online. Recipients can still capture a copy.",
                 style = MaterialTheme.typography.bodySmall)
         }
         if (!online) Text("Connect and finish any current transfer before sending.")
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = close) { Text("Discard") }
-            Button(enabled = online, onClick = { confirm = true }) { Text("Send $count") }
+            Button(enabled = online && !incompatible, onClick = { confirm = true }) { Text("Send $count") }
         }
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false },
         title = { Text("Send $count${if (batch.viewOnce) " for one viewing each" else ""}?") },
         text = { Text("To $to. " + (expiry?.let { "Each photo hides after ${it.label}. " } ?: "") +
             "Keep this chat open while sending. Closing it stops the remaining photos.") },
-        confirmButton = { TextButton(enabled = online, onClick = { confirm = false; send() }) { Text("Send now") } },
+        confirmButton = { TextButton(enabled = online && !incompatible, onClick = { confirm = false; send() }) { Text("Send now") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Review") } })
 }

@@ -18,7 +18,10 @@ import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class UnlockedHistory private constructor(
     val index: HistoryIndex, val code: String, val consent: RestoredChatScope, focus: RestoredChatTarget?,
@@ -29,10 +32,16 @@ internal class UnlockedHistory private constructor(
     private val ids = index.rows.groupBy { it.room }.mapValues { (_, rows) -> rows.mapTo(hashSetOf()) { it.id } }
     val seen = mutableMapOf<String, MutableSet<String>>()
 
-    fun observe(room: String, live: List<MessengerMessage>) {
+    private var lastHidden: Set<String>? = null
+
+    fun observe(room: String, live: List<MessengerMessage>, hidden: Set<String>) {
         val eligible = ids[room] ?: return
         val observed = seen.getOrPut(room) { hashSetOf() }
         for (message in live) if (message.id in eligible) observed.add(message.id)
+        if (lastHidden !== hidden) {
+            for (id in hidden) if (id in eligible) observed.add(id)
+            lastHidden = hidden
+        }
     }
 
     fun hasAdditionalCopies(room: String) = ids[room].orEmpty().size > seen[room].orEmpty().size
@@ -50,9 +59,18 @@ internal class UnlockedHistory private constructor(
                 val target = if (focus == null) null else {
                     RestoredChatTarget.from(index, focus, state, consent.store, policy, blocks) ?: return@withContext null
                 }
-                UnlockedHistory(index, code, consent, target).also {
-                    state.selectedRoomId?.let { room -> it.observe(room, state.messages) }
+                val unlock = UnlockedHistory(index, code, consent, target)
+                state.selectedRoomId?.let { room ->
+                    // addListener can return before the SDK's initial events arrive.
+                    // Wait for that batch before displaying any copies in this chat.
+                    val guard = withTimeoutOrNull(5_000L) { repository.restoredGuard.filterNotNull().first() }
+                    val hidden = guard?.hiddenFor(consent.owner, consent.store, room) ?: return@withContext null
+                    val latest = repository.state.value
+                    if (latest.selectedRoomId != room || (focus != null && focus.id in hidden))
+                        return@withContext null
+                    unlock.observe(room, latest.messages, hidden)
                 }
+                unlock
             } ?: return null
             return opened.takeIf { repository.safetyPolicy(consent.owner) === policy &&
                 repository.consentCurrent(consent) && (it.pending?.let(repository::restoredTargetCurrent) != false) }
@@ -141,9 +159,14 @@ internal fun rememberChatTimeline(
             RestoredTimelineRows(lines) { ensureActive() }
         }
     }
+    val guard by repository.restoredGuard.collectAsState()
+    val hidden = guard?.hiddenFor(owner, store, room.id)
+    if (hidden == null) return remember(live) { chatTimeline(live, emptyList()) }
     val seen = remember(archive, room.id) { archive.seen.getOrPut(room.id) { hashSetOf() } }
-    SideEffect { archive.observe(room.id, live) }
-    return remember(live, rows, archive, room.id) { rows?.merge(live, seen) ?: chatTimeline(live, emptyList()) }
+    SideEffect { archive.observe(room.id, live, hidden) }
+    return remember(live, rows, archive, room.id, guard) {
+        rows?.merge(live, seen, hidden) ?: chatTimeline(live, emptyList())
+    }
 }
 
 @Composable
@@ -154,6 +177,7 @@ internal fun RestoredChatBubble(
     val status by repository.blockSync.collectAsState()
     fun mayRead() = repository.state.value.selectedRoomId == line.room &&
         archive.consent.includes(line.room) && repository.consentCurrent(archive.consent) &&
+        repository.restoredGuard.value?.hiddenFor(owner, archive.consent.store, line.room)?.contains(line.id) == false &&
         repository.historyAllowed(owner, line)
     if (!status.current || !mayRead()) return
     val date = remember(line) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(line.time)) }

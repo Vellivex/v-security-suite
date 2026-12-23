@@ -72,6 +72,13 @@ class MessengerSafetyTest {
             val removed = owner.removeMessage(self, room, sent.id, true)
             assertTrue("Server retraction must succeed. " + owner.state.value.error.orEmpty(), removed)
             withTimeout(45_000) { peer.state.first { it.messages.none { m -> m.id == sent.id } } }
+            // A backup unlocked after the sender withdrew the live message must
+            // not silently put its old text back in the conversation or search.
+            val hidden = requireNotNull(peer.restoredGuard.value?.hiddenFor(other, peer.historyStoreId(other), room))
+            assertTrue(sent.id in hidden)
+            val copy = HistoryLine(room, "Snapshot", sent.id, self, sent.timestampMillis, sent.text)
+            val projected = RestoredTimelineRows(listOf(copy)).merge(peer.state.value.messages, hiddenBySdk = hidden)
+            assertTrue(searchChatTimeline(projected, other, sent.text, ChatSearchFilter.All).isEmpty())
             assertTrue(owner.changeBlock(self, other, false, true))
             assertFalse(owner.checkCallPeer(room, other))
             assertFalse(owner.openRoom(room))

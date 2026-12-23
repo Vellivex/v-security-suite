@@ -14,8 +14,8 @@ private fun MessengerAttachment.timerVersion() = when {
     else -> TIMED_MEDIA_VERSION
 }
 
-// Copy the shorter conversation default once. Edits, retries and separate
-// encrypted copies keep exactly the duration the sender reviewed.
+// Each selection starts with the shorter conversation default. The sender
+// can change the personal choice, subject to the destination's shared cap.
 internal fun initialMediaTimer(personal: ChatTimerChoice?, room: MessengerRoom?): ChatTimerChoice? {
     if (room == null || personal == null || room.sharedTimerUnavailable) return null
     val shared = if (room.sharedTextMillis == 0L) null else ChatExpiry.fromMillis(room.sharedTextMillis) ?: return null
@@ -24,6 +24,35 @@ internal fun initialMediaTimer(personal: ChatTimerChoice?, room: MessengerRoom?)
 
 internal fun MessengerAttachment.supportsMediaTimer(): Boolean =
     !viewOnce && (kind != MessengerAttachmentKind.File || isPrivateTextDocument() || isPrivatePdf())
+
+// Use a new object for each encrypted copy. Never take an earlier check
+// from a different room, extend the reviewed choice or let a disabled rule
+// undo a limit that was checked before uploading. A null result blocks the
+// send. A non-null result with no duration means no timer is required.
+internal class SharedMediaLimit private constructor(
+    private val roomId: String,
+    private val meta: MessengerAttachment,
+    private val once: Boolean,
+    val duration: ChatExpiry?,
+) {
+    fun recheck(destination: String, shared: ChatExpiry?): SharedMediaLimit? {
+        if (roomId != destination) return null
+        // A document reviewed without a timer has not been through the
+        // private reader. Never turn it into a timed file without validation.
+        if (duration == null && shared != null && meta.kind == MessengerAttachmentKind.File) return null
+        return beforeUpload(destination, meta, once, duration, shared)
+    }
+
+    companion object {
+        fun beforeUpload(destination: String, meta: MessengerAttachment, once: Boolean,
+            reviewed: ChatExpiry?, shared: ChatExpiry?): SharedMediaLimit? {
+            val limit = earlierTextTimer(reviewed, shared)
+            if (destination.isBlank() || meta.viewOnce || (once && !meta.allowsViewOnce()) ||
+                (limit != null && (once || !meta.supportsMediaTimer()))) return null
+            return SharedMediaLimit(destination, meta, once, limit)
+        }
+    }
+}
 
 // A local incoming timer can cover a file type that a sender cannot send as
 // timed media. Do not download it or fall back to an external document viewer.

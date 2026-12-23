@@ -192,7 +192,7 @@ private fun EncryptedHistoryPanel(
                         return@launch
                     }
                     if (!unlock.hasAdditionalCopies(checkNotNull(chat.onlyRoom))) {
-                        error = "All available copies already have live messages in this chat."
+                        error = "No additional copies are available here. Current messages and removals take priority."
                         return@launch
                     }
                     access.unlocked = unlock

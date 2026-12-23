@@ -531,6 +531,7 @@ internal fun ShareProfileDialog(inbox: InboxController, room: MessengerRoom?, cl
                 if (source.about.isNotBlank()) ProfileChoice("About · " + source.about, about, true) { about = it }
                 if (source.avatar.isNotEmpty()) {
                     ProfileChoice("Profile photo", photo, true) { photo = it }
+                    if (photo) Text("Chats with a shared timer cannot receive profile photos. Send the photo as a new attachment there.")
                     if (photo) remember(source.avatar) {
                         runCatching {
                             val bytes = update.photoBytes()

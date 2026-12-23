@@ -38,6 +38,29 @@ class MessengerRestoredTimelineTest {
         assertTrue(restored.chatRows(owner, store, room.copy(id = "!namesake:chat.example"), policy).isEmpty())
     }
 
+    @Test fun suppressionAfterEncryptedRecoveryNeverModifiesTheOwnersBackup() {
+        val saved = folder.newFile()
+        val code = newHistoryCode()
+        val bytes = byteArrayOf(7, 8, 9)
+        HistoryWriter(saved.outputStream(), owner, code).use {
+            it.append(old, null)
+            it.append(file, bytes)
+            it.finish(0)
+        }
+        val original = saved.readBytes()
+        val restored = readHistoryIndex(saved, owner, code)
+        val store = requireNotNull(restored.storeId)
+        val guard = RestoredCopyGuard(owner, store, room.id)
+        guard.observe(file.id, unavailableKeys = false, edited = false, message = null)
+        guard.observe(old.id, unavailableKeys = true, edited = false, message = null)
+        val timeline = RestoredTimelineRows(restored.chatRows(owner, store, room, policy))
+            .merge(emptyList(), hiddenBySdk = requireNotNull(guard.snapshot().hiddenFor(owner, store, room.id)))
+        assertEquals(old.id, (timeline.single() as ChatTimelineItem.Restored).line.id)
+        assertTrue(searchChatTimeline(timeline, owner, "sample.png", ChatSearchFilter.Media, restoredOnly = true).isEmpty())
+        assertArrayEquals(original, saved.readBytes())
+        assertArrayEquals(bytes, readHistoryAttachment(saved, owner, code, restored.rows.last()))
+    }
+
     @Test fun filteringRevokesOnVerificationBlockClearHideOrTimerChange() {
         assertTrue(rows(room.copy(encrypted = false)).isEmpty())
         assertTrue(rows(room.copy(peerVerified = false)).isEmpty())
@@ -75,6 +98,80 @@ class MessengerRestoredTimelineTest {
         assertTrue(searchChatTimeline(timeline, owner, "first", ChatSearchFilter.All).isEmpty())
     }
 
+    @Test fun filteredEventsAlreadyKnownToTheSdkStayOutOfRestoredChatSearchAndFocus() {
+        val guard = RestoredCopyGuard(owner, "store", room.id)
+        val initial = guard.snapshot()
+        val copies = RestoredTimelineRows(rows())
+        fun merged() = copies.merge(emptyList(), hiddenBySdk =
+            checkNotNull(guard.snapshot().hiddenFor(owner, "store", room.id)))
+        assertEquals(2, merged().size)
+        // An undecrypted placeholder alone is not a replacement or a redaction.
+        guard.observe(old.id, unavailableKeys = true, edited = false, message = null)
+        assertSame(initial, guard.snapshot())
+        assertEquals(1, searchChatTimeline(merged(), owner, "first", ChatSearchFilter.All).size)
+        guard.observe(old.id, unavailableKeys = false, edited = false, message = null)
+        val removed = guard.snapshot()
+        assertNotSame(initial, removed)
+        assertTrue(checkNotNull(initial.hiddenFor(owner, "store", room.id)).isEmpty())
+        assertEquals(setOf(old.id), removed.hiddenFor(owner, "store", room.id))
+        assertEquals(-1, merged().indexedCopyPosition(old))
+        assertTrue(searchChatTimeline(merged(), owner, "first", ChatSearchFilter.All).isEmpty())
+        assertSame(file, (merged().single() as ChatTimelineItem.Restored).line)
+        guard.observe(old.id, false, false, null)
+        assertSame(removed, guard.snapshot())
+        guard.remove(file.id)
+        assertTrue(merged().isEmpty())
+        assertEquals(setOf(old.id), removed.hiddenFor(owner, "store", room.id))
+    }
+
+    @Test fun editsTimedAndSingleOpeningEventsCannotReappearWhenLiveMessagesLeaveTheViewport() {
+        val original = MessengerMessage(old.id, peer, "First", old.time, false, MessengerDelivery.Received)
+        val guard = RestoredCopyGuard(owner, "store", room.id)
+        guard.observe(old.id, false, false, original)
+        assertTrue(checkNotNull(guard.snapshot().hiddenFor(owner, "store", room.id)).isEmpty())
+        val variants = listOf(original.copy(edited = true), original.copy(expiresAt = 9L),
+            original.copy(waitingForRead = true), original.copy(openWindowMillis = 3_000L),
+            original.copy(attachment = checkNotNull(file.attachment).copy(viewOnce = true)),
+            original.copy(callRecord = true))
+        for (variant in variants) {
+            val active = RestoredCopyGuard(owner, "store", room.id)
+            active.observe(old.id, false, false, variant)
+            active.observe(old.id, false, false, original)
+            val hidden = checkNotNull(active.snapshot().hiddenFor(owner, "store", room.id))
+            val copies = RestoredTimelineRows(rows())
+            assertEquals(setOf(old.id), hidden)
+            assertSame(variant, (copies.merge(listOf(variant), hiddenBySdk = hidden)
+                .first() as ChatTimelineItem.Live).message)
+            assertSame(file, (copies.merge(emptyList(), hiddenBySdk = hidden)
+                .single() as ChatTimelineItem.Restored).line)
+        }
+        guard.observe(old.id, false, true, original)
+        assertEquals(setOf(old.id), guard.snapshot().hiddenFor(owner, "store", room.id))
+    }
+
+    @Test fun exclusionsAreBoundToOneAccountStoreAndRoomAndFailClosedAfterErrors() {
+        val guard = RestoredCopyGuard(owner, "store", room.id)
+        guard.remove(old.id)
+        val current = guard.snapshot()
+        assertNull(current.hiddenFor(peer, "store", room.id))
+        assertNull(current.hiddenFor(owner, "next", room.id))
+        assertNull(current.hiddenFor(owner, null, room.id))
+        assertNull(current.hiddenFor(owner, "store", foreign.room))
+        assertFalse(current.toString().contains(old.id))
+        assertFalse(current.toString().contains(owner))
+        guard.fail()
+        guard.remove(file.id)
+        assertNull(guard.snapshot().hiddenFor(owner, "store", room.id))
+        val limited = RestoredCopyGuard(owner, "store", room.id)
+        repeat(50_000) { limited.remove("\$$it") }
+        assertEquals(50_000, limited.snapshot().hiddenFor(owner, "store", room.id)?.size)
+        limited.remove(old.id)
+        assertNull(limited.snapshot().hiddenFor(owner, "store", room.id))
+        val largeIds = RestoredCopyGuard(owner, "store", room.id)
+        repeat(4_000) { largeIds.remove("\$$it" + "x".repeat(500)) }
+        assertNull(largeIds.snapshot().hiddenFor(owner, "store", room.id))
+    }
+
     @Test fun mergedSearchOrdersAndConcealsPrivateContent() {
         val current = MessengerMessage("\$live", peer, "Current", 20, false, MessengerDelivery.Received)
         val timeline = chatTimeline(listOf(current), rows())
@@ -88,6 +185,29 @@ class MessengerRestoredTimelineTest {
         assertTrue(search("hidden").isEmpty())
         assertTrue(search("other room").isEmpty())
         assertTrue(search("", ChatSearchFilter.Pinned).isEmpty())
+    }
+
+    @Test fun restoredOnlySearchCombinesFiltersAndCannotReviveSupersededOrLockedResults() {
+        val current = MessengerMessage("\$live", peer, "First live", 20, false, MessengerDelivery.Received)
+        val merged = chatTimeline(listOf(current), rows())
+        fun find(query: String, filter: ChatSearchFilter = ChatSearchFilter.All,
+            items: List<ChatTimelineItem> = merged) =
+            searchChatTimeline(items, owner, query, filter, restoredOnly = true).map { it.id }
+        assertEquals(listOf("restored:" + file.id, "restored:" + old.id), find(""))
+        assertEquals(listOf("restored:" + old.id), find("first"))
+        assertEquals(listOf("restored:" + file.id), find("sample", ChatSearchFilter.Media))
+        assertTrue(find("hidden").isEmpty())
+        assertTrue(find("live").isEmpty())
+        assertTrue(find("first", ChatSearchFilter.Sent).isEmpty())
+        assertTrue(find("", items = chatTimeline(listOf(current), emptyList())).isEmpty())
+        assertTrue(find("first", items = chatTimeline(listOf(current.copy(id = old.id)), rows())).isEmpty())
+        assertTrue(find("", items = RestoredTimelineRows(rows()).merge(listOf(current),
+            hiddenBySdk = setOf(old.id, file.id))).isEmpty())
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            searchChatTimeline(merged, owner, "", ChatSearchFilter.All, restoredOnly = true) {
+                throw java.util.concurrent.CancellationException()
+            }
+        }
     }
 
     @Test fun browserAndLocalCombinationUseTheChatSenderAndRoomRules() {

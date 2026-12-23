@@ -84,7 +84,7 @@ internal fun ChatFormattingDialog(draft: String, close: () -> Unit, save: (Strin
 }
 
 @Composable
-internal fun CustomChatTimer(saving: Boolean, select: (ChatTimerChoice) -> Unit) {
+internal fun CustomChatTimer(saving: Boolean, select: (ChatTimerChoice) -> Unit, maximum: ChatExpiry? = null) {
     var quantity by remember { mutableStateOf("") }
     var unit by remember { mutableStateOf("minutes" to 60_000L) }
     val choice = quantity.toLongOrNull()?.let { ChatExpiry.fromMillis(it * unit.second) }
@@ -97,7 +97,8 @@ internal fun CustomChatTimer(saving: Boolean, select: (ChatTimerChoice) -> Unit)
                 Text((if (unit == option) "✓ " else "") + option.first)
             }
     }
-    if (choice == null) Text("Choose between one second and four weeks.")
+    if (maximum != null && (choice == null || choice.millis > maximum.millis)) Text("Choose up to ${maximum.label}.")
+    else if (choice == null) Text("Choose between one second and four weeks.")
     else TextButton(onClick = { select(ChatTimerChoice(choice)) }, enabled = !saving) { Text("Set to ${choice.label}") }
 }
 
