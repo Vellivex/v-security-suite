@@ -6,21 +6,27 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 43 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha43/Vellivex-Messenger-0.1.0-alpha43-universal.apk)** · [QR code and setup guide](https://www.vellivex.com/blog/messenger-alpha43-android-download)
+**[Download Vellivex Messenger Alpha 44 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha44/Vellivex-Messenger-0.1.0-alpha44-universal.apk)** · [QR code and setup guide](https://www.vellivex.com/blog/messenger-alpha44-android-download)
 
-For supported 64-bit phones running Android 8 or later. Back up your chats, keep the recovery key separately and choose **Update**. Stop if Android asks you to uninstall or clear storage. Use test conversations.
+For supported 64-bit phones running Android 8 or later. Back up your chats, keep your recovery key separately and choose **Update**. Stop if Android asks you to uninstall or clear storage. Use test conversations.
+
+**Unlock Messenger.** After a successful App Lock PIN or biometric check, the V comes together and parts to reveal your conversations. With Android animations turned off, the app opens straight away. Incoming and active calls skip the animation.
+
+**Restore one chat at a time.** After restoring a compatible backup, open a verified chat and choose **Show restored messages here**. Search older copies alongside current messages and jump to the latest live reply. Restored messages stay read-only on your phone. Old backups can still show edited or deleted messages. If the contact or group changes, check access again.
+
+**Personal timers in groups.** Choose an incoming text, reading or attachment timer in a verified group, including one where you can only read. This limits your local copies. Other phones and original backup files can retain them. An earlier deadline still wins. Check the timer on each attachment you send. Signing out removes the settings. Single-opening messages remain limited to one-to-one chats.
+
+**Check a contact.** Identity changes can trigger warnings in open verified conversations. Compare contact codes independently. Check recipients again if they change while you are reviewing a group invitation. The Matrix service still sees membership. The app has no independent key directory, post-quantum messaging or independent security audit. [Read about these limits](https://github.com/Vellivex/v-security-suite/blob/ed7c33245fdab5d1d3b41ca7ae8a2fbc486250b9/apps/messenger/docs/alpha44-security.md).
+
+**Use less data for video.** Turn this on under **Calls → Call settings** before calling. The phone will request a smaller camera picture and fewer frames. The setting leaves incoming video, audio and relay choices unchanged. It cannot guarantee how much data a call uses.
 
 **Full-screen video.** In a one-to-one or three-person video call, drag your preview or tap it to move to the next corner. Tap the minus to minimise it. **Your camera stays on.** Tap the camera badge to restore your preview or choose **Camera off** to stop sharing. Tap the remote video to hide or restore controls. The picture may be cropped to fill the screen.
 
-**Contact checks.** Use the inbox menu to find chats that need another check. Compare the verification symbols with the other person through a trusted channel. If either identity changes, start a fresh comparison. The service can see invitations and group membership.
-
-**Recover daily copies.** In **Chat backups**, check the latest backup or all retained daily copies with the code for that schedule. **Combine copy** preserves existing local history and its code. **Restore** replaces that archive. Restored history stays separate from live messages. Local timers cannot erase older backup files.
+**Recover daily copies.** In **Chat backups**, check the latest backup or all retained daily copies with the code for that schedule. **Combine copy** preserves existing local history and its code. **Restore** replaces that archive. You can view it alongside live messages without changing the original archive. Local timers cannot erase older backup files.
 
 **Test a call.** To use the private relay, turn on **Calls → Call settings → Always relay private calls** on both phones. Place a real call and check speech both ways. Direct calls can reveal your IP address to a contact. Relay-only calls stop if the relay is unavailable.
 
 **Search older messages.** From **Search → Messages**, check up to 1,000 available messages per verified chat on this phone. In a single verified conversation, request up to 500 earlier messages at a time. The search words stay on your phone.
-
-**Incoming attachments.** In a verified one-to-one chat, open **Timers for incoming messages → Incoming attachments**. The earlier deadline wins. This local limit is off until you choose a time and clears at sign-out.
 
 The temporary Stockholm relay sees your IP address and forwards encrypted traffic. All signed-in testers share 1 GiB across both directions until it runs out or 31 December 2026 ends. Relay-only calls stop if the relay is unavailable. Direct calls can reveal your address to a contact. Optional network discovery shares your address with Cloudflare.
 
@@ -30,11 +36,11 @@ The temporary Stockholm relay sees your IP address and forwards encrypted traffi
 
 **Stockholm conference trial.** In Calls, check call services first. A separate test room can hold up to 20 verified group members. The server sees IP addresses and group membership. Testers share 512 MiB of media and local control traffic in both directions. A full room may use this in a few minutes. The trial closes near that limit or by 23:49 UK time on 31 December 2026. A 20-person test passed in isolation. Conference calling on physical phones is still unverified.
 
-Use **Check background delivery** in your profile to review Android restrictions. Choose **Hide notification details** in one chat to keep previews and quick replies off its alerts. [Read the Alpha 43 guide](https://github.com/Vellivex/v-security-suite/blob/7a98b26ed6b7ff6cf4ae069fcae5ab3b6b7f92a8/apps/messenger/docs/alpha43-android.md).
+Use **Check background delivery** in your profile to review Android restrictions. Choose **Hide notification details** in one chat to keep previews and quick replies off its alerts. [Read the Alpha 44 guide](https://github.com/Vellivex/v-security-suite/blob/ed7c33245fdab5d1d3b41ca7ae8a2fbc486250b9/apps/messenger/docs/alpha44-android.md).
 
-**SHA-256** `4fc62dd373d630a72e6287633988697a256accdf73d28ae8ee7ef23bc0e5d839`
+**SHA-256** `c2f54b1feff0788d6a59feaf5a20c99d7166c12a56b4a443571bf6a969da62a0`
 
-Previous release · [Download Vellivex Messenger Alpha 42 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha42/Vellivex-Messenger-0.1.0-alpha42-universal.apk) · [Alpha 42 release notes](https://www.vellivex.com/blog/messenger-alpha42-android-download)
+Previous release · [Download Vellivex Messenger Alpha 43 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha43/Vellivex-Messenger-0.1.0-alpha43-universal.apk) · [Alpha 43 release notes](https://www.vellivex.com/blog/messenger-alpha43-android-download)
 
 ## Other tools
 
