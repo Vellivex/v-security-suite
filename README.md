@@ -6,36 +6,50 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 47 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha47/Vellivex-Messenger-0.1.0-alpha47-universal.apk)**
+**[Download Vellivex Messenger Alpha 48 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha48/Vellivex-Messenger-0.1.0-alpha48-universal.apk)**
 
-Use fictional test conversations. Install the same version on every participating phone. Alpha 47 corrects the conference allowance shown on the call screens. It supports 64-bit ARM and x86 phones on Android 8 or later. Choose **Update** over Alpha 46. Stop if Android asks you to uninstall or clear data.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 48. You need Android 8 or later on ARM64 or x86-64.
 
-**Group changes**  
-Keep the private groups you created in Alpha 46. If you used server-managed groups in earlier versions, create new private groups for those chats. The old groups no longer appear in the inbox. Review and leave those groups under **Older group memberships** in your profile. Updating does not delete earlier server records. Upgrading from older builds can make previous test conversations unavailable.
+Back up first and stay signed in. Choose Update over Alpha 47. Stop if Android asks you to uninstall Messenger or clear its data.
 
-### Start a conversation
+Keep the private groups you created in Alpha 46 or 47. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
 
-1. Sign in on one active phone per account. Invite a contact and accept the conversation on the other phone.
-2. Let both phones connect. The new direct session starts automatically. Compare contact codes independently if you need to confirm someone's identity. Investigate unexpected identity changes before continuing.
-3. Exchange test messages and try a file or voice note. New messages and private group deliveries use hybrid post-quantum session establishment through libsignal. The sessions also protect attachment and media keys. Files and real-time media use symmetric encryption.
+### Try a new private group
 
-### Private groups
+1. Invite two direct contacts through **New conversation → New group**. Each person reviews the invitation and decides whether to join. A group can include up to 100 people, counting the creator and pending invitations.
+2. Each pair needs an accepted encrypted direct chat. Open Members and use Connect or Review chat to set up any missing conversations. Both people should open Messenger. Start with three phones. A group of 100 can require 4,950 direct chats.
+3. Take the creator’s phone offline. Send a fictional message between the other phones and check it arrives. A pending delivery does not confirm receipt.
+4. Use Reply or react in a new group, or type @ and choose a member to mark them in the conversation. For your next posts, tap Custom to choose five seconds to 28 days. The default is 28 days. Local history holds up to 250 posts per group and can discard older items sooner. People can save copies.
 
-Choose **New group**, enter a name and invite two to 99 direct contacts. The limit of 100 includes the host and pending invitations. Members can see the joined list. The host identifies the author and forwards separate encrypted copies. Forwarding waits while the host phone is offline.
+In Members, the creator can choose Group link and QR code. Anyone with the link can read the creator’s account ID. A contact can request an invitation through an encrypted direct chat. The creator reviews each request and the invitee decides whether to join.
 
-The service receives direct traffic without an explicit chat roster. It can infer relationships from account pairs, file requests, IP addresses and timing. A call service sees participating accounts. Start a new call if group membership changes.
+In a new group, the creator can appoint admins. Admins can ask the creator’s phone to restrict or remove ordinary members. Wait for phones to acknowledge changes. Offline members may still send to the previous list. Removing someone cannot recall earlier copies. If the creator loses the local group record, you may need to start again.
 
-Use **Members** to manage a group. Test removing a member and sending a new message. The removed account should receive no later content. Previously received copies can remain. Private group history is local and bounded. The default timer is 28 days. Tap it to select a shorter time.
+### Encryption and history
 
-### Try audio and video
+New encrypted sessions use hybrid post-quantum setup through libsignal. Files and live media use symmetric encryption. Earlier messages keep their original protection.
 
-Direct calling can expose your IP address to the other caller. **Always relay private calls** needs a working relay. The Stockholm relay has one shared 1 GiB allowance. Use a current Android System WebView and allow microphone access for group calls. The private conference trial has one room for up to 20 callers, sharing 384 MiB of media and local control traffic. The trials are scheduled to end on 31 January 2027 and either allowance may run out earlier.
+In new groups of at least three, Members shows how many other phones have reported matching account keys and roles in eligible encrypted posts. Missing results are inconclusive. A match cannot establish someone’s identity. There is no public key log. If you see a warning, pause and compare contact codes through another trusted channel.
 
-[Android guide for Alpha 46 and 47](https://github.com/Vellivex/v-security-suite/blob/4d5f12262bd2ffca7e1fb6a65950e68ad6c25fe6/apps/messenger/docs/alpha46-android.md) · [Private group guide](https://github.com/Vellivex/v-security-suite/blob/4d5f12262bd2ffca7e1fb6a65950e68ad6c25fe6/apps/messenger/docs/alpha46-private-groups.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/4d5f12262bd2ffca7e1fb6a65950e68ad6c25fe6/apps/messenger)
+The app pads short messages before encryption to reduce the precision of size information. The service still sees direct account connections, timing, IP addresses, approximate sizes and file requests. The call service sees active callers. These connections can reveal relationships even with no explicit group list.
 
-**APK SHA-256** `232e29660dcaa7d283edbe64c99782d1cd64d0ed66d8ff0c095543b4665133f5`
+After unlocking App Lock, restore a backup and choose Show in verified chats. To save the archive code on this phone, choose Remember in the inbox and confirm. Future App Lock unlocks can reopen eligible copies after account, contact and archive checks. Anyone who unlocks Messenger may see them. Choose Forget code to turn this off and keep your original code separately.
 
-Previous release · [Vellivex Messenger Alpha 46](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha46)
+Restored messages remain labelled and read-only. A backup cannot restore private group membership, live encryption sessions or expired messages.
+
+### Test voice and video
+
+The Stockholm trial has one room for up to 20 callers. Conferences share 384 MiB of media and local control traffic. The separate call relay shares 1 GiB. Both trials end by 31 January 2027 and either can finish earlier if the allowance runs out.
+
+Keep Messenger open on an unlocked phone for group calls. Use a current Android System WebView and allow microphone access. Direct calls can reveal your IP address to the other caller. **Always relay private calls** requires an available relay.
+
+Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
+
+[Android guide for Alpha 48](https://github.com/Vellivex/v-security-suite/blob/bf9e8571cfcf9a2b9248578ad70ee0afc81c32ab/apps/messenger/docs/alpha48-android.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/bf9e8571cfcf9a2b9248578ad70ee0afc81c32ab/apps/messenger) · [Previous release, Alpha 47](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha47)
+
+**APK size** 154,312,735 bytes
+
+**APK SHA-256** `8874a1ab405f3c14769a86e7b0c08f47f3fdbc049f0f07f928a0f9af4627445d`
 
 ## Other tools
 
