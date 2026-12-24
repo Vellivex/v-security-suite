@@ -180,7 +180,9 @@ def open_from_drawer(phase):
     time.sleep(3)
     require(foreground() and shell("pidof", APP), "Vellivex did not stay open after tapping its icon")
     print("PASS " + phase + " app drawer icon tapped and Vellivex resumed", flush=True)
-    shell("input", "keyevent", "KEYCODE_HOME")
+    # Keep the final, verified window visible for the secure capture comparison.
+    if phase != "after reboot":
+        shell("input", "keyevent", "KEYCODE_HOME")
 
 
 def run():
