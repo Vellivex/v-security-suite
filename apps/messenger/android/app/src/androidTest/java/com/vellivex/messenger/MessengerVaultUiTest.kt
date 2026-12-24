@@ -38,9 +38,9 @@ class MessengerVaultUiTest {
             var envelope by remember { mutableStateOf<String?>(null) }
             MaterialTheme {
                 key(envelope) {
-                    MessengerVaultRelayPanel(relay = envelope != null, onBack = {}, onUsePackage = { value ->
+                    MessengerVaultRelayPanel(userId = "@fixture:example.test", relay = envelope != null, onBack = {}, onUsePackage = { value ->
                         if (envelope == null) envelope = value else confirmed.set(value)
-                    }, initialPackage = envelope)
+                    }, initialPackage = envelope, canUse = { true })
                 }
             }
         }
@@ -56,6 +56,34 @@ class MessengerVaultUiTest {
         compose.onNodeWithText("Use in chat").performScrollTo().performClick()
         val verified = requireNotNull(confirmed.get())
         assertEquals("Synthetic handoff", MessengerVVault.decrypt(verified, "public relay test phrase"))
+    }
+
+    @Test fun guideExplainsSeparatePhonesAndEmergencyAccessWithoutStartingSetup() {
+        var closed = false
+        compose.setContent { MaterialTheme { HardenedGuide { closed = true } } }
+        compose.onNodeWithText("V Cipher · two phones").performScrollTo().assertExists()
+        compose.onNodeWithText("Optional emergency PIN").performScrollTo().assertExists()
+        compose.onNodeWithText("It requires current Hardened access", substring = true).performScrollTo().assertExists()
+        compose.onNodeWithText("VNumber SMS inboxes are public", substring = true).performScrollTo().assertExists()
+        compose.onNodeWithText("Back").performClick()
+        compose.runOnIdle { assertTrue(closed) }
+    }
+
+    @Test fun expiredAccessStopsAnAlreadyCheckedPackageBeingPassedToChat() {
+        val envelope = MessengerVVault.encrypt("Fictional handoff", "separate test phrase")
+        var permitted = true
+        var sent = false
+        compose.setContent {
+            MaterialTheme {
+                MessengerVaultRelayPanel(userId = "@fixture:example.test", relay = true, onBack = {},
+                    onUsePackage = { sent = true }, initialPackage = envelope, canUse = { permitted })
+            }
+        }
+        compose.onNodeWithText("Check package").performScrollTo().performClick()
+        compose.waitUntil(10_000) { compose.onAllNodes(hasText("Use in chat")).fetchSemanticsNodes().isNotEmpty() }
+        compose.runOnIdle { permitted = false }
+        compose.onNodeWithText("Use in chat").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(!sent) }
     }
 
     @Test fun originalBrowserModuleDecryptsNativeUnicodeEnvelope() {

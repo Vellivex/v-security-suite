@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Vellivex Keyboard</string>
+    <style name="KeyboardSetup" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#1565C0</item>
+        <item name="android:windowBackground">#F4F8FF</item>
+    </style>
+</resources>

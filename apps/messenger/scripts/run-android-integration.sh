@@ -305,7 +305,7 @@ stage_media_open_fixture() {
 }
 
 instrumentation_output() {
-  if [[ $1 != MessengerPrivateRosterSynapseTest ]]; then
+  if [[ $1 != MessengerPrivateRosterSynapseTest && $1 != MessengerSealedSynapseTest ]]; then
     cat
     return
   fi
@@ -313,7 +313,7 @@ instrumentation_output() {
   # and source locations without exporting synthetic identities or messages.
   awk '
     /^INSTRUMENTATION_(STATUS_)?CODE: -?[0-9]+$/ || /^OK \([1-9][0-9]* tests?\)$/ || /^FAILURES!!!$/ { print; next }
-    match($0, /MessengerPrivateRosterSynapseTest[.]kt:[0-9]+/) && n++ < 4 {
+    match($0, /Messenger(PrivateRoster|Sealed)SynapseTest[.]kt:[0-9]+/) && n++ < 4 {
       print "Android test location " substr($0, RSTART, RLENGTH)
     }
   '
@@ -442,6 +442,18 @@ run_incoming_call() {
 }
 
 run_hardened_tests() {
+  run_instrumentation MessengerSecureKeyboardTest || return 1
+  run_instrumentation MessengerVideoCompressionTest || return 1
+  local kdir="$messenger_dir/android/keyboard/build/outputs/apk" klog="$evidence_dir/KeyboardPrivacyTest.log"
+  "${adb[@]}" install -t "$kdir/debug/keyboard-debug.apk" || return 1
+  "${adb[@]}" install -t "$kdir/androidTest/debug/keyboard-debug-androidTest.apk" || return 1
+  timeout 4m "${adb[@]}" shell am instrument -w -r -e disableAnalytics true \
+    -e class com.vellivex.keyboard.KeyboardPrivacyTest com.vellivex.keyboard.test/androidx.test.runner.AndroidJUnitRunner \
+    | tr -d '\r' | instrumentation_output KeyboardPrivacyTest | tee "$klog" || return 1
+  grep -Fqx 'INSTRUMENTATION_STATUS_CODE: 0' "$klog" &&
+    grep -Fqx 'INSTRUMENTATION_CODE: -1' "$klog" &&
+    grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$klog" &&
+    ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$klog" || return 1
   run_instrumentation MessengerVaultUiTest || return 1
   run_instrumentation MessengerVaultInteropTest || return 1
   run_instrumentation MessengerToolProfileTest || return 1
@@ -487,7 +499,7 @@ case "$suite" in
   standard-accounts)
     # Record each class independently. A single failure must not hide results from other accounts.
     results=0
-    for suite_class in MessengerAutomaticSynapseTest MessengerLocalSynapseTest MessengerSafetyTest MessengerIncomingTimerTest MessengerSharedTimerSynapseTest MessengerPersonalInboxTest \
+    for suite_class in MessengerAutomaticSynapseTest MessengerSealedArchiveDeviceTest MessengerSealedSynapseTest MessengerLocalSynapseTest MessengerSafetyTest MessengerIncomingTimerTest MessengerSharedTimerSynapseTest MessengerPersonalInboxTest \
       MessengerDeviceDeliverySynapseTest MessengerHistoryIntegrationTest MessengerLinkedDevicesTest; do
       start_synapse "$suite_class"
       run_instrumentation "$suite_class" -e messengerMailboxKey "$mailbox_key" || results=1

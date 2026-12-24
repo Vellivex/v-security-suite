@@ -79,6 +79,7 @@ test('backgrounding releases the camera, including a pending restart, while audi
   const tracks = [audio, original];
   const stream = {
     getTracks:() => [...tracks],
+    getAudioTracks:() => tracks.filter(t => t.kind === 'audio'),
     getVideoTracks:() => tracks.filter(t => t.kind === 'video'),
     addTrack:t => tracks.push(t),
     removeTrack:t => { const i = tracks.indexOf(t); if (i >= 0) tracks.splice(i, 1); },

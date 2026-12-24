@@ -186,14 +186,16 @@ internal fun ReactionCounts(message: MessengerMessage, enabled: Boolean, react: 
 }
 
 @Composable
-internal fun ChatEditDialog(message: MessengerMessage, actions: MessengerChatActions, close: () -> Unit) {
+internal fun ChatEditDialog(message: MessengerMessage, actions: MessengerChatActions,
+    keyboard: ChatKeyboard? = null, close: () -> Unit) {
     var draft by remember(message.id) { mutableStateOf(message.text) }
     var saving by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = close, title = { Text("Edit message") }, text = {
-        OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, label = { Text("Message") })
+        if (!protectedMessageField(keyboard, "Message", draft, { draft = it }, 4096, !saving))
+            OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, label = { Text("Message") })
     }, confirmButton = { TextButton(onClick = {
         saving = true
-        actions.edit(message.id, draft) { ok -> saving = false; if (ok) close() }
+        actions.edit(message.id, draft) { ok -> saving = false; if (ok) { keyboard?.sent(); close() } }
     }, enabled = !saving && draft.isNotBlank() && draft != message.text) { Text("Save") } },
         dismissButton = { TextButton(onClick = close) { Text("Cancel") } })
 }

@@ -59,6 +59,7 @@ internal fun PinField(
     label: String, value: String, onChange: (String) -> Unit, enabled: Boolean,
     modifier: Modifier = Modifier, onDone: (() -> Unit)? = null,
 ) {
+    if (secureSecretField(label, value, onChange, enabled, PIN_LENGTH, numeric = true, modifier = modifier)) return
     OutlinedTextField(
         value = value,
         onValueChange = { input -> if (input.length <= PIN_LENGTH && input.all { it in '0'..'9' }) onChange(input) },

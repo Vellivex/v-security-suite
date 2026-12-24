@@ -112,6 +112,7 @@ class MatrixRepository internal constructor(
     private val sessionNamespace: String,
     private val newSdkClientBuilder: () -> ClientBuilder,
     allowLegacyConferenceFixture: Boolean = false,
+    sealedFixture: SealedTestMailbox? = null,
 ) {
     // The upgrade fixture uses the original constructor while the preceding APK is still installed.
     constructor(context: Context, sessionNamespace: String = "default") :
@@ -119,6 +120,11 @@ class MatrixRepository internal constructor(
 
     private val appContext = context.applicationContext
     private val primarySession = sessionNamespace == "default"
+    init {
+        require(sealedFixture == null || (BuildConfig.DEBUG && !primarySession &&
+            sessionNamespace.startsWith("sealed-fixture-") && !allowLegacyConferenceFixture))
+    }
+    private val sealedFixture = if (BuildConfig.DEBUG) sealedFixture else null
     private val legacyConferenceFixture = BuildConfig.DEBUG && !primarySession && allowLegacyConferenceFixture
     private val mediaTransfers = Mutex()
     private val auth = MessengerEmailAuth(context.applicationContext)
@@ -752,7 +758,7 @@ class MatrixRepository internal constructor(
                                         return@withLock
                                     }
                                     room.sendProtected(c,copy.content.toString(),
-                                        RequestConfigOverride(retryLimit = 0uL, timeout = null)) { actual ->
+                                        RequestConfigOverride(retryLimit = 0uL, timeout = null), sealedReference = copy.id) { actual ->
                                         check(automaticActive(c) && channel === c.automatic[direct.id] &&
                                             channel.privateComplete === channel.privateEpoch && c.privateIncoming.isEmpty() &&
                                             privateAuthorityReady(c,copy.authority) && book.current(copy) &&
@@ -1269,7 +1275,7 @@ class MatrixRepository internal constructor(
     // Preserve isolated regression coverage for older homeserver rooms.
     // Real accounts never opt into the old shared membership path.
     private fun legacyServerGroupFixture(c: Connection) =
-        BuildConfig.DEBUG && c.client.userIdServerName() == "vellivex-dev.local"
+        BuildConfig.DEBUG && sealedFixture == null && c.client.userIdServerName() == "vellivex-dev.local"
 
     private suspend fun createPrivateRoom(c: Connection, groupName: String?, peers: List<String>): String {
         // The active device lease needs no Matrix power override. Creating a
@@ -1753,6 +1759,8 @@ class MatrixRepository internal constructor(
         c.labels.forget(roomId)
         c.pendingOwnLabel.remove(roomId)
         receipts(c,roomId).leftRoom()
+        archive(c,roomId).clear()
+        c.sealedHistory.remove(roomId)
         sessionStore.groupLinks(c.storeId).revoke(roomId)
         discardGroupDraft(c, roomId)
         if (state.value.selectedRoomId == roomId) closeTimeline()
@@ -2042,7 +2050,15 @@ class MatrixRepository internal constructor(
                 if (sharedTextTimer(c, current)?.duration != null) return@withLock false
                 requireRoom(c, target.room).use { room ->
                     // Do not act on a removed, edited, untrusted or unavailable message.
-                    room.timeline().use { timeline ->
+                    if (target.event.startsWith("\$sealed-")) {
+                        val channel = c.automatic[target.room] ?: return@withLock false
+                        val rows = channel.sealedRows(System.currentTimeMillis())
+                        if (target.event in sealedRemovals(rows) || rows.none {
+                            !it.own && it.peer == target.sender && it.id == target.event && it.at == target.sentAt &&
+                                isOrdinaryDeliveryText(it.content)
+                        } || rows.any { !it.own && it.peer == target.sender &&
+                                it.content.optJSONObject("m.relates_to")?.opt("event_id") == target.event }) return@withLock false
+                    } else room.timeline().use { timeline ->
                         val source = timeline.getEventTimelineItemByEventId(target.event)
                         try {
                             val kind = (source.content as? TimelineItemContent.MsgLike)?.content?.kind as? MsgLikeKind.Message
@@ -2111,16 +2127,27 @@ class MatrixRepository internal constructor(
             requireRoom(c, selected.room.id).use { room ->
                 val target = selected.room
                 if (primarySession && !target.selfNotes && preview == null && text.encodeToByteArray().size <= MAX_TEXT_BYTES &&
-                    messengerTransferName(text) == null && !target.automaticReady &&
-                    readyAutomatic(c,room,target,3_500L) == null) {
+                    messengerTransferName(text) == null && !legacyServerGroupFixture(c) &&
+                    !sealedReadyForText(c,room,target,3_500L)) {
                     queueAfterSetup(c,target,text)
-                    mutableState.update { it.copy(error = "Saved on this phone until encryption is ready. Cancel in Scheduled messages.") }
+                    mutableState.update { it.copy(error = "Waiting for sealed delivery. The other phone needs to open the updated app. Cancel in Scheduled messages.") }
                     return@operation true
                 }
                 room.sendProtected(c,content.toString(),RequestConfigOverride(retryLimit = 0uL, timeout = null))
             }
             true
         }
+
+    private suspend fun sealedReadyForText(c: Connection, room: Room, target: MessengerRoom, wait: Long): Boolean {
+        val channel = readyAutomatic(c,room,target,wait) ?: return false
+        if (legacyServerGroupFixture(c) || target.selfNotes) return true
+        val peers = target.automaticPeers(channel.owner)
+        if (peers.all { channel.sealedStatus(it).automaticReady }) return true
+        val view = sealedSnapshot(c)
+        sealedTrust(c,channel,peers,view)
+        offerSealed(c,target,room,channel,peers,view)
+        return peers.all { channel.sealedStatus(it).automaticReady }
+    }
 
     // Reuse the encrypted outbox. Only ordinary untimed text can be held for
     // the initial connection. Setup never grants authority to send other data.
@@ -2295,7 +2322,7 @@ class MatrixRepository internal constructor(
             requireRoom(active, item.room).use { room ->
                 // Setup exchanges carry no user message and are safe to repeat.
                 // Commit the one-shot attempt only after all recipients are ready.
-                if (readyAutomatic(active,room,requireNotNull(current),4_000L) == null) return@withLock false
+                if (!sealedReadyForText(active,room,requireNotNull(current),4_000L)) return@withLock false
                 val latest = roomSnapshot(active,room)
                 val latestDefault = chatPrivacy.textTimer(active.client.userId(),item.room)?.let { it.duration?.millis ?: 0L }
                 if (latest == null || !sameRoomRoster(current,latest) ||
@@ -2975,7 +3002,7 @@ class MatrixRepository internal constructor(
 
     private fun fitsTextOrCipherPackage(text: String): Boolean =
         text.length <= MessengerCipherRelay.LIMIT &&
-            (text.encodeToByteArray().size <= MAX_TEXT_BYTES || MessengerCipherRelay.isPackage(text))
+            (text.encodeToByteArray().size <= MAX_TEXT_BYTES || messengerTransferName(text) != null)
 
     suspend fun retryMessage(id: String): Boolean = operation(false, "Could not retry that message.") {
         val c = requireConnection()
@@ -4232,6 +4259,7 @@ class MatrixRepository internal constructor(
             }
         }
         for (info in eligible.values) scheduleAutomatic(c,info)
+        if (eligible.isNotEmpty()) startSealedWorker(c)
     }
 
     private suspend fun catchUpLatestCall(c: Connection, room: Room, info: MessengerRoom) {
@@ -4335,8 +4363,15 @@ class MatrixRepository internal constructor(
         val sender = event.sender
         val encryption = event.encryptionInfo ?: return
         if (!automaticOrigin(encryption,sender,sender in c.firstContacts)) return
+        val attested = !encryption.senderDeviceId.isNullOrBlank() &&
+            !encryption.senderCurve25519Key.isNullOrBlank() && !encryption.sessionId.isNullOrBlank()
+        onVerifiedBackground(c,roomId,sender,event.eventId,event.timestamp.toLong(),content,attested)
+    }
+
+    private fun onVerifiedBackground(c: Connection, roomId: String, sender: String, eventId: String,
+        timestamp: Long, content: JSONObject, attested: Boolean) {
         if (content.has(SHARED_TIMER_FIELD)) {
-            val notice = try { readSharedTimer(roomId, event.eventId, event.timestamp.toLong(), content) }
+            val notice = try { readSharedTimer(roomId, eventId, timestamp, content) }
             catch (_: Exception) { return }
             refreshTimerAfterNotice(c, roomId, sender, notice)
             return
@@ -4350,7 +4385,6 @@ class MatrixRepository internal constructor(
         if (!textMessage && !locationMessage && content.optString("msgtype") !in setOf("m.image", "m.video", "m.audio", "m.file")) return
 
         val pendingAtReceipt = timerRefreshPending(roomId)
-        val eventId = event.eventId
         scope.launch {
             gate.withLock {
                 if (connection !== c || state.value.recovery != MessengerRecovery.Ready || eventId in c.notifiedEvents) return@withLock
@@ -4361,10 +4395,10 @@ class MatrixRepository internal constructor(
                 } catch (_: Exception) {
                     return@withLock
                 }
-                if (!c.safety.policy.allows(roomId, sender, eventId, event.timestamp.toLong())) return@withLock
+                if (!c.safety.policy.allows(roomId, sender, eventId, timestamp)) return@withLock
                 if (room == null || !isNotificationRoom(room) || sender == c.client.userId() || !room.acceptsSender(sender)) return@withLock
                 if (groupControl) {
-                    if (encryption.senderDeviceId.isNullOrBlank() || encryption.senderCurve25519Key.isNullOrBlank() || encryption.sessionId.isNullOrBlank()) return@withLock
+                    if (!attested) return@withLock
                     parseMessengerGroupCallEvent(content, room, sender)?.let(groupInvitations::offer)
                     return@withLock
                 }
@@ -4381,7 +4415,7 @@ class MatrixRepository internal constructor(
                 val app = appContext as MessengerApplication
                 val text = content.optString("body")
                 val now = System.currentTimeMillis()
-                val sentAt = event.timestamp.toLong()
+                val sentAt = timestamp
                 // Sender-timed media and view-once events use m.text envelopes.
                 val attachment = (!textMessage && !locationMessage) || content.has(VIEW_ONCE_FIELD) ||
                     content.optJSONObject(EXPIRY_FIELD)?.has("media") == true
@@ -4411,15 +4445,14 @@ class MatrixRepository internal constructor(
                 else null
                 val reply = if (preview != null && chatPrivacy.quickReplies && isOrdinaryDeliveryText(content) &&
                     !room.isGroup && chatPrivacy.textTimer(account, roomId) == ChatTimerChoice(null))
-                    QuickReplyTarget.from(account, room, sender, eventId, event.timestamp.toLong()) else null
+                    QuickReplyTarget.from(account, room, sender, eventId, timestamp) else null
                 mutableBackgroundMessageEvents.tryEmit(VerifiedMessageEvent(eventId, roomId, preview, account, sender, sentAt, reply, expiresAt))
-                if (!timerPending && expiresAt == null && !encryption.senderDeviceId.isNullOrBlank() &&
-                    !encryption.senderCurve25519Key.isNullOrBlank() && !encryption.sessionId.isNullOrBlank()) {
+                if (!timerPending && expiresAt == null && attested) {
                     val audience = if (room.isGroup) room.groupDeliveryAudience(c.client.userId()) ?: return@withLock else null
                     val ordinary = if (textMessage) isOrdinaryDeliveryText(content) && messengerTransferName(text) == null
                         else isOrdinaryDeliveryMedia(content, c.client.userIdServerName())
                     if (ordinary) queueDelivery(c, room, DeliveryCandidate(roomId, sender, eventId,
-                        event.timestamp.toLong(), attachment = !textMessage, revision = room.contactKeyRevision, group = audience))
+                        timestamp, attachment = !textMessage, revision = room.contactKeyRevision, group = audience))
                 }
             }
         }
@@ -4565,13 +4598,15 @@ class MatrixRepository internal constructor(
             channel.bind(pairs) { sessionStore.protectedStore(c.storeId,it) }
         }
         channel.checked = info
+        if (!info.selfNotes && channel.ready(all) && !legacyServerGroupFixture(c))
+            saveSealedHistory(c,withTimerStatus(c,info),channel)
         return channel
     }
 
     // Read the latest received setup frames after cold start. Skip all user
     // payloads here. Remote sender, room and shield come from the SDK.
     private suspend fun recoverAutomatic(c: Connection, room: Room, channel: AutomaticChannels, peers: Set<String>) {
-        if (peers.isEmpty() || channel.ready(peers)) return
+        if (peers.isEmpty()) return
         val first = kotlinx.coroutines.CompletableDeferred<Unit>()
         room.timeline().use { timeline ->
             val handle = timeline.addListener(object : TimelineListener {
@@ -4763,7 +4798,390 @@ class MatrixRepository internal constructor(
         return channel
     }
 
+    // Only the pinned Vellivex deployment is allowed to receive the mailbox
+    // management credential. Anonymous deposits never take a session token.
+    private fun sealedToken(c: Connection): String {
+        check(automaticActive(c) && primarySession && !c.keyLogConflict)
+        val session = c.client.session()
+        check(auth.checkedBaseUrl(session.homeserverUrl) == SEALED_ORIGIN &&
+            session.userId == state.value.userId && session.deviceId == c.client.deviceId())
+        return session.accessToken
+    }
+
+    // No API endpoint, certificate or credential override. The fixture is
+    // available only to isolated SDK clients on the synthetic loopback stack.
+    private fun sealedFixtureFor(c: Connection): SealedTestMailbox? {
+        val fixture = sealedFixture ?: return null
+        check(BuildConfig.DEBUG && !primarySession && sessionNamespace.startsWith("sealed-fixture-") &&
+            c.client.userIdServerName() == "vellivex-dev.local" && automaticActive(c) && !c.keyLogConflict)
+        val session = c.client.session()
+        val origin = java.net.URI(auth.checkedBaseUrl(session.homeserverUrl))
+        check(origin.scheme == "http" && origin.host == "127.0.0.1" && origin.port > 0 &&
+            session.userId == state.value.userId && session.userId == c.client.userId() &&
+            session.userId.matches(Regex("@vx_[0-9a-f]{32}:vellivex-dev[.]local")) &&
+            session.deviceId == c.client.deviceId())
+        return fixture
+    }
+
+    private fun sealedHandle(c: Connection): String =
+        if (sealedFixtureFor(c) == null) sealedToken(c) else c.client.deviceId()
+
+    private fun sealedManage(c: Connection, operation: String, handle: String, body: JSONObject): JSONObject {
+        val fixture = sealedFixtureFor(c) ?: return PrivateDrop.manage(operation,handle,body)
+        check(handle == c.client.deviceId())
+        return fixture.manage(operation,c.client.userId(),c.client.deviceId(),body)
+    }
+
+    private fun sealedConflict(c: Connection, checkpoint: String): Nothing {
+        c.keyLogConflict = true
+        sessionStore.saveKeyLog(c.storeId,KeyLogRecord(checkpoint,true))
+        fail("Signed key histories disagree. Sending has paused. Keep this phone signed in for review.")
+    }
+
+    private fun sealedCompare(c: Connection, snapshot: TransparencySnapshot, note: String) {
+        try { snapshot.requireConsistent(note) }
+        catch (problem: TransparencyFailure) {
+            if (problem.reason == TransparencyProblem.Fork) sealedConflict(c,snapshot.checkpoint)
+            c.keyViewUntil = 0
+            fail("The other phone has a different key log view. Refresh before trying again.")
+        }
+    }
+
+    // No publication or account lookup here. The complete, signed directory
+    // is retrieved without identifiers. Cache only within this connection.
+    private fun sealedSnapshot(c: Connection): TransparencySnapshot {
+        sealedHandle(c)
+        val before = sessionStore.keyLog(c.storeId)
+        check(before?.conflict != true)
+        val now = android.os.SystemClock.elapsedRealtime()
+        c.keyView?.let { if (now < c.keyViewUntil && before?.checkpoint == it.checkpoint) return it }
+        val view = try {
+            val fixture = sealedFixtureFor(c)
+            if (fixture == null) MessengerTransparency(DIRECTORY_PIN).read(before?.checkpoint)
+            else fixture.snapshot(before?.checkpoint)
+        }
+        catch (problem: TransparencyFailure) {
+            if (problem.reason == TransparencyProblem.Fork && before != null) sealedConflict(c,before.checkpoint)
+            fail("Could not check the signing log. Sealed delivery will wait for a connection.")
+        }
+        check(automaticActive(c))
+        sessionStore.saveKeyLog(c.storeId,KeyLogRecord(view.checkpoint,false))
+        c.keyView = view
+        c.keyViewUntil = now + 60_000L
+        return view
+    }
+
+    private suspend fun sealedTrust(c: Connection, channel: AutomaticChannels, peers: Set<String>,
+        view: TransparencySnapshot) {
+        check(peers.isNotEmpty() && peers.all { isOtherLocalUser(c,it) && it !in c.safety.policy.blocked &&
+            !c.contactMonitor.interrupted(it) })
+        c.client.encryption().use { enc ->
+            check(enc.verificationState() == VerificationState.VERIFIED)
+            for (id in peers + channel.owner) {
+                val master = checkNotNull(enc.userIdentity(id,false)?.use { key ->
+                    check(!key.hasVerificationViolation() && (id != channel.owner || key.isVerified()))
+                    key.masterKey()
+                })
+                val lookup = sealedFixtureFor(c)?.syntheticLogId(id) ?: id
+                when (view.status(lookup,master)) {
+                    TransparencyStatus.Missing, TransparencyStatus.Match -> Unit
+                    TransparencyStatus.Mismatch, TransparencyStatus.Revoked ->
+                        fail("A logged key changed or was withdrawn. Check the contact codes and key log.")
+                }
+            }
+        }
+        for (peer in peers) channel.sealedStatus(peer).checkpoint?.let { sealedCompare(c,view,it) }
+    }
+
+    private suspend fun sealedGuard(c: Connection, info: MessengerRoom, channel: AutomaticChannels, peers: Set<String>) {
+        check(automaticActive(c) && c.automatic[info.id] === channel && channel.ready(peers) &&
+            !c.keyLogConflict && !info.selfNotes && info.automaticPeers(channel.owner).containsAll(peers))
+        val current = checkNotNull(state.value.rooms.singleOrNull { it.id == info.id })
+        check(if (info.isGroup) sealedGroupMatches(info,current,channel.owner)
+            else current.sameVerifiedContact(info) && info.contactKeyRevision == current.contactKeyRevision &&
+                current.peerId == info.peerId && !current.contactKeyChanged && !current.contactComparison.requiresCheck)
+        check(peers.none { it in c.safety.policy.blocked || c.contactMonitor.interrupted(it) })
+        checkSetupMembership(c,info)
+        check(automaticActive(c) && c.automatic[info.id] === channel)
+    }
+
+    private suspend fun offerSealed(c: Connection, info: MessengerRoom, room: Room, channel: AutomaticChannels,
+        peers: Set<String>, view: TransparencySnapshot) {
+        val need = peers.filter { val status = channel.sealedStatus(it)
+            !status.automaticLocal && !status.revoking }
+        if (need.isEmpty()) return
+        val pending = mutableListOf<AutomaticPacket>()
+        try {
+            for (peer in need) {
+                sealedGuard(c,info,channel,setOf(peer))
+                sealedManage(c,"provision",sealedHandle(c),channel.sealedProvision(peer))
+                sealedGuard(c,info,channel,setOf(peer))
+                pending.add(channel.sealedSetup(peer,System.currentTimeMillis(),view.checkpoint))
+            }
+            for ((wire,batch) in automaticBatches(pending.toList())) {
+                sealedGuard(c,info,channel,peers)
+                if (info.canPost) {
+                    room.sendRaw("m.room.message",wire,RequestConfigOverride(retryLimit=0uL,timeout=null))
+                } else {
+                    check(info.isGroup)
+                    for (packet in batch) {
+                        val id = packet.recipient
+                        val device = channel.change { it.getValue(id).pair.other }
+                        check(device.isNotBlank() && device != "*")
+                        val reply = c.client.sendEncryptedToDeviceMessage(AUTOMATIC_SETUP_REPLY,
+                            mapOf(id to listOf(device)),packet.setupReply(info.id))
+                        check(reply.failures.isEmpty())
+                    }
+                }
+                channel.sent(batch)
+                pending.removeAll(batch.toSet())
+            }
+        } finally { if (pending.isNotEmpty()) channel.release(pending) }
+    }
+
+    internal suspend fun sealedState(owner: String, selected: MessengerRoom): SealedDeliveryState? =
+        withContext(Dispatchers.IO) {
+            gate.withLock {
+                val c = connection ?: return@withLock null
+                if ((!primarySession && sealedFixture == null) || !automaticActive(c) || selected.selfNotes ||
+                    state.value.userId != owner || state.value.selectedRoomId != selected.id) return@withLock null
+                val channel = c.automatic[selected.id] ?: return@withLock SealedDeliveryState(false)
+                try {
+                    val now = System.currentTimeMillis()
+                    val peers = selected.automaticPeers(owner)
+                    val ready = !c.keyLogConflict && peers.all { channel.sealedStatus(it).automaticReady }
+                    val outstanding = channel.sealedPendingAll(now)
+                    val item = outstanding.entries.firstOrNull() ?: return@withLock SealedDeliveryState(ready)
+                    val group = channel.sealedPendingPayload(item.key,now)?.has(PRIVATE_ROSTER_FIELD) == true
+                    SealedDeliveryState(ready,item.value.eventId,item.value.at,group)
+                } catch (_: Exception) { SealedDeliveryState(false) }
+            }
+        }
+
+    internal suspend fun resolveSealed(owner: String, selected: MessengerRoom, expected: String, retry: Boolean): Boolean =
+        operation(false,"Could not resolve the pending message. Reopen this chat and verify its recipients.") {
+            val c = safetySession(owner)
+            val id = selected.id
+            val current = state.value.selectedRoom?.takeIf { it.id == id && !it.selfNotes } ?: return@operation false
+            if (current.isGroup) check(sealedGroupMatches(selected,current,owner))
+            else check(current.sameVerifiedContact(selected))
+            val channel = c.automatic[id] ?: return@operation false
+            val now = System.currentTimeMillis()
+            val pending = channel.sealedPendingAll(now).filterValues { it.eventId == expected }
+            if (pending.isEmpty()) return@operation false
+            val draft = checkNotNull(channel.sealedPendingPayload(pending.keys.first(),now))
+            // Private group deliveries must go through the current roster
+            // and its own queue. Never turn them into direct chat retries.
+            if (draft.has(PRIVATE_ROSTER_FIELD)) {
+                if (retry) drainPrivate(c)
+                return@operation retry
+            }
+            if (retry) {
+                check(channel.sealedMatching(draft,now) && !c.safety.policy.deleted(id,expected,pending.values.first().at))
+                requireRoom(c,id).use { room ->
+                    checkCanSendTo(c,current,true)
+                    check(requireAutomatic(c,room,current) === channel)
+                    check(channel.sealedMatching(draft,System.currentTimeMillis()))
+                    sendSealedContent(c,current,room,channel,current.automaticPeers(owner),draft,null,null,expected)
+                }
+            } else {
+                for ((peer,mail) in pending) channel.sealedDiscard(peer,mail.id)
+                if (current.isGroup) saveTimelinePolicy(c,c.safety.policy.hide(id,expected),opened)
+            }
+            showSealed(c,current,channel)
+            true
+        }
+
+    private suspend fun sendSealedContent(c: Connection, info: MessengerRoom, room: Room, channel: AutomaticChannels,
+        peers: Set<String>, content: JSONObject, reference: String?, beforeSend: ((MessengerRoom) -> Unit)?,
+        retryOnly: String? = null): String {
+        sealedGuard(c,info,channel,peers)
+        val view = sealedSnapshot(c)
+        sealedTrust(c,channel,peers,view)
+        offerSealed(c,info,room,channel,peers,view)
+        if (peers.any { !channel.sealedStatus(it).automaticReady })
+            fail("Waiting for sealed delivery. Ask the other person to open the updated app, then send again. No message was sent.")
+        sealedGuard(c,info,channel,peers)
+        val now = System.currentTimeMillis()
+        val previous = channel.sealedPendingAll(now)
+        if (retryOnly != null) check(previous.isNotEmpty() && previous.values.all { it.eventId == retryOnly })
+        if (reference != null && previous.isEmpty()) {
+            val event = sealedEventId(info.id,channel.owner,reference)
+            if (channel.sealedRows(now).any { it.own && it.id == event &&
+                    sealedContentMatches(it.content,content) }) return event
+        }
+        if (!content.has(PRIVATE_ROSTER_FIELD)) {
+            check(!c.timerPending(info.id) && c.timerReady(info.id))
+            if (sealedTextTimerApplies(content)) {
+                val timer = outgoingTextTimer(c,info)
+                val lifetime = previous.values.firstOrNull()?.let { it.expires - it.at }
+                    ?: (automaticExpiry(content,now) - now)
+                if (timer != null && lifetime > timer.millis)
+                    fail("The disappearing timer is shorter now. Check the message before sending.")
+            }
+        }
+        val mail = if (previous.isEmpty()) channel.sealedPrepare(content,now,view.checkpoint,reference)
+        else {
+            if (!channel.sealedMatching(content,now,reference))
+                fail("Another sealed send hasn't been confirmed. Retry that message or discard the pending copy first.")
+            previous
+        }
+        check(mail.isNotEmpty() && (previous.isNotEmpty() || mail.keys == peers) && peers.containsAll(mail.keys))
+        val id = checkNotNull(mail.values.map { it.eventId }.distinct().single())
+        for ((peer,item) in mail) {
+            sealedGuard(c,info,channel,peers)
+            sealedCompare(c,view,item.checkpoint)
+            val at = System.currentTimeMillis()
+            check(channel.sealedCanSend(peer,item,at) && at < item.expires)
+            if (!content.has(PRIVATE_ROSTER_FIELD)) {
+                check(!c.timerPending(info.id) && c.timerReady(info.id))
+
+            }
+            beforeSend?.invoke(info)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            try {
+                val fixture = sealedFixtureFor(c)
+                if (fixture == null) PrivateDrop.deposit(item.body) else fixture.deposit(item.body)
+            }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                mutableInboxChanges.tryEmit(info.id)
+                fail("Delivery unconfirmed. Retry the same sealed message. A recipient may already have received it.")
+            }
+            channel.sealedSent(peer,item.id,System.currentTimeMillis())
+        }
+        saveSealedHistory(c,info,channel)
+        showSealed(c,info,channel)
+        return id
+    }
+
+// One fair, bounded round robin for the signed-in account. Do not wake
+    // Android or run another service. A slow poll runs outside the UI gate.
+    private fun startSealedWorker(c: Connection) {
+        if ((!primarySession && sealedFixture == null) || c.sealedWorker?.isActive == true || legacyServerGroupFixture(c)) return
+        c.sealedWorker = scope.launch {
+            val clock = SealedPollClock()
+            while (!closed && connection === c && erasure.permitsSessionAccess()) {
+                delay(500L)
+                if (!automaticActive(c) || c.keyLogConflict) continue
+                val rooms = state.value.rooms.filter { !it.selfNotes && it.peerVerified && !it.contactKeyChanged &&
+                    isNotificationRoom(it) && c.automatic[it.id]?.checked != null }
+                val tick = android.os.SystemClock.elapsedRealtime()
+                val id = clock.next(rooms.map { it.id },state.value.selectedRoomId,tick) ?: continue
+                try {
+                    val info = rooms.single { it.id == id }
+                    val channel = c.automatic[id] ?: continue
+                    val peers = info.automaticPeers(channel.owner)
+                    if (!channel.ready(peers)) {
+                        scheduleAutomatic(c,info)
+                        continue
+                    }
+                    for (peer in peers) {
+                        val pickup = gate.withLock {
+                            if (!automaticActive(c) || c.automatic[id] !== channel || !c.timerReady(id) ||
+                                c.timerPending(id) || !c.historyRoomsReady.value) return@withLock null
+                            sealedGuard(c,info,channel,setOf(peer))
+                            val status = channel.sealedStatus(peer)
+                            if (status.revoking) return@withLock null
+                            if (!status.automaticLocal) {
+                                val view = sealedSnapshot(c)
+                                sealedTrust(c,channel,setOf(peer),view)
+                                requireRoom(c,id).use { room ->
+                                    rotateVerifiedOutbound(c,info,room,channel)
+                                    offerSealed(c,info,room,channel,setOf(peer),view)
+                                }
+                            }
+                            if (!channel.sealedStatus(peer).automaticReady) return@withLock null
+                            val request = channel.sealedPoll(peer) ?: return@withLock null
+                            sealedHandle(c) to request
+                        } ?: continue
+                        val response = sealedManage(c,"poll",pickup.first,pickup.second)
+                        if (response.getJSONArray("messages").length() == 0) continue
+                        val ack = gate.withLock {
+                            sealedGuard(c,info,channel,setOf(peer))
+                            check(c.timerReady(id) && !c.timerPending(id) && pickup.first == sealedHandle(c))
+                            if (info.isGroup) requireRoom(c,id).use {
+                                check(peer in it.sealedSenders(info,channel.owner))
+                            }
+                            val view = sealedSnapshot(c)
+                            sealedTrust(c,channel,setOf(peer),view)
+                            val at = System.currentTimeMillis()
+                            val known = channel.sealedRows(at).mapTo(hashSetOf()) { it.id }
+                            val result = channel.sealedReceive(peer,response,at,pickup.second) { sealedCompare(c,view,it) }
+                            // Receipt storage precedes UI publication and network ack.
+                            val rows = channel.sealedRows(at).filter { !it.own && it.peer == peer &&
+                                c.safety.policy.allows(id,peer,it.id,it.at) }
+                            val removed = sealedRemovals(saveSealedHistory(c,info,channel,at).filter {
+                                !it.own && it.peer == peer && c.safety.policy.allows(id,peer,it.id,it.at)
+                            })
+                            if (removed.isNotEmpty()) {
+                                var next = c.safety.policy
+                                for (target in removed) next = next.hide(id,target)
+                                saveTimelinePolicy(c,next,opened?.takeIf { it.room.id == id })
+                            }
+                            var changed = false
+                            for (row in rows) {
+                                if (row.id in removed || row.content.has(SEALED_REMOVAL)) continue
+                                if (row.content.has(PRIVATE_ROSTER_FIELD)) {
+                                    check(!info.isGroup && privateDirect(c,peer)?.id == id)
+                                    if (privateBook(c).receive(peer,row.content,at)) changed = true
+                                    continue
+                                }
+                                if (row.id in known) continue
+                                if (isProtectedMediaContent(row.content) &&
+                                    parseProtectedMedia(row.content,row.at,c.client.userIdServerName(),at) == null) continue
+                                onVerifiedBackground(c,id,peer,row.id,row.at,row.content,true)
+                            }
+                            if (changed) updatePrivate(c,privateBook(c))
+                            showSealed(c,info,channel)
+                            result
+                        }
+                        if (ack != null && automaticActive(c) && c.automatic[id] === channel)
+                            sealedManage(c,"ack",pickup.first,ack)
+                        if (response.optBoolean("more")) clock.more(id)
+                    }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (e: Exception) {
+                    clock.pause(id,android.os.SystemClock.elapsedRealtime())
+                    if (BuildConfig.DEBUG) recordSetupFailure(e)
+                }
+            }
+        }
+    }
+
+    private fun archive(c: Connection, room: String) =
+        c.sealedHistory.computeIfAbsent(room) { sessionStore.sealedArchive(c.storeId,room) }
+
+    private fun saveSealedHistory(c: Connection, info: MessengerRoom, channel: AutomaticChannels,
+        at: Long = System.currentTimeMillis()): List<SealedRow> {
+        val recent = channel.sealedRows(at)
+        if (!c.timerReady(info.id) || c.timerPending(info.id) || c.keyLogConflict ||
+            !automaticActive(c) || c.automatic[info.id] !== channel) return recent
+        return try {
+            val pending = channel.sealedPendingAll(at).values.map { it.eventId }.toSet()
+            archive(c,info.id).update(info,channel.owner,c.safety.policy,recent,pending)
+        } catch (_: Exception) { recent }
+    }
+
+    private fun showSealed(c: Connection, info: MessengerRoom, channel: AutomaticChannels) {
+        if (!automaticActive(c) || c.automatic[info.id] !== channel) return
+        mutableInboxChanges.tryEmit(info.id)
+        opened?.takeIf { it.room.id == info.id }?.let { slot ->
+            synchronized(slot) {
+                if (!slot.closed && opened === slot) {
+                    val messages = visibleMessages(slot)
+                    mutableState.update { if (it.selectedRoomId == info.id) it.copy(messages=messages) else it }
+                }
+            }
+        }
+    }
+
+    private fun matrixStateReference(content: JSONObject) = content.has(GROUP_PROFILE_FIELD) ||
+        content.has(GROUP_LABEL_FIELD) || content.has(SHARED_TIMER_FIELD) ||
+        content.has(CALL_INVITE_KEY) || content.has(GROUP_CALL_FIELD)
+
     private suspend fun Room.sendProtected(c: Connection, raw: String, config: RequestConfigOverride,
+        sealedReference: String? = null,
         beforeSend: ((MessengerRoom) -> Unit)? = null): String {
         val info = roomSnapshot(c,this) ?: fail("Reopen this chat to check who can receive messages.")
         check(isNotificationRoom(info) && info.canPost && automaticActive(c))
@@ -4775,6 +5193,12 @@ class MatrixRepository internal constructor(
         val channel = requireAutomatic(c,this,info)
         rotateVerifiedOutbound(c,info,this,channel)
         val peers = info.automaticPeers(channel.owner)
+        // The only Matrix-only exceptions are self notes and authenticated
+        // signalling/state references. A failed deposit never falls through.
+        if (!info.selfNotes && !legacyServerGroupFixture(c) && !matrixStateReference(content)) {
+            check(sealedPayloadAllowed(content))
+            return sendSealedContent(c,info,this,channel,peers,content,sealedReference,beforeSend)
+        }
         val now = System.currentTimeMillis()
         val expires = if (content.has(CALL_INVITE_KEY) || content.has(GROUP_CALL_FIELD))
             callMediaExpiry(content,now) else automaticExpiry(content,now)
@@ -5604,6 +6028,14 @@ class MatrixRepository internal constructor(
         }) }
         if (!redraw) return
         opened?.takeIf { it.room.id == id }?.let { slot ->
+            if (!slot.room.selfNotes && c.timerReady(id) && !c.timerPending(id) && !legacyServerGroupFixture(c)) {
+                c.automatic[id]?.let { ch ->
+                    val checked = ch.checked
+                    if (checked != null && checked.contactKeyRevision == slot.room.contactKeyRevision &&
+                        sameRoomRoster(checked,slot.room) && ch.ready(checked.automaticPeers(ch.owner)))
+                        saveSealedHistory(c,withTimerStatus(c,checked),ch)
+                }
+            }
             synchronized(slot) {
                 if (!slot.closed) {
                     val rows = visibleMessages(slot)
@@ -5727,6 +6159,7 @@ class MatrixRepository internal constructor(
                         afterOpen?.duration, if (afterRead != null) afterRead.duration else currentRead)
                 if (timers != policy.incomingTimers) {
                     c.safety.save(policy.copy(incomingTimers = timers))
+                    c.sealedHistory[slot.room.id]?.prune(c.safety.policy)
                     val rendered = visibleMessages(slot)
                     mutableState.update { if (it.selectedRoomId == roomId) it.copy(messages = rendered) else it }
                 }
@@ -5903,6 +6336,7 @@ class MatrixRepository internal constructor(
                     if (timers === policy.incomingTimers || !eligible()) return@withLock
                     request.ensureActive()
                     c.safety.save(policy.copy(incomingTimers = timers))
+                    c.sealedHistory[slot.room.id]?.prune(c.safety.policy)
                     val refreshed = visibleMessages(slot)
                     mutableState.update { if (it.selectedRoomId == id && it.userId == visit.account && opened === slot)
                         it.copy(messages = refreshed) else it }
@@ -6579,6 +7013,10 @@ class MatrixRepository internal constructor(
                     recoverAutomatic(c,room,channel,peers)
                     advanceAutomatic(c,info,room,channel,peers)
                 }
+                // A warm channel can outlive its UI and the original bind may
+                // have happened before verification of the shared timer.
+                if (!info.selfNotes && channel.ready(peers) && !legacyServerGroupFixture(c))
+                    saveSealedHistory(c,withTimerStatus(c,info),channel)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* History remains available. All sends recheck the key binding. */ }
         }
@@ -6611,6 +7049,7 @@ class MatrixRepository internal constructor(
         try {
             synchronized(slot) {
                 if (slot.closed) return
+                detachSealed(slot)
                 // Keep null placeholders so virtual/non-text entries do not shift SDK diff indices.
                 for (diff in diffs) when (diff) {
                     is TimelineDiff.Append -> slot.items.addAll(diff.values.map { readMessage(slot, it) })
@@ -6640,6 +7079,7 @@ class MatrixRepository internal constructor(
                     }
                 }
                 if (slot.historyScan) {
+                    attachSealed(slot,System.currentTimeMillis())
                     if (slot.items.size > 60_000) slot.historyFailed = true
                     slot.historyRevision++
                     return
@@ -6716,8 +7156,59 @@ class MatrixRepository internal constructor(
         }
     }
 
+// Remove only the appended sealed rows. SDK diff indices continue to
+    // address exactly the same timeline, including all null placeholders.
+    private fun detachSealed(slot: OpenTimeline) {
+        if (slot.appended == 0) return
+        slot.items.subList(slot.items.size - slot.appended,slot.items.size).clear()
+        slot.appended = 0
+    }
+
+    private fun attachSealed(slot: OpenTimeline, now: Long) {
+        detachSealed(slot)
+        if (slot.room.selfNotes || (!primarySession && sealedFixture == null)) return
+        val c = connection ?: return
+        val channel = c.automatic[slot.room.id] ?: return
+        val checked = channel.checked ?: return
+        if (channel.owner != slot.ownUserId || c.authRejected || !c.recoveryConfirmed || !c.blocksReady ||
+            closed || !erasure.permitsSessionAccess() || state.value.recovery != MessengerRecovery.Ready ||
+            c.keyLogConflict ||
+            checked.contactKeyRevision != slot.room.contactKeyRevision ||
+            !sameRoomRoster(checked,slot.room) || !isNotificationRoom(slot.room)) return
+        val policy = c.safety.policy
+        val recent = try {
+            channel.sealedPrune(now) { !policy.deleted(slot.room.id,it.id,it.at) }
+            channel.sealedRows(now)
+        } catch (_: Exception) { return }
+        val pending = try { channel.sealedPendingAll(now).values.map { it.eventId }.toSet() }
+            catch (_: Exception) { return }
+        val rows = if (slot.historyScan || !c.timerReady(slot.room.id) || c.timerPending(slot.room.id)) recent
+            else c.sealedHistory[slot.room.id]?.merged(withTimerStatus(c,slot.room),channel.owner,policy,recent,pending) ?: recent
+        val removed = sealedRemovals(rows)
+        for (row in rows) {
+            if (row.content.has(PRIVATE_ROSTER_FIELD) || !sealedPayloadAllowed(row.content) ||
+                row.id in pending || row.id in removed || row.content.has(SEALED_REMOVAL)) continue
+            val sender = if (row.own) channel.owner else row.peer
+            if (!policy.allows(slot.room.id,sender,row.id,row.at)) continue
+            val mark = slot.openingMarker?.takeIf { it.message.id == row.id }
+            val entry = mark ?: try {
+                val status = if (row.own) MessengerDelivery.Sent else MessengerDelivery.Received
+                readPayload(slot,row.id,sender,row.at,row.own,status,row.content,true,true,true,false,null,null) { null }
+                    ?.also {
+                        it.fromServer = true
+                        it.message = it.message.copy(automaticProtected=true,sealedDelivery=true)
+                    }
+            } catch (_: Exception) { null }
+            if (entry != null) {
+                slot.items.add(entry)
+                slot.appended++
+            }
+        }
+    }
+
     private fun visibleMessages(slot: OpenTimeline): List<MessengerMessage> {
         val now = System.currentTimeMillis()
+        attachSealed(slot,now)
         val policy = connection?.safety?.policy ?: return emptyList()
         slot.activeOpening?.let { viewer ->
             val marker = slot.openingMarker?.message
@@ -6739,7 +7230,8 @@ class MatrixRepository internal constructor(
             if (expiry <= now) slot.items[i] = null
             else if (expiry != Long.MAX_VALUE) firstExpiry = minOf(firstExpiry ?: expiry, expiry)
         }
-        val entries = slot.items.filterNotNull().filter {
+        val ordered = slot.items.filterNotNull().let { if (slot.appended > 0) it.sortedBy { e -> e.message.timestampMillis } else it }
+        val entries = ordered.filter {
             val m = it.message
             policy.allows(slot.room.id, m.sender, m.id, m.timestampMillis)
         }
@@ -6747,7 +7239,7 @@ class MatrixRepository internal constructor(
             .groupBy { it.editOf to it.message.sender }
         val pins = MessagePins()
         val eligible = hashSetOf<String>()
-        for (entry in slot.items.filterNotNull()) {
+        for (entry in ordered) {
             if (entry.visible && entry.message.canPinMessage()) eligible += entry.message.id
             entry.pin?.takeIf { it.target in eligible && policy.allows(slot.room.id, entry.message.sender,
                 entry.message.id, entry.message.timestampMillis) }?.let { pins.apply(it, entry.message.timestampMillis) }
@@ -6833,6 +7325,200 @@ class MatrixRepository internal constructor(
         }
     }
 
+    // Both authenticated paths use the same content validation, expiry,
+    // media, poll, private-thread, relation and delivery parsers. A local
+    // mailbox row has no SDK event and cannot supply an SDK state pointer.
+    private fun readPayload(slot: OpenTimeline, id: String, sender: String, timestamp: Long,
+        own: Boolean, delivery: MessengerDelivery, outer: JSONObject?, automatic: Boolean,
+        remote: Boolean, confirmed: Boolean, edited: Boolean, type: MessageType?, reply: String?,
+        unchangedLegacy: () -> JSONObject?): TimelineEntry? {
+        var replyToId = reply
+        val isText = type is MessageType.Text || type == null && automatic && outer?.opt("msgtype") == "m.text"
+        val original = if (!automatic) outer else {
+            val inner = checkNotNull(outer)
+            if (inner.automaticEnvelope() || inner.has(PROTECTED_FIELD)) return null
+            val relation = inner.optJSONObject("m.relates_to")
+            if (relation != null) {
+                if (relation.opt("rel_type") == "m.replace") {
+                    val target = relation.opt("event_id") as? String ?: return null
+                    val replace = inner.optJSONObject("m.new_content") ?: return null
+                    val body = replace.opt("body") as? String ?: return null
+                    if (relation.length() != 2 || !target.startsWith('$') || target.length !in 2..256 ||
+                        inner.length() != 4 || inner.opt("msgtype") != "m.text" || inner.opt("body") != "* $body" ||
+                        replace.length() != 2 || replace.opt("msgtype") != "m.text" || body.isBlank() ||
+                        body.encodeToByteArray().size > MAX_TEXT_BYTES || messengerTransferName(body) != null) return null
+                    return TimelineEntry(MessengerMessage(id,sender,body,timestamp,own,
+                        delivery),editOf = target)
+                }
+                val reply = relation.optJSONObject("m.in_reply_to") ?: return null
+                replyToId = (reply.opt("event_id") as? String)?.takeIf {
+                    relation.length() == 1 && reply.length() == 1 && it.startsWith('$') && it.length in 2..256
+                } ?: return null
+            }
+            if (isProtectedMediaContent(inner)) {
+                val parsed = parseProtectedMedia(inner,timestamp,slot.ownUserId.substringAfter(':'),
+                    System.currentTimeMillis()) ?: return null
+                val media = parsed.media
+                return TimelineEntry(MessengerMessage(id,sender,media.caption,timestamp,
+                    own,delivery,media.meta,replyToId = replyToId,expiresAt = parsed.expiresAt,
+                    forwarded = parsed.forwarded,openedHere = media.ticket != null && !own &&
+                        slot.receipts.contains(slot.room.id,id)),media.file,ticket = media.ticket)
+            }
+            if (inner.opt("msgtype") == "m.location") {
+                val location = MessengerLocation.parse(inner.optString("geo_uri")) ?: return null
+                return TimelineEntry(MessengerMessage(id,sender,"Shared location",timestamp,
+                    own,delivery,replyToId = replyToId,location = location))
+            }
+            if ((inner.opt("msgtype") != "m.text" &&
+                !(inner.has(DEVICE_DELIVERY_FIELD) && inner.opt("msgtype") == "m.notice")) ||
+                inner.opt("body") !is String) return null
+            inner
+        }
+        fun unchanged(): JSONObject? = if (automatic) original else unchangedLegacy()
+        if (original?.has(PRIVATE_ROSTER_FIELD) == true) return null
+        if (!automatic && original != null && (original.has(REACTION_FIELD) || original.has(DEVICE_DELIVERY_FIELD) ||
+            original.has(MESSAGE_PIN_FIELD) || original.has(GROUP_REQUEST_FIELD)) &&
+            connection?.automatic?.get(slot.room.id)?.checked != null) return null
+        if (!automatic && (original?.has(CALL_INVITE_KEY) == true || original?.has(GROUP_CALL_FIELD) == true))
+            return TimelineEntry(MessengerMessage(id,sender,"Earlier call",timestamp,
+                own,delivery,callRecord = true))
+        if (original?.optJSONObject(EXPIRY_FIELD)?.has("card") == true) {
+            if (!isText || edited || replyToId != null ||
+                !confirmed || unchanged() == null ||
+                !slot.room.peerVerified || (slot.room.isGroup && !slot.room.canReadHistory)) return null
+            val timed = parseTimedCard(original, timestamp, System.currentTimeMillis()) ?: return null
+            if (timed.poll != null && sender !in slot.pollVoters) return null
+            return TimelineEntry(MessengerMessage(id, sender, timed.poll?.question ?: "Shared location",
+                timestamp, own, delivery, poll = timed.poll, location = timed.point,
+                expiresAt = timed.expiresAt))
+        }
+        if (original?.optJSONObject(EXPIRY_FIELD)?.has("media") == true) {
+            if (!isText || edited || replyToId != null ||
+                !confirmed || unchanged() == null) return null
+            val timed = parseTimedMedia(original, timestamp, slot.ownUserId.substringAfter(':'),
+                System.currentTimeMillis()) ?: return null
+            return TimelineEntry(MessengerMessage(id, sender, timed.media.caption, timestamp,
+                own, delivery, timed.media.meta, expiresAt = timed.expiresAt,
+                forwarded = timed.forwarded), timed.media.file)
+        }
+        if (original?.has(GROUP_PROFILE_FIELD) == true || original?.has(GROUP_LABEL_FIELD) == true || original?.has(SHARED_TIMER_FIELD) == true) return null
+        if (original?.has(GROUP_REQUEST_FIELD) == true) {
+            if (slot.room.isGroup || !slot.room.peerVerified || !isText || original.has(FORWARDED_FIELD) ||
+                !id.startsWith('$') || edited || unchanged() == null) return null
+            val request = readInvitationRequest(original) ?: return null
+            val requestBody = if (automatic) original.getString("body") else (type as MessageType.Text).content.body
+            if (request.callExpires != null && original.opt("body") != requestBody) return null
+            return TimelineEntry(MessengerMessage(id, sender, requestBody, timestamp, own,
+                delivery, groupRequest = request))
+        }
+        if (original?.has(MESSAGE_PIN_FIELD) == true) {
+            if (!isText || edited || unchanged() == null ||
+                !confirmed ||
+                (slot.room.isGroup && sender !in slot.pollVoters)) return null
+            val pin = readPin(original) ?: return null
+            return TimelineEntry(MessengerMessage(id, sender, "", timestamp, own, delivery), pin = pin)
+        }
+        if (original?.has(VIEW_ONCE_FIELD) == true) {
+            if (!isText || edited || !id.startsWith('$')) return null
+            val media = parseViewOnce(original, slot.ownUserId.substringAfter(':')) ?: return null
+            return TimelineEntry(MessengerMessage(id, sender, "", timestamp, own, delivery,
+                attachment = media.meta, openedHere = !own && slot.receipts.contains(slot.room.id, id)), media.file, ticket = media.ticket)
+        }
+        if (original?.has(DEVICE_DELIVERY_FIELD) == true) {
+            if ((!automatic && type !is MessageType.Notice) || own || !remote || edited ||
+                !confirmed || unchanged() == null) return null
+            val audience = if (slot.room.isGroup) {
+                slot.deliveryAudience?.takeIf { it.contains(sender) && sender != slot.ownUserId } ?: return null
+            } else {
+                if (!verifiedDeliveryPeer(slot.room, slot.ownUserId, sender)) return null
+                null
+            }
+            val received = deliveryTargets(original, audience) ?: return null
+            return TimelineEntry(MessengerMessage(id, sender, "", timestamp, false, delivery),
+                deliveryTargets = received)
+        }
+        val forwarded = original?.opt(FORWARDED_FIELD) == true
+        if (original?.has(POLL_FIELD) == true) {
+            // Only confirmed encrypted remote events from the current verified roster can create a poll or vote.
+            if (!isText || !confirmed ||
+                sender !in slot.pollVoters || edited || unchanged() == null ||
+                original.has(VIEW_ONCE_FIELD) || original.has(EXPIRY_FIELD) || original.has(FORWARDED_FIELD)) return null
+            val poll = readPollStart(original)
+            val ballot = readPollVote(original)
+            val end = readPollEnd(original)
+            if (poll == null && ballot == null && end == null) return null
+            return TimelineEntry(MessengerMessage(id, sender, poll?.question.orEmpty(), timestamp,
+                own, delivery, poll = poll), ballot = ballot, pollEnd = end)
+        }
+        if (original?.has(EXPIRY_FIELD) == true) {
+            val timed = parseTimedText(original, timestamp) ?: return null
+            if (timed.expiresAt <= System.currentTimeMillis()) return null
+            val post = if (slot.collectThreads && original.has(PRIVATE_THREAD_FIELD) &&
+                isText && !edited && replyToId == null &&
+                confirmed &&
+                slot.room.peerId != null && !slot.room.isGroup && unchanged() != null)
+                readThreadPost(original, slot.ownUserId, slot.room.peerId, sender, timed.text) else null
+            val protected = if (slot.collectProtected && original.has(PROTECTED_FIELD) &&
+                isText && !edited && replyToId==null &&
+                remote && confirmed &&
+                !slot.room.isGroup && slot.room.peerId!=null && unchanged()!=null)
+                ProtectedPacket.read(original) else null
+            return TimelineEntry(MessengerMessage(id, sender, timed.text, timestamp, own,
+                delivery, replyToId = replyToId, expiresAt = timed.expiresAt, forwarded = forwarded), threadPost = post, protectedPacket = protected)
+        }
+        if (isText) {
+            val raw = if (automatic) checkNotNull(original).getString("body") else (type as MessageType.Text).content.body
+            val text = if (fitsTextOrCipherPackage(raw)) raw else raw.take(MAX_TEXT_BYTES)
+            if (raw == REACTION_FALLBACK && remote) {
+                val payload = unchanged()?.optJSONObject(REACTION_FIELD)
+                if (payload != null) {
+                    val target = payload.optString("event_id")
+                    val emoji = payload.optString("key")
+                    val active = payload.opt("active") as? Boolean ?: return null
+                    if (!target.startsWith('$') || target.length > 256 || !validChatReaction(emoji)) return null
+                    val message = MessengerMessage(id, sender, "", timestamp, own, delivery)
+                    return TimelineEntry(message, reaction = PrivateReaction(target, emoji, active))
+                }
+            }
+            val peer = slot.room.peerId
+            val caller = if (own) slot.ownUserId else peer
+            val callee = if (own) peer else slot.ownUserId
+            val call = if (remote && !slot.room.isGroup && slot.room.encrypted && slot.room.peerVerified &&
+                caller == sender && callee != null && raw in CALL_INVITE_BODIES) {
+                unchanged()?.let(::parseMessengerCallInvite)?.takeIf {
+                    // History remains recognisable after ringing ends. Validate the original room event and its time.
+                    it.isCurrent(slot.room.id, sender, callee, timestamp) ||
+                        it.isCurrent(slot.room.id, sender, callee)
+                }
+            } else null
+            val groupCall = if (slot.room.isGroup && remote && confirmed &&
+                raw in GROUP_CALL_FALLBACKS) {
+                unchanged()?.takeUnless { it.has("m.relates_to") }?.let {
+                    parseMessengerGroupCallEvent(it, slot.room, sender)
+                }
+            } else null
+            val label = if (call == null) text else {
+                val direction = if (own) "Outgoing" else "Incoming"
+                if (call.video) "$direction video call" else "$direction voice call"
+            }
+            val ringing = call?.takeIf { !own && it.isCurrent(slot.room.id, sender, slot.ownUserId) }
+            return TimelineEntry(MessengerMessage(id, sender, label, timestamp, own,
+                delivery, callInvite = ringing, replyToId = replyToId, edited = edited, forwarded = forwarded,
+                sitePreview = if (edited || forwarded || replyToId != null || call != null || groupCall != null)
+                    null else readSitePreview(original, text),
+                callRecord = original?.has(CALL_INVITE_KEY) == true || groupCall != null || raw in GROUP_CALL_FALLBACKS), groupCall = groupCall)
+        }
+        if (type is MessageType.Location) {
+            if (!slot.room.peerVerified || (slot.room.isGroup && !slot.room.canReadHistory)) return null
+            val point = MessengerLocation.parse(type.content.geoUri) ?: return null
+            return TimelineEntry(MessengerMessage(id, sender, "Shared location", timestamp,
+                own, delivery, replyToId = replyToId, location = point))
+        }
+        val media = incomingMedia(type ?: return null, slot.ownUserId.substringAfter(':')) ?: return null
+        return TimelineEntry(MessengerMessage(id, sender, media.caption, timestamp, own,
+            delivery, media.meta, replyToId = replyToId, forwarded = forwarded), media.file)
+    }
+
     private fun readMessage(slot: OpenTimeline, item: TimelineItem): TimelineEntry? {
         val event = item.asEvent() ?: return null
         var automatic = false
@@ -6869,7 +7555,7 @@ class MatrixRepository internal constructor(
             }
             val kind = eventKind as? MsgLikeKind.Message ?: return null
             val type = kind.content.msgType
-            var replyToId = (event.content as? TimelineItemContent.MsgLike)?.content?.inReplyTo?.eventId()
+            val replyToId = (event.content as? TimelineItemContent.MsgLike)?.content?.inReplyTo?.eventId()
             // The pinned SDK's strict shield reports SentInClear for plaintext in encrypted rooms.
             val shield = if (event.isRemote) event.lazyProvider.getShields(true) else null
             val outer = if (event.isRemote) originalContent(event,allowEdited = true) else null
@@ -6914,187 +7600,11 @@ class MatrixRepository internal constructor(
                     active.safety.policy.allows(slot.room.id,event.sender,id,event.timestamp.toLong()))
                     active.callHistory.prior(slot.room,slot.ownUserId,id,event.sender,event.timestamp.toLong(),
                         event.isOwn,delivery)?.let { TimelineEntry(it) } else null
-                if (inner.automaticEnvelope() || inner.has(PROTECTED_FIELD)) return null
-                val relation = inner.optJSONObject("m.relates_to")
-                if (relation != null) {
-                    if (relation.opt("rel_type") == "m.replace") {
-                        val target = relation.opt("event_id") as? String ?: return null
-                        val replace = inner.optJSONObject("m.new_content") ?: return null
-                        val body = replace.opt("body") as? String ?: return null
-                        if (relation.length() != 2 || !target.startsWith('$') || target.length !in 2..256 ||
-                            inner.length() != 4 || inner.opt("msgtype") != "m.text" || inner.opt("body") != "* $body" ||
-                            replace.length() != 2 || replace.opt("msgtype") != "m.text" || body.isBlank() ||
-                            body.encodeToByteArray().size > MAX_TEXT_BYTES || messengerTransferName(body) != null) return null
-                        return TimelineEntry(MessengerMessage(id,event.sender,body,event.timestamp.toLong(),event.isOwn,
-                            delivery),editOf = target)
-                    }
-                    val reply = relation.optJSONObject("m.in_reply_to") ?: return null
-                    replyToId = (reply.opt("event_id") as? String)?.takeIf {
-                        relation.length() == 1 && reply.length() == 1 && it.startsWith('$') && it.length in 2..256
-                    } ?: return null
-                }
-                if (isProtectedMediaContent(inner)) {
-                    val parsed = parseProtectedMedia(inner,event.timestamp.toLong(),slot.ownUserId.substringAfter(':'),
-                        System.currentTimeMillis()) ?: return null
-                    val media = parsed.media
-                    return TimelineEntry(MessengerMessage(id,event.sender,media.caption,event.timestamp.toLong(),
-                        event.isOwn,delivery,media.meta,replyToId = replyToId,expiresAt = parsed.expiresAt,
-                        forwarded = parsed.forwarded,openedHere = media.ticket != null && !event.isOwn &&
-                            slot.receipts.contains(slot.room.id,id)),media.file,ticket = media.ticket)
-                }
-                if (inner.opt("msgtype") == "m.location") {
-                    val location = MessengerLocation.parse(inner.optString("geo_uri")) ?: return null
-                    return TimelineEntry(MessengerMessage(id,event.sender,"Shared location",event.timestamp.toLong(),
-                        event.isOwn,delivery,replyToId = replyToId,location = location))
-                }
-                if ((inner.opt("msgtype") != "m.text" &&
-                    !(inner.has(DEVICE_DELIVERY_FIELD) && inner.opt("msgtype") == "m.notice")) ||
-                    inner.opt("body") !is String) return null
                 inner
             }
-            fun unchanged(): JSONObject? = if (automatic) original else originalContent(event)
-            if (original?.has(PRIVATE_ROSTER_FIELD) == true) return null
-            if (!automatic && original != null && (original.has(REACTION_FIELD) || original.has(DEVICE_DELIVERY_FIELD) ||
-                original.has(MESSAGE_PIN_FIELD) || original.has(GROUP_REQUEST_FIELD)) &&
-                active.automatic[slot.room.id]?.checked != null) return null
-            if (!automatic && (original?.has(CALL_INVITE_KEY) == true || original?.has(GROUP_CALL_FIELD) == true))
-                return TimelineEntry(MessengerMessage(id,event.sender,"Earlier call",event.timestamp.toLong(),
-                    event.isOwn,delivery,callRecord = true))
-            if (original?.optJSONObject(EXPIRY_FIELD)?.has("card") == true) {
-                if (type !is MessageType.Text || kind.content.isEdited || replyToId != null ||
-                    event.eventOrTransactionId !is EventOrTransactionId.EventId || unchanged() == null ||
-                    !slot.room.peerVerified || (slot.room.isGroup && !slot.room.canReadHistory)) return null
-                val timed = parseTimedCard(original, event.timestamp.toLong(), System.currentTimeMillis()) ?: return null
-                if (timed.poll != null && event.sender !in slot.pollVoters) return null
-                return TimelineEntry(MessengerMessage(id, event.sender, timed.poll?.question ?: "Shared location",
-                    event.timestamp.toLong(), event.isOwn, delivery, poll = timed.poll, location = timed.point,
-                    expiresAt = timed.expiresAt))
-            }
-            if (original?.optJSONObject(EXPIRY_FIELD)?.has("media") == true) {
-                if (type !is MessageType.Text || kind.content.isEdited || replyToId != null ||
-                    event.eventOrTransactionId !is EventOrTransactionId.EventId || unchanged() == null) return null
-                val timed = parseTimedMedia(original, event.timestamp.toLong(), slot.ownUserId.substringAfter(':'),
-                    System.currentTimeMillis()) ?: return null
-                return TimelineEntry(MessengerMessage(id, event.sender, timed.media.caption, event.timestamp.toLong(),
-                    event.isOwn, delivery, timed.media.meta, expiresAt = timed.expiresAt,
-                    forwarded = timed.forwarded), timed.media.file)
-            }
-            if (original?.has(GROUP_PROFILE_FIELD) == true || original?.has(GROUP_LABEL_FIELD) == true || original?.has(SHARED_TIMER_FIELD) == true) return null
-            if (original?.has(GROUP_REQUEST_FIELD) == true) {
-                if (slot.room.isGroup || !slot.room.peerVerified || type !is MessageType.Text || original.has(FORWARDED_FIELD) ||
-                    !id.startsWith('$') || kind.content.isEdited || unchanged() == null) return null
-                val request = readInvitationRequest(original) ?: return null
-                val requestBody = if (automatic) original.getString("body") else type.content.body
-                if (request.callExpires != null && original.opt("body") != requestBody) return null
-                return TimelineEntry(MessengerMessage(id, event.sender, requestBody, event.timestamp.toLong(), event.isOwn,
-                    delivery, groupRequest = request))
-            }
-            if (original?.has(MESSAGE_PIN_FIELD) == true) {
-                if (type !is MessageType.Text || kind.content.isEdited || unchanged() == null ||
-                    event.eventOrTransactionId !is EventOrTransactionId.EventId ||
-                    (slot.room.isGroup && event.sender !in slot.pollVoters)) return null
-                val pin = readPin(original) ?: return null
-                return TimelineEntry(MessengerMessage(id, event.sender, "", event.timestamp.toLong(), event.isOwn, delivery), pin = pin)
-            }
-            if (original?.has(VIEW_ONCE_FIELD) == true) {
-                if (type !is MessageType.Text || kind.content.isEdited || !id.startsWith('$')) return null
-                val media = parseViewOnce(original, slot.ownUserId.substringAfter(':')) ?: return null
-                return TimelineEntry(MessengerMessage(id, event.sender, "", event.timestamp.toLong(), event.isOwn, delivery,
-                    attachment = media.meta, openedHere = !event.isOwn && slot.receipts.contains(slot.room.id, id)), media.file, ticket = media.ticket)
-            }
-            if (original?.has(DEVICE_DELIVERY_FIELD) == true) {
-                if ((!automatic && type !is MessageType.Notice) || event.isOwn || !event.isRemote || kind.content.isEdited ||
-                    event.eventOrTransactionId !is EventOrTransactionId.EventId || unchanged() == null) return null
-                val audience = if (slot.room.isGroup) {
-                    slot.deliveryAudience?.takeIf { it.contains(event.sender) && event.sender != slot.ownUserId } ?: return null
-                } else {
-                    if (!verifiedDeliveryPeer(slot.room, slot.ownUserId, event.sender)) return null
-                    null
-                }
-                val received = deliveryTargets(original, audience) ?: return null
-                return TimelineEntry(MessengerMessage(id, event.sender, "", event.timestamp.toLong(), false, delivery),
-                    deliveryTargets = received)
-            }
-            val forwarded = original?.opt(FORWARDED_FIELD) == true
-            if (original?.has(POLL_FIELD) == true) {
-                // Only confirmed encrypted remote events from the current verified roster can create a poll or vote.
-                if (type !is MessageType.Text || event.eventOrTransactionId !is EventOrTransactionId.EventId ||
-                    event.sender !in slot.pollVoters || kind.content.isEdited || unchanged() == null ||
-                    original.has(VIEW_ONCE_FIELD) || original.has(EXPIRY_FIELD) || original.has(FORWARDED_FIELD)) return null
-                val poll = readPollStart(original)
-                val ballot = readPollVote(original)
-                val end = readPollEnd(original)
-                if (poll == null && ballot == null && end == null) return null
-                return TimelineEntry(MessengerMessage(id, event.sender, poll?.question.orEmpty(), event.timestamp.toLong(),
-                    event.isOwn, delivery, poll = poll), ballot = ballot, pollEnd = end)
-            }
-            if (original?.has(EXPIRY_FIELD) == true) {
-                val timed = parseTimedText(original, event.timestamp.toLong()) ?: return null
-                if (timed.expiresAt <= System.currentTimeMillis()) return null
-                val post = if (slot.collectThreads && original.has(PRIVATE_THREAD_FIELD) &&
-                    type is MessageType.Text && !kind.content.isEdited && replyToId == null &&
-                    event.eventOrTransactionId is EventOrTransactionId.EventId &&
-                    slot.room.peerId != null && !slot.room.isGroup && unchanged() != null)
-                    readThreadPost(original, slot.ownUserId, slot.room.peerId, event.sender, timed.text) else null
-                val protected = if (slot.collectProtected && original.has(PROTECTED_FIELD) &&
-                    type is MessageType.Text && !kind.content.isEdited && replyToId==null &&
-                    event.isRemote && event.eventOrTransactionId is EventOrTransactionId.EventId &&
-                    !slot.room.isGroup && slot.room.peerId!=null && unchanged()!=null)
-                    ProtectedPacket.read(original) else null
-                return TimelineEntry(MessengerMessage(id, event.sender, timed.text, event.timestamp.toLong(), event.isOwn,
-                    delivery, replyToId = replyToId, expiresAt = timed.expiresAt, forwarded = forwarded), threadPost = post, protectedPacket = protected)
-            }
-            if (type is MessageType.Text) {
-                val raw = if (automatic) checkNotNull(original).getString("body") else type.content.body
-                val text = if (fitsTextOrCipherPackage(raw)) raw else raw.take(MAX_TEXT_BYTES)
-                if (raw == REACTION_FALLBACK && event.isRemote) {
-                    val payload = unchanged()?.optJSONObject(REACTION_FIELD)
-                    if (payload != null) {
-                        val target = payload.optString("event_id")
-                        val emoji = payload.optString("key")
-                        val active = payload.opt("active") as? Boolean ?: return null
-                        if (!target.startsWith('$') || target.length > 256 || !validChatReaction(emoji)) return null
-                        val message = MessengerMessage(id, event.sender, "", event.timestamp.toLong(), event.isOwn, delivery)
-                        return TimelineEntry(message, reaction = PrivateReaction(target, emoji, active))
-                    }
-                }
-                val peer = slot.room.peerId
-                val caller = if (event.isOwn) slot.ownUserId else peer
-                val callee = if (event.isOwn) peer else slot.ownUserId
-                val call = if (event.isRemote && !slot.room.isGroup && slot.room.encrypted && slot.room.peerVerified &&
-                    caller == event.sender && callee != null && raw in CALL_INVITE_BODIES) {
-                    unchanged()?.let(::parseMessengerCallInvite)?.takeIf {
-                        // History remains recognisable after ringing ends. Validate the original room event and its time.
-                        it.isCurrent(slot.room.id, event.sender, callee, event.timestamp.toLong()) ||
-                            it.isCurrent(slot.room.id, event.sender, callee)
-                    }
-                } else null
-                val groupCall = if (slot.room.isGroup && event.isRemote && event.eventOrTransactionId is EventOrTransactionId.EventId &&
-                    raw in GROUP_CALL_FALLBACKS) {
-                    unchanged()?.takeUnless { it.has("m.relates_to") }?.let {
-                        parseMessengerGroupCallEvent(it, slot.room, event.sender)
-                    }
-                } else null
-                val label = if (call == null) text else {
-                    val direction = if (event.isOwn) "Outgoing" else "Incoming"
-                    if (call.video) "$direction video call" else "$direction voice call"
-                }
-                val ringing = call?.takeIf { !event.isOwn && it.isCurrent(slot.room.id, event.sender, slot.ownUserId) }
-                return TimelineEntry(MessengerMessage(id, event.sender, label, event.timestamp.toLong(), event.isOwn,
-                    delivery, callInvite = ringing, replyToId = replyToId, edited = kind.content.isEdited, forwarded = forwarded,
-                    sitePreview = if (kind.content.isEdited || forwarded || replyToId != null || call != null || groupCall != null)
-                        null else readSitePreview(original, text),
-                    callRecord = original?.has(CALL_INVITE_KEY) == true || groupCall != null || raw in GROUP_CALL_FALLBACKS), groupCall = groupCall)
-            }
-            if (type is MessageType.Location) {
-                if (!slot.room.peerVerified || (slot.room.isGroup && !slot.room.canReadHistory)) return null
-                val point = MessengerLocation.parse(type.content.geoUri) ?: return null
-                return TimelineEntry(MessengerMessage(id, event.sender, "Shared location", event.timestamp.toLong(),
-                    event.isOwn, delivery, replyToId = replyToId, location = point))
-            }
-            val media = incomingMedia(type, slot.ownUserId.substringAfter(':')) ?: return null
-            return TimelineEntry(MessengerMessage(id, event.sender, media.caption, event.timestamp.toLong(), event.isOwn,
-                delivery, media.meta, replyToId = replyToId, forwarded = forwarded), media.file)
+            return readPayload(slot,id,event.sender,event.timestamp.toLong(),event.isOwn,delivery,original,
+                automatic,event.isRemote,event.eventOrTransactionId is EventOrTransactionId.EventId,
+                kind.content.isEdited,type,replyToId) { originalContent(event) }
         }
         try {
             val decoded = decode()?.also {
@@ -7250,6 +7760,7 @@ class MatrixRepository internal constructor(
     private suspend fun disconnect() = withContext(NonCancellable) {
         val old = connection
         connection = null
+        old?.sealedWorker?.cancel()
         rosterView.value = emptyList()
         rosterQueue.value = 0
         mutableAlertSync.value = AlertSyncHealth.Managed
@@ -7340,6 +7851,8 @@ class MatrixRepository internal constructor(
         val old = c.safety.policy
         if (old == next) return
         c.safety.save(next)
+        if (old.blocked != next.blocked || old.blockedGroups != next.blockedGroups)
+            c.sealedHistory.values.forEach { it.prune(next) }
         if (old.blocked != next.blocked) c.privateBook?.applyBlocks(next.blocked)
         rosterView.value = rosterView.value.filter { g -> g.creator !in next.blocked && g.members.none(next.blocked::contains) }
         mutableBlockSync.update { it.copy(revision = it.revision + 1) }
@@ -7534,6 +8047,10 @@ class MatrixRepository internal constructor(
     private fun saveTimelinePolicy(c: Connection, next: MessengerSafetyPolicy, slot: OpenTimeline?) {
         val previous = c.safety.policy
         c.safety.save(next)
+        for (room in next.clearedThrough.keys + next.hidden.keys + next.sharedTimers.keys) {
+            if (previous.clearedThrough[room] != next.clearedThrough[room] || previous.hidden[room] != next.hidden[room] ||
+                previous.sharedTimers[room] != next.sharedTimers[room]) archive(c,room).prune(next)
+        }
         for ((room,through) in next.clearedThrough) {
             if ((previous.clearedThrough[room] ?: 0L) >= through) continue
             receipts(c,room).clear(through)
@@ -7635,7 +8152,10 @@ class MatrixRepository internal constructor(
                             retryPreflight = true
                             return@operation false
                         }
-                        room.redact(target.id, null)
+                        if (target.sealedDelivery) {
+                            room.sendProtected(c,sealedRemoval(target.id).toString(),
+                                RequestConfigOverride(retryLimit=0uL,timeout=null))
+                        } else room.redact(target.id, null)
                     }
                 }
                 if (linked) requestLinkedDeletion(c, slot, target, clear)
@@ -7672,6 +8192,8 @@ class MatrixRepository internal constructor(
                     room.reportRoom(reason.label)
                 } else {
                     if (state.value.messages.none { it.id == eventId && !it.own && it.delivery == MessengerDelivery.Received }) return@operation false
+                    if (eventId.startsWith("\$sealed-"))
+                        fail("This message has no server event. Use Chat safety to report the conversation instead.")
                     room.reportContent(eventId, reason.label)
                 }
             }
@@ -7727,6 +8249,9 @@ class MatrixRepository internal constructor(
         val conversationStart: Long,
     ) {
         @Volatile var keyLogConflict = false
+        var sealedWorker: Job? = null
+        var keyView: TransparencySnapshot? = null
+        var keyViewUntil = 0L
         @Volatile var inboxMarks: InboxMarks? = null
         var privateBook: PrivateRosterBook? = null
         val privateIncoming = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -7738,6 +8263,7 @@ class MatrixRepository internal constructor(
         // first verified send, even if verification completed before restart.
         val verifiedOutbound = mutableMapOf<String,Set<String>>()
         val history = java.util.concurrent.ConcurrentHashMap<String,AutomaticHistoryReceipts>()
+        val sealedHistory = java.util.concurrent.ConcurrentHashMap<String,SealedArchive>()
         val pendingOwnLabel = mutableMapOf<String,OwnLabelEdit>()
         val bundles = linkedMapOf<String,ByteArray>()
         val bundleGate = Mutex()
@@ -7855,6 +8381,7 @@ class MatrixRepository internal constructor(
         var listener: TaskHandle? = null
         var closed = false
         val items = mutableListOf<TimelineEntry?>()
+        var appended = 0
 
         // Call while holding this timeline's lock, through the durable preference write.
         fun newestVisibleIncoming(): Long = items.asSequence().filterNotNull().filter { it.visible && !it.message.own }

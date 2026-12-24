@@ -13,6 +13,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import org.json.JSONArray
 import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Session
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
@@ -272,6 +273,34 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return MessengerProtectedStore(File(directory,store),namespace,store,room)
     }
 
+    // Same account key and erasure lock as the local history receipts, but
+    // a separate authenticated path. Neither the SDK nor backup exporters
+    // enumerate these files. Never create a new key or session on a late write.
+    fun sealedArchive(storeId: String, roomId: String): SealedArchive {
+        require(UUID.fromString(storeId).toString() == storeId && roomId.startsWith('!') && roomId.length in 2..512)
+        val home = File(directory,storeId)
+        return SealedArchive(storeId,roomId,namespace = namespace,
+            load = { name ->
+                readRecord(storeId,name) { clear ->
+                    JSONArray(clear.decodeToString(throwOnInvalidSequence = true))
+                }
+            },
+            write = { name, clear ->
+                check(home.isDirectory)
+                val file = localRecord(storeId,name)
+                if (sealedArchiveFits(file.baseFile,clear.size + 28)) {
+                    writeRecord(storeId,name,clear)
+                    true
+                } else false
+            },
+            delete = { name ->
+                val file = localRecord(storeId,name)
+                file.delete()
+                check(!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists() &&
+                    !File(file.baseFile.path + ".new").exists())
+            })
+    }
+
     fun automaticReceipts(storeId: String, roomId: String): AutomaticHistoryReceipts {
         require(UUID.fromString(storeId).toString() == storeId && roomId.startsWith('!') && roomId.length in 2..512)
         val home = File(directory,storeId)
@@ -297,6 +326,7 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
 
     fun clear() {
         synchronized(automaticReceiptLock) {
+            SealedArchive.revoke(namespace)
             record.delete()
             keyStore.deleteEntry(keyAlias)
             check(!directory.exists() || directory.deleteRecursively())

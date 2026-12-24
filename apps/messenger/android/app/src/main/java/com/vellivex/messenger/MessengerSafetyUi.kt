@@ -268,10 +268,12 @@ private fun SafetySettingsDialog(account: String, repo: MatrixRepository, close:
                             runAction { challenge = repo.requestSafetyRemoval(account, item.id, email); challenge != null }
                         }) { Text("Email me a sign-out code") }
                     } else {
-                        OutlinedTextField(code, { value -> if (value.length <= 8 && value.all { it in '0'..'9' }) code = value },
-                            singleLine = true, enabled = !busy, label = { Text("Eight-digit email code") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
-                            visualTransformation = PasswordVisualTransformation())
+                        if (!secureSecretField("Eight-digit email code", code, { code = it }, !busy, 8, numeric = true)) {
+                            OutlinedTextField(code, { value -> if (value.length <= 8 && value.all { it in '0'..'9' }) code = value },
+                                singleLine = true, enabled = !busy, label = { Text("Eight-digit email code") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
+                                visualTransformation = PasswordVisualTransformation())
+                        }
                         Button(enabled = code.length == 8 && !busy, onClick = {
                             runAction {
                                 val removed = repo.confirmSafetyRemoval(account, item.id, requireNotNull(challenge), code)

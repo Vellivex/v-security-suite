@@ -127,11 +127,13 @@ internal fun HistoryScheduleSetup(repository: MatrixRepository, request: History
             }
             if (includeArchive) {
                 Text("Messenger will protect the existing archive code with Android Keystore and use it in the background. Only eligible chats are included. Replacing or removing the archive stops new copies until you set up a new schedule.")
-                OutlinedTextField(archiveCode, { if (it.length <= 96) archiveCode = it },
-                    label = { Text("Existing archive code") }, enabled = !busy,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                    modifier = Modifier.fillMaxWidth())
+                if (!secureSecretField("Existing archive code", archiveCode, { archiveCode = it }, !busy, 96)) {
+                    OutlinedTextField(archiveCode, { if (it.length <= 96) archiveCode = it },
+                        label = { Text("Existing archive code") }, enabled = !busy,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth())
+                }
                 if (source.length >= 64 && !sourceValid)
                     Text("Use the 64-character code from the existing archive. The new backup code must be different.",
                         color = MaterialTheme.colorScheme.error)
@@ -144,11 +146,13 @@ internal fun HistoryScheduleSetup(repository: MatrixRepository, request: History
             Button(onClick = { saved = true }) { Text("I saved the code") }
         } else {
             Text("Enter all 64 characters from your saved code to confirm you can recover a backup.")
-            OutlinedTextField(input, { if (it.length <= 96) input = it },
-                label = { Text("Confirm backup code") },
-                visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
-                modifier = Modifier.fillMaxWidth(), enabled = !busy)
+            if (!secureSecretField("Confirm backup code", input, { input = it }, !busy, 96, visible = visible)) {
+                OutlinedTextField(input, { if (it.length <= 96) input = it },
+                    label = { Text("Confirm backup code") },
+                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    modifier = Modifier.fillMaxWidth(), enabled = !busy)
+            }
             TextButton(enabled = !busy, onClick = { visible = !visible }) { Text(if (visible) "Hide entry" else "Show entry") }
             val matches = confirmedHistoryCode(code, input) && (!includeArchive || sourceValid)
             if (normalizeHistoryCode(input).length >= 64 && !confirmedHistoryCode(code, input))

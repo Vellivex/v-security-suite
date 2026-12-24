@@ -273,7 +273,7 @@ private fun SealedConfirmation(action: PrivateAction, account: String, name: Str
             "Discard pending text")
         PrivateAction.CloseBox -> Triple("Close your mailbox?",
             "This stops deliveries to this mailbox and removes waiting messages and your pending copy. " +
-                "Earlier messages on either phone and your published key history remain. You can share a fresh mailbox later.",
+                "Earlier messages on either phone and your published key history remain. Automatic delivery can set up a new mailbox.",
             "Close mailbox")
         else -> error("Unexpected confirmation")
     }

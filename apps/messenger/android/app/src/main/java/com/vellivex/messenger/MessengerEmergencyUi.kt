@@ -158,10 +158,13 @@ internal fun MessengerEmergencySettingsDialog(actions: MessengerEmergencySetting
                     }
                     if (confirming) {
                         Text("Enter the eight-digit code from your email. If you leave Messenger to read it, reopen App Lock → Emergency deletion to continue.")
-                        OutlinedTextField(code, { if (it.length <= 8 && it.all { c -> c in '0'..'9' }) code = it },
-                            label = { Text("Email code") }, singleLine = true, enabled = !busy,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().testTag("emergency_email_code"))
+                        if (!secureSecretField("Email code", code, { code = it }, !busy, 8, numeric = true,
+                                modifier = Modifier.testTag("emergency_email_code"))) {
+                            OutlinedTextField(code, { if (it.length <= 8 && it.all { c -> c in '0'..'9' }) code = it },
+                                label = { Text("Email code") }, singleLine = true, enabled = !busy,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().testTag("emergency_email_code"))
+                        }
                     }
                     if (step == EmergencyStep.CancelSetup) Text("Enter your ordinary Messenger PIN. If the server has already registered deletion, turn it off using email verification.")
                     PinField("Ordinary Messenger PIN", regularPin, { regularPin = it }, !busy && seconds == 0L, Modifier.testTag("emergency_ordinary_pin"))
@@ -259,7 +262,10 @@ internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> 
                 else -> "Messenger could not confirm the saved deletion status. Keep the app installed and retry."
             })
             message?.let { PinMessage(it) }
-            if (phase == ErasurePhase.Completed && onFinish != null) Button(onClick = onFinish) { Text("Done") }
+            if (phase == ErasurePhase.Completed && onFinish != null) {
+                Text("Choose Done to return to sign-in. Verify a different, unused email for a new account with fresh keys.")
+                Button(onClick = onFinish) { Text("Done") }
+            }
             else if (phase == ErasurePhase.Completed) Button(onClick = onUninstall) { Text("Uninstall Messenger") }
             else OutlinedButton(onClick = onRetry) { Text("Retry") }
         }

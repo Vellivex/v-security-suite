@@ -531,7 +531,9 @@ internal fun historyCodeHint(input: String, expected: Int): String {
 @Composable
 private fun HistoryCodeField(label: String, input: String, visible: Boolean, expected: Int, edit: (String) -> Unit) {
     CompositionLocalProvider(androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides null) {
-        OutlinedTextField(input, { if (it.length <= 96) edit(it) },
+        if (secureSecretField(label, input, edit, true, 96, visible = visible))
+            Text(historyCodeHint(input, expected))
+        else OutlinedTextField(input, { if (it.length <= 96) edit(it) },
             label = { Text(label) }, supportingText = { Text(historyCodeHint(input, expected)) },
             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),

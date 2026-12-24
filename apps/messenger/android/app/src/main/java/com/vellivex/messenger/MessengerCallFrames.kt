@@ -37,6 +37,9 @@ internal fun callFrameWorkerSource(bundle: InputStream): ByteArray {
 // Element Call. Dedicated workers never need network access or a bearer.
 internal fun callFrameAsset(assets: AssetManager, url: String): WebResourceResponse? {
     val input = when (url) {
+        "https://appassets.androidplatform.net/camera-mask.js" -> assets.open("messenger-call/camera-mask.js")
+        "https://appassets.androidplatform.net/voice-worklet-source.js" -> assets.open("messenger-call/voice-worklet-source.js")
+        "https://appassets.androidplatform.net/voice-chain.js" -> assets.open("messenger-call/voice-chain.js")
         "https://appassets.androidplatform.net/media.js" -> assets.open("messenger-call/media.js")
         "https://appassets.androidplatform.net/media-library.js" -> try {
             ByteArrayInputStream(assets.open(CALL_FRAME_BUNDLE).use(::callFrameWorkerSource))

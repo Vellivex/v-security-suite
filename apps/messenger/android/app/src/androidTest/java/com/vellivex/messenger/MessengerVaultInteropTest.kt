@@ -34,6 +34,29 @@ class MessengerVaultInteropTest {
         }
     }
 
+    @Test fun onlyBoundedValidEncryptedPackagesCrossTheFilePicker() {
+        val packet = browserPackage.padEnd(5_000, ' ')
+        assertTrue(MessengerVVault.isChatPackage(packet))
+        assertEquals(packet, readVaultTransfer(packet.byteInputStream()))
+        for (tool in listOf(HardenedTool.Vault, HardenedTool.Relay)) {
+            val request = ToolFileRequest("@fixture:example.test", tool, packet.encodeToByteArray())
+            assertEquals(packet, requireNotNull(request.export).decodeToString())
+            for (input in listOf(plain.encodeToByteArray(), phrase.encodeToByteArray(),
+                browserPackage.padEnd(MessengerVVault.MAX_INPUT + 1).encodeToByteArray(),
+                browserPackage.encodeToByteArray() + byteArrayOf(0xff.toByte()))) {
+                assertThrows(Exception::class.java) { ToolFileRequest("@fixture:example.test", tool, input) }
+                assertThrows(Exception::class.java) { readVaultTransfer(input.inputStream()) }
+            }
+        }
+    }
+
+    @Test fun filesLargerThanChatStayAvailableForFileTransfer() {
+        val packet = browserPackage.padEnd(MessengerCipherRelay.LIMIT)
+        assertTrue(MessengerVVault.isChatPackage(packet))
+        assertFalse(MessengerVVault.isChatPackage("$packet "))
+        assertEquals("$packet ", readVaultTransfer("$packet ".byteInputStream()))
+    }
+
     @Test fun authenticatedDecryptRejectsWrongPassphraseAndModifiedCiphertext() {
         assertThrows(Exception::class.java) { MessengerVVault.decrypt(browserPackage, "another public passphrase") }
         val modified = browserPackage.replace("ldcz/1T", "mdcz/1T")

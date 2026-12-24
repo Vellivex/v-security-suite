@@ -32,7 +32,8 @@ async function phone(group) {
     if (path === '/media-library.js' || path === '/media.js') {
       return route.fulfill({contentType:'text/javascript',body:path === '/media-library.js' ? library : media});
     }
-    const file = path === '/' ? dir+'index.html' : path === '/controls.js' ? 'messenger-call/controls.js' :
+    const file = path === '/' ? dir+'index.html' :
+      ['/controls.js','/camera-mask.js','/voice-chain.js','/voice-worklet-source.js'].includes(path) ? 'messenger-call'+path :
       scripts.includes(path) ? dir+path.slice(1) : undefined;
     if (!file) return route.abort();
     await route.fulfill({contentType:path === '/' ? 'text/html' : 'text/javascript',
@@ -41,12 +42,29 @@ async function phone(group) {
   await page.addInitScript(() => {
     window.signals = [];
     window.peers = [];
+    window.inputs = [];
+    window.cameras = [];
+    window.cameraSubmissions = [];
+    window.submitted = [];
+    const capture = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async constraints=>{
+      const stream = await capture(constraints);
+      window.inputs.push(...stream.getAudioTracks());
+      window.cameras.push(...stream.getVideoTracks());
+      return stream;
+    };
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(...args) {super(...args); window.peers.push(this);}
+      addTrack(track,...args) {
+        if (track.kind==='audio') window.submitted.push(track);
+        if (track.kind==='video') window.cameraSubmissions.push(track);
+        return super.addTrack(track,...args);
+      }
     };
     window.taps = 0;
     window.MessengerCall = window.MessengerGroupCall = {
-      ready(){},canCaptureCamera:()=>true,callActivity(){},activeSpeaker(){},status(){},
+      maskFailure(){window.failed=true;},ready(){},canCaptureCamera:()=>true,callActivity(){},activeSpeaker(){},status(){},
+      voiceChanged(value){window.voiceAck=value;},voiceFailure(){window.failed=true;},
       toggleVideoControls(){window.taps++;},
       contribution(raw){window.offer=JSON.parse(raw);},verified(){window.verified=true;},
       linksReady(){window.started=true;},send(raw){window.signals.push(JSON.parse(raw));},
@@ -59,7 +77,7 @@ async function phone(group) {
 }
 
 const command = (page, message) => page.evaluate(m=>window.groupCommand(JSON.stringify(m)), message);
-async function connect(pages,group,saving) {
+async function connect(pages,group,saving,masked=false) {
   const keys=pages.map(()=>randomBytes(32).toString('base64url'));
   if (group) {
     const room = knownRoom();
@@ -75,12 +93,13 @@ async function connect(pages,group,saving) {
         media:keys[users.indexOf(event.sender)]});
       await p.waitForFunction(()=>window.verified);
       await p.evaluate(room=>setInterval(()=>window.groupCommand(JSON.stringify({op:'lease',room})),750),room);
-      await command(p,{op:'start',reduceVideo:saving});
+      await command(p,{op:'start',reduceVideo:saving,maskOnStart:masked&&p===pages[0],voiceEffect:saving?'Lower':'Original'});
       await p.waitForFunction(()=>window.started);
     }));
   } else {
-    for (const [i,p] of pages.entries()) await p.evaluate(([caller,save,mediaKeys])=>
-      window.callStart(caller,true,false,null,false,true,false,false,save,mediaKeys),[i===0,saving,[keys[i],keys[1-i]]]);
+    for (const [i,p] of pages.entries()) await p.evaluate(([caller,save,mediaKeys,mask])=>
+      window.callStart(caller,true,false,null,false,true,false,false,save,mediaKeys,save?'Lower':'Original',mask),
+      [i===0,saving,[keys[i],keys[1-i]],masked&&i===0]);
   }
   // Three offers plus three answers, or accept/offer/answer for one-to-one.
   let delivered=0;
@@ -101,7 +120,11 @@ async function connect(pages,group,saving) {
       const players = [...document.querySelectorAll(group?'figure video':'#picture')];
       return players.length === (group?2:1) && players.every(v=>v.currentTime>0) && players.some(v=>v.videoWidth>0);
     },group);
-    if (!group || i!==1) {
+    if (masked && i===0) {
+      assert.equal(await p.evaluate(group => window.cameraSubmissions.length===(group?2:1)
+        && window.cameraSubmissions.every(t=>!window.cameras.includes(t) && t.readyState==='live'),group),true,
+        'No raw video may be attached during masked setup');
+    } else if (!group || i!==1) {
       await p.waitForFunction(([group,saving])=>{
         const senders = window.peers.flatMap(pc=>pc.getSenders());
         const video = senders.filter(s=>s.track?.kind==='video');
@@ -114,6 +137,32 @@ async function connect(pages,group,saving) {
       },[group,saving]);
     } else assert.equal(await p.evaluate(()=>window.peers.some(pc=>pc.getSenders().some(s=>s.track?.kind==='video'))),false);
     assert.equal(await p.locator('#self-view').isVisible(),!group || i!==1,'No self view for a camera-free answer');
+    if (saving) {
+      assert.equal(await p.evaluate(group=>{
+        const raw=window.inputs[0];
+        window.audioTracks=()=>window.peers.flatMap(pc=>pc.getSenders().map(s=>s.track).filter(t=>t?.kind==='audio'));
+        return window.inputs.length===1 && !raw.enabled && (!group || raw.readyState==='ended') &&
+          window.submitted.length===(group?2:1) && window.submitted.every(t=>t!==raw) &&
+          window.audioTracks().every(t=>t!==raw && t.enabled && t.readyState==='live');
+      },group),true,'Only the locally processed microphone can reach a peer');
+      if (!group) {
+        await p.evaluate(()=>window.callVoice('Higher'));
+        await p.waitForFunction(()=>window.voiceAck==='Higher');
+        assert.equal(await p.evaluate(()=>window.submitted[0].readyState==='ended' &&
+          window.audioTracks().every(t=>t!==window.inputs[0] && t!==window.submitted[0])),true);
+      }
+      for (const muted of [true,false]) {
+        if (group) await command(p,{op:'mute',value:muted});
+        else await p.evaluate(value=>window.callMute(value),muted);
+        assert.equal(await p.evaluate(value=>window.audioTracks().every(t=>t.enabled===!value) &&
+          !window.inputs[0].enabled,muted),true,'Mute must never restore the original track');
+      }
+      await p.waitForFunction(async()=> {
+        const stats=await Promise.all(window.peers.map(pc=>pc.getStats()));
+        return stats.every(report=>Array.from(report.values()).some(entry=>
+          entry.type==='inbound-rtp' && entry.kind==='audio' && entry.totalSamplesReceived>0));
+      });
+    }
   }));
 }
 
@@ -225,10 +274,42 @@ async function check(pages,group) {
   await camera(true);
   await view.waitFor({state:'visible'});
   await view.locator('video').evaluate(v=>{if(!v.srcObject.getVideoTracks()[0]?.enabled) throw Error('No camera');});
+  if (!group) {
+    await page.evaluate(()=>window.callMask(true));
+    await page.locator('#mask-editor video').waitFor({state:'visible'});
+    await page.waitForFunction(()=>document.querySelector('#mask-editor video')?.videoWidth>0);
+    const bounds = await page.locator('#mask-editor video').boundingBox();
+    await page.mouse.move(bounds.x + bounds.width*.2,bounds.y + bounds.height*.2);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + bounds.width*.8,bounds.y + bounds.height*.8,{steps:6});
+    await page.mouse.up();
+    assert.equal(await page.locator('#mask-editor span').count(),1);
+    await page.getByRole('button',{name:'Solid cover'}).click();
+    await page.locator('#mask-editor').waitFor({state:'hidden'});
+    await page.waitForFunction(()=>{
+      const sender = window.peers.at(-1).getSenders().find(s=>s.track?.kind==='video');
+      if (!sender || window.cameras.includes(sender.track)) return false;
+      const v=document.querySelector('#self-view video');
+      if (v.readyState<2) return false;
+      const ctx=document.createElement('canvas').getContext('2d');
+      ctx.drawImage(v,0,0,100,100);
+      const masked=ctx.getImageData(42,42,16,16).data;
+      const clear=ctx.getImageData(0,0,98,12).data;
+      return masked.every((val,i)=>i%4===3||val<10) && clear.some((val,i)=>i%4!==3&&val>30);
+    });
+    await camera(false);
+    await view.waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.cameras.every(t=>t.readyState==='ended')),true);
+    await camera(true);
+    await view.waitFor({state:'visible'});
+    assert.equal(await page.evaluate(()=>window.peers.at(-1).getSenders()
+      .some(s=>s.track?.kind==='video'&&!window.cameras.includes(s.track))),true);
+  }
   for (const p of pages) {
     assert.equal(await p.evaluate(()=>Boolean(window.failed)),false);
     if (group) await command(p,{op:'stop'}); else await p.evaluate(()=>window.callStop());
     await p.locator('#self-view').waitFor({state:'hidden'});
+    assert.equal(await p.evaluate(()=>window.inputs.concat(window.submitted,window.cameras).every(t=>t.readyState==='ended')),true);
   }
   assert.deepEqual(errors,[]);
 }
@@ -256,6 +337,30 @@ try {
     await Promise.all(pages.map(p=>p.close()));
     console.log('Passed '+(group?'three-way':'one-to-one')+(saving?' reduced-data':' default')+' video on the packaged page. Full-screen, touch drag, minimise, remote frames while minimised, restore, keyboard, rotation, insets, capture continuity, camera off and hang-up.');
   }
+  for (const group of [false,true]) {
+    const pages=await Promise.all(Array.from({length:group?3:2},()=>phone(group)));
+    await connect(pages,group,true,true);
+    const page = pages[0];
+    if (group) await command(page,{op:'editMask'});
+    else await page.evaluate(()=>window.callMask(true));
+    await page.locator('#mask-editor video').waitFor({state:'visible'});
+    await page.getByRole('button',{name:'Whole frame'}).click();
+    await page.getByRole('button',{name:'Solid cover'}).click();
+    await page.waitForFunction(()=>{
+      const v=document.querySelector('#self-view video');
+      const ctx=document.createElement('canvas').getContext('2d');
+      ctx.drawImage(v,0,0,60,60);
+      return ctx.getImageData(0,0,60,60).data.every((value,i)=>i%4===3 || value===0);
+    });
+    for (const p of pages) {
+      assert.equal(await p.evaluate(()=>Boolean(window.failed)),false);
+      if (group) await command(p,{op:'stop'}); else await p.evaluate(()=>window.callStop());
+      await p.waitForFunction(()=>window.cameras.concat(window.cameraSubmissions).every(t=>t.readyState==='ended'));
+      await p.close();
+    }
+    console.log('Passed '+(group?'three-way':'direct')+' call with camera masked before negotiation, editable cover and voice effect.');
+  }
+  assert.deepEqual(errors,[]);
 } finally {
   await browser.close();
 }

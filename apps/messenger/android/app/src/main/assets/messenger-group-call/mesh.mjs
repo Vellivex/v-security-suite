@@ -65,11 +65,24 @@ export class GroupCallMesh {
   #mediaRelay; #relayOnly; #onActivity; #rear = false; #changing = false; #camera = true; #muted = false;
   #speakerTimer; #onSpeaker;
   #reduceVideo; #frameProtection; #frames=new Map();
-  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,reduceVideo=false,onActivity=()=>{},onSpeaker,frameProtection}) {
+  #voice; #voiceEffect; #voiceFailure;
+  #sourceCamera; #mask; #maskOnStart; #maskFailure;
+  constructor(seat,{authority,send,onRemote,onClose,onLocal=()=>{},onState=()=>{},mediaRelay,relayOnly=false,reduceVideo=false,onActivity=()=>{},onSpeaker,frameProtection,
+    voiceEffect='Original',onVoiceFailure=()=>{},maskOnStart=false,onMaskFailure=()=>{}}) {
     if (!seat.ready) fail('All three verified seats must consent first');
     this.#seat=seat; this.#authority=authority; this.#send=send; this.#remote=onRemote; this.#localView=onLocal; this.#state=onState;
     this.#scope=seat.signal;
     this.#frameProtection=frameProtection;
+    this.#voiceEffect=voiceEffect;
+    this.#maskOnStart=maskOnStart;
+    this.#maskFailure=()=>{
+      if(this.#scope.aborted)return;
+      try {onMaskFailure();} finally {this.stop();}
+    };
+    this.#voiceFailure=()=>{
+      if(this.#scope.aborted)return;
+      try {onVoiceFailure();} finally {this.stop();}
+    };
     this.#muted=seat.mediaConsent.muted;
     this.#camera=seat.mediaConsent.video;
     this.#reduceVideo=seat.mediaConsent.video && reduceVideo===true;
@@ -79,6 +92,9 @@ export class GroupCallMesh {
     if(this.#relayOnly && !mediaRelay)fail('Relay unavailable');
     this.#scope.addEventListener('abort',()=>{
       clearInterval(this.#speakerTimer);clearInterval(this.#lease);clearTimeout(this.#startTimer);this.#unsubscribe?.();
+      this.#voice?.close();
+      this.#mask?.close();
+      this.#sourceCamera?.stop();
       this.#local?.getTracks().forEach(track=>track.stop());
       for (const {pc,timer} of this.#links.values()) { clearTimeout(timer); pc.close(); }
       for (const frames of this.#frames.values()) frames.close();
@@ -95,13 +111,72 @@ export class GroupCallMesh {
   }
   setMuted(muted) {
     this.#muted=muted;
+    if(this.#voice){
+      try {this.#voice.mute(muted);} catch {this.#voiceFailure();}
+      return;
+    }
     for(const track of this.#local?.getAudioTracks()??[]) track.enabled=!muted;
+  }
+  // One local microphone pipeline supplies both encrypted links. Remove the
+  // capture track before preview or negotiation, including on late failure.
+  async #prepareVoice() {
+    const audio=this.#local.getAudioTracks();
+    if(audio.length!==1)fail('Unexpected microphone count');
+    if(this.#voiceEffect==='Original')return;
+    const original=audio[0];
+    original.enabled=false;
+    try {
+      this.#local.removeTrack(original);
+      const ready=window.VellivexVoiceChain(original,this.#voiceEffect,this.#muted,this.#voiceFailure);
+      original.stop();
+      await timeout(ready.then(chain=>{
+        if(this.#scope.aborted){chain.close();fail('Call ended');}
+        this.#voice=chain;
+        if(!chain.track || chain.track===original || chain.track.kind!=='audio' || chain.track.readyState!=='live')
+          fail('Voice processing unavailable');
+        this.#local.addTrack(chain.track);
+        if(this.#local.getAudioTracks().length!==1 || this.#local.getAudioTracks()[0]!==chain.track)
+          fail('Could not protect microphone');
+      }),CAPTURE_LIMIT_MS);
+    } catch(error) {
+      original.stop();
+      this.#voiceFailure();
+      throw error;
+    }
+  }
+  #prepareCamera() {
+    if(!this.#maskOnStart)return;
+    try {
+      const cameras=this.#local.getVideoTracks();
+      if(!this.#seat.mediaConsent.video || cameras.length!==1)fail('Camera unavailable');
+      const original=this.#sourceCamera=cameras[0];
+      this.#local.removeTrack(original);
+      const mask=this.#mask=window.VellivexCameraMask(original,false,this.#maskFailure);
+      if(this.#scope.aborted){mask.close();fail('Call ended');}
+      if(!mask.track || mask.track===original || mask.track.kind!=='video' || mask.track.readyState!=='live')
+        fail('Camera masking unavailable');
+      this.#local.addTrack(mask.track);
+      if(this.#local.getVideoTracks().length!==1 || this.#local.getVideoTracks()[0]!==mask.track)
+        fail('Could not mask camera');
+    } catch(error) {
+      this.#maskFailure();
+      throw error;
+    }
+  }
+  editMask() {
+    if(this.#camera && !this.#scope.aborted && this.#mask) {
+      try {this.#mask.edit();} catch {this.#maskFailure();}
+    }
   }
   setCamera(enabled) {
     this.#camera=enabled===true && this.#seat.mediaConsent.video;
+    if(this.#sourceCamera)this.#sourceCamera.enabled=this.#camera;
     for(const track of this.#local?.getVideoTracks()??[]) track.enabled=this.#camera;
   }
   async switchCamera() {
+    // The editor uses front-camera coordinates. Do not change the source
+    // beneath an existing mask or switch either peer to unprocessed video.
+    if(this.#maskOnStart)return this.#rear;
     if(this.#changing || !this.#camera || this.#scope.aborted || !this.#seat.mediaConsent.video) return this.#rear;
     const current = this.#local?.getVideoTracks()[0];
     if(!current) return this.#rear;
@@ -156,10 +231,16 @@ export class GroupCallMesh {
       if(this.#scope.aborted) {this.#local.getTracks().forEach(track=>track.stop());fail('Call ended');}
       if(!consent.video && this.#local.getVideoTracks().length) fail('Unexpected camera track');
       // Set privacy choices before previewing, negotiating or attaching tracks to either peer.
+      await this.#prepareVoice();
+      if(this.#scope.aborted)fail('Call ended');
+      this.#prepareCamera();
+      if(this.#scope.aborted)fail('Call ended');
       this.setMuted(this.#muted);
+      if(this.#scope.aborted)fail('Call ended');
       this.setCamera(this.#camera);
       this.#localView(this.#local);
-      for(const track of this.#local.getTracks()) track.onended=()=>this.stop();
+      for(const track of this.#local.getTracks()) if(track!==this.#voice?.track && track!==this.#mask?.track)
+        track.onended=()=>this.stop();
       await this.#fresh();
       for(const peer of this.#seat.peers) {
         const iceServers=consent.stun&&!this.#relayOnly?[{urls:'stun:stun.cloudflare.com:3478'}]:[];
