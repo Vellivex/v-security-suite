@@ -6,12 +6,12 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 46 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha46/Vellivex-Messenger-0.1.0-alpha46-universal.apk)**
+**[Download Vellivex Messenger Alpha 47 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha47/Vellivex-Messenger-0.1.0-alpha47-universal.apk)**
 
-Use fictional test conversations. Install the same version on every participating phone. Alpha 46 supports 64-bit ARM and x86 phones on Android 8 or later. Choose **Update** over Alpha 45. Stop if Android asks you to uninstall or clear data.
+Use fictional test conversations. Install the same version on every participating phone. Alpha 47 corrects the conference allowance shown on the call screens. It supports 64-bit ARM and x86 phones on Android 8 or later. Choose **Update** over Alpha 46. Stop if Android asks you to uninstall or clear data.
 
 **Group changes**  
-Create new groups after updating. Earlier server-managed groups will no longer appear in the inbox. Review and leave those groups under **Older group memberships** in your profile. Updating does not delete earlier server records. Upgrading from older builds can make previous test conversations unavailable.
+Keep the private groups you created in Alpha 46. If you used server-managed groups in earlier versions, create new private groups for those chats. The old groups no longer appear in the inbox. Review and leave those groups under **Older group memberships** in your profile. Updating does not delete earlier server records. Upgrading from older builds can make previous test conversations unavailable.
 
 ### Start a conversation
 
@@ -23,7 +23,7 @@ Create new groups after updating. Earlier server-managed groups will no longer a
 
 Choose **New group**, enter a name and invite two to 99 direct contacts. The limit of 100 includes the host and pending invitations. Members can see the joined list. The host identifies the author and forwards separate encrypted copies. Forwarding waits while the host phone is offline.
 
-The service receives direct traffic without an explicit chat roster. It can infer relationships from account pairs, file requests, IP addresses and timing. A call service sees participating accounts. A new invitation is needed if membership changes.
+The service receives direct traffic without an explicit chat roster. It can infer relationships from account pairs, file requests, IP addresses and timing. A call service sees participating accounts. Start a new call if group membership changes.
 
 Use **Members** to manage a group. Test removing a member and sending a new message. The removed account should receive no later content. Previously received copies can remain. Private group history is local and bounded. The default timer is 28 days. Tap it to select a shorter time.
 
@@ -31,11 +31,11 @@ Use **Members** to manage a group. Test removing a member and sending a new mess
 
 Direct calling can expose your IP address to the other caller. **Always relay private calls** needs a working relay. The Stockholm relay has one shared 1 GiB allowance. Use a current Android System WebView and allow microphone access for group calls. The private conference trial has one room for up to 20 callers, sharing 384 MiB of media and local control traffic. The trials are scheduled to end on 31 January 2027 and either allowance may run out earlier.
 
-[Android guide](https://github.com/Vellivex/v-security-suite/tree/0d7a04000f7b2c35c3162cd47f062f62f7d5d31a/apps/messenger/docs/alpha46-android.md) · [Private group guide](https://github.com/Vellivex/v-security-suite/tree/0d7a04000f7b2c35c3162cd47f062f62f7d5d31a/apps/messenger/docs/alpha46-private-groups.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/0d7a04000f7b2c35c3162cd47f062f62f7d5d31a/apps/messenger)
+[Android guide for Alpha 46 and 47](https://github.com/Vellivex/v-security-suite/blob/4d5f12262bd2ffca7e1fb6a65950e68ad6c25fe6/apps/messenger/docs/alpha46-android.md) · [Private group guide](https://github.com/Vellivex/v-security-suite/blob/4d5f12262bd2ffca7e1fb6a65950e68ad6c25fe6/apps/messenger/docs/alpha46-private-groups.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/4d5f12262bd2ffca7e1fb6a65950e68ad6c25fe6/apps/messenger)
 
-**APK SHA-256** `b64b9a08edad888a9f83297fab753c6def49e1b09f41cde71f0c1aad63a678b4`
+**APK SHA-256** `232e29660dcaa7d283edbe64c99782d1cd64d0ed66d8ff0c095543b4665133f5`
 
-Previous release · [Vellivex Messenger Alpha 45](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha45)
+Previous release · [Vellivex Messenger Alpha 46](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha46)
 
 ## Other tools
 
