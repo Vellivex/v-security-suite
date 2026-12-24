@@ -105,6 +105,25 @@ internal class AutomaticEvent(val packet: AutomaticPacket, val id: String, val t
  * Repository operations are serialized. Save changes before submitting packets
  * and after delivery. An interrupted send reuses the original sealed bytes.
  */
+internal class PendingRosterEvent(val id: String, val at: Long, val content: JSONObject) {
+    override fun toString() = "PendingRosterEvent(redacted)"
+}
+
+// Called only on the authenticated, local receipt cache for this exact pair.
+// No outbound, to-device, expired, unanchored, or ordinary chat content.
+internal fun incomingRosterReceipts(cache: JSONObject, now: Long): List<PendingRosterEvent> =
+    cache.keys().asSequence().mapNotNull { ref ->
+        val entry = cache.optJSONObject(ref) ?: return@mapNotNull null
+        if (now <= 0 || entry.opt("own") != false || entry.opt("device") != false ||
+            entry.optLong("expires",0) <= now) return@mapNotNull null
+        val event = entry.opt("event") as? String ?: return@mapNotNull null
+        val at = entry.optLong("at",0)
+        val body = entry.optJSONObject("content") ?: return@mapNotNull null
+        if (!event.startsWith('$') || event.length !in 2..512 || at <= 0 ||
+            body.optJSONObject(PRIVATE_ROSTER_FIELD) == null) return@mapNotNull null
+        PendingRosterEvent(event,at,JSONObject(body.toString()))
+    }.sortedBy { it.at }.take(512).toList()
+
 internal class AutomaticConversation private constructor(
     val pair: ProtectedPair,
     private val row: JSONObject,
@@ -489,6 +508,8 @@ internal class AutomaticConversation private constructor(
             event.authenticated(pair.room,it,expires)
         }
     }
+
+    fun pendingRosterEvents(now: Long) = incomingRosterReceipts(cache,now)
 
     // Only remove receipts. Never roll back the ratchet or create a new send.
     fun forget(id: String) = forgetWhere { it.opt("event") == id }

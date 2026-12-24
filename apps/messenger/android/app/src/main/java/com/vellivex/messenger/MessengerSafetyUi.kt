@@ -170,6 +170,7 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
 internal fun MessengerSafetySettings(account: String, repo: MatrixRepository) {
     var open by remember(account) { mutableStateOf(false) }
     OutlinedButton(onClick = { open = true }) { Text("Blocked contacts and devices") }
+    OldGroupSettings(account, repo)
     if (open) SafetySettingsDialog(account, repo) { open = false }
 }
 

@@ -72,6 +72,11 @@ state = Path(sys.argv[2])
 if sys.argv[3] not in ("true", "false"):
     raise SystemExit("MESSENGER_VOLATILE_CONFERENCE must be true or false")
 prepare(state, volatile_membership=sys.argv[3] == "true")
+if sys.argv[3] == "true":
+    module = state / "conference.json"
+    config = json.loads(module.read_text())
+    config.update(max_rooms=1, private_invites=True)
+    module.write_text(json.dumps(config))
 p = state / "livekit.yaml"
 config = json.loads(p.read_text())
 # 10.0.2.2 in Android's emulator NAT reaches its host loopback, i.e. this
@@ -142,7 +147,7 @@ progress = {"bootstrap_stage", "signin_stage", "peer_stage", "session_saved", "s
             "identity_setup_failed", "native_versions_ok", "native_versions_timeout", "native_tls_rejected",
             "signed_in_devices", "verified_pairs", "joined_room_members",
             "service_discovered", "widget_join_gestures", "verified_widgets", "audio_directions",
-            "video_directions", "hangups", "volatile_membership"}
+            "video_directions", "hangups", "volatile_membership", "private_widgets"}
 progress.update("media_" + stage for stage in (
     "observed", "join_clicked", "token_requested", "token_denied", "admitted", "capture_audio", "capture_video",
     "peer_created", "connected", "key_requested", "received_key", "protected_tracks",
@@ -153,7 +158,9 @@ progress.update("media_" + stage for stage in (
     "decoded_audio", "decoded_video", "playing_video"))
 sources = {"MessengerConferenceMediaTest", "MessengerConferenceWidgetProbe", "MessengerLocalSynapseTest",
            "MatrixRepository", "MessengerEmailAuth", "MessengerSessionStore", "MessengerConference",
-           "MessengerConferenceWidget", "MessengerConferenceOlmFixture", "ConferenceDevicePeer"}
+           "MessengerConferenceWidget", "MessengerConferenceOlmFixture", "ConferenceDevicePeer",
+           "MessengerConferenceSession", "MessengerConferenceProof", "MessengerPrivateConferenceKeys",
+           "MessengerPrivateConference", "MessengerCallProtocol", "MessengerPrivateRoster"}
 exceptions = {"AssertionError", "IllegalArgumentException", "IllegalStateException", "ClassNotFoundException",
               "NoClassDefFoundError", "SecurityException", "SSLHandshakeException", "SSLPeerUnverifiedException",
               "ConnectException", "SocketTimeoutException", "TimeoutCancellationException", "UnknownHostException",
@@ -286,6 +293,7 @@ conference_check_result() {
   done
   if [[ ${MESSENGER_VOLATILE_CONFERENCE:-false} == true ]]; then
     grep -Fqx "INSTRUMENTATION_STATUS: conference_volatile_membership=$expected" "$log" || return 1
+    grep -Fqx "INSTRUMENTATION_STATUS: conference_private_widgets=$expected" "$log" || return 1
   fi
   if [[ $expected == 1 ]]; then
     for marker in source_marker remote_marker playing_audio received_audio_samples decoded_audio decoded_video; do
@@ -340,6 +348,7 @@ run_conference_device() {
         done
         if [[ $storage == PASS ]]; then
           echo 'INSTRUMENTATION_STATUS: conference_volatile_membership=2'
+          echo 'INSTRUMENTATION_STATUS: conference_private_widgets=2'
         fi
       fi
     fi

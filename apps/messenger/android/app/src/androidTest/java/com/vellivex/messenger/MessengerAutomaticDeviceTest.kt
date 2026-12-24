@@ -50,6 +50,63 @@ internal fun pairedAutomaticSessions(owner: String, peer: String, room: String):
 }
 
 class MessengerAutomaticDeviceTest {
+    @Test fun privateConferenceProtectsEveryActivePairAndRejectsReplacedSeats() = kotlinx.coroutines.runBlocking<Unit> {
+        var tick = CLOCK
+        var active = true
+        val members = List(100) { "@member" + it + ":test" }
+        val scope = privateCallScope("private-id",members.first(),members,3)
+        val invite = PrivateCallInvite.create(scope,true,tick)
+        val devices = members.take(20).mapIndexed { i,name -> ConferenceDevice(name,"phone-$i") }
+        val seats = devices.associate { it.user to "seat-" + it.device }.toMutableMap()
+        val seen = mutableSetOf<String>()
+        fun roster(me: ConferenceDevice) = ConferenceWidgetRoster(invite.proofId,
+            ConferenceAudience("epoch",seats.getValue(me.user),seats.toMap()),devices.toSet())
+        val keys = devices.associateWith { me ->
+            PrivateConferenceKeys(me,invite,members,directory = { list ->
+                list.associate { peer ->
+                    seen.add(peer.user)
+                    val tag = protectedDigest(listOf(me.user,peer.user).sorted().joinToString("|"))
+                    peer.user to ProtectedPair(me.user,peer.user,invite.proofId,me.device,peer.device,tag)
+                }
+            },current = { active },wall = { tick },elapsed = { tick })
+        }
+        suspend fun exchange(me: ConferenceDevice) = keys.getValue(me).prepare(roster(me)) { target, setup ->
+            assertFalse(setup.toString().contains("media-key-"))
+            keys.getValue(target).acceptSetup(me,setup)
+            true
+        }
+        repeat(6) {
+            for (me in devices) exchange(me)
+            tick += 2_500L
+        }
+        assertEquals(devices.map { it.user }.toSet(),seen)
+        for (me in devices) assertEquals(20,exchange(me).devices.size)
+        var directions = 0
+        for (me in devices) for (recipient in devices.filter { it != me }) {
+            val key = "media-key-" + UUID.randomUUID()
+            val body = JSONObject().put("room_id",invite.proofId).put("media_key",key)
+            val sent = keys.getValue(me).send(recipient,body) { sealed ->
+                assertFalse(sealed.toString().contains(key))
+                val opened = keys.getValue(recipient).open(me,sealed)
+                assertEquals(key,opened?.getString("media_key"))
+                assertNull(keys.getValue(recipient).open(me,sealed))
+                true
+            }
+            assertTrue(sent)
+            directions++
+        }
+        assertEquals(380,directions)
+        val first = devices.first()
+        val last = devices.last()
+        val body = JSONObject().put("room_id",invite.proofId)
+        seats[last.user] = "replacement"
+        assertFalse(last in exchange(first).devices)
+        assertFalse(keys.getValue(first).send(last,body) { error("Old seat obtained a key") })
+        active = false
+        assertFalse(keys.getValue(first).send(devices[1],body) { error("Departed member retained access") })
+        keys.values.forEach { it.close() }
+    }
+
     @Test fun readOnlyGroupSetupAcceptsOnlyAddressedControlsFromTheCurrentMemberDevice() {
         for (reverse in listOf(false,true)) {
             val (a,b) = newSessions()

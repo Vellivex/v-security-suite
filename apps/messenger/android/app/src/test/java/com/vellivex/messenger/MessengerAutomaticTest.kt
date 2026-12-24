@@ -68,4 +68,30 @@ class MessengerAutomaticTest {
         assertNull(notes.open(timed,11))
         restored.close()
     }
+
+    @Test fun rosterRecoveryReplaysOnlyIncomingUnexpiredAnchoredPrivateDataAndDetachesIt() {
+        val cache = JSONObject()
+        fun row(key: String, time: Long = 10): JSONObject {
+            val item = JSONObject().put("at",time).put("expires",20L).put("event","\$$key")
+                .put("own",false).put("device",false)
+                .put("content",JSONObject().put(PRIVATE_ROSTER_FIELD,JSONObject().put("test",key)))
+            cache.put(key,item)
+            return item
+        }
+        row("second")
+        row("first",9)
+        row("expired").put("expires",11L)
+        row("outgoing").put("own",true)
+        row("device").put("device",true)
+        row("transaction").put("event","local")
+        row("unanchored").remove("event")
+        row("incomplete").remove("at")
+        row("chat").put("content",JSONObject().put("body","message"))
+        val result = incomingRosterReceipts(cache,11L)
+        assertEquals(listOf("\$first","\$second"),result.map { it.id })
+        result.first().content.getJSONObject(PRIVATE_ROSTER_FIELD).remove("test")
+        assertEquals("first",incomingRosterReceipts(cache,11L).first().content.getJSONObject(PRIVATE_ROSTER_FIELD).getString("test"))
+        assertTrue(incomingRosterReceipts(cache,20L).isEmpty())
+        assertTrue(incomingRosterReceipts(cache,0L).isEmpty())
+    }
 }

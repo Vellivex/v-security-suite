@@ -423,13 +423,13 @@ internal fun GroupRequestDialog(link: GroupLink, state: MessengerState, reposito
                 sent -> "Request sent. The admin can now send you a private group invitation."
                 expired -> "This call link has expired or the time is incorrect. Check your clock or ask the host for a fresh link."
                 state.userId == link.owner -> "You created this link. Share it with a contact."
-                direct == null && forCall -> "Open Messages and verify this host in a direct conversation. Reopen the link afterwards."
-                direct == null -> "First open a direct conversation with this admin and verify each other. Reopen the link afterwards to request an invitation."
-                forCall -> "Send this host an encrypted request for a new group with one other person. Check who else is invited with the host first. The server and group members can see your ID if the host invites you."
+                direct == null && forCall -> "Open a direct chat with this host in Messages. Reopen the link when encryption is ready."
+                direct == null -> "Open a direct chat with this admin. Reopen the link when encryption is ready to request an invitation."
+                forCall -> "Send this host an encrypted request for a new group with one other person. Check who else is invited with the host first. Other members see your ID when you join. The call service sees active callers."
                 else -> "Check the admin’s ID. Requesting an invitation sends them an encrypted message. You decide whether to join if they approve."
             })
             if (forCall && !expired && requester != link.owner) {
-                Text("You choose whether to join. Membership lasts until you leave. Everyone must verify each other before calling. Your microphone and camera stay off here.",
+                Text("You decide whether to join. Calls start separately in the group. Your microphone and camera stay off here.",
                     style = MaterialTheme.typography.bodySmall)
                 if (!sent && direct != null && state.connection != MessengerConnection.Synced)
                     Text("Reconnect before sending a request.")
@@ -483,7 +483,7 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
         scope.launch {
             if (repository.decideGroupRequest(current, approve)) notice = when {
                 !approve -> "Request declined."
-                companion != null -> "New group invitations sent. After both join and verify, open the group in Calls."
+                companion != null -> "Private invitations queued. Once both contacts join, open the group in Messages to call."
                 else -> "Invitation sent."
             }
             review = null
@@ -499,8 +499,8 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
                 Text(current.applicant, fontWeight = FontWeight.SemiBold)
                 Text("Also invite", style = MaterialTheme.typography.labelMedium)
                 Text(companion, fontWeight = FontWeight.SemiBold)
-                Text("Both people receive a new encrypted group invitation. They can each decline. Check they agree to share their IDs with each other and the server.")
-                Text("No earlier chat is shared. Membership continues after the call. Everyone must join and verify each other, then start the call separately.",
+                Text("Both people receive a new encrypted group invitation. They can each decline. Joining shares their IDs with members. The call service sees active callers.")
+                Text("No earlier chat is shared. Membership continues after the call. Start the call separately from the private group in Messages.",
                     style = MaterialTheme.typography.bodySmall)
                 Text(if (expired) "Link expired. Create another in Calls."
                     else "Approving uses up this link even if delivery fails. Declining keeps the link active.",

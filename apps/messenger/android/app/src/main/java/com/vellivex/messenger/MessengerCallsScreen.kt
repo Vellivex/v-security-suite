@@ -199,10 +199,10 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                     Text(when {
                         !online -> "Offline"
                         services == null -> "Checking group calls…"
-                        services == CallServices.Both && web -> "Conference address confirmed for up to $CONFERENCE_LIMIT callers. Places are checked when you join."
+                        services == CallServices.Both && web -> "Open a private group to check availability for up to $CONFERENCE_LIMIT callers."
                         services == CallServices.Both -> CallOption.Unsupported.description
                         services == CallServices.Unconfirmed -> CallOption.Unconfirmed.description
-                        services == CallServices.Three -> "Three-person calls only for groups."
+                        services == CallServices.Three -> "Private group calling needs the updated conference service."
                         else -> "Could not check group calling."
                     }, style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                     TextButton(enabled = online && services != null && (!checkingRelay || relay != null),
