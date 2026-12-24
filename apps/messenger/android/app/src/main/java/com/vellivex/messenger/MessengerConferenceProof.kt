@@ -31,7 +31,7 @@ internal const val CONFERENCE_PROTECTED_KEY = "com.vellivex.conference.media.v2"
 internal const val CONFERENCE_CHALLENGE = "com.vellivex.conference.challenge.v2"
 internal const val CONFERENCE_RESPONSE = "com.vellivex.conference.response.v2"
 internal const val CONFERENCE_BINDING = "com.vellivex.conference.binding.v1"
-private val TYPES = listOf(CONFERENCE_CHALLENGE, CONFERENCE_RESPONSE, CONFERENCE_PROTECTED_KEY, CONFERENCE_GESTURE)
+private val TYPES = listOf(CONFERENCE_CHALLENGE, CONFERENCE_RESPONSE, CONFERENCE_PROTECTED_KEY, CONFERENCE_GESTURE, PRIVATE_CALL_SETUP)
 private const val MAX_TARGETS = CONFERENCE_LIMIT - 1
 private const val MAX_WIRE_CHARS = 16_384
 private const val MAX_PROTECTED_WIRE = 48 * 1024
@@ -165,6 +165,7 @@ internal class MessengerConferenceProof internal constructor(
     private val verified = mutableMapOf<Pairing, Long>()
     private val challenges = Channel<Event>(96)
     private val keys = Channel<Event>(64)
+    private val setups = Channel<Event>(64)
     private val gestures = Channel<Event>(CONFERENCE_LIMIT * 2)
     private val queued = mutableMapOf<Pair<String, ConferenceDevice>, Int>()
     private var subscription: AutoCloseable? = null
@@ -185,6 +186,13 @@ internal class MessengerConferenceProof internal constructor(
                 finally { dequeued(CONFERENCE_GESTURE, event.sender) }
             }
         }
+        if (protection is PrivateConferenceKeys) scope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            for (event in setups) {
+                try {
+                    if (active && permitted()) checked { protection.acceptSetup(event.sender, event.body) }
+                } finally { dequeued(PRIVATE_CALL_SETUP, event.sender) }
+            }
+        }
         repeat(3) {
             scope.launch {
                 for (event in challenges) {
@@ -201,7 +209,8 @@ internal class MessengerConferenceProof internal constructor(
 
     private fun receive(type: String, sender: ConferenceDevice, raw: String) {
         if (!active || type !in TYPES || sender == transport.local || !sender.valid()) return
-        val limit = if (type == CONFERENCE_PROTECTED_KEY) MAX_PROTECTED_WIRE else MAX_WIRE_CHARS
+        if (type == PRIVATE_CALL_SETUP && protection !is PrivateConferenceKeys) return
+        val limit = if (type == CONFERENCE_PROTECTED_KEY || type == PRIVATE_CALL_SETUP) MAX_PROTECTED_WIRE else MAX_WIRE_CHARS
         if (raw.length > limit || raw.encodeToByteArray().size > limit) return
         val body = runCatching { JSONObject(raw) }.getOrNull() ?: return
         if (body.opt("room_id") != roomId) return
@@ -214,6 +223,7 @@ internal class MessengerConferenceProof internal constructor(
             return
         }
         val channel = when (type) {
+            PRIVATE_CALL_SETUP -> setups
             CONFERENCE_CHALLENGE -> challenges
             CONFERENCE_GESTURE -> gestures
             else -> keys
@@ -260,7 +270,15 @@ internal class MessengerConferenceProof internal constructor(
     // A row from another membership protocol cannot be projected into it.
     suspend fun widgetRoster(): ConferenceWidgetRoster? = roster()?.let { current ->
         if (current.seats.values.any { it.member != "${it.id.user}:${it.id.device}" }) return@let null
-        ConferenceWidgetRoster(roomId, current.audience(), current.seats.keys.toSet())
+        val snapshot = ConferenceWidgetRoster(roomId, current.audience(), current.seats.keys.toSet())
+        if (protection !is PrivateConferenceKeys) return@let snapshot
+        val prepared = protection.prepare(snapshot) { peer, wire ->
+            active && permitted() && roster() == current &&
+                transport.send(PRIVATE_CALL_SETUP, setOf(peer), wire).isEmpty()
+        }
+        // Directory lookups and the authenticated setup can outlive the lease.
+        // A departure or replacement must never project the previous key session.
+        prepared.takeIf { active && permitted() && roster() == current }
     }
 
     private suspend fun answer(event: Event) {
@@ -464,6 +482,8 @@ internal class MessengerConferenceProof internal constructor(
             subscription.also { subscription = null }
         }
         scope.cancel()
+        setups.close()
+        (protection as? PrivateConferenceKeys)?.close()
         challenges.close()
         keys.close()
         gestures.cancel()

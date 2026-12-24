@@ -92,7 +92,8 @@ private const val CONFERENCE_FIXTURE_SFU = "wss://localhost:8449"
 internal fun ConferenceService.permittedForSession(): Boolean = volatileMembership ||
     (BuildConfig.DEBUG && homeserver == CONFERENCE_FIXTURE_ORIGIN && sfu == CONFERENCE_FIXTURE_SFU)
 
-internal data class ConferenceService(val homeserver: String, val sfu: String, val volatileMembership: Boolean = true) {
+internal data class ConferenceService(val homeserver: String, val sfu: String, val volatileMembership: Boolean = true,
+    val privateInvites: Boolean = false) {
     val sfuOrigin: String get() = URI(sfu).let { "${it.scheme}://${it.rawAuthority}" }
     val sfuHttps: String get() = "https://" + URI(sfu).rawAuthority
 
@@ -109,7 +110,10 @@ internal data class ConferenceService(val homeserver: String, val sfu: String, v
             require(sfu.scheme == "wss" && sfu.host != null && sfu.rawUserInfo == null && sfu.rawFragment == null &&
                 sfu.rawQuery == null && sfu.rawPath.orEmpty() in setOf("", "/") &&
                 sfu.port in -1..65535 && sfu.port != 0)
-            ConferenceService(origin, sfu.toASCIIString(), volatileMembership = !legacyFixture)
+            if (base.host.equals("messenger.vellivex.com",ignoreCase = true))
+                require(sfu.toASCIIString() == "wss://messenger.vellivex.com")
+            ConferenceService(origin, sfu.toASCIIString(), volatileMembership = !legacyFixture,
+                privateInvites = !legacyFixture && advertised.opt("privateInvites") == "direct-v1")
                 .also { require(it.permittedForSession()) }
         }.getOrNull()
     }
@@ -118,7 +122,7 @@ internal data class ConferenceService(val homeserver: String, val sfu: String, v
 // Widget reactions use ordinary Matrix timeline events. Conference activity must only use
 // the authenticated to-device channel. Never let the widget publish a fallback room reaction.
 internal val conferenceDeniedRoomEvents = setOf(CONFERENCE_MEDIA_KEY, CONFERENCE_GESTURE,
-    CONFERENCE_PROTECTED_KEY, CONFERENCE_CHALLENGE, CONFERENCE_RESPONSE,
+    CONFERENCE_PROTECTED_KEY, CONFERENCE_CHALLENGE, CONFERENCE_RESPONSE, PRIVATE_CALL_SETUP,
     "m.reaction", "io.element.call.reaction", "org.matrix.rageshake_request", "m.rtc.member", "org.matrix.msc4354.rtc.member")
 
 private const val CONFERENCE_TICKET = "org.matrix.msc4533.rtc_livekit_get_token"
@@ -171,6 +175,7 @@ internal class MessengerConferenceSession private constructor(
     private val lease: suspend () -> JSONObject,
     private val protection: ConferenceKeyProtection,
     private val current: () -> Boolean,
+    private val privateRoute: PrivateCallRoute?,
     video: Boolean,
 ) : AutoCloseable, ConferenceWidgetHost {
     val activity = ConferenceActivity(ownId)
@@ -196,13 +201,18 @@ internal class MessengerConferenceSession private constructor(
         val requested = CompletableDeferred<Unit>()
         val issued = CompletableDeferred<Unit>()
         val projection = if (service.volatileMembership) MessengerVolatileConference(settings.widgetId, room.id(),
-            ConferenceDevice(ownId, client.deviceId()), service.sfu) else null
+            ConferenceDevice(ownId, client.deviceId()), service.sfu, privateCall = privateRoute != null) else null
         val updates = Mutex()
-        val proof = MessengerConferenceProof(client, room.id(), lease, this, protection,
+        val proofId = privateRoute?.invitation?.proofId ?: room.id()
+        val proof = MessengerConferenceProof(client, proofId, lease, this, protection,
             permitted = { issued.isCompleted && !closed && !end.isCompleted && projection?.left != true && current() })
         try {
             proof.start(activity) { sender, _, content ->
                 launch {
+                    if (privateRoute != null) {
+                        check(content.opt("room_id") == proofId)
+                        content.put("room_id",room.id())
+                    }
                     val data = JSONObject().put("type", CONFERENCE_MEDIA_KEY).put("sender", sender)
                         .put("encrypted", true).put("content", content)
                     val out = JSONObject().put("api", "toWidget").put("widgetId", settings.widgetId)
@@ -219,7 +229,8 @@ internal class MessengerConferenceSession private constructor(
                 while (!end.isCompleted) {
                     check(current())
                     val seats = if (projection == null) proof.audience() else {
-                        val snapshot = proof.widgetRoster()
+                        val roster = proof.widgetRoster()
+                        val snapshot = if (privateRoute != null) roster?.copy(room = room.id()) else roster
                         updates.withLock {
                             if (!end.isCompleted && !closed && !projection.left) {
                                 check(current())
@@ -240,6 +251,7 @@ internal class MessengerConferenceSession private constructor(
             launch {
                 requested.await()
                 while (!end.isCompleted) {
+                    if (privateRoute != null) check(current())
                     if (activity.admissionTimedOut()) throw ConferenceAdmissionTimeout()
                     if (issued.isCompleted) projection?.checkAlive()
                     if (activity.joinTimedOut()) throw ConferenceJoinTimeout()
@@ -322,7 +334,12 @@ internal class MessengerConferenceSession private constructor(
                         for ((body, peers) in targets.groupBy { (user, device) ->
                             mapping.getJSONObject(user).getJSONObject(device).toString()
                         }) {
-                            for ((user, device) in proof.sendKeysWithFailures(peers.toSet(), JSONObject(body))) {
+                            val payload = JSONObject(body)
+                            if (privateRoute != null) {
+                                check(payload.opt("room_id") == room.id())
+                                payload.put("room_id",proofId)
+                            }
+                            for ((user, device) in proof.sendKeysWithFailures(peers.toSet(), payload)) {
                                 val rejected = failures.optJSONArray(user) ?: org.json.JSONArray().also { failures.put(user, it) }
                                 rejected.put(device)
                             }
@@ -394,6 +411,20 @@ internal class MessengerConferenceSession private constructor(
                             activity.ticketRequested()
                             requested.complete(Unit)
                         }
+                        if (action == CONFERENCE_TICKET && privateRoute != null) {
+                            // Do not pass the local SDK room into MatrixRTC. Request
+                            // one ticket for the invitation the caller reviewed.
+                            check(!end.isCompleted && !closed && current() && projection?.left == false)
+                            val ticket = privateRoute.ticket()
+                            if (activity.admissionTimedOut()) throw ConferenceAdmissionTimeout()
+                            check(current() && !closed && !end.isCompleted && !projection.left)
+                            val reply = event.put("response",ticket)
+                            if (!conferenceAdmitted(reply,settings.widgetId)) throw ConferenceAdmissionDenied()
+                            activity.ticketIssued()
+                            issued.complete(Unit)
+                            send(reply.toString())
+                            continue
+                        }
                         check(bridge.handle.send(if (projection == null) raw else event.toString()))
                     } else {
                         val error = JSONObject().put("message", "This call operation is not authorised.")
@@ -426,8 +457,11 @@ internal class MessengerConferenceSession private constructor(
 
     companion object {
         suspend fun open(client: Client, room: Room, service: ConferenceService, video: Boolean, active: Boolean,
-            lease: suspend () -> JSONObject, protection: ConferenceKeyProtection, current: () -> Boolean): MessengerConferenceSession {
+            lease: suspend () -> JSONObject, protection: ConferenceKeyProtection, privateRoute: PrivateCallRoute? = null,
+            current: () -> Boolean): MessengerConferenceSession {
             require(service.permittedForSession())
+            require((privateRoute == null) == (protection !is PrivateConferenceKeys))
+            if (privateRoute != null) require(service.permitsPrivateCalls() && privateRoute.invitation.current() && current())
             val widgetId = UUID.randomUUID().toString()
             // Route playback through WebView's audio devices, including Android's current output.
             val config = VirtualElementCallWidgetConfig(intent = if (active) Intent.JOIN_EXISTING else Intent.START_CALL,
@@ -445,7 +479,8 @@ internal class MessengerConferenceSession private constructor(
             // The pinned Rust enum lacks group-voice intent variants supported by the bundled Element Call.
             val fragment = parts.map { if (!video && it == "intent=$intent") "intent=${intent}_voice" else it }
             val url = "$CONFERENCE_ENTRY#?" + (fragment + "allowIceFallback=false").joinToString("&")
-            return MessengerConferenceSession(url, service, client.userId(), room, client, settings, lease, protection, current, video)
+            return MessengerConferenceSession(url, service, client.userId(), room, client, settings, lease, protection,
+                current, privateRoute, video)
         }
     }
 }

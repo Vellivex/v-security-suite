@@ -220,7 +220,9 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
     }
     active?.let { choice ->
         DisposableEffect(Unit) { onDispose { calls.releaseGroupCall() } }
-        ConferenceDialog(room, choice, repository, available = { unlocked() && granted(choice.video) }) { status ->
+        ConferenceCallWindow(room, choice.video, choice,
+            open = { repository.openConference(room.id, choice.service, choice.video, choice.review) },
+            available = { unlocked() && granted(choice.video) }, recentsEnabled = true) { status ->
             active = null
             if (status != null) onStatus(status)
         }
@@ -228,8 +230,8 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
 }
 
 @Composable
-private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repository: MatrixRepository,
-    available: () -> Boolean, finish: (String?) -> Unit) {
+internal fun ConferenceCallWindow(room: MessengerRoom, video: Boolean, choice: Any,
+    open: suspend () -> MessengerConferenceSession, available: () -> Boolean, recentsEnabled: Boolean, finish: (String?) -> Unit) {
     val roomId = room.id
     val recents = (LocalContext.current.applicationContext as MessengerApplication).calls.recents
     var session by remember { mutableStateOf<MessengerConferenceSession?>(null) }
@@ -237,7 +239,7 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
     val latestFinish by rememberUpdatedState(finish)
     LaunchedEffect(roomId, choice) {
         try {
-            session = repository.openConference(roomId, choice.service, choice.video, choice.review)
+            session = open()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -275,13 +277,13 @@ private fun ConferenceDialog(room: MessengerRoom, choice: ConferenceChoice, repo
                 val current = session
                 if (current != null) {
                     val page = remember(current) {
-                        MessengerConferencePage(current, choice.video, { !leave && latestAvailable() },
+                        MessengerConferencePage(current, video, { !leave && latestAvailable() },
                             { latestFinish("The group call could not continue.") })
                     }
                     DisposableEffect(page) { onDispose { page.close() } }
                     AndroidView(factory = { context -> page.create(context).also { page.open() } }, modifier = Modifier.fillMaxWidth().weight(1f))
-                    if (!leave) ConferenceTools(current, room, choice.video, { latestAvailable() }) {
-                        recents.connected(current.ownId, roomId)
+                    if (!leave) ConferenceTools(current, room, video, { latestAvailable() }) {
+                        if (recentsEnabled) recents.connected(current.ownId, roomId)
                     }
                     LaunchedEffect(page) {
                         try {

@@ -247,15 +247,12 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
     var creatingGroup by mutableStateOf(false)
         private set
 
-    internal fun createGroup(name: String, invitees: List<GroupInviteContact>, created: () -> Unit) {
+    internal fun createGroup(name: String, invitees: List<GroupInviteContact>, created: (String) -> Unit) {
         if (creatingGroup) return
         creatingGroup = true
         viewModelScope.launch {
             try {
-                repository.createReviewedGroup(name, invitees)?.let { id ->
-                    created()
-                    repository.openRoom(id)
-                }
+                repository.createPrivateGroup(name, invitees)?.let(created)
             } finally {
                 creatingGroup = false
             }
@@ -660,7 +657,16 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var deleteAccount by remember(state.userId) { mutableStateOf(false) }
     var showAppLock by remember { mutableStateOf(false) }
     var showNewChat by remember { mutableStateOf(false) }
-    var showNewGroup by remember { mutableStateOf(false) }
+    var showNewGroup by remember(state.userId) { mutableStateOf(false) }
+    var activePrivate by remember(state.userId,state.recovery) { mutableStateOf<String?>(null) }
+    val privateRosters by model.repository.rosterGroups.collectAsStateWithLifecycle()
+    LaunchedEffect(state.userId,state.recovery,state.connection) {
+        if (state.recovery == MessengerRecovery.Ready && state.connection == MessengerConnection.Synced)
+            model.repository.privateGroups()
+    }
+    LaunchedEffect(privateRosters,activePrivate) {
+        if (privateRosters.none { it.id == activePrivate }) activePrivate = null
+    }
     var showMediaSettings by remember { mutableStateOf(false) }
     var showHistory by remember(state.userId) { mutableStateOf(false) }
     var showNearby by remember(state.userId, state.hasSavedSession) { mutableStateOf(false) }
@@ -817,7 +823,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                     open = { model.run { openRoom(it) } }, refresh = { model.run { refreshRooms() } },
                     decline = { id -> model.run { declineInvitation(id) } },
                     newCallGroup = { showNewGroup = true }, startDirectCall = { outgoingCall = it },
-                    backups = { showHistory = true })
+                    backups = { showHistory = true }, privateRosters = privateRosters, openPrivate = { activePrivate = it })
             }
             if (!showNearby && (state.busy || model.authenticationPending)) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
@@ -887,8 +893,15 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         if (showNewGroup && canUseMessages && state.userId != null && invitedContact == null && !showProfile && !showAppLock &&
             !signOut && state.verification == null) {
             NewGroupDialog(state, model.creatingGroup, close = { showNewGroup = false }, create = { name, invitees ->
-                model.createGroup(name, invitees) { showNewGroup = false }
+                model.createGroup(name, invitees) { id -> showNewGroup = false; activePrivate = id }
             })
+        }
+        if (canUseMessages && !showProfile && !showAppLock && !showNewChat && !signOut &&
+            state.selectedRoomId == null && state.verification == null && invitedContact == null &&
+            !showNearby && !showTools && !showHistory && !showNewGroup) {
+            privateRosters.singleOrNull { it.id == activePrivate }?.let { group ->
+                key(group.id) { PrivateRosterDialog(state,model.repository,group) { activePrivate = null } }
+            }
         }
         if (signOut) AlertDialog(onDismissRequest = { signOut = false },
             title = { Text("Sign out of this phone?") },
@@ -1193,7 +1206,8 @@ internal fun SavedSessionScreen(state: MessengerState, busy: Boolean, restore: (
 @Composable
 internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Unit, nearby: () -> Unit, open: (String) -> Unit, refresh: () -> Unit,
     decline: (String) -> Unit = {}, newCallGroup: () -> Unit = {}, startDirectCall: (MessengerCallInvite) -> Unit = {},
-    recent: Map<String, InboxRecent> = rememberInboxRecent(state, LocalInbox.current), backups: (() -> Unit)? = null) {
+    recent: Map<String, InboxRecent> = rememberInboxRecent(state, LocalInbox.current), backups: (() -> Unit)? = null,
+    privateRosters: List<PrivateRoster> = emptyList(), openPrivate: (String) -> Unit = {}) {
     var options by remember { mutableStateOf(false) }
     val searchSession = LocalTextDrafts.current?.generation
     var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
@@ -1233,6 +1247,11 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
         }, close = { reviewingContacts = false })
     }
     val mode = inbox?.view ?: InboxView.All
+    val privateRows = privateRosters.filter { group ->
+        (mode == InboxView.All || mode == InboxView.Groups ||
+            mode == InboxView.Requests && group.status == PrivateRosterStatus.Invited) &&
+            (query.isEmpty() || group.title.contains(query,ignoreCase = true))
+    }.sortedByDescending { it.messages.lastOrNull()?.at ?: Long.MAX_VALUE }
     val folder = inbox?.value?.folders?.get(inbox.selectedFolder).orEmpty()
     val rules = inbox?.value?.folderRules?.get(inbox.selectedFolder) ?: FolderRules()
     val separateRequests = inbox != null && inbox.value?.separateRequests != false
@@ -1335,7 +1354,7 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Private list") },
                             onClick = { options = false; privateList = true })
                     if (inbox != null && state.canReviewContacts(inbox.owner))
-                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Private groups") },
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Earlier private threads") },
                             onClick = { options = false; privateGroups = true })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
@@ -1360,7 +1379,10 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp)) {
             if (short && inbox != null && !selection.active) item { InboxFilters(state, inbox) }
-            if (rooms.isEmpty()) item {
+            if (!selection.active) items(privateRows,key = { "private-" + it.id }) { group ->
+                PrivateRosterRow(group) { openPrivate(group.id) }
+            }
+            if (rooms.isEmpty() && privateRows.isEmpty()) item {
                 val first = query.isEmpty() && mode == InboxView.All && state.rooms.isEmpty()
                 Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = if (short) 6.dp else 29.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {

@@ -85,6 +85,7 @@ internal fun automaticTarget(content: JSONObject, owner: String, sender: String)
 }
 
 internal fun automaticExpiry(content: JSONObject, now: Long): Long {
+    if (content.has(PRIVATE_ROSTER_FIELD)) return privateRosterExpiry(content,now)
     if (!content.has(EXPIRY_FIELD)) return Long.MAX_VALUE
     val value = content.getJSONObject(EXPIRY_FIELD).get("duration_ms")
     require(value is Int || value is Long)
