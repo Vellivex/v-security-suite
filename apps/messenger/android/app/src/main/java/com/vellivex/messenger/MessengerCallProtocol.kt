@@ -422,13 +422,29 @@ internal class MessengerCallHttp(context: Context, private val self: String, nam
         return request("conference/v1/devices", JSONObject().put("room", roomId))
     }
 
-    private fun request(path: String, body: JSONObject): JSONObject {
+    fun privateConferenceTicket(invite: PrivateCallInvite, service: ConferenceService): JSONObject {
+        check(group && service.permitsPrivateCalls())
+        val local = ConferenceDevice(self,deviceId())
+        val reply = request("rtc/livekit/get_token", privateTicketRequest(invite,service,local),service.homeserver)
+        // Do not forward a service-selected URL, device, debug text or any
+        // other untrusted fields into the embedded conference widget.
+        val token = reply.opt("jwt") as? String ?: throw ConferenceAdmissionDenied()
+        if (token.length !in 16..16384 || !token.all { it.isLetterOrDigit() || it in "-_." })
+            throw ConferenceAdmissionDenied()
+        return JSONObject().put("jwt",token)
+    }
+
+    private fun request(path: String, body: JSONObject, matrixRtcOrigin: String? = null): JSONObject {
         val saved = store.read() ?: throw IOException("Sign in to make a call.")
         saved.storeKey.fill(0)
         require(saved.session.userId == self)
         val base = auth.checkedBaseUrl(saved.session.homeserverUrl)
         if (path == "conference/v1/enable") check(BuildConfig.DEBUG && base == CONFERENCE_FIXTURE_ORIGIN)
-        val connection = URI("$base/_synapse/client/vellivex/$path").toURL().openConnection() as HttpURLConnection
+        val url = if (matrixRtcOrigin == null) "$base/_synapse/client/vellivex/$path" else {
+            check(group && base == matrixRtcOrigin && path == "rtc/livekit/get_token")
+            "$base/_matrix/client/v1/rtc/livekit/get_token"
+        }
+        val connection = URI(url).toURL().openConnection() as HttpURLConnection
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false

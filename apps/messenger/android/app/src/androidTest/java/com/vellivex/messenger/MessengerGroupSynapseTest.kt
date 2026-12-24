@@ -671,8 +671,14 @@ class MessengerGroupSynapseTest {
             state.selectedRoomId == group && state.canSend &&
                 state.messages.any { it.id == carolHistory.id && it.sender == carol.userId && it.text == carolHistory.text }
         }
-        assertTrue("Could not leave the group", carol.leaveGroup(group))
+        val old = checkNotNull(carol.oldGroupEnrollments(carol.userId))
+        assertFalse(old.any { it.room in carol.state.value.rooms.filterNot { room -> room.isGroup }.map { room -> room.id } })
+        val enrollment = old.single { it.room == group }
+        assertFalse(carol.leaveOldGroup(enrollment.copy(account = bob.userId)))
+        assertFalse(carol.leaveOldGroup(enrollment.copy(membership = "obsolete")))
+        assertTrue("Could not leave the group", carol.leaveOldGroup(enrollment))
         carol.await("group removed after leaving") { it.rooms.none { room -> room.id == group } }
+        assertFalse(carol.leaveOldGroup(enrollment))
         assertFalse("Could reopen a group after leaving", carol.openRoom(group))
         assertFalse("Could send to the group after leaving", carol.sendMessage("left $run"))
         for (remaining in listOf(alice, bob)) {

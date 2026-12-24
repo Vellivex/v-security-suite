@@ -40,6 +40,15 @@ internal class ConferenceDevicePeer(
         await("barrier/$name") { it.getInt("count") == 2 }
     }
 
+    // The second phase uses a different caller on A. The coordinator only
+    // supplies the expected public ID for assertions, never a verification
+    // result, device, session, group membership or conference invitation.
+    suspend fun privateCaller(local: MatrixRepository) {
+        post("value/public-id", JSONObject().put("value",checkNotNull(local.state.value.userId)))
+        barrier("private-actors")
+        otherCaller = await("peer/public-id") { it.optBoolean("ready") }.getString("value")
+    }
+
     suspend fun joinGroup(clients: List<MatrixRepository>): String {
         val caller = clients.first()
         val host = role == "A"

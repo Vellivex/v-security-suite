@@ -185,7 +185,7 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
             text = {
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(validName, fontWeight = FontWeight.SemiBold)
-                    Text("Check all ${recipients.size} IDs. The server and group members can see who was invited, even before anyone accepts.",
+                    Text("Check all ${recipients.size} IDs. Each person gets a separate encrypted invitation. Members see who joins. The host phone relays messages and must reconnect for delivery.",
                         style = MaterialTheme.typography.bodySmall)
                     for (contact in recipients) Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) { GroupContactIdentity(contact) }
@@ -204,7 +204,7 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
                 OutlinedTextField(value = name, onValueChange = { if (it.length <= GROUP_MAX_NAME_LENGTH) name = it },
                     enabled = !creating, singleLine = true, label = { Text("Group name") }, modifier = Modifier.fillMaxWidth(),
                     isError = name.isNotBlank() && validName == null)
-                Text("The name and messages are encrypted. The server can see who belongs to the group. Invitations show a generic name until members join and their keys are checked.",
+                Text("The group name and member list stay inside encrypted messages. The service can still see direct contacts, timing and call participants. Everyone needs the updated app.",
                     style = MaterialTheme.typography.bodySmall)
                 if (contacts.size < 2) {
                     Text("Open direct chats with at least two contacts before creating a group.")

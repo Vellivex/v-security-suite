@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|private-roster|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -304,13 +304,28 @@ stage_media_open_fixture() {
   done
 }
 
+instrumentation_output() {
+  if [[ $1 != MessengerPrivateRosterSynapseTest ]]; then
+    cat
+    return
+  fi
+  # A Compose failure can print the entire screen. Preserve runner verdicts
+  # and source locations without exporting synthetic identities or messages.
+  awk '
+    /^INSTRUMENTATION_(STATUS_)?CODE: -?[0-9]+$/ || /^OK \([1-9][0-9]* tests?\)$/ || /^FAILURES!!!$/ { print; next }
+    match($0, /MessengerPrivateRosterSynapseTest[.]kt:[0-9]+/) && n++ < 4 {
+      print "Android test location " substr($0, RSTART, RLENGTH)
+    }
+  '
+}
+
 run_instrumentation() {
   local test_class=$1
   shift
   local result="$evidence_dir/$test_class.log"
   if ! timeout 8m "${adb[@]}" shell am instrument -w -r \
     -e class "com.vellivex.messenger.$test_class" -e disableAnalytics true "$@" "$runner" \
-    | tr -d '\r' | tee "$result"; then
+    | tr -d '\r' | instrumentation_output "$test_class" | tee "$result"; then
     printf 'Android instrumentation did not complete: %s\n' "$test_class" >&2
     return 1
   fi
@@ -322,6 +337,42 @@ run_instrumentation() {
     printf 'Android test did not run successfully: %s\n' "$test_class" >&2
     return 1
   fi
+}
+
+run_private_roster() {
+  # A fresh Synapse database lets us check all membership events, including
+  # short-lived invitations which disappear from the client after a sync.
+  local report="$evidence_dir/PrivateRosterServer.log" marker=cache/private-roster-test.json failure=''
+  : > "$report" || return 1
+  if ! "$python" "$messenger_dir/scripts/tests/test-private-roster.py" >/dev/null 2>&1; then
+    failure='Server inspection self-tests failed'
+  elif ! "${adb[@]}" shell run-as "$test_app" rm -f "$marker" >/dev/null 2>&1; then
+    failure='Cannot access the installed debug application cache'
+  elif start_synapse private-roster >/dev/null 2>&1; then
+    run_instrumentation MessengerPrivateRosterSynapseTest -e messengerMailboxKey "$mailbox_key" 2>/dev/null ||
+      failure='The Android private group scenario did not pass'
+  else
+    failure='The disposable server did not start'
+  fi
+  stop_synapse
+  if [[ -z $failure ]]; then
+    # targetContext.cacheDir and run-as both use the app, never its .test runner.
+    if ! "${adb[@]}" exec-out run-as "$test_app" cat "$marker" 2>/dev/null |
+      "$python" "$messenger_dir/scripts/check-private-roster.py" "$work_dir/private-roster/homeserver.sqlite" > "$report" 2>/dev/null; then
+      failure='Android evidence or server state failed validation'
+    elif ! grep -q '^PASS two direct rooms,' "$report"; then
+      failure='Server inspection did not produce a passing result'
+    fi
+  fi
+  if ! "${adb[@]}" shell run-as "$test_app" rm -f "$marker" >/dev/null 2>&1; then
+    failure='Could not clear the test marker from the debug application cache'
+  fi
+  if [[ -n $failure ]]; then
+    if ! grep -q '^FAIL ' "$report"; then printf 'FAIL %s\n' "$failure" > "$report"; fi
+    cat "$report" >&2
+    return 1
+  fi
+  cat "$report"
 }
 
 run_additional_attachment_send() {
@@ -401,6 +452,9 @@ run_hardened_tests() {
 }
 
 case "$suite" in
+  private-roster)
+    run_private_roster
+    exit ;;
   conference-capacity)
     run_conference_device
     exit ;;
@@ -605,6 +659,7 @@ if [[ $# == 1 ]]; then
   start_synapse groups --group-call-pilot
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse
+  run_private_roster || overall_status=1
   start_synapse additional-send
   if stage_media_open_fixture; then
     run_additional_attachment_send || overall_status=1

@@ -34,6 +34,14 @@ internal class MessengerProtectedStore(directory: File, namespace: String, store
     fun readNotes(identity: AutomaticNoteIdentity): AutomaticNotes? =
         readRecord(identity.tag) { AutomaticNotes.open(identity,it) }
 
+    // Private group state shares the existing account erasure and crash-safe
+    // key rotation, under its own non-room storage domain.
+    fun readRoster(owner: String): ByteArray? =
+        readRecord(PRIVATE_ROSTER_STORE + owner) { it.copyOf() }
+
+    fun saveRoster(owner: String, bytes: ByteArray) =
+        saveRecord(PRIVATE_ROSTER_STORE + owner) { bytes }
+
     // Pin on first authenticated contact, even if that happens in a group.
     // A newly created room cannot bypass the original account/device pin.
     fun pinAutomaticTrust(pair: ProtectedPair) {

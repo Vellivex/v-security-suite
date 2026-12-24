@@ -46,6 +46,32 @@ class MessengerGroupUiTest {
         ))
 
     @Test
+    fun oldServerGroupOnlyAllowsExitAfterReviewAndConfirmation() {
+        val enrollment = OldGroupEnrollment(self,group.id,group.title,1_700_000_000_000L,"join","session")
+        var online by mutableStateOf(false)
+        var exited: OldGroupEnrollment? = null
+        compose.setContent { MaterialTheme {
+            OldGroupExitDialog(self, online, load = { listOf(enrollment, enrollment.copy(account = bob, name = "Other account")) },
+                leave = { exited = it; true }, close = {})
+        } }
+        compose.onNodeWithText("Reconnect to check memberships.").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Review exit").assertDoesNotExist()
+        compose.runOnIdle { online = true }
+        compose.onNodeWithText("Other account").assertDoesNotExist()
+        compose.onNodeWithText("Send").assertDoesNotExist()
+        compose.onNodeWithText("Join").assertDoesNotExist()
+        compose.onNodeWithText("Leave group").assertDoesNotExist()
+        compose.onNodeWithText("Review exit").performScrollTo().performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertNull(exited) }
+        compose.onNodeWithText("Review exit").performScrollTo().performClick()
+        compose.onNodeWithText("Leave group").assertIsEnabled().performClick()
+        compose.onNodeWithText("You left the older group.").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Review exit").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(enrollment, exited) }
+    }
+
+    @Test
     fun callRequestQrRequiresAnExplicitGestureAndLiveVerification() {
         val host = "@" + "verified".repeat(6) + ":example.test"
         val url = GroupLink(host, "R".repeat(32), System.currentTimeMillis() + CALL_REQUEST_LIFETIME).url()

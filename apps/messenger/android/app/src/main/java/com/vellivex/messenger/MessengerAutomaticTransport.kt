@@ -85,6 +85,7 @@ internal fun automaticTarget(content: JSONObject, owner: String, sender: String)
 }
 
 internal fun automaticExpiry(content: JSONObject, now: Long): Long {
+    if (content.has(PRIVATE_ROSTER_FIELD)) return privateRosterExpiry(content,now)
     if (!content.has(EXPIRY_FIELD)) return Long.MAX_VALUE
     val value = content.getJSONObject(EXPIRY_FIELD).get("duration_ms")
     require(value is Int || value is Long)
@@ -101,6 +102,15 @@ internal class AutomaticChannels(val owner: String, val room: String) {
     @Volatile var checked: MessengerRoom? = null
     @Volatile var nextCheck = 0L
     @Volatile var snapshotPending = true
+    @Volatile var privateEpoch = Any()
+    @Volatile var privateComplete: Any? = null
+    val privateReading = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun resumeSnapshots() {
+        privateEpoch = Any()
+        nextCheck = 0L
+        snapshotPending = true
+    }
     val work = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Synchronized fun close() {
