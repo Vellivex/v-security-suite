@@ -148,6 +148,29 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return AtomicFile(File(File(directory, storeId), "$kind-v1.gcm"))
     }
 
+    // Separate from scheduled backups, ratchet state and external backup files.
+    // The session key and authenticated path bind this choice to this sign-in.
+    fun hasHistoryResume(storeId: String): Boolean {
+        val file = localRecord(storeId, "history-resume").baseFile
+        return file.exists() || File(file.path + ".bak").exists()
+    }
+
+    fun readHistoryResume(storeId: String): HistoryResumePlan? =
+        readRecord(storeId, "history-resume") { HistoryResumePlan.decode(it) }
+
+    fun writeHistoryResume(storeId: String, plan: HistoryResumePlan, beforeCommit: () -> Unit = {}) {
+        check(File(directory, storeId).isDirectory && plan.store == storeId)
+        writeRecord(storeId, "history-resume", plan.encode(), beforeCommit)
+        val loaded = checkNotNull(readHistoryResume(storeId))
+        check(loaded.sameGrant(plan))
+    }
+
+    fun forgetHistoryResume(storeId: String) {
+        val file = localRecord(storeId, "history-resume")
+        file.delete()
+        check(!hasHistoryResume(storeId) && !File(file.baseFile.path + ".new").exists())
+    }
+
     fun loadStickers(storeId: String): StickerBook =
         readRecord(storeId, "stickers") { StickerBook.decode(it) } ?: StickerBook()
 
@@ -204,7 +227,7 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return try { decode(clear) } finally { clear.fill(0) }
     }
 
-    private fun writeRecord(storeId: String, kind: String, clear: ByteArray) {
+    private fun writeRecord(storeId: String, kind: String, clear: ByteArray, beforeCommit: () -> Unit = {}) {
         val file = localRecord(storeId, kind)
         val bytes = try {
             require(clear.size in 1..1024 * 1024)
@@ -217,6 +240,7 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         val out = file.startWrite()
         try {
             out.write(bytes)
+            beforeCommit()
             file.finishWrite(out)
         } catch (e: Exception) {
             file.failWrite(out)

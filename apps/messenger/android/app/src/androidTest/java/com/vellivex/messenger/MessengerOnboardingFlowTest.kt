@@ -343,7 +343,8 @@ class MessengerOnboardingRestartTest {
                 "45" -> 45L
                 "46" -> 46L
                 "47" -> 47L
-                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 47")
+                "48" -> 48L
+                else -> throw AssertionError("Name supported upgrade target version 5, 6 or 22 through 48")
             }
             assertTrue("The upgrade must install a later version", expectedVersion > upgradeFromVersion)
             assertEquals("Install the exact selected update", expectedVersion, installedVersionCode())

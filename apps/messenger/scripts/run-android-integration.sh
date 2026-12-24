@@ -360,7 +360,7 @@ run_private_roster() {
     if ! "${adb[@]}" exec-out run-as "$test_app" cat "$marker" 2>/dev/null |
       "$python" "$messenger_dir/scripts/check-private-roster.py" "$work_dir/private-roster/homeserver.sqlite" > "$report" 2>/dev/null; then
       failure='Android evidence or server state failed validation'
-    elif ! grep -q '^PASS two direct rooms,' "$report"; then
+    elif ! grep -q '^PASS three direct rooms,' "$report"; then
       failure='Server inspection did not produce a passing result'
     fi
   fi
@@ -499,7 +499,7 @@ case "$suite" in
     run_instrumentation MessengerOnboardingFlowTest -e messengerMailboxKey "$mailbox_key" -e messengerUpgradeSeedVersion "$upgrade_source"
     "${adb[@]}" shell am force-stop "$test_app"
     "${adb[@]}" install -r -t "$app_apk"
-    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 47
+    run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 48
     exit ;;
   everyday-groups)
     # Isolated homeservers allow the remaining cases to report even when an earlier case fails.

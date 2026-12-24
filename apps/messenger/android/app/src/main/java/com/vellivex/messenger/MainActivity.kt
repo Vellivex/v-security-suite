@@ -273,6 +273,9 @@ class MainActivity : FragmentActivity() {
     private var biometricMessage by mutableStateOf<String?>(null)
     private var gateGeneration by mutableLongStateOf(0L)
     private var entranceGeneration by mutableStateOf<Long?>(null)
+    // Set only by an actual foreground PIN or biometric unlock. The call-only
+    // screen, a cold start without App Lock and the emergency route cannot mint it.
+    private var historyUnlock by mutableStateOf<String?>(null)
     private var activeTextDrafts: MessengerTextDrafts? = null
     internal val callGesture get() = ViewModelProvider(this)[MessengerCallAnswerGesture::class.java]
     private val pickerState get() = ViewModelProvider(this)[MessengerPickerState::class.java]
@@ -321,6 +324,7 @@ class MainActivity : FragmentActivity() {
         (application as MessengerApplication).calls.recents.clear()
         if (!locked || lockNote == null) lockNote = reason
 
+        historyUnlock = null
         entranceGeneration = null
         recheckOnReturn = true
         gateGeneration++
@@ -343,6 +347,7 @@ class MainActivity : FragmentActivity() {
                 callGesture.id != null || callGesture.link != null)
         }
         biometricMessage = null
+        historyUnlock = appLock.historyEnrolment
         locked = false
         lockNote = null
         MessengerBackgroundSyncService.setAppVisible(true)
@@ -371,11 +376,10 @@ class MainActivity : FragmentActivity() {
                 return
             }
             intent.dataString?.let { raw ->
-                if (ContactInvite.parse(raw) != null || parseGroupLink(raw)?.callExpires != null) {
+                if (ContactInvite.parse(raw) != null || parseGroupLink(raw) != null) {
                     invitedContact = raw.takeIf { intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 }
                     setIntent(Intent(Intent.ACTION_MAIN).setClass(this, MainActivity::class.java))
-                } else if (parseGroupLink(raw) != null) invitedContact = raw
-                else vellivexInvitationContact(raw)?.let { invitedContact = it }
+                } else vellivexInvitationContact(raw)?.let { invitedContact = it }
             }
         }
     }
@@ -391,7 +395,7 @@ class MainActivity : FragmentActivity() {
         if (coordinator.phase().blocksMessenger) {
             // No draft, invitation or navigation state belongs on the erased screen.
             outState.clear()
-        } else invitedContact?.takeUnless { ContactInvite.parse(it) != null || parseGroupLink(it)?.callExpires != null }
+        } else invitedContact?.takeUnless { ContactInvite.parse(it) != null || parseGroupLink(it) != null }
             ?.let { outState.putString("invitedContact", it) }
     }
 
@@ -414,6 +418,7 @@ class MainActivity : FragmentActivity() {
     private fun readErasurePhase() {
         val next = coordinator.phase()
         if (next.blocksMessenger) {
+            historyUnlock = null
             entranceGeneration = null
             if (!clearedForErasure) {
                 (application as MessengerApplication).calls.end()
@@ -604,7 +609,9 @@ class MainActivity : FragmentActivity() {
                                     registerDrafts = { activeTextDrafts = it },
                                     callForeground = resumed, answerCallId = callGesture.id, clearAnswer = { callGesture.id = null },
                                     appLock = appLock, biometric = biometric, mediaPickers = mediaPickers, pickerState = pickerState,
+                                    historyUnlock = historyUnlock,
                                     onAppLockChanged = {
+                                        if (historyUnlock != appLock.historyEnrolment) historyUnlock = null
                                         if (appLock.enabled) (application as MessengerApplication).alertPreferences.hideShownPreviewForAppLock()
                                         if (!resumed || recheckOnReturn) lockWhenAway()
                                     })
@@ -645,7 +652,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     registerDrafts: (MessengerTextDrafts?) -> Unit,
     callForeground: Boolean, answerCallId: String?, clearAnswer: () -> Unit,
     appLock: MessengerAppLockStore, biometric: MessengerBiometricUnlock, mediaPickers: MessengerMediaPickers,
-    pickerState: MessengerPickerState, onAppLockChanged: () -> Unit) {
+    pickerState: MessengerPickerState, historyUnlock: String?, onAppLockChanged: () -> Unit) {
     val state by model.repository.state.collectAsStateWithLifecycle()
     val alertsRunning by MessengerBackgroundSyncService.running.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -735,7 +742,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         if (!showNearby) state.error?.let { snackbars.showSnackbar(it); model.run { clearError() } }
     }
     BackHandler(canUseMessages && state.selectedRoomId != null && !showNearby && !showTools) { model.run { closeRoom() } }
-    val archiveAccess = rememberChatArchive(model.repository, inboxOwner)
+    val archiveAccess = rememberChatArchive(model.repository, inboxOwner, historyUnlock)
     CompositionLocalProvider(LocalInbox provides inboxController, LocalChatArchive provides archiveAccess,
         LocalTextDrafts provides textDrafts) {
     Scaffold(containerColor = Ink, snackbarHost = { if (!showNearby) SnackbarHost(snackbars) }) { padding ->
@@ -1781,13 +1788,16 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 text = { Text(when {
                                     unlockedHistory == null -> "Show restored messages here"
                                     unlockedHistory.consent.onlyRoom != null -> "Hide restored messages"
+                                    archiveAccess.saved -> "Hide restored messages until next unlock"
                                     else -> "Hide restored messages in all chats"
                                 }) }, leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
                                 enabled = unlockedHistory != null || !state.busy, onClick = {
                                     options = false
                                     if (unlockedHistory != null) archiveAccess.lock()
-                                    else if (consent != null && activityRepository.consentCurrent(consent))
+                                    else if (consent != null && activityRepository.consentCurrent(consent)) {
+                                        archiveAccess.lock()
                                         archiveAccess.requestedChat = consent
+                                    }
                                 })
                         }
                         if (actions.pinMessage != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Pinned messages") },

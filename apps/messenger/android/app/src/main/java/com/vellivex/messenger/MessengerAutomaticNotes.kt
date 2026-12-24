@@ -54,7 +54,7 @@ internal class AutomaticNotes private constructor(val identity: AutomaticNoteIde
     fun seal(content: JSONObject, now: Long, expires: Long): JSONObject {
         check(!closed)
         require(now > 0 && expires > now && content.toString().encodeToByteArray().size <= AUTOMATIC_MAX_CONTENT)
-        val clear = JSONObject().put("expires",expires).put("content",content).toString().encodeToByteArray()
+        val clear = paddedMessageBytes(JSONObject().put("expires",expires).put("content",content).toString())
         val encrypted = try { AesGcmJce(secret).encrypt(clear,aad) } finally { clear.fill(0) }
         val data = Base64.getEncoder().encodeToString(encrypted)
         require(data.length <= NOTE_LIMIT)

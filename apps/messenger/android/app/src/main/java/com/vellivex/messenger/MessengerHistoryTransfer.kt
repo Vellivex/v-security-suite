@@ -378,6 +378,8 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             historyArchiveChanges.withLock {
                 checkSession()
                 check(request.action == HistoryAction.Import && choice != null && request.valid())
+                forgetHistoryResume(owner, store)
+                checkSession()
                 Files.move(stage.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             }
             HistoryOutcome(index.counts, index)
@@ -421,6 +423,9 @@ private suspend fun MatrixRepository.combineCheckedHistories(
         })
         checkSession()
         check(saved.exists() == (existing != null) && consentCurrent(scope))
+        forgetHistoryResume(owner, store)
+        checkSession()
+        check(consentCurrent(scope))
         Files.move(combined.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         HistoryOutcome(verified.counts, verified)
     } finally { combined.delete() }

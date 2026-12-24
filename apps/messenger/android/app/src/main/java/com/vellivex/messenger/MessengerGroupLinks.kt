@@ -43,7 +43,7 @@ data class MessengerGroupRequest(internal val code: String, internal val callExp
 
 internal data class GroupReview(val roomId: String, val title: String, val applicant: String, val eventId: String,
     val actor: String, val link: ActiveGroupLink, val callCompanion: String? = null, val applicantBinding: String? = null,
-    val contact: GroupInviteContact? = null) {
+    val contact: GroupInviteContact? = null, val rosterRevision: Long? = null) {
     override fun toString() = "GroupReview"
 }
 
