@@ -1,0 +1,149 @@
+name: Publish the signed Messenger Alpha46 download
+on:
+  push:
+    branches: [release/messenger-alpha46-public-trial]
+permissions: {}
+concurrency:
+  group: messenger-public-alpha46
+  cancel-in-progress: false
+env:
+  PRODUCT_COMMIT: 0d7a04000f7b2c35c3162cd47f062f62f7d5d31a
+  APK: Vellivex-Messenger-0.1.0-alpha46-universal.apk
+  SIGNED_SHA: b64b9a08edad888a9f83297fab753c6def49e1b09f41cde71f0c1aad63a678b4
+  SIGNER: 3aac05cadcd0cb90dff2474118586d537ce45cf177f237aa90a84a6ed3400df2
+  TAG: messenger-v0.1.0-alpha46
+jobs:
+  verify:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/release/messenger-alpha46-public-trial'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Fetch the release instructions
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/messenger-release/**' ':(exclude).github/workflows/messenger-alpha46-download.yml' ':(exclude)scripts/source-manifest.json'
+          for revision in HEAD HEAD^; do
+            test "$(git show -s --format='%an|%ae|%cn|%ce' "$revision")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          done
+          git checkout --quiet --detach "$PRODUCT_COMMIT"
+          echo "CHECK_SHA=$PRODUCT_COMMIT" >> "$GITHUB_ENV"
+      - name: Require every Android and server case on this application
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA_SHA: 909e50d54b162323d0730c32ae19793e37e51df7
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/commits/$QA_SHA" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+          test "$(gh api "$api/actions/runs/51547829318" --jq .head_sha)" = "$QA_SHA"
+          gh api "$api/actions/runs/51547829318/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
+          jq -e --argjson expected '["build","Android 15 / all","Two independent call clients and interrupted Wi-Fi negotiation","package","Encrypted chat and conference capacity","group-authority","hardened-host","Android 15 / standard-accounts","Android 15 / standard-ui","Android 15 / private-roster","Android 15 / standard-visual","Android 15 / standard-upgrade","Android 15 / standard-upgrade39","Android 15 / standard-upgrade43","Android 15 / standard-upgrade42","Android 15 / everyday-groups","Android 15 / call-lock-opt-in","Android 15 / standard-upgrade31","Android 15 / standard-upgrade41","Android 15 / standard-upgrade34","Android 15 / standard-upgrade24","Android 15 / standard-upgrade44","Android 15 / call-voice","Android 15 / standard-upgrade-via37","Android 15 / standard-upgrade-via36","Android 15 / standard-upgrade25","Android 15 / call-background","Android 15 / attachment-component","Android 15 / standard-upgrade29","Android 15 / standard-upgrade38","Android 15 / standard-upgrade40","Android 15 / standard-upgrade26","Android 15 / standard-upgrade23","Android 15 / standard-upgrade30","Android 15 / hardened","Android 15 / call-lock-compact","Android 15 / standard-upgrade35","Android 15 / attachments","Android 15 / standard-upgrade33","Android 15 / call-voice-legacy","Android 15 / attachments-extra","Android 15 / nearby","Android 15 / call-video","Android 15 / standard-upgrade32","Android 15 / call-card-denied","Android 15 / call-lock-tall","Android 15 / standard-upgrade28","Android 15 / call-setup-sleep"]' '.total_count == 51 and (.jobs|length)==51 and ([$expected[]] - [.jobs[]|select(.conclusion=="success")|.name] | length)==0' "$RUNNER_TEMP/jobs.json"
+          # A test-only revision completes and dismisses the previous verification screen.
+          test "$(gh api "$api/commits/eeead263874928e46c2515273c6e9c36fc7ebad5" --jq '.parents[0].sha')" = "4aec998a24667e70589f691215938d126eb72cfa"
+          test "$(gh api "$api/commits/4aec998a24667e70589f691215938d126eb72cfa" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+          gh api "$api/commits/4aec998a24667e70589f691215938d126eb72cfa" | jq -e '.files|length>0 and all(.[]; .filename|startswith("apps/messenger/android/app/src/androidTest/") or .=="apps/messenger/scripts/android-conference-fixture.sh")'
+          test "$(gh api "$api/actions/runs/51549942553" --jq .head_sha)" = "eeead263874928e46c2515273c6e9c36fc7ebad5"
+          test "$(gh api "$api/actions/runs/51549942553" --jq .conclusion)" = success
+          gh api "$api/actions/runs/51549942553/jobs?per_page=100" | jq -e --argjson expected '["Android 15 / conference-capacity"]' '(.jobs|length) == ($expected|length) and ([$expected[]] - [.jobs[]|select(.conclusion=="success")|.name] | length)==0'
+          # A test-only revision completes and dismisses the previous verification screen.
+          test "$(gh api "$api/commits/6714f026e8c69cf0c2b36c328343407f84e57cb6" --jq '.parents[0].sha')" = "36c72c60aaf31cef8873d84cb989620d8a0c8446"
+          test "$(gh api "$api/commits/36c72c60aaf31cef8873d84cb989620d8a0c8446" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+          gh api "$api/commits/36c72c60aaf31cef8873d84cb989620d8a0c8446" | jq -e '.files|length>0 and all(.[]; .filename|startswith("apps/messenger/android/app/src/androidTest/") or .=="apps/messenger/scripts/android-conference-fixture.sh")'
+          test "$(gh api "$api/actions/runs/51553885228" --jq .head_sha)" = "6714f026e8c69cf0c2b36c328343407f84e57cb6"
+          test "$(gh api "$api/actions/runs/51553885228" --jq .conclusion)" = success
+          gh api "$api/actions/runs/51553885228/jobs?per_page=100" | jq -e --argjson expected '["Android 15 / standard-upgrade27","Android 15 / standard-upgrade45"]' '(.jobs|length) == ($expected|length) and ([$expected[]] - [.jobs[]|select(.conclusion=="success")|.name] | length)==0'
+          test "$(gh api "$api/actions/workflows/public-identity.yml/runs?head_sha=$PRODUCT_COMMIT&event=push" --jq '.workflow_runs[0].conclusion')" = success
+          test "$(gh api "$api/actions/runs/51552637994" --jq .head_sha)" = "b324fd3a0b1e4bbfaa3a18f2525a55a38cdb188a"
+          test "$(gh api "$api/commits/b324fd3a0b1e4bbfaa3a18f2525a55a38cdb188a" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+          test "$(gh api "$api/actions/runs/51552637994" --jq .conclusion)" = success
+          gh api "$api/actions/runs/51552637994/jobs?per_page=100" | jq -e '.total_count == 3 and all(.jobs[]; .conclusion=="success") and ([.jobs[].name] | sort) == ["launcher (35)","launcher (36)","verify"]'
+          gh api "$api/actions/artifacts/17754738394" | jq -e '.workflow_run.id==51552637994 and .name=="signed-messenger-alpha46-1" and .expired==false'
+      - name: Confirm the release branch passed the public identity checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/Vellivex/v-security-suite/actions"
+          for try in {1..90}; do
+            check=$(gh api "$repo/workflows/public-identity.yml/runs?head_sha=$GITHUB_SHA&event=push" --jq '.workflow_runs[0].conclusion // "pending"')
+            if [[ $check == success ]]; then break; fi
+            test "$check" = pending
+            sleep 10
+          done
+          test "$check" = success
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Retrieve the verified installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 17754738394
+          run-id: 51552637994
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+      - name: Publish the signed prerelease to the official repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Vellivex/v-security-suite
+        run: |
+          set -euo pipefail
+          echo "$SIGNED_SHA  $APK" | sha256sum -c -
+            printf '%s\n' 'Early test release for supported 64-bit phones running Android 8 or later. Use fictional conversations. There has been no independent security audit.' '' \
+              'Choose Update over Alpha 45. Stop if Android asks you to uninstall or clear data. Update all phones and use one active device per account. A new direct chat sets up hybrid post-quantum sessions automatically. Compare contact codes independently if an identity changes. Initial trust depends on the account and device directory.' '' \
+              'New private groups support 100 people including the host and pending invitations. The host phone forwards encrypted copies and identifies their authors. Messages wait while the host is offline. Create new groups after upgrading. Review and leave older server-managed groups in your profile. Earlier server records can remain.' '' \
+              'The service sees direct connections, file access, times and IP addresses and can infer relationships. The explicit chat roster stays on the phones. A call service sees the participating accounts. File and media keys travel through protected sessions. File contents and media use symmetric encryption.' '' \
+              'Private group calls require an updated phone with a compatible Android System WebView and microphone permission. The Stockholm trial has one conference room for up to 20 active participants. Media and local control traffic share 384 MiB. The private relay has a separate shared 1 GiB allowance. Both services can stop early and are scheduled to end by 31 January 2027.' '' \
+              'An update from Alpha 45 was checked on Android 15 and 16 emulators. Physical phone testing is still needed.' '' \
+              'Build instructions and licence notices are at https://github.com/Vellivex/v-security-suite/tree/0d7a04000f7b2c35c3162cd47f062f62f7d5d31a/apps/messenger. See docs/alpha46-private-groups.md. This build uses libsignal 0.110.0 under AGPLv3. Source is at https://github.com/signalapp/libsignal/tree/v0.110.0.' '' \
+              "APK SHA-256  $SIGNED_SHA" > "$RUNNER_TEMP/notes.md"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          test "$(gh api "repos/$GH_REPO/releases/495896150" --jq .tag_name)" = "$TAG"
+          test "$(gh api "repos/$GH_REPO/releases/495896150" --jq .target_commitish)" = "$PRODUCT_COMMIT"
+          test "$(gh api "repos/$GH_REPO/releases/495896150" --jq ".assets[0].digest")" = "sha256:$SIGNED_SHA"
+          test "$(gh api "repos/$GH_REPO/releases/495896150" --jq .draft)" = true
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          test "$(gh release view "$TAG" --json body --jq .body)" = "$(cat "$RUNNER_TEMP/notes.md")"
+          target=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
+          test "$target" = "$PRODUCT_COMMIT"
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          if ! grep -Fxq "$APK" <<< "$assets"; then
+            test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+            gh release upload "$TAG" "$APK"
+          fi
+          test "$(gh release view "$TAG" --json assets --jq '.assets[].name')" = "$APK"
+          mkdir "$RUNNER_TEMP/redownload"
+          gh release download "$TAG" --pattern "$APK" --dir "$RUNNER_TEMP/redownload"
+          echo "$SIGNED_SHA  $RUNNER_TEMP/redownload/$APK" | sha256sum -c -
+          if test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true; then
+            gh release edit "$TAG" --draft=false --prerelease
+          fi
+          test "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == true')" = true
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$PRODUCT_COMMIT"
+      - name: Download the new APK without a login and verify every byte
+        run: |
+          set -euo pipefail
+          url="https://github.com/Vellivex/v-security-suite/releases/download/$TAG/$APK"
+          fetched=false
+          for try in {1..10}; do
+            if curl -fsSL --retry 2 --proto '=https' --proto-redir '=https' "$url" -o "$RUNNER_TEMP/public.apk"; then fetched=true; break; fi
+            sleep 5
+          done
+          test "$fetched" = true
+          echo "$SIGNED_SHA  $RUNNER_TEMP/public.apk" | sha256sum -c -
+          test "$(stat -c %s "$RUNNER_TEMP/public.apk")" = 154214431
+          echo "Public download verified $url $SIGNED_SHA"
+
