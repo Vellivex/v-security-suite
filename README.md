@@ -6,29 +6,49 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 50 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha50/Vellivex-Messenger-0.1.0-alpha50-universal.apk)**
+**[Download Vellivex Messenger Alpha 51 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha51/Vellivex-Messenger-0.1.0-alpha51-universal.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 50. You need Android 8 or later on ARM64 or x86-64.
+**[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Back up first and stay signed in. Choose Update over Alpha 49. Stop if Android asks you to uninstall Messenger or clear its data.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 51. You need Android 8 or later on ARM64 or x86-64.
 
-Keep the private groups you created in Alpha 46 or 47. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+Back up first and stay signed in. Choose Update over Alpha 50. Stop if Android asks you to uninstall Messenger or clear its data.
 
-### Try a sealed text
+Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
 
-Update both phones and compare contact security codes in person. Save the comparison on each phone, then open Sealed texts from the chat menu. Both people must choose to publish their key and share a mailbox once. The other person needs to check the sealed inbox manually. Use fictional messages only.
+### Find your way around
 
-### Decide before publishing
+The inbox now separates pinned conversations from recent messages. Open your profile for privacy settings, backups and notifications. On the unlock screen, look for the Vellivex mark below the PIN entry area. The optional shuffled PIN keypad also shows the mark. A logo alone cannot prove an app is genuine.
 
-Joining the key log leaves permanent public hashes of your account ID and account key. People who know your ID can follow changes. Revoke the published key in Profile to add a withdrawal entry for the account. Closing a mailbox stops delivery to that mailbox. Neither action removes old public entries.
+### Protect the screen
 
-### What sealed delivery hides
+Messenger asks Android to block ordinary screen captures and recent app previews. On Android 12 and newer it also asks Android to hide non-system overlays on the main and incoming call windows. These measures cannot stop an external camera, a compromised operating system or every accessibility service.
 
-A sealed text goes to an opaque mailbox without a sender account, token or room ID on that request. Setup still identifies the accounts. The service can observe the destination, network addresses, timing and sizes and may infer who is talking. Ordinary messages, groups, attachments and calls keep their existing delivery paths.
+### Send a test message
 
-### How to check the log
+Update everyone in the conversation. Start a direct chat or a new private group. Messenger exchanges mailbox details in the encrypted chat and seals outgoing messages automatically on supported routes. Each group member receives a separate delivery. Ask everyone to open Messenger for the first exchange. Check Sealed delivery in the chat menu if a send is waiting. A changed or unavailable route can hold or block a message.
 
-Phones check the signed history and compare checkpoints inside encrypted exchanges. A disagreement pauses sealed delivery. Keep the phone signed in and compare codes if you see a warning. Vellivex operates the log and there is no independent witness yet. A consistent but frozen view may go undetected.
+### What the service can see
+
+The sealed message request omits the sender account and room ID. The service still sees the destination, network address, size and timing. Setup, uploads, some group state and call signalling can identify accounts. Older clients can still send using their earlier method. Do not assume anonymity.
+
+### Verify a contact
+
+Compare contact codes through a trusted channel. Public key registration is optional and leaves permanent hashes. The separate verified mailbox remains available. Vellivex runs the key log. No independent organisation has agreed to witness it yet. Pause and check with the person if you see a warning.
+
+### Try Hardened on a spare account
+
+Select voice effects separately for voice notes, videos, voice calls and video calls. Review the photo or video before sending. A fixed camera mask does not follow movement. Choose a full cover when the subject could move. Larger conference rooms cannot apply the same effects. Use V Cipher with the offline Vault for encrypted QR messages.
+
+### Before you test deletion
+
+Start fresh closes the account and ends its access. Use your normal PIN and email confirmation, then sign in with a different, unused address. Reusing the same address is unavailable. An emergency PIN requires active Hardened access. Once that access expires the PIN stops working. Offline checks use the last signed access period. Leave Messenger installed and reconnect to finish a pending closure. Copies on other phones, in backups and in the public log can remain.
+
+### Try Vellivex Keyboard Alpha 1
+
+The free standalone Android keyboard requests no permissions. Open its setup screen, read the Android warning, enable it and select it as your keyboard. Choose Secure to shuffle the layout. The receiving app still sees the text, and a camera may record your hands or screen. Messenger also has its own optional Secure Keyboard.
+
+Keyboard SHA-256 eb7c2ffced67961f3e30db4baaedacf310787a53196549e8486633bfc3cce62f
 
 ### Keep inbox choices on your phone
 
@@ -44,7 +64,7 @@ If group members report conflicting keys or roles for the same membership revisi
 
 ### What the server can see
 
-For regular chats, the service can see senders, account connections, IP addresses, timing and approximate sizes. Phone checks depend on the evidence each phone receives. They cannot detect every inconsistent response and there is no independently audited key directory.
+The service can still identify senders during setup or when older apps send regular messages. It can also observe account connections, IP addresses, timing and approximate sizes. Phone checks depend on the evidence each phone receives. They cannot detect every inconsistent response and there is no independently audited key directory.
 
 ### Try a new private group
 
@@ -61,7 +81,7 @@ In a new group, the creator can appoint admins. Admins can ask the creator’s p
 
 New encrypted sessions use hybrid post-quantum setup through libsignal. Files and live media use symmetric encryption. Earlier messages keep their original protection.
 
-In new groups of at least three, Members shows how many other phones have reported matching account keys and roles in eligible encrypted posts. Missing results are inconclusive. A match cannot establish someone’s identity. There is no public key log. If you see a warning, pause and compare contact codes through another trusted channel.
+In new groups of at least three, Members shows how many other phones have reported matching account keys and roles in eligible encrypted posts. Missing results are inconclusive. A match cannot establish someone’s identity. The optional key log has no independent witness yet. If you see a warning, pause and compare contact codes through another trusted channel.
 
 The app pads short messages before encryption to reduce the precision of size information. The service still sees direct account connections, timing, IP addresses, approximate sizes and file requests. The call service sees active callers. These connections can reveal relationships even with no explicit group list.
 
@@ -77,11 +97,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 50](https://github.com/Vellivex/v-security-suite/blob/5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb/apps/messenger/docs/alpha50-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb/apps/messenger) · [Previous release, Alpha 49](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha49)
+[Android guide for Alpha 51](https://github.com/Vellivex/v-security-suite/blob/24b8ee2905227971a46debd7bc9e937ff49c2dd9/apps/messenger/docs/alpha51-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/24b8ee2905227971a46debd7bc9e937ff49c2dd9/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/24b8ee2905227971a46debd7bc9e937ff49c2dd9/apps/messenger) · [Previous release, Alpha 50](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha50)
 
-**APK size** 154,427,423 bytes
+**APK size** 154,698,014 bytes
 
-**APK SHA-256** `ea873dc62dc602f5a5b2f0728c953cea3463aa695cd057b0ceae25025b818d35`
+**APK SHA-256** `0d42ea2d270fd9191585d50d1268ff736982428eb7daa35cca09d07feab9dc6a`
 
 ## Other tools
 
