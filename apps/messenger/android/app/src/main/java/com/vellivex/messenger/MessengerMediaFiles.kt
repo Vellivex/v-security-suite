@@ -182,6 +182,10 @@ internal fun readPickedMedia(context: Context, uri: Uri, pick: MessengerPick): M
         if (pick == MessengerPick.Gif && (mime != "image/gif" || bytes.size < 6 ||
                 bytes.copyOfRange(0, 6).toString(Charsets.US_ASCII) !in setOf("GIF87a", "GIF89a"))) throw MessengerFailure("Choose a GIF image.")
         if (pick == MessengerPick.Video && !mime.startsWith("video/")) throw MessengerFailure("Choose a video file.")
+        privatePhotoDraft(name, mime, bytes)?.let { cleaned ->
+            bytes.fill(0)
+            return cleaned
+        }
         val duration = if (mime.startsWith("video/")) inspectMessengerMediaDuration(bytes, mime)
             ?: throw MessengerFailure("Choose a supported video up to 5 minutes and 12 MiB.") else null
         return MessengerMediaDraft(name, mime, bytes, durationMillis = duration)

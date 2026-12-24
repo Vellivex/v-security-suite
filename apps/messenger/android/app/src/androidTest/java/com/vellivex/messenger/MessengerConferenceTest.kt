@@ -69,7 +69,7 @@ class MessengerConferenceTest {
                     msg.optString("action") == "supported_api_versions") ready.countDown()
                 return true
             }
-        }, false, { false }, { failed.set(true) })
+        }, false, { false }, { failed.set(true) }, ConferenceMedia(MessengerVoiceEffect.Bright,false))
         val installed = AtomicReference<WebView>()
         try {
             compose.setContent { AndroidView(factory = { context -> page.create(context).also { installed.set(it); page.open() } },
@@ -85,6 +85,15 @@ class MessengerConferenceTest {
                 assertFalse(installed.get().settings.allowContentAccess)
                 installed.get().evaluateJavascript("""
                     (() => {
+                        // The widget adapter must start without replacing the protected
+                        // capture or publication hooks installed at document start.
+                        const guarded = (object,key) => {
+                            const rule = Object.getOwnPropertyDescriptor(object,key);
+                            return typeof rule?.get === 'function' && !rule.configurable;
+                        };
+                        if (!guarded(navigator.mediaDevices,'getUserMedia') ||
+                            !guarded(RTCPeerConnection.prototype,'addTrack') ||
+                            !guarded(RTCRtpSender.prototype,'replaceTrack')) return false;
                         const config = {iceServers: [{urls: ['stun:external.invalid', 'stun:conference.example.test:3478',
                             'stun:conference.example.test.external.invalid', 'turn:conference.example.test@external.invalid']}]};
                         const pc = new RTCPeerConnection(config);
@@ -108,7 +117,7 @@ class MessengerConferenceTest {
                 }
             }
             assertTrue(checkedIce.await(10, TimeUnit.SECONDS))
-            assertTrue("A third-party ICE endpoint reached the WebRTC configuration", iceIsPrivate.get())
+            assertTrue("The conference did not keep its ICE and capture protections", iceIsPrivate.get())
         } finally {
             compose.runOnUiThread {
                 page.close()

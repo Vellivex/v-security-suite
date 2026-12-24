@@ -191,7 +191,7 @@ internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions,
                                 is ChatTimelineItem.Restored -> parseChatDisplay(msg.line.body).text
                                     .ifBlank { msg.line.attachment?.name.orEmpty() }
                             }
-                            Text(summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(if (LocalHoldToRead.current) "Preview hidden" else summary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

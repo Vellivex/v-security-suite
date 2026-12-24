@@ -6,6 +6,7 @@ import {randomBytes} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
 import {chromium} from 'playwright';
+import {checkConferenceProtection} from './test-conference-protection.mjs';
 import {library,media} from '../../../scripts/messenger-call-worker.mjs';
 import {groupInvitation} from '../android/app/src/main/assets/messenger-group-call/protocol.mjs';
 import {bound,envelope,knownRoom,users} from '../../../tests/fixtures/group-call/fixture.mjs';
@@ -66,6 +67,18 @@ async function phone(group) {
       maskFailure(){window.failed=true;},ready(){},canCaptureCamera:()=>true,callActivity(){},activeSpeaker(){},status(){},
       voiceChanged(value){window.voiceAck=value;},voiceFailure(){window.failed=true;},
       toggleVideoControls(){window.taps++;},
+      // Android detection is exercised separately. Here verify that the
+      // renderer sends the selected frame and honours full-cover results.
+      trackMask(w,h,setup,luma) {
+        if (setup==='clear') { window.mode = null; return ''; }
+        if (w<32 || h<32 || w>240 || h>240 || w%2 || h%2 || atob(luma).length!==w*h) throw Error();
+        if (setup) {
+          window.mode = setup==='faces'?'faces':JSON.parse(setup);
+          window.scans = 0;
+        }
+        window.scans++;
+        return JSON.stringify(window.missing ? [[0,0,1,1]] : [[.25,.25,.75,.75]]);
+      },
       contribution(raw){window.offer=JSON.parse(raw);},verified(){window.verified=true;},
       linksReady(){window.started=true;},send(raw){window.signals.push(JSON.parse(raw));},
       failed(){window.failed=true;},failure(){window.failed=true;},protectionFailure(){window.failed=true;},
@@ -93,7 +106,7 @@ async function connect(pages,group,saving,masked=false) {
         media:keys[users.indexOf(event.sender)]});
       await p.waitForFunction(()=>window.verified);
       await p.evaluate(room=>setInterval(()=>window.groupCommand(JSON.stringify({op:'lease',room})),750),room);
-      await command(p,{op:'start',reduceVideo:saving,maskOnStart:masked&&p===pages[0],voiceEffect:saving?'Lower':'Original'});
+      await command(p,{op:'start',reduceVideo:saving,maskOnStart:masked&&p===pages[0],voiceEffect:masked?'Deep':saving?'Lower':'Original'});
       await p.waitForFunction(()=>window.started);
     }));
   } else {
@@ -146,8 +159,10 @@ async function connect(pages,group,saving,masked=false) {
           window.audioTracks().every(t=>t!==raw && t.enabled && t.readyState==='live');
       },group),true,'Only the locally processed microphone can reach a peer');
       if (!group) {
-        await p.evaluate(()=>window.callVoice('Higher'));
-        await p.waitForFunction(()=>window.voiceAck==='Higher');
+        for (const effect of ['Higher','Deep','Bright']) {
+          await p.evaluate(value=>window.callVoice(value),effect);
+          await p.waitForFunction(value=>window.voiceAck===value,effect);
+        }
         assert.equal(await p.evaluate(()=>window.submitted[0].readyState==='ended' &&
           window.audioTracks().every(t=>t!==window.inputs[0] && t!==window.submitted[0])),true);
       }
@@ -344,6 +359,41 @@ try {
     if (group) await command(page,{op:'editMask'});
     else await page.evaluate(()=>window.callMask(true));
     await page.locator('#mask-editor video').waitFor({state:'visible'});
+    const mask = label=>page.getByRole('button',{name:label,exact:true}).click();
+    const open = async ()=>{
+      if (group) await command(page,{op:'editMask'});
+      else await page.evaluate(()=>window.callMask(true));
+      await page.locator('#mask-editor video').waitFor({state:'visible'});
+    };
+    const checkBlack = whole=>page.waitForFunction(whole=>{
+      const v=document.querySelector('#self-view video');
+      const ctx=document.createElement('canvas').getContext('2d');
+      ctx.drawImage(v,0,0,100,100);
+      const centre=ctx.getImageData(42,42,16,16).data;
+      const all=ctx.getImageData(0,0,100,100).data;
+      const black=values=>values.every((val,i)=>i%4===3||val<10);
+      return window.scans>2 && black(centre) && black(all)===whole;
+    },whole);
+    await mask('Follow');
+    const bounds = await page.locator('#mask-editor canvas').boundingBox();
+    await page.mouse.move(bounds.x+bounds.width*.1,bounds.y+bounds.height*.2);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x+bounds.width*.4,bounds.y+bounds.height*.7,{steps:5});
+    await page.mouse.up();
+    await mask('Solid cover');
+    await checkBlack(false);
+    assert.equal(await page.evaluate(()=>window.mode.length===1 && Math.abs(window.mode[0][1]-.2)<.025),true);
+    await page.evaluate(()=>{window.missing=true;});
+    await checkBlack(true);
+    await open();
+    await page.evaluate(()=>{window.missing=false;});
+    await mask('Faces');
+    await mask('Solid cover');
+    await checkBlack(false);
+    assert.equal(await page.evaluate(()=>window.mode),'faces');
+    await page.evaluate(()=>{window.missing=true;});
+    await checkBlack(true);
+    await open();
     await page.getByRole('button',{name:'Whole frame'}).click();
     await page.getByRole('button',{name:'Solid cover'}).click();
     await page.waitForFunction(()=>{
@@ -360,6 +410,7 @@ try {
     }
     console.log('Passed '+(group?'three-way':'direct')+' call with camera masked before negotiation, editable cover and voice effect.');
   }
+  await checkConferenceProtection(browser,assets);
   assert.deepEqual(errors,[]);
 } finally {
   await browser.close();

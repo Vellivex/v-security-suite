@@ -38,6 +38,7 @@ internal fun MessengerNotificationOptions() {
     val context = LocalContext.current
     val app = context.applicationContext as MessengerApplication
     val prefs = app.alertPreferences
+    val hold = LocalHoldToRead.current
     val scope = rememberCoroutineScope()
     val revision by prefs.revision.collectAsStateWithLifecycle()
     var enabled by remember { mutableStateOf(false) }
@@ -68,21 +69,22 @@ internal fun MessengerNotificationOptions() {
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
         QuietHoursControl(prefs)
-        MessengerAlertSwitch("Show message text while unlocked", enabled && !appLocked, !appLocked) { value ->
+        MessengerAlertSwitch("Show message text while unlocked", enabled && !appLocked && !hold, !appLocked && !hold) { value ->
             scope.launch {
                 val ok = withContext(Dispatchers.IO) { prefs.setPreviews(value) }
                 error = if (ok) null else "Could not save notification previews."
             }
         }
-        Text(if (appLocked) "App Lock keeps message previews hidden." else
+        Text(if (hold) "Hold to read keeps previews hidden." else if (appLocked) "App Lock keeps message previews hidden." else
             "Text previews require a screen lock. Android notification history and connected devices may retain shown text.")
-        MessengerAlertSwitch("Reply from notifications", replies && enabled && !appLocked, enabled && !appLocked) { value ->
+        MessengerAlertSwitch("Reply from notifications", replies && enabled && !appLocked && !hold, enabled && !appLocked && !hold) { value ->
             scope.launch {
                 val ok = withContext(Dispatchers.IO) { prefs.setQuickReplies(value) }
                 error = if (ok) null else "Could not save notification replies."
             }
         }
         Text(when {
+            hold -> "Hold to read keeps replies inside Messenger."
             appLocked -> "App Lock keeps replies inside Messenger."
             !enabled -> "Turn on unlocked previews to use quick replies."
             else -> "Shows the sender’s name for eligible verified chats. Unlock your phone to reply. Apps with notification access may see or act on alerts."

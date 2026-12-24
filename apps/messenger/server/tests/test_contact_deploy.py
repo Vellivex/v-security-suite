@@ -61,8 +61,29 @@ class PilotFixture(unittest.TestCase):
         (self.source / "deploy").mkdir(parents=True)
         for name in op.COMPOSE:
             shutil.copy(op.STAGE / "deploy" / name, self.source / "deploy" / name)
+        # The historical contact installer only supports its original broker. Pin its
+        # test inputs to that revision where possible. Standalone source archives use
+        # the same isolated simulation as the legacy manager fixture below. Never
+        # change the operator's real acceptance list to include the new release.
+        legacy_stage = self.root / "legacy-stage"
+        legacy_stage.mkdir()
+        for name in ("vellivex_email_state.py", "vellivex_email_auth.py", "deploy/manage.py",
+                     "vellivex_contacts.py", "vellivex_contact_state.py"):
+            try:
+                staged = subprocess.check_output(
+                    ["git", "show", "33f214cef0806753c066db4d24b2da1ce9a0c7e6:apps/messenger/server/" + name],
+                    cwd=op.STAGE, stderr=subprocess.DEVNULL)
+            except (FileNotFoundError, subprocess.CalledProcessError):
+                staged = (op.STAGE / name).read_bytes()
+            destination = legacy_stage / name
+            destination.parent.mkdir(exist_ok=True)
+            destination.write_bytes(staged)
+        self.enterContext(patch.object(op, "STAGE", legacy_stage))
         for name in ("vellivex_email_state.py", "vellivex_email_auth.py"):
             original = (op.STAGE / name).read_bytes()
+            synthetic_archive = op.digest(original) != op.AFTER[name]
+            if synthetic_archive:
+                self.enterContext(patch.dict(op.AFTER, {name: op.digest(original)}))
             if name.endswith("state.py"):
                 original = original.replace(b"\nfrom vellivex_contact_state import ContactBook\n", b"")
                 original = original.replace(b"        self.contacts = ContactBook(self)\n", b"")
@@ -70,10 +91,13 @@ class PilotFixture(unittest.TestCase):
             else:
                 original = original.replace(b"        from vellivex_contacts import ContactDirectory\n", b"")
                 original = original.replace(b"        self.contacts = ContactDirectory(self)\n", b"")
-            self.assertEqual(op.digest(original), op.BEFORE[name])
+            if synthetic_archive:
+                self.enterContext(patch.dict(op.BEFORE, {name: op.digest(original)}))
+            else:
+                self.assertEqual(op.digest(original), op.BEFORE[name])
             (self.source / name).write_bytes(original)
         for name in op.UNCHANGED:
-            shutil.copy(op.STAGE / name, self.source / name)
+            shutil.copy(Path(__file__).resolve().parents[1] / name, self.source / name)
         self.enterContext(patch.dict(op.UNCHANGED, {"vellivex_erasure.py": op.file_hash(self.source / "vellivex_erasure.py")}))
         manager = legacy_manager()
         if op.digest(manager) != op.BEFORE["deploy/manage.py"]:

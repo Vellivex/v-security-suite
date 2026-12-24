@@ -7,11 +7,11 @@ window.VellivexVoiceSource = String.raw`// SPDX-License-Identifier: GPL-3.0-or-l
 // One instance per live track. The input is interleaved, normalized PCM.
 class MessengerVoicePitch {
   constructor(effect, rate, channels = 1) {
-    if (!["Lower", "Higher"].includes(effect) ||
+    if (!["Lower", "Higher", "Deep", "Bright"].includes(effect) ||
         !Number.isInteger(rate) || rate < 8000 || rate > 96000 ||
         (channels !== 1 && channels !== 2)) throw new Error("Unsupported voice effect")
     this.channels = channels
-    this.step = effect === "Lower" ? 4 : -5
+    this.step = {Lower:4, Higher:-5, Deep:7, Bright:-9}[effect]
     const half = Math.floor(rate * 16 / 1000)
     this.span = 2 * half * 20
     this.frames = 2 * half + 2

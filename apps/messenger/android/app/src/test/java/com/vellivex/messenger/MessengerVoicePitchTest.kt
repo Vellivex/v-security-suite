@@ -8,20 +8,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MessengerVoicePitchTest {
-    private val presets = listOf(MessengerVoiceEffect.Lower, MessengerVoiceEffect.Higher)
+    private val presets = MessengerVoiceEffect.entries.filter { it != MessengerVoiceEffect.Original }
     private fun note() = MessengerMediaDraft("Voice note.m4a", "audio/mp4",
         byteArrayOf(1, 2, 3), voice = true, durationMillis = 1_500)
 
     @Test fun pitchDirectionIsCorrectWithoutChangingTheFrameCount() {
         // A linear ramp makes the read-head speed measurable at the centre
         // of each crossfade window. No microphone or playback is involved.
-        for ((effect, centre, delta) in listOf(Triple(presets.first(), 1280, 26), Triple(presets.last(), 1024, 40))) {
+        for ((effect, centre, delta) in listOf(Triple(presets.first(), 1280, 26), Triple(MessengerVoiceEffect.Higher, 1024, 40))) {
             val samples = ShortArray(2000) { (it * 8 - 12000).toShort() }
             MessengerVoicePitch(effect, 8000, 1).use { it.process(samples) }
             assertEquals(0, samples.first().toInt())
             assertTrue(abs(samples[centre + 2] - samples[centre - 2] - delta) <= 1)
             assertEquals(2000, samples.size)
         }
+    }
+
+    @Test fun allPresetRatesAreDistinctAndRetainOlderSettings() {
+        assertEquals(4, presets.size)
+        assertEquals(setOf(4, -5, 7, -9), presets.map { it.delayTicks }.toSet())
+        for (effect in presets) assertEquals(effect, storedEffect(effect.name))
+        assertThrows(IllegalArgumentException::class.java) { storedEffect("unknown") }
+        val outputs = presets.map { effect ->
+            val data = ShortArray(4096) { ((it * 27 % 5000) - 2500).toShort() }
+            MessengerVoicePitch(effect, 16000, 1).use { it.process(data) }
+            data.toList()
+        }
+        assertEquals(presets.size, outputs.distinct().size)
     }
 
     @Test fun processingIsStableAcrossCodecBoundariesAndNeverMixesChannels() {

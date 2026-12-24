@@ -88,7 +88,7 @@ internal fun MessengerNearbyScreen(onClose: () -> Unit, setupLock: () -> Unit, r
                         else -> "You · Queued, receipt pending"
                     }
                     Text(speaker, style = MaterialTheme.typography.labelMedium)
-                    Text(message.text)
+                    HeldMessage(message.text) { Text(message.text) }
                 }
                 OutlinedTextField(value = draft, onValueChange = { if (it.length <= nearbyTextLimit) draft = it },
                     modifier = Modifier.fillMaxWidth(), label = { Text("Nearby message") }, maxLines = 4)
@@ -102,5 +102,7 @@ internal fun MessengerNearbyScreen(onClose: () -> Unit, setupLock: () -> Unit, r
 
 @Composable
 private fun NearbyFingerprint(value: String) {
-    SelectionContainer { Text(value.chunked(8).joinToString("  "), fontFamily = FontFamily.Monospace) }
+    PrivateClipboardProvider {
+        SelectionContainer { Text(value.chunked(8).joinToString("  "), fontFamily = FontFamily.Monospace) }
+    }
 }

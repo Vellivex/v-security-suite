@@ -887,7 +887,9 @@ private fun ColumnScope.HistoryBrowser(
                                 style = MaterialTheme.typography.labelSmall)
                             if (message.body.isNotEmpty()) StyledChatText(message.body)
                             message.attachment?.let { attachment ->
-                                TextButton(onClick = { selected = message }) { Text(safeMediaName(attachment.name)) }
+                                TextButton(onClick = { selected = message }) {
+                                    Text(if (LocalHoldToRead.current) "Open attachment" else safeMediaName(attachment.name))
+                                }
                             }
                             RestoredChatControls(state, room, message, roomId == null, access != null, limit = {
                                 roomId = room.id

@@ -266,22 +266,33 @@ def remote_records(api, price):
 def verify_accounts(stack, directory, records):
     if not records:
         return
+    from vellivex_profile_state import verified_profiles
+    secret = bytes.fromhex(private_read(directory / "identity-secret"))
+    profiles = verified_profiles(directory, secret)
     # Only local opaque Matrix IDs are read. An account missing from the restored snapshot needs review.
     response = stack.compose("exec", "-T", "database", "psql", "-U", "postgres", "-d", "messenger", "-XAt",
                              "-v", "ON_ERROR_STOP=1", "-c", "SELECT name FROM users WHERE deactivated=0",
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    secret = bytes.fromhex(private_read(directory / "identity-secret"))
     domain = ":" + stack.meta["domain"]
     def binding(user):
         return hmac.digest(secret, b"billing-v1\0" + user.encode("utf-8"), "sha256").hex()
     accounts = {binding(user) for user in response.stdout.decode("utf-8").splitlines()
                 if user.startswith("@") and user.endswith(domain)}
+    originals = {current: root for root, (_, current, _) in profiles.items()}
+    for root, (_, current, _) in profiles.items():
+        active = binding("@" + current + domain)
+        original = binding("@" + root + domain)
+        if original in accounts:
+            raise ValueError("A retired billing profile is active on the Matrix server")
+        if active in accounts:
+            accounts.remove(active)
+            accounts.add(original)
     # A pending closure has already deactivated Matrix before asking Stripe to stop billing.
     journal = directory / "email.sqlite"
     with contextlib.closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
         for localpart, state in db.execute("SELECT localpart,state FROM erasure_authorizations "
                                            "WHERE state IN ('complete','pending')"):
-            account = binding("@" + localpart + domain)
+            account = binding("@" + originals.get(localpart, localpart) + domain)
             if state == "pending":
                 accounts.add(account)
             else:

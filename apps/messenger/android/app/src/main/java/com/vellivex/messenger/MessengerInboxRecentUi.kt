@@ -34,7 +34,7 @@ internal fun rememberInboxRecent(state: MessengerState, inbox: InboxController?)
         state.selectedRoomId != null) return emptyMap()
     val repository = inbox.repository
     val owner = inbox.owner
-    val showText = !inbox.previewsHidden
+    val showText = !LocalHoldToRead.current && !inbox.previewsHidden
     val safety by repository.blockSync.collectAsStateWithLifecycle()
     val rows = remember(inbox, safety.revision, showText) { mutableStateMapOf<String, InboxRecent>() }
     val context = LocalContext.current
@@ -134,6 +134,7 @@ internal fun rememberInboxRecent(state: MessengerState, inbox: InboxController?)
 
 @Composable
 internal fun InboxRecentText(recent: InboxRecent, bright: Boolean) {
+    if (LocalHoldToRead.current) return
     val text = recent.line ?: return
     Text(buildAnnotatedString {
         recent.author?.let { author ->

@@ -253,7 +253,7 @@ class MessengerBackgroundSyncService : Service() {
     }
 
     private fun canRing(account: String, room: String): Boolean =
-        messenger.calls.current == null && !messenger.calls.groupCallActive &&
+        !messenger.emergency.lock.quietUntilPin && messenger.calls.current == null && !messenger.calls.groupCallActive &&
             messenger.alertPreferences.enabled.value && !messenger.emergency.phase().blocksMessenger &&
             repository.alertSync.value != AlertSyncHealth.AuthRejected &&
             messenger.alertPreferences.callsAllowedNow() && !messenger.alertPreferences.isMuted(account, room) &&
@@ -423,7 +423,10 @@ class MessengerBackgroundSyncService : Service() {
             return
         }
         try {
+            if (id != SYNC_STATUS_NOTIFICATION_ID && messenger.emergency.lock.quietUntilPin) return
             notifications.notify(id, notification)
+            // A concurrent manual lock may have just removed all posted alerts.
+            if (id != SYNC_STATUS_NOTIFICATION_ID && messenger.emergency.lock.quietUntilPin) notifications.cancel(id)
         } catch (_: SecurityException) {
             // Permission can be withdrawn between the check and posting.
             stopSelf()

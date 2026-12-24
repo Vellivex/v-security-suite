@@ -96,4 +96,33 @@ class MessengerStartFreshTest {
         assertEquals(2, op.reconciled)
         assertEquals(1, op.submitted)
     }
+
+    @Test fun keepingEmailRequiresExplicitCapabilityAndNoEmergencyGrant() {
+        fun check(available: Boolean, phase: ErasurePhase) = requireFreshClosure(
+            FreshProfileChoice.KeepEmail, owner, ready, false, true, true, phase, available)
+        assertThrows(MessengerFailure::class.java) { check(false, ErasurePhase.Off) }
+        for (phase in ErasurePhase.values().filter { it != ErasurePhase.Off }) {
+            assertThrows(MessengerFailure::class.java) { check(true, phase) }
+        }
+        check(true, ErasurePhase.Off)
+    }
+
+    @Test fun replacementConsentCannotReachTheWrongActionOrProfile() {
+        val replacement = request.copy(action = PROFILE_REPLACEMENT)
+        var sent = 0
+        fun confirm(draft: ErasureTicket, available: Boolean = true, consent: Boolean = true,
+            choice: FreshProfileChoice = FreshProfileChoice.KeepEmail, pin: Boolean = true) {
+            confirmFreshClosure(choice, owner, "challenge", "54182331", "412208", true, consent,
+                {}, { draft }, { pin }, { false }, available) { _, _, _ -> sent++ }
+        }
+        assertThrows(MessengerFailure::class.java) { confirm(request) }
+        assertThrows(MessengerFailure::class.java) { confirm(replacement.copy(userId = "@other:example.test")) }
+        assertThrows(MessengerFailure::class.java) { confirm(replacement, false) }
+        assertThrows(MessengerFailure::class.java) { confirm(replacement, consent = false) }
+        assertThrows(MessengerFailure::class.java) { confirm(replacement, choice = FreshProfileChoice.NewEmail) }
+        assertThrows(MessengerFailure::class.java) { confirm(replacement, pin = false) }
+        assertEquals(0, sent)
+        confirm(replacement)
+        assertEquals(1, sent)
+    }
 }

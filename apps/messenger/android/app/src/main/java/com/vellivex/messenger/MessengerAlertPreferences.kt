@@ -125,7 +125,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     @Volatile private var replyFailed = false
     @Volatile private var scheduleFailed = false
     val previews: Boolean get() = !previewFailed && try {
-        store.getBoolean("preview_unlocked", false)
+        !store.getBoolean(HOLD_TO_READ, false) && store.getBoolean("preview_unlocked", false)
     } catch (_: Exception) { false }
 
     val quickReplies: Boolean get() = !replyFailed && previews && try {

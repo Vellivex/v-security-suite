@@ -106,7 +106,9 @@ internal fun VxTheme(content: @Composable () -> Unit) {
         androidx.compose.runtime.CompositionLocalProvider(
             LocalContentColor provides MaterialTheme.colorScheme.onBackground,
         ) {
-            InterceptPlatformTextInput(interceptor = messengerKeyboard, content = content)
+            MessengerPrivacyProvider {
+                InterceptPlatformTextInput(interceptor = messengerKeyboard, content = content)
+            }
         }
     }
 }

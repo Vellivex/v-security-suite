@@ -89,7 +89,7 @@ async function handle(cmd){
     }
     case 'start': {
       if(!seat.ready||mesh)throw Error();
-      if(!['Original','Lower','Higher'].includes(cmd.voiceEffect))return voiceFailure();
+      if(!['Original','Lower','Higher','Deep','Bright'].includes(cmd.voiceEffect))return voiceFailure();
       if(typeof cmd.maskOnStart!=='boolean'||cmd.maskOnStart&&!video)return maskFailure();
       mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,frameProtection,reduceVideo:cmd.reduceVideo===true,onSpeaker:index=>host.activeSpeaker(index),
         voiceEffect:cmd.voiceEffect,onVoiceFailure:voiceFailure,

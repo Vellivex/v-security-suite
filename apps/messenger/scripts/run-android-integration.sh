@@ -443,6 +443,7 @@ run_incoming_call() {
 
 run_hardened_tests() {
   run_instrumentation MessengerSecureKeyboardTest || return 1
+  run_instrumentation MessengerPrivacyDeviceTest || return 1
   run_instrumentation MessengerVideoCompressionTest || return 1
   local kdir="$messenger_dir/android/keyboard/build/outputs/apk" klog="$evidence_dir/KeyboardPrivacyTest.log"
   "${adb[@]}" install -t "$kdir/debug/keyboard-debug.apk" || return 1
@@ -454,6 +455,9 @@ run_hardened_tests() {
     grep -Fqx 'INSTRUMENTATION_CODE: -1' "$klog" &&
     grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$klog" &&
     ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$klog" || return 1
+  # Exercise both creation and teardown on repeated independent instrumentation runs.
+  run_instrumentation MessengerVaultUiTest || return 1
+  cp "$evidence_dir/MessengerVaultUiTest.log" "$evidence_dir/VaultFirstPass.log" || return 1
   run_instrumentation MessengerVaultUiTest || return 1
   run_instrumentation MessengerVaultInteropTest || return 1
   run_instrumentation MessengerToolProfileTest || return 1

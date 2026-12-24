@@ -139,6 +139,7 @@ class EmailState:
                  ip_hour_limit=6, email_hour_limit=3, day_limit=50, month_limit=None, now=time.time):
         self.database = database
         self.contacts = ContactBook(self)
+        self.profiles = None
         self.otp_secret = otp_secret
         self.identity_secret = identity_secret
         self.ip_hour_limit = ip_hour_limit
@@ -223,6 +224,10 @@ class EmailState:
         return hmac.digest(self.otp_secret, purpose.encode("ascii") + b"\0" + value, hashlib.sha256)
 
     def localpart_for(self, email: str) -> str:
+        root = self.original_localpart(email)
+        return root if self.profiles is None else self.profiles.current(root)
+
+    def original_localpart(self, email: str) -> str:
         identity = hmac.digest(self.identity_secret, b"matrix-localpart-v1\0" + email.encode("ascii"), hashlib.sha256)
         return "vx_" + identity.hex()[:32]
 
@@ -253,7 +258,9 @@ class EmailState:
         return next_expiry + period - now
 
     def issue(self, email: str, client_address: str, purpose="login", device_id=None) -> Challenge:
-        if purpose not in ("login", "device_logout", *ERASURE_ACTIONS) or (purpose != "login" and not device_id):
+        replacement = self.profiles is not None and purpose == "replace_v1"
+        if ((not replacement and purpose not in ("login", "device_logout", *ERASURE_ACTIONS)) or
+                (purpose != "login" and not device_id)):
             raise ValueError("Invalid challenge purpose")
         now = int(self.now())
         email_bytes = email.encode("ascii")
@@ -261,6 +268,8 @@ class EmailState:
         ip_hash = self._digest("request-address-v1", client_address.encode("utf-8"))
         localpart = self.localpart_for(email)
         domain = "device-logout-v1" if purpose == "device_logout" else "erasure-device-v1"
+        if replacement:
+            domain = "replace-device-v1"
         device_hash = self._digest(domain, device_id.encode()) if device_id else None
         challenge = Challenge(secrets.token_urlsafe(32), f"{secrets.randbelow(100_000_000):08}", now + CODE_TTL, purpose)
         with closing(self._connect()) as db, db:
@@ -289,6 +298,9 @@ class EmailState:
             ):
                 db.commit()
                 raise RateLimited
+            if replacement:
+                db.execute("""UPDATE challenges SET state='retired' WHERE localpart=? AND purpose='replace_v1'
+                              AND state IN ('pending','ready')""", (localpart,))
             if purpose in CLOSURE_ACTIONS:
                 # Switching scope from this device must invalidate its older code
                 # before the client replaces that request's recovery receipt.
@@ -359,8 +371,9 @@ class EmailState:
                        ("used" if ok else "ready", challenge))
             return ok
 
-    @staticmethod
-    def _closed(db, localpart):
+    def _closed(self, db, localpart):
+        if self.profiles is not None and self.profiles.frozen(db, localpart):
+            return True
         return db.execute(
             "SELECT 1 FROM erasure_authorizations WHERE localpart=? AND state IN ('pending','complete')",
             (localpart,),
@@ -406,6 +419,8 @@ class EmailState:
                 return None
             db.execute("UPDATE challenges SET attempts=attempts+1 WHERE id=?", (challenge,))
             if not valid_code:
+                return None
+            if digest and self.profiles is not None and self.profiles.has_receipt(db, digest):
                 return None
             if digest and db.execute(
                 "SELECT 1 FROM erasure_authorizations WHERE credential_hash=? AND localpart<>?", (digest, localpart),
@@ -548,7 +563,15 @@ class EmailState:
             db.execute("DELETE FROM view_once_receipts WHERE owner=?", (self._view_owner(localpart),))
             db.execute("UPDATE erasure_authorizations SET state='complete', retry_at=0 WHERE localpart=? AND state='pending'", (localpart,))
 
+    def has_profile_ledger(self):
+        with closing(self._connect()) as db:
+            return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_replacements'").fetchone())
+
     def export_closures(self):
+        if self.has_profile_ledger() and self.profiles is None:
+            raise ValueError("Profile migration requires a consistent full backup and its trusted checkpoint")
+        if self.profiles is not None:
+            self.profiles.checkpoint()
         with closing(self._connect()) as db:
             records = []
             for localpart, digest, status, previous, uploads in db.execute(

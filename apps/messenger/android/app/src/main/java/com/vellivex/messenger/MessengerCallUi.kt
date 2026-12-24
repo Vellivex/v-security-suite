@@ -683,7 +683,7 @@ private fun InCallVoice(call: MessengerActiveCall) {
         Text(if (call.changingVoice) "Changing voice…" else "Voice · " + call.voice.name, color = CallColors.sky)
     }
     if (choosing) AlertDialog(onDismissRequest = { choosing = false },title = { Text("Voice for this call") },
-        text = { Column {
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
             Text("Original shares your unaltered voice. Effects can still be recognisable.")
             for (effect in MessengerVoiceEffect.entries) TextButton(onClick = {
                 choosing = false

@@ -43,6 +43,9 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
     var revision by remember(owner) { mutableIntStateOf(0) }
     val retry = retrySeconds(lock, revision)
     val selected = choice
+    val replacing = selected == FreshProfileChoice.KeepEmail
+    var replacementAvailable by remember(owner, selected) { mutableStateOf(false) }
+    val codeLabel = if (replacing) "Replacement code" else "Deletion code"
 
     fun clearConfirmation() {
         pin = ""
@@ -68,7 +71,7 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
                 work {
                     requireFreshClosure(selected, owner, app.repository.state.value,
                         app.calls.current != null || app.calls.groupCallActive, access.validUntil(owner) != null,
-                        lock.enabled && !lock.emergencyPending, emergency.phase())
+                        lock.enabled && !lock.emergencyPending, emergency.phase(), replacementAvailable)
                     job.ensureActive()
                     if (generation.get() != request) throw MessengerFailure("Reopen Start fresh to continue.")
                 }
@@ -80,13 +83,27 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
     }
 
     LaunchedEffect(selected) {
-        if (selected == FreshProfileChoice.NewEmail) perform { checkReady ->
+        if (selected != null) perform { checkReady ->
+            if (replacing) {
+                if (emergency.phase() != ErasurePhase.Off)
+                    throw MessengerFailure("Finish or turn off emergency deletion before replacing your profile.")
+                replacementAvailable = withContext(Dispatchers.IO) { journal.profileReplacementAvailable(owner) }
+                if (!replacementAvailable) return@perform
+            }
             challenge = withContext(Dispatchers.IO) {
                 checkReady()
                 val draft = journal.voluntarySetup(owner)
-                if (draft != null && draft.action != "close")
-                    throw MessengerFailure("Review the existing upload deletion request under Delete Messenger account.")
-                draft?.challenge.orEmpty()
+                when {
+                    draft == null -> ""
+                    draft.action == (if (replacing) PROFILE_REPLACEMENT else "close") -> draft.challenge
+                    draft.submitted && journal.reconcileVoluntaryClosure() -> {
+                        emergency.resumePending()
+                        ""
+                    }
+                    draft.action == "close_with_uploads" ->
+                        throw MessengerFailure("Review the existing upload deletion request under Delete Messenger account.")
+                    else -> ""
+                }
             }
         }
     }
@@ -98,25 +115,31 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
             Text(owner)
             if (selected == null) {
                 OutlinedButton(onClick = { choice = FreshProfileChoice.KeepEmail }) { Text("Keep email and Hardened") }
-                Text("Unavailable on this service. See why before deciding.")
+                Text("Check whether your service supports a fresh profile. Keeping your email lets the service link both identities.")
                 OutlinedButton(onClick = { choice = FreshProfileChoice.NewEmail }) { Text("Use a new email and identity") }
                 Text("This closes the old account permanently and ends Hardened access. Have a different, unused email ready.")
-            } else if (selected == FreshProfileChoice.KeepEmail) {
-                Text("Keeping your email would let the service link both identities. This service cannot yet replace your profile and keys while preserving your subscription or free access.")
-                Text("Your account stays unchanged. Closing it would prevent reuse of this email.")
+            } else if (replacing && !replacementAvailable) {
+                if (!busy && error == null) Text("Keeping this email is unavailable for this account. Your profile stays unchanged.")
+                Text("Closing this account would prevent reuse of this email.")
             } else {
-                Text("Closing this account signs out every device, clears Messenger on this phone and ends this account’s subscription or free Hardened access. You cannot undo this or reuse this email.")
+                if (replacing) {
+                    Text("Replacing this profile permanently signs out all devices and clears Messenger on this phone. Chats, groups, private links and old keys do not transfer.")
+                    Text("Your billing or free access stays with the same email. The service can link both profiles. This does not cancel a subscription.")
+                    Text("After confirmation, verify this email again and set up fresh keys. Contacts need to verify your new identity.")
+                } else {
+                    Text("Closing this account signs out every device, clears Messenger on this phone and ends this account’s subscription or free Hardened access. You cannot undo this or reuse this email.")
+                    Text("When closure is confirmed, verify a new, unused email and set up fresh keys. A new account is subject to availability. Using an existing account’s email signs you into that account.")
+                }
                 Text("Save anything you need first. Other devices, recipients, server uploads and backups may keep copies.")
-                Text("When closure is confirmed, verify a new, unused email and set up fresh keys. A new account is subject to availability. Using an existing account’s email signs you into that account.")
                 if (challenge.isEmpty()) {
                     OutlinedTextField(email, { email = it.take(254) }, enabled = !busy,
                         label = { Text("Current account email") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), singleLine = true)
                 } else {
-                    Text("Enter the deletion code sent to your current address. You can return here after checking your email.")
-                    if (!secureSecretField("Deletion code", code, { code = it }, !busy, 8, numeric = true)) {
+                    Text("Enter the email code sent to your current address. You can return here after checking your email.")
+                    if (!secureSecretField(codeLabel, code, { code = it }, !busy, 8, numeric = true)) {
                         OutlinedTextField(code, { if (it.length <= 8 && it.all { c -> c in '0'..'9' }) code = it },
-                            label = { Text("Deletion code") }, enabled = !busy, singleLine = true,
+                            label = { Text(codeLabel) }, enabled = !busy, singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                             visualTransformation = PasswordVisualTransformation())
                     }
@@ -124,11 +147,11 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
                     if (retry > 0L) PinMessage("Try your PIN again in $retry seconds.")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(reviewed, onCheckedChange = { reviewed = it }, enabled = !busy)
-                        Text("I saved what I need and have a different, unused email.")
+                        Text(if (replacing) "I saved what I need and understand that both profiles are linked." else "I saved what I need and have a different, unused email.")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(consent, onCheckedChange = { consent = it }, enabled = !busy)
-                        Text("I agree to permanently close this account and lose Hardened access.")
+                        Text(if (replacing) "I agree to permanently retire this profile and keep my email and billing." else "I agree to permanently close this account and lose Hardened access.")
                     }
                     TextButton(onClick = { challenge = ""; clearConfirmation(); error = null }, enabled = !busy) {
                         Text("Request another code")
@@ -139,25 +162,26 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
             error?.let { PinMessage(it) }
         } },
         confirmButton = {
-            if (selected == FreshProfileChoice.NewEmail) {
+            if (selected == FreshProfileChoice.NewEmail || (replacing && replacementAvailable)) {
                 if (challenge.isEmpty()) TextButton(enabled = !busy && isValidMessengerEmail(email.trim()), onClick = {
                     val address = email.trim()
                     perform { checkReady ->
                         challenge = withContext(Dispatchers.IO) {
                             checkReady()
                             val saved = journal.voluntarySetup(owner)
-                            if (saved != null && saved.action != "close")
+                            if (saved?.action == "close_with_uploads")
                                 throw MessengerFailure("Review the existing request under Delete Messenger account.")
                             if (saved?.submitted == true && journal.reconcileVoluntaryClosure()) {
                                 emergency.resumePending()
                                 ""
                             } else {
                                 checkReady()
-                                journal.requestVoluntaryClosure(owner, address)
+                                if (replacing) journal.requestProfileReplacement(owner, address)
+                                else journal.requestVoluntaryClosure(owner, address)
                             }
                         }
                     }
-                }) { Text("Email deletion code") }
+                }) { Text(if (replacing) "Email replacement code" else "Email deletion code") }
                 else TextButton(enabled = !busy && reviewed && consent && code.length == 8 && pin.length == 6 &&
                     retry == 0L, onClick = {
                     val currentChallenge = challenge
@@ -170,11 +194,14 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
                         withContext(Dispatchers.IO) {
                             confirmFreshClosure(selected, owner, currentChallenge, suppliedCode, suppliedPin, saved, agreed,
                                 checkReady, { journal.voluntarySetup(owner) }, lock::verify,
-                                journal::reconcileVoluntaryClosure, journal::confirmVoluntaryClosure)
+                                journal::reconcileVoluntaryClosure, replacementAvailable) { user, id, value ->
+                                if (replacing) journal.confirmProfileReplacement(user, id, value)
+                                else journal.confirmVoluntaryClosure(user, id, value)
+                            }
                             emergency.resumePending()
                         }
                     }
-                }) { Text("Permanently close and start fresh") }
+                }) { Text(if (replacing) "Replace profile permanently" else "Permanently close and start fresh") }
             }
         }, dismissButton = { TextButton(enabled = !busy, onClick = {
             if (selected == null) close() else {

@@ -186,7 +186,7 @@ private fun EarlierBubble(row: EarlierText, owner: String) {
     Surface(color = VxRaised, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text(if (row.sender == owner) "You" else row.sender, color = VxBlue, style = MaterialTheme.typography.bodySmall)
-            Text(row.line.text, color = VxWhite)
+            HeldMessage(row.line.text) { Text(row.line.text, color = VxWhite) }
         }
     }
 }

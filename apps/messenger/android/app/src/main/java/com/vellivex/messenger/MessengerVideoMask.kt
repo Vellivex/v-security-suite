@@ -9,7 +9,7 @@ internal const val MAX_VIDEO_MASKS = 12
 // Coordinates are relative to the upright, fully displayed picture. Never
 // put coordinates, an unmodified thumbnail or an edit list in the output.
 internal class VideoMask(val left: Double, val top: Double, val right: Double, val bottom: Double,
-    val cover: Boolean) {
+    val cover: Boolean, val movement: MaskMovement = MaskMovement.Fixed) {
     init {
         require(left in 0.0..1.0 && top in 0.0..1.0 && right in 0.0..1.0 && bottom in 0.0..1.0 &&
             left < right && top < bottom)

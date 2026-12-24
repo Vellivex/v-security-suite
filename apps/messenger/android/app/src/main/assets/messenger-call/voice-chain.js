@@ -3,9 +3,9 @@
 
 // Local microphone input only. Never hand a caller the original track as
 // a recovery path. Each application owns, mutes and stops its input clone.
-window.VellivexVoiceChain = async (original, effect, muted, failed) => {
+window.VellivexVoiceChain = async (original, effect, muted, failed, packagedModule) => {
   if (original.kind !== 'audio' || original.readyState !== 'live' ||
-      !['Lower','Higher'].includes(effect) || typeof failed !== 'function') throw Error();
+      !['Lower','Higher','Deep','Bright'].includes(effect) || typeof failed !== 'function') throw Error();
   const input = original.clone();
   let context, node, source, output, track, closed = false;
   function close() {
@@ -33,10 +33,14 @@ window.VellivexVoiceChain = async (original, effect, muted, failed) => {
     input.enabled = !muted;
     input.onended = failure;
     context = new AudioContext({latencyHint:'interactive'});
-    if (!window.VellivexVoiceSource) throw Error();
-    const url = URL.createObjectURL(new Blob([window.VellivexVoiceSource],{type:'application/javascript'}));
-    try { await context.audioWorklet.addModule(url); }
-    finally { URL.revokeObjectURL(url); }
+    if (packagedModule === '/element-call/vellivex-voice-processor.js') {
+      await context.audioWorklet.addModule(packagedModule);
+    } else {
+      if (!window.VellivexVoiceSource || packagedModule !== undefined) throw Error();
+      const url = URL.createObjectURL(new Blob([window.VellivexVoiceSource],{type:'application/javascript'}));
+      try { await context.audioWorklet.addModule(url); }
+      finally { URL.revokeObjectURL(url); }
+    }
     if (closed) throw Error();
     source = context.createMediaStreamSource(new MediaStream([input]));
     node = new AudioWorkletNode(context,'vellivex-pitch',{

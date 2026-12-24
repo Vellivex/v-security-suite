@@ -38,23 +38,25 @@ internal fun StyledChatText(raw: String, formatted: Boolean = true) {
         if (formatted) parseChatDisplay(raw, reveal) else ChatDisplay(raw, emptyList())
     }
     if (display.spans.isEmpty()) {
-        Text(display.text, fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp)
+        HeldMessage(raw) { Text(display.text, fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp) }
         return
     }
     val accent = MaterialTheme.colorScheme.primary
-    Text(buildAnnotatedString {
-        append(display.text)
-        for (span in display.spans) {
-            val style = when (span.style) {
-                ChatStyle.Bold -> SpanStyle(fontWeight = FontWeight.Bold)
-                ChatStyle.Italic -> SpanStyle(fontStyle = FontStyle.Italic)
-                ChatStyle.Mono -> SpanStyle(fontFamily = FontFamily.Monospace)
-                ChatStyle.Strike -> SpanStyle(textDecoration = TextDecoration.LineThrough)
-                ChatStyle.Spoiler -> SpanStyle(color = accent, fontWeight = FontWeight.Medium)
+    HeldMessage(raw) {
+        Text(buildAnnotatedString {
+            append(display.text)
+            for (span in display.spans) {
+                val style = when (span.style) {
+                    ChatStyle.Bold -> SpanStyle(fontWeight = FontWeight.Bold)
+                    ChatStyle.Italic -> SpanStyle(fontStyle = FontStyle.Italic)
+                    ChatStyle.Mono -> SpanStyle(fontFamily = FontFamily.Monospace)
+                    ChatStyle.Strike -> SpanStyle(textDecoration = TextDecoration.LineThrough)
+                    ChatStyle.Spoiler -> SpanStyle(color = accent, fontWeight = FontWeight.Medium)
+                }
+                addStyle(style, span.start, span.end)
             }
-            addStyle(style, span.start, span.end)
-        }
-    }, fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp)
+        }, fontSize = size.fontSp.sp, lineHeight = size.lineSp.sp)
+    }
     if (display.spans.any { it.style == ChatStyle.Spoiler })
         TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "Hide spoilers" else "Reveal spoilers") }
 }
@@ -65,8 +67,10 @@ internal fun ChatFormattingDialog(draft: String, close: () -> Unit, save: (Strin
     AlertDialog(onDismissRequest = close, title = { Text("Format text") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             Text("Select text, then choose a style. Earlier apps display the text and formatting marks, including spoilers.")
-            OutlinedTextField(value, { if (it.text.encodeToByteArray().size <= 4096) value = it },
-                label = { Text("Message text") }, maxLines = 5, modifier = Modifier.fillMaxWidth())
+            PrivateClipboardProvider {
+                OutlinedTextField(value, { if (it.text.encodeToByteArray().size <= 4096) value = it },
+                    label = { Text("Message text") }, maxLines = 5, modifier = Modifier.fillMaxWidth())
+            }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 for (style in ChatStyle.entries) {
                     val lo = value.selection.min
@@ -113,7 +117,7 @@ internal fun PinnedChatMessages(messages: List<MessengerMessage>, scroll: (Int) 
     val current = pins[index]
     Row(Modifier.fillMaxWidth()) {
         TextButton(modifier = Modifier.weight(1f), onClick = { scroll(current.index) }) {
-            Text("Pinned · " + replySummary(current.value), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(if (LocalHoldToRead.current) "Pinned message" else "Pinned · " + replySummary(current.value), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (pins.size > 1) TextButton(onClick = { index = (index + 1) % pins.size }) {
             Text("${index + 1} of ${pins.size} ›")
@@ -131,7 +135,7 @@ internal fun PinHistoryDialog(state: MessengerState, actions: MessengerChatActio
             if (pins.isEmpty()) Text("No pins in the loaded history.")
             for ((index, message) in pins) {
                 TextButton(onClick = { scroll(index) }) {
-                    Text(replySummary(message), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(if (LocalHoldToRead.current) "Pinned message" else replySummary(message), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (more) TextButton(enabled = !loading && !state.busy, onClick = {

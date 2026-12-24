@@ -402,16 +402,18 @@ private fun SealedThread(view: PrivateView, name: String, checked: Boolean, time
                     TextButton(onClick = { choose(PrivateAction.Discard) }) { Text("Discard") }
                 }
             } else {
-                OutlinedTextField(value = draft, onValueChange = { if (it.length <= 8192) edit(it) },
-                    label = { Text("Sealed text") }, enabled = allowed, modifier = Modifier.fillMaxWidth(),
-                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                    isError = invalid, maxLines = 5, supportingText = {
-                        Text(when {
-                            packageText -> "Text only. Remove the transfer link."
-                            bytes > 4096 -> "Too long. Use at most 4096 bytes."
-                            else -> "Drafts clear on exit. No ordinary copy is sent."
+                PrivateClipboardProvider {
+                    OutlinedTextField(value = draft, onValueChange = { if (it.length <= 8192) edit(it) },
+                        label = { Text("Sealed text") }, enabled = allowed, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                        isError = invalid, maxLines = 5, supportingText = {
+                            Text(when {
+                                packageText -> "Text only. Remove the transfer link."
+                                bytes > 4096 -> "Too long. Use at most 4096 bytes."
+                                else -> "Drafts clear on exit. No ordinary copy is sent."
+                            })
                         })
-                    })
+                }
                 Button(onClick = { choose(PrivateAction.Send) }, enabled = allowed && draft.isNotBlank() && !invalid) {
                     Text("Send sealed text")
                 }
@@ -430,7 +432,7 @@ private fun SealedThread(view: PrivateView, name: String, checked: Boolean, time
                     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(if (line.own) "You" else name, color = VxBlue, fontWeight = FontWeight.SemiBold)
                         val id = line.coveredId
-                        if (id == null) Text(line.text) else {
+                        if (id == null) HeldMessage(line.text) { Text(line.text) } else {
                             // LazyColumn may precompose items outside the actual viewport.
                             // Only start an after-reading countdown once the row is in view.
                             val visible = remember(list,id) {
@@ -478,5 +480,6 @@ private fun SealedReader(viewer: OpenedLocalText, finish: () -> Unit) {
         style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
     LinearProgressIndicator(progress = { remaining.toFloat() / viewer.duration }, modifier = Modifier.fillMaxWidth())
     Button(onClick = finish) { Text("Close and hide") }
-    Text(body, modifier = Modifier.verticalScroll(rememberScrollState()))
+    if (LocalHoldToRead.current) HeldMessage(viewer) { Text(body) }
+    else Text(body, modifier = Modifier.verticalScroll(rememberScrollState()))
 }

@@ -165,6 +165,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     @Volatile private var cameraAllowed = video && !audioOnly
     private var rendererGone = false
     @Volatile private var closed = false
+    private val movingMasks = CallMaskTracking()
 
     @Keep
     private inner class Bridge(private val app: Context) {
@@ -172,6 +173,8 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         // trail completion of the initial permission request on the renderer thread.
         @JavascriptInterface fun canCaptureCamera(): Boolean =
             !closed && started && cameraAllowed && callScreenUnlocked(app)
+        @JavascriptInterface fun trackMask(width: Int, height: Int, setup: String, luma: String): String =
+            if (setup == "clear" || canCaptureCamera()) movingMasks.process(width,height,setup,luma) else ""
         @JavascriptInterface fun toggleVideoControls() {
             handler.post { if (video && !closed && started) overlay.tap() }
         }
@@ -363,6 +366,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         if (closed) return
         closed = true
         cameraAllowed = false
+        movingMasks.close()
         ready.cancel()
         outgoing.close()
         if (Looper.myLooper() === handler.looper) destroyView() else handler.post { destroyView() }

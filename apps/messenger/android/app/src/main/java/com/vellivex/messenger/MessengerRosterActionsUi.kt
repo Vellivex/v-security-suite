@@ -65,7 +65,7 @@ internal fun RosterQuote(post: PrivateRosterMessage, owner: String) {
         Text(if (post.sender == owner) "Reply to you" else "Reply to " + post.sender,
             style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(if (isProtectedMediaContent(post.content)) "Attachment" else post.content.optString("body"),
+        Text(if (LocalHoldToRead.current) "Reply preview hidden" else if (isProtectedMediaContent(post.content)) "Attachment" else post.content.optString("body"),
             maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
     }
 }

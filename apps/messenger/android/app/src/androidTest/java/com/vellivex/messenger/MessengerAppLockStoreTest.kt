@@ -27,6 +27,71 @@ class MessengerAppLockStoreTest {
         KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(keyAlias) }
     }
 
+    @Test fun coverIsNeverASettingsPinAndCannotBeAnErasurePin() {
+        assertTrue(store().enroll(NORMAL))
+        assertTrue(store().setBiometricEnabled(NORMAL, true))
+        assertTrue(store().setAllowCallAnswer(NORMAL, true))
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        assertFalse(store().setCoverPin(NORMAL, NORMAL, NORMAL))
+        assertFalse(store().setCoverPin(NORMAL, EMERGENCY, EMERGENCY))
+        assertFalse(store().setCoverPin(NORMAL, OTHER, NORMAL))
+        assertTrue(store().setCoverPin(NORMAL, OTHER, OTHER))
+        assertFalse(store().changePin(NORMAL, OTHER))
+        assertFalse(store().setEmergencyPin(NORMAL, OTHER, OTHER))
+        assertFalse(store().verify(OTHER))
+        assertFalse(store().removeCoverPin(OTHER))
+        assertFalse(store().emergencyPending)
+        assertEquals(MessengerUnlockResult.Decoy, store().unlock(OTHER))
+        assertTrue(store().quietUntilPin)
+        assertFalse(store().biometricEnabled)
+        assertFalse(store().allowCallAnswer)
+        assertFalse(store().emergencyPending)
+        assertEquals(MessengerUnlockResult.Unlocked, store().unlock(NORMAL))
+        assertTrue(store().biometricEnabled)
+        assertTrue(store().allowCallAnswer)
+        assertFalse(store().quietUntilPin)
+        assertEquals(MessengerUnlockResult.Emergency, store().unlock(EMERGENCY))
+        assertTrue(store().emergencyPending)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(OTHER))
+    }
+
+    @Test fun coverDoesNotResetFailuresAndCannotEraseAfterSubscriptionExpiry() {
+        assertTrue(store().enroll(NORMAL))
+        assertTrue(store().setCoverPin(NORMAL, OTHER, OTHER))
+        assertTrue(store().setEmergencyPin(NORMAL, EMERGENCY, EMERGENCY))
+        repeat(4) {
+            assertEquals(MessengerUnlockResult.Denied, store().unlock(EMERGENCY, acceptEmergency = false))
+            assertFalse(store().emergencyPending)
+            assertEquals(MessengerUnlockResult.Decoy, store().unlock(OTHER, acceptEmergency = false))
+        }
+        assertEquals(MessengerUnlockResult.Denied, store().unlock("000001"))
+        assertTrue(store().retryAfterMillis() > 0L)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(OTHER))
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
+    }
+
+    @Test fun strictPauseAndLockdownSurviveRestartAndPinChanges() {
+        assertFalse(store().lockdown())
+        assertTrue(store().enroll(NORMAL))
+        assertFalse(store().lockOnPause)
+        assertFalse(store().decoyEnabled)
+        assertTrue(store().setLockOnPause(NORMAL, true))
+        assertTrue(store().setCoverPin(NORMAL, OTHER, OTHER))
+        assertTrue(store().changePin(NORMAL, "805371"))
+        assertTrue(store().lockOnPause)
+        assertTrue(store().lockdown())
+        assertTrue(store().quietUntilPin)
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(NORMAL))
+        assertEquals(MessengerUnlockResult.Decoy, store().unlock(OTHER))
+        assertEquals(MessengerUnlockResult.Unlocked, store().unlock("805371"))
+        assertTrue(store().removeCoverPin("805371"))
+        assertEquals(MessengerUnlockResult.Denied, store().unlock(OTHER))
+        assertTrue(store().setLockOnPause("805371", false))
+        assertFalse(store().lockOnPause)
+        assertFalse(store().decoyEnabled)
+        assertFalse(store().quietUntilPin)
+    }
+
     @Test fun historyGrantRequiresSameLockAndNeverSurvivesEmergency() {
         assertTrue(store().historyEnrolment == null)
         assertTrue(store().enroll(NORMAL))

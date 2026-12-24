@@ -156,17 +156,25 @@ class HardenedBilling:
         return expiry
 
     def act(self, user, operation, registered=None):
+        profiles = getattr(self.module.state, "profiles", None)
+        if profiles is None:
+            return self._act(user, operation, registered, user)
+        with profiles.lock:
+            payer, original_ts = profiles.billing_owner(user, registered)
+            return self._act(user, operation, original_ts, payer)
+
+    def _act(self, user, operation, registered, payer, *, fresh=False):
         if self.cohort.exists():
             if self.module.state.erasure_status(user[1:].split(":", 1)[0]) in ("pending", "complete"):
                 raise ValueError("Account closure is in progress")
-            receipt = self.cohort.grant(user, registered, int(self.clock()))
+            receipt = self.cohort.grant(payer, registered, int(self.clock()), profile=user)
             if receipt is not None:
                 if operation == "checkout":
                     return {"state": "active", "entitlement": receipt, "complimentary": True}
                 if operation == "status":
                     result = {"state": "active", "entitlement": receipt, "complimentary": True}
                     if self.provider is not None and self.portal_configuration:
-                        subject = self.subject(user)
+                        subject = self.subject(payer)
                         row = self.record(subject)
                         if row and row[2]:
                             try:
@@ -183,13 +191,13 @@ class HardenedBilling:
             return {"state": "unavailable"}
         if operation in ("checkout", "portal") and self.db.with_name("hardened-restore-review").exists():
             raise RuntimeError("Reconcile restored billing references before modifying external billing")
-        subject = self.subject(user)
+        subject = self.subject(payer)
         with self.lock(subject):
             if self.module.state.erasure_status(user[1:].split(":", 1)[0]) in ("pending", "complete"):
                 raise ValueError("Account closure is in progress")
             row = self.record(subject)
             now = int(self.clock())
-            if operation == "status" and row and row[2] and self.events_secret:
+            if not fresh and operation == "status" and row and row[2] and self.events_secret:
                 status = events.cached_status(self, subject, row[2], now, user)
                 if status is not None:
                     return status
@@ -244,6 +252,14 @@ class HardenedBilling:
             return {"url": url}
 
     def close_account(self, user):
+        profiles = getattr(self.module.state, "profiles", None)
+        if profiles is not None:
+            with profiles.lock:
+                payer, _ = profiles.billing_owner(user, None, closing_account=True)
+                return self._close_account(payer)
+        return self._close_account(user)
+
+    def _close_account(self, user):
         self.cohort.remove(user)
         if self.db.with_name("hardened-restore-review").exists():
             raise RuntimeError("External billing references must be reconciled after restore")
@@ -293,7 +309,7 @@ class BillingResource(DirectServeJsonResource):
         admit(request, self.billing.limit)
         try:
             user = owner.user.to_string()
-            if self.billing.cohort.exists():
+            if self.billing.cohort.exists() or getattr(module.state, "profiles", None) is not None:
                 info = await module.api.get_userinfo_by_id(user)
                 if info is None or info.is_deactivated or not module.erasure.regular_account(info):
                     raise ValueError("A current regular account is required")

@@ -134,7 +134,7 @@ internal fun MessengerVaultRelayPanel(userId: String, relay: Boolean, onBack: ()
                     checkNotNull(files).pick(userId, tool, arrayOf("*/*"))
                 } catch (_: RuntimeException) { status = "Couldn’t open the file picker." }
             }, enabled = !busy) { Text("Open encrypted file") }
-            CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+            CompositionLocalProvider(LocalSaveableStateRegistry provides null, *privateClipboardValues()) {
                 OutlinedTextField(input, { value ->
                     if (value.length <= (if (relay || decrypt) MessengerVVault.MAX_INPUT else MessengerVVault.MAX_PLAINTEXT)) {
                         input = value; invalidate()
@@ -155,7 +155,7 @@ internal fun MessengerVaultRelayPanel(userId: String, relay: Boolean, onBack: ()
             if (output.isNotEmpty()) {
                 if (decrypt && !relay) {
                     Text("Decrypted message")
-                    SelectionContainer { Text(output) }
+                    PrivateClipboardProvider { SelectionContainer { Text(output) } }
                 } else {
                     Text(if (relay) "VVault package format checked." else "Message encrypted.")
                     if (MessengerVVault.isChatPackage(output)) Button(onClick = { if (canUse()) onUsePackage(output) }) { Text("Use in chat") }

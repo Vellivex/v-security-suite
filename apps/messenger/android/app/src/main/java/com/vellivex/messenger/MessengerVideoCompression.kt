@@ -460,6 +460,7 @@ private fun transcode(video: MediaExtractor, decoder: MediaCodec, encoder: Media
 internal suspend fun maskVideoFrame(draft: MessengerMediaDraft, info: ClipInfo,
     regions: List<VideoMask>, seekUs: Long): Bitmap {
     require(info.reviewed && draft.bytes.size.toLong() == info.size && seekUs in 0..info.durationUs)
+    require(seekUs == 0L || regions.none { it.movement == MaskMovement.Follow })
     val budget = ClipBudget(currentCoroutineContext().job, 20_000L)
     val scaler = ClipScaler(info.plan(info.canKeepSound), info, regions)
     val reader = ReviewedClip(draft.bytes).extractor()
@@ -499,8 +500,46 @@ private class ClipScaler(plan: ClipPlan, private val info: ClipInfo, regions: Li
     private val row = ByteArray(8192)
     private val offsets = IntArray(width)
     private val data = Array(3) { ByteArray(width * height / if (it == 0) 1 else 4) }
-    private val luma = if (regions.isEmpty()) null else VideoPlaneMasks(width, height, info.rotation, regions, false)
-    private val chroma = if (regions.isEmpty()) null else VideoPlaneMasks(width / 2, height / 2, info.rotation, regions, true)
+    private val uprightW = if (info.rotation % 180 == 0) width else height
+    private val uprightH = if (info.rotation % 180 == 0) height else width
+    private val edge = maxOf(uprightW, uprightH, TRACKING_EDGE)
+    private val smallW = 2 * (TRACKING_EDGE * uprightW / (2 * edge))
+    private val smallH = 2 * (TRACKING_EDGE * uprightH / (2 * edge))
+    private val moving = if (regions.any { it.movement != MaskMovement.Fixed })
+        MovingVideoMasks(smallW, smallH, regions) else null
+    private val sample = if (moving != null) ByteArray(smallW * smallH) else null
+    private val luma = if (regions.isEmpty() || moving != null) null else VideoPlaneMasks(width, height, info.rotation, regions, false)
+    private val chroma = if (regions.isEmpty() || moving != null) null else VideoPlaneMasks(width / 2, height / 2, info.rotation, regions, true)
+
+    // Sample the very frame that reaches the encoder, before mutating any plane.
+    private fun applyMasks() {
+        val dynamic = moving?.let { tracker ->
+            val frame = checkNotNull(sample)
+            try {
+                for (y in 0 until smallH) {
+                    val v = (2 * y + 1) * uprightH / (2 * smallH)
+                    for (x in 0 until smallW) {
+                        val u = (2 * x + 1) * uprightW / (2 * smallW)
+                        val index = when (info.rotation) {
+                            0 -> v * width + u
+                            90 -> (height - 1 - u) * width + v
+                            180 -> (height - 1 - v) * width + (width - 1 - u)
+                            270 -> u * width + (width - 1 - v)
+                            else -> error("Unknown video rotation")
+                        }
+                        frame[y * smallW + x] = data[0][index]
+                    }
+                }
+                tracker.next(frame)
+            } finally { frame.fill(0) }
+        }
+        val y = dynamic?.let { VideoPlaneMasks(width, height, info.rotation, it, false) } ?: luma
+        val uv = dynamic?.let { VideoPlaneMasks(width / 2, height / 2, info.rotation, it, true) } ?: chroma
+        check(moving == null || (y != null && uv != null))
+        y?.apply(data[0])
+        uv?.apply(data[1])
+        uv?.apply(data[2])
+    }
 
     fun load(source: Image) {
         require(source.format == ImageFormat.YUV_420_888)
@@ -530,8 +569,8 @@ private class ClipScaler(plan: ClipPlan, private val info: ClipInfo, regions: Li
                 var index = y * w
                 for (x in 0 until w) output[index++] = row[offsets[x]]
             }
-            (if (plane == 0) luma else chroma)?.apply(output)
         }
+        applyMasks()
     }
 
     fun write(target: Image) {
@@ -590,5 +629,6 @@ private class ClipScaler(plan: ClipPlan, private val info: ClipInfo, regions: Li
     fun clear() {
         row.fill(0)
         data.forEach { it.fill(0) }
+        moving?.close()
     }
 }

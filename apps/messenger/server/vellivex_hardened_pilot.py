@@ -92,7 +92,7 @@ class GrandfatheredAccounts:
     def connect(self, mode):
         return sqlite3.connect(self.db.as_uri() + "?mode=" + mode, uri=True, timeout=10)
 
-    def grant(self, user, registered, now):
+    def grant(self, user, registered, now, *, profile=None):
         """A receipt is newly signed only when the original account's membership proof verifies."""
         if not self.exists():
             return None
@@ -110,7 +110,7 @@ class GrandfatheredAccounts:
             if pin(key) != row[3]:
                 raise ValueError("Current private issuer differs from the cohort's Android release pin")
             key.public_key().verify(row[1], signed_record(row[2], owner, registered), ec.ECDSA(hashes.SHA256()))
-            return ticket(key, user, now + FREE_PERIOD, now)
+            return ticket(key, profile or user, now + FREE_PERIOD, now)
 
     def remove(self, user):
         with self.locked():

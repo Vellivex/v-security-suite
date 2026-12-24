@@ -180,7 +180,7 @@ internal fun MessengerLocationCard(point: MessengerLocation, timed: Boolean = fa
     var unavailable by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("Shared location", fontWeight = FontWeight.SemiBold)
-        LocationCoordinates(point)
+        HeldMessage(point) { LocationCoordinates(point) }
         if (!timed) TextButton(onClick = { confirm = true }) { Text("Open in maps") }
         if (unavailable) Text("No map app could open these coordinates.", style = MaterialTheme.typography.bodySmall)
     }

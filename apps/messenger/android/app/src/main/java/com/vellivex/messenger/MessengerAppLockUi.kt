@@ -144,6 +144,7 @@ internal fun MessengerLockedScreen(
     onEmergencyTriggered: () -> Unit,
     biometricMessage: String? = null,
     lockNote: String? = null,
+    onCover: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     var pin by remember { mutableStateOf("") }
@@ -164,6 +165,7 @@ internal fun MessengerLockedScreen(
                     when (checkPin(entry)) {
                         MessengerUnlockResult.Unlocked -> onPinUnlocked()
                         MessengerUnlockResult.Emergency -> onEmergencyTriggered()
+                        MessengerUnlockResult.Decoy -> onCover()
                         MessengerUnlockResult.Denied -> {
                             error = "Incorrect PIN. Try again."
                             revision++
@@ -321,7 +323,7 @@ internal fun MessengerAppLockSettings(
                     when (selected) {
                         LockAction.Enroll -> Text("Choose six digits you can remember. Your email code and recovery key cannot reset this PIN.")
                         LockAction.Change -> Text("Enter your current Messenger PIN and choose a new six-digit PIN.")
-                        LockAction.Disable -> Text("Turning off App Lock clears this phone’s stored relay packages. Enter your current PIN to confirm.")
+                        LockAction.Disable -> Text("Turning off App Lock also removes the decoy PIN, lock shortcuts and this phone’s stored relay packages. Enter your current PIN to confirm.")
                         LockAction.EnableBiometric -> Text("Allow an enrolled fingerprint or another strong biometric on this phone to unlock Messenger. Enter your PIN to confirm.")
                         LockAction.DisableBiometric -> Text("Enter your PIN to switch to PIN-only access.")
                         LockAction.EnableCallAnswer -> Text("Anyone holding this phone while Android is unlocked can answer verified incoming one-to-one voice and video calls. They can hear or see the call. Chats stay locked. Enter your current PIN to allow this.")

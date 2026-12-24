@@ -4,8 +4,6 @@ import android.app.Application
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.IntentFilter
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,9 +11,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.PersistableBundle
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -98,7 +93,6 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 
 private val Ink = VxInk
 private val Surface = VxPanel
@@ -270,6 +264,42 @@ class MainActivity : FragmentActivity() {
     private var clearedForErasure = false
     private lateinit var biometric: MessengerBiometricUnlock
     private var locked by mutableStateOf(true)
+    private var coverInbox by mutableStateOf(false)
+    private var lockReady by mutableStateOf(false)
+
+    private fun silenceWhileLocked() {
+        val app = application as MessengerApplication
+        app.calls.end()
+        app.calls.recents.clear()
+        callGesture.id = null
+        callGesture.link = null
+        invitedContact = null
+        MessengerCallNotifications.invalidate()
+        MessengerGroupCallNotifications.invalidate()
+        val notifications = getSystemService(android.app.NotificationManager::class.java)
+        notifications?.cancel(MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID)
+        notifications?.cancel(MessengerCallNotifications.ID)
+        notifications?.cancel(MessengerGroupCallNotifications.ID)
+        runCatching { MessengerPrivateClipboard.clearOwned(this) }
+    }
+
+    private fun instantLock() {
+        if (locked || !appLock.enabled) return
+        coverChat()
+        lockWhenAway("Messenger is locked.")
+        val muted = appLock.lockdown()
+        silenceWhileLocked()
+        if (!muted) lockNote = "Messenger locked. Could not save the alert pause."
+    }
+
+    private fun showCover(generation: Long) {
+        if (!locked || generation != gateGeneration || !resumed || isFinishing || isDestroyed ||
+            coordinator.phase().blocksMessenger || !appLock.quietUntilPin || !appLock.decoyEnabled) return
+        lockWhenAway()
+        silenceWhileLocked()
+        lockNote = null
+        coverInbox = true
+    }
     private var biometricMessage by mutableStateOf<String?>(null)
     private var gateGeneration by mutableLongStateOf(0L)
     private var entranceGeneration by mutableStateOf<Long?>(null)
@@ -322,6 +352,7 @@ class MainActivity : FragmentActivity() {
 
     private fun lockWhenAway(reason: String = "Messenger went into the background.") {
         (application as MessengerApplication).calls.recents.clear()
+        coverInbox = false
         if (!locked || lockNote == null) lockNote = reason
 
         historyUnlock = null
@@ -337,7 +368,7 @@ class MainActivity : FragmentActivity() {
 
     private fun unlock(generation: Long) {
         readErasurePhase()
-        if (erasurePhase.blocksMessenger || generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed) return
+        if (erasurePhase.blocksMessenger || generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed || appLock.quietUntilPin) return
         if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
             getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) return
         val app = application as MessengerApplication
@@ -348,6 +379,8 @@ class MainActivity : FragmentActivity() {
         }
         biometricMessage = null
         historyUnlock = appLock.historyEnrolment
+        coverInbox = false
+        lockReady = appLock.enabled
         locked = false
         lockNote = null
         MessengerBackgroundSyncService.setAppVisible(true)
@@ -406,6 +439,7 @@ class MainActivity : FragmentActivity() {
                 getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false)) {
             lockWhenAway("The phone screen is locked.")
         }
+        if (!locked && appLock.quietUntilPin) lockWhenAway()
         if (recheckOnReturn) {
             locked = erasurePhase.blocksMessenger || appLock.enabled
             recheckOnReturn = false
@@ -503,12 +537,15 @@ class MainActivity : FragmentActivity() {
         coverChat()
         entranceGeneration = null
         resumed = false
+        // Opt-in immediate mode covers multi-window switches and system prompts.
+        if (coverInbox || (!locked && appLock.lockOnPause)) lockWhenAway()
         MessengerBackgroundSyncService.setAppVisible(false)
         super.onPause()
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         biometric = MessengerBiometricUnlock(this)
+        lockReady = appLock.enabled
         readErasurePhase()
         if (!erasurePhase.blocksMessenger) toolFilePickers.restorePending()
         locked = erasurePhase.blocksMessenger || appLock.enabled
@@ -533,6 +570,10 @@ class MainActivity : FragmentActivity() {
             VxTheme {
                 val erasureRevision by MessengerErasure.revision.collectAsStateWithLifecycle()
                 LaunchedEffect(erasureRevision) { readErasurePhase() }
+                val silenceRevision by appLock.silenceEvents.collectAsStateWithLifecycle()
+                LaunchedEffect(silenceRevision) {
+                    if (!locked && appLock.quietUntilPin) lockWhenAway()
+                }
                 if (erasurePhase.blocksMessenger) {
                     MessengerEmergencyStatusScreen(erasurePhase, onRetry = ::retryErasure,
                         onUninstall = { offerUninstall(automatic = false) }, message = erasureMessage,
@@ -546,6 +587,8 @@ class MainActivity : FragmentActivity() {
                         offerUninstall(automatic = true)
                         onPauseOrDispose { }
                     }
+                } else if (coverInbox && locked) {
+                    CoverInbox { lockWhenAway() }
                 } else {
                     val app = application as MessengerApplication
                     val alertsEnabled by app.alertPreferences.enabled.collectAsStateWithLifecycle()
@@ -578,6 +621,7 @@ class MainActivity : FragmentActivity() {
                                 },
                                 checkPin = coordinator::unlock,
                                 onPinUnlocked = { unlock(generation) },
+                                onCover = { showCover(generation) },
                                 onEmergencyTriggered = { readErasurePhase(); coordinator.resumePending() },
                                 biometricMessage = biometricMessage,
                                 lockNote = lockNote,
@@ -606,6 +650,7 @@ class MainActivity : FragmentActivity() {
                         }
                         Box(Modifier.fillMaxSize()) {
                             Box(if (show) Modifier.clearAndSetSemantics { } else Modifier) {
+                                CompositionLocalProvider(LocalInstantLock provides (if (lockReady) ::instantLock else null)) {
                                 MessengerApp(model, invitedContact, clearInvitation = { invitedContact = null },
                                     registerDrafts = { activeTextDrafts = it },
                                     callForeground = resumed, answerCallId = callGesture.id, clearAnswer = { callGesture.id = null },
@@ -614,8 +659,10 @@ class MainActivity : FragmentActivity() {
                                     onAppLockChanged = {
                                         if (historyUnlock != appLock.historyEnrolment) historyUnlock = null
                                         if (appLock.enabled) (application as MessengerApplication).alertPreferences.hideShownPreviewForAppLock()
+                                        lockReady = appLock.enabled
                                         if (!resumed || recheckOnReturn) lockWhenAway()
                                     })
+                                }
                             }
                             if (show) key(entrance) {
                                 MessengerUnlockEntrance {
@@ -764,7 +811,9 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
                 BackHandler { closeTools() }
                 MessengerHardenedTools(requireNotNull(state.userId), onClose = closeTools,
                     onUsePackage = { packet -> if (messengerTransferName(packet) != null) { closeTools(); chooseRecipientFor = packet } },
-                    initialPackage = toolsInput)
+                    initialPackage = toolsInput, lockTools = { active ->
+                        MessengerLockTools(appLock, requireNotNull(state.userId), active)
+                    })
             } else if (state.selectedRoomId != null) {
                 androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                     model.repository.refreshTimedMessages()
@@ -1021,32 +1070,8 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
     }
 }
 
-private fun copyRecoveryKey(context: Context, key: String): Boolean {
-    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
-    val clipId = UUID.randomUUID().toString()
-    val marker = "com.vellivex.messenger.recovery_clip"
-    val clip = ClipData.newPlainText("Messenger recovery key", key)
-    clip.description.extras = PersistableBundle().apply {
-        putBoolean("android.content.extra.IS_SENSITIVE", true)
-        putString(marker, clipId)
-    }
-    try {
-        clipboard.setPrimaryClip(clip)
-    } catch (_: SecurityException) {
-        return false
-    }
-    Handler(Looper.getMainLooper()).postDelayed({
-        try {
-            if (clipboard.primaryClipDescription?.extras?.getString(marker) == clipId) {
-                if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
-                else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-            }
-        } catch (_: SecurityException) {
-            // Android can disallow clipboard access once this app is in the background.
-        }
-    }, 90_000L)
-    return true
-}
+private fun copyRecoveryKey(context: Context, key: String): Boolean =
+    MessengerPrivateClipboard.copyRecovery(context, key)
 
 @Composable
 private fun SignIn(state: MessengerState, model: MessengerViewModel, reset: () -> Unit, nearby: () -> Unit) {
@@ -1339,6 +1364,7 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
                 }
             }
+            MessengerLockButton()
             IconButton(onClick = { search = "" }) {
                 Box(Modifier.size(40.dp).clip(CircleShape).background(VxPanel), Alignment.Center) {
                     Icon(Icons.Outlined.Search, "Search chats", Modifier.size(23.dp), tint = VxWhite)
@@ -1362,8 +1388,8 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         inboxScope.launch { inbox.repository.personalNotesRoom()?.let(open) }
                     })
                     if (inbox?.value != null) DropdownMenuItem(colors = vxMenuItemColors(), text = {
-                        Text(if (inbox.previewsHidden) "Show chat previews" else "Hide chat previews")
-                    }, leadingIcon = { Icon(Icons.Outlined.Email, null) }, enabled = !inbox.writing, onClick = {
+                        Text(if (LocalHoldToRead.current) "Hold to read hides previews" else if (inbox.previewsHidden) "Show chat previews" else "Hide chat previews")
+                    }, leadingIcon = { Icon(Icons.Outlined.Email, null) }, enabled = !inbox.writing && !LocalHoldToRead.current, onClick = {
                         options = false
                         inbox.togglePreviews()
                     })
@@ -1760,13 +1786,13 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to messages", tint = VxWhite) }
             val alias = room?.privateNickname(inbox?.value?.privateContacts.orEmpty())
             val heading = alias ?: room?.title ?: "Conversation"
-            if (showAvatar) VxAvatar(heading, room?.id.orEmpty(), size = if (compact || short) 36.dp else 42.dp,
+            if (showAvatar && (!compact || LocalInstantLock.current == null)) VxAvatar(heading, room?.id.orEmpty(), size = if (compact || short) 36.dp else 42.dp,
                 group = room?.isGroup == true, notes = room?.selfNotes == true)
             val checkNeeded = room?.contactComparison?.requiresCheck == true || room?.contactKeyChanged == true
             val protection = room?.automaticStatus(state.connection == MessengerConnection.Synced)
             Column(Modifier.weight(1f).clickable(enabled = room?.encrypted == true && room.membership == MessengerMembership.Joined,
                 onClickLabel = "Encryption details") { showProtection = true }
-                .heightIn(min = 48.dp).padding(start = if (showAvatar) 10.dp else 2.dp),
+                .heightIn(min = 48.dp).padding(start = if (showAvatar && (!compact || LocalInstantLock.current == null)) 10.dp else 2.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
                 Text(heading, color = VxWhite, fontSize = if (compact) 17.sp else 18.sp, lineHeight = 22.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1792,6 +1818,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 }, fontSize = 12.sp, lineHeight = 16.sp, maxLines = if (checkNeeded || protection != null) 2 else 1,
                     overflow = TextOverflow.Ellipsis)
             }
+            MessengerLockButton()
             if (room?.isGroup == true) TextButton(onClick = { showMembers = true },
                 contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Members") }
             else if (room?.encrypted == true && !room.selfNotes && room.membership == MessengerMembership.Joined)
@@ -2053,7 +2080,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 Row(Modifier.padding(bottom = 4.dp).height(IntrinsicSize.Min)
                                     .clip(RoundedCornerShape(4.dp, 12.dp, 12.dp, 4.dp)).background(Ink.copy(alpha = 0.45f))) {
                                     Spacer(Modifier.width(3.dp).fillMaxHeight().background(Accent))
-                                    Text("Reply to $summary", color = Accent, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
+                                    Text(if (LocalHoldToRead.current) "Reply preview hidden" else "Reply to $summary", color = Accent, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
                                         overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(10.dp, 7.dp))
                                 }
                             }
@@ -2072,13 +2099,13 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                     if (polls != null) polls.vote(msg.id, choices, done) else done(false)
                                 }
                             } else if (attachment?.viewOnce == true) {
-                                Text(attachment.name, fontWeight = FontWeight.SemiBold)
+                                Text(if (LocalHoldToRead.current) "View once" else attachment.name, fontWeight = FontWeight.SemiBold)
                                 if (msg.openedHere) Text("Opened", color = Muted, fontSize = 12.sp)
                                 else if (!msg.own && media != null && room.allowsMediaRead() && msg.delivery == MessengerDelivery.Received) {
                                     TextButton(onClick = { media.preview(msg) }, enabled = !media.transferring) { Text("Open once") }
                                 }
                             } else if (attachment != null) {
-                                Text(safeMediaName(attachment.name), fontWeight = FontWeight.SemiBold)
+                                Text(if (LocalHoldToRead.current) "Attachment" else safeMediaName(attachment.name), fontWeight = FontWeight.SemiBold)
                                 Text(mediaDetails(attachment), color = Muted, fontSize = 12.sp)
                                 if (msg.text.isNotBlank()) StyledChatText(msg.text, formatted = false)
                                 if (media != null && room.allowsMediaRead() && msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)) {
@@ -2092,11 +2119,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                     }
                                 }
                             } else if (transfer != null) {
-                                Text(transfer, fontWeight = FontWeight.SemiBold)
+                                Text(if (LocalHoldToRead.current) "Private package" else transfer, fontWeight = FontWeight.SemiBold)
                                 TextButton(onClick = { openPackage(msg.text) }) { Text("Open in Hardened tools") }
                             } else StyledChatText(msg.text)
                             if (attachment == null && transfer == null && msg.location == null && msg.poll == null &&
-                                !msg.callRecord && msg.expiresAt == null && !msg.text.contains("||")) MessengerSiteCard(msg.text, msg.sitePreview)
+                                !LocalHoldToRead.current && !msg.callRecord && msg.expiresAt == null && !msg.text.contains("||")) MessengerSiteCard(msg.text, msg.sitePreview)
                             if (!msg.own && msg.groupRequest != null && activityRepository != null)
                                 GroupRequestButton(msg, state, activityRepository)
                             ReactionCounts(msg, canAct) { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) }
@@ -2188,7 +2215,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     .background(VxRaised, RoundedCornerShape(18.dp)).padding(start = 12.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Spacer(Modifier.size(3.dp, 26.dp).background(Accent, CircleShape))
-                    Text("Reply to " + replySummary(state.messages.firstOrNull { it.id == target }),
+                    Text(if (LocalHoldToRead.current) "Reply preview hidden" else "Reply to " + replySummary(state.messages.firstOrNull { it.id == target }),
                         modifier = Modifier.weight(1f), color = Accent, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     TextButton(onClick = { replyTo = null }) { Text("Cancel reply") }
                 }

@@ -1,37 +1,44 @@
 # Starting over with Messenger
 
-## Supported flow
+## What users can do
 
-The Android Hardened tools offer **Start fresh**. The current service supports permanent closure followed by separate sign-in with a different, unused email. The phone requires the regular App Lock PIN, an active signed-in account, sync and recovery readiness, and the user's acknowledgement of data loss. The PIN check is local. The server separately checks the device session and the deletion code sent to the current address. Standard account deletion remains available independently of Hardened.
+**Use a new email** permanently closes the signed-in account and ends its subscription or complimentary access. It requires the regular App Lock PIN, an acknowledged warning, a synced account with recovery ready, and a deletion code sent to the current address. After closure, verify a different, unused email. An address already in use signs in to that existing account. Standard account deletion remains available independently of Hardened.
 
-A successful closure ends Hardened access on the old account. It cannot free that address for reuse, transfer a subscription, or guarantee that a different address is available. A new email is submitted only at sign-in. Verification of an address already in use signs in to its existing account. Other people's messages, retained uploads, earlier backups, old log entries and copies on other devices can remain.
+**Keep email and Hardened** is disabled on existing deployments. On a provisioned service, selected users can replace their profile after turning off emergency deletion, verifying the current email with a separate replacement code, entering the regular PIN and confirming permanent loss of the old profile. The PIN stays on the phone. The service can link the two profiles. The original billing or complimentary membership remains in place. This operation does not cancel a subscription. Verify the same email again after completion, create fresh recovery keys and verify contacts. Email cooldowns and signup quotas still apply.
 
-The client keeps a random receipt for retries in its existing encrypted deletion journal. The service accepts a closure receipt only after it has accepted the user's deletion authorization. A status retry cannot log in, choose an account, create a replacement or recover message keys. Keep the app installed until the service confirms closure.
+Both operations clear Messenger on this phone after the server accepts the request. Other devices, recipients, uploads, historical log entries and backups can retain copies. Previously issued offline receipts may work on an old device until expiry. Keep the app installed until completion. Neither operation promises complete erasure or anonymity.
 
-## Why keeping the email is unavailable
+## Server protocol and recovery
 
-The email broker maps a normalized address to a single Matrix localpart. The broker rejects a closed identity, including after importing a closure record during disaster recovery. Synapse also rejects deactivated accounts. The billing service verifies an immutable checkout reference and subscription owner. Complimentary access requires a signed record for the original Matrix account and exact registration timestamp. Closing this account cancels its subscription and removes that signed membership. Recreating a profile under the same Matrix ID would also risk exposing prior room membership and keys.
+Authenticated erasure status advertises `replace_profile_v1` only for eligible accounts. The separate routes below are relative to `/_synapse/client/vellivex/erasure/replace-v1/`.
 
-Android offers an explanation when **Keep email and Hardened** is selected. This choice sends no deletion request. The current server advertises no replacement capability. Mixing replacement fields into a closure request fails validation.
+| POST route | Required data | Effect |
+| --- | --- | --- |
+| `request` | Current bearer session and email | Checks entitlement and sends a purpose-bound challenge |
+| `confirm` | Same bearer session, challenge ID, code, explicit consent and a random receipt | Rechecks entitlement against the original payer, then journals retirement |
+| `status` | Receipt only | Reports pending or complete without authenticating, advancing the operation or revealing either ID |
 
-## Proposed migration for the same email
+The broker binds a code to the profile generation, registration time, device and session. It verifies the original signed pilot record or provider ownership before issuing access to the current registration. Membership receipts are newly signed for that profile only. No user-supplied destination, payer or subscription is accepted. The server reserves a separate random Matrix ID without login credentials. Retirement invalidates earlier email challenges and contact links. Synapse deactivation removes active sessions and runs its normal backup and room cleanup. Only a fresh email login can reach the new identity. Ordinary deletion later closes the original purchase.
 
-This design is pending implementation and review. The service can link the two identities, and the user must be told that before giving consent.
+Interrupted requests resume from the persistent journal. Polling cannot trigger deletion. A lost registration reply with an existing unconfirmed destination requires private operator review. The service refuses to adopt an unproven account. A mismatch between the SQLite history and the independently flushed local marker also blocks startup. Never delete a marker or reconstruct it from an unverified database. Neither a local marker nor an old encrypted archive can detect a coordinated rollback of both without a trusted independent latest checkpoint.
 
-1. Introduce a stable account record and an independently generated Matrix profile ID. Existing accounts keep their original billing owner and registration timestamp. Map each email binding to exactly one current profile. Versions must advance monotonically. Never rotate the deployment's email identity secret to rotate one profile.
-2. Separate profile retirement from account deletion. Require an authenticated device, a fresh purpose-specific email challenge for profile replacement, explicit consent and local regular PIN verification. Bind the challenge to the current profile and version. Reject changes of device, reuse of a login, closure or emergency code, duplicate replacements and stale requests. Resolve any pending emergency authorization before offering migration.
-3. Verify access and reserve capacity before irreversible work. Preserve the purchase record, original provider binding and signed pilot record. Verify each against the stable owner. A receipt for the new profile would require a separate authenticated link to the current profile and a fresh, appropriately scoped grant. Keep provider operations unchanged and forbid reassignment from user-supplied IDs. Old offline receipts may remain valid until expiry, which must be addressed before promising exclusive access.
-4. Commit a durable replacement request before retiring the old profile. A high-entropy status receipt must reveal progress only. It cannot authenticate the user or choose a new ID. Freeze conflicting sign-ins and billing changes during the transition. Handle lost replies and crashes by resuming the same operation. Keep ordinary deletion independent so its retries can never apply to the replacement.
-5. Revoke old sessions, invitations, private links, device authorizations and mailbox access. Complete Synapse deactivation, backup cleanup and key revocation. Retain a tombstone for the retired Matrix ID. Create a separate profile with fresh keys. Bind it to the stable account only after checking all preconditions again. An old session or receipt cannot be used to sign in as the replacement. Require fresh email verification and start new contact verification, key history and recovery setup.
-6. Extend backup import and startup reconciliation to preserve the newest profile version and every retired profile, payment binding and closure. Reject missing, inconsistent or rolled-back state before reopening sign-in. Exercise interrupted transitions on both sides of retirement, subscription cancellation races, prior signed memberships, linked devices, quota limits and restore from older snapshots. Verify physical-device recovery and deletion separately.
-7. Advertise a versioned authenticated capability only when all these paths are supported. Old clients and unsupported servers continue to use explicit permanent closure only. Test with disposable accounts and an isolated payment fixture before any rollout.
+## Optional single-process pilot
 
-## Local regression checks
+There is no automatic production activation. The existing contact installer targets a historical release and must retain its pinned hashes. Use a separately reviewed source tree. Follow the backup verification and maintenance checks in [CONTACTS.md](deploy/CONTACTS.md).
 
-Run from the server directory with the server test environment.
+1. Run `python3 -I -B deploy/check_profile_stage.py` from the independently verified staging tree as the unprivileged owner. This read-only inspector reports source and prospective proxy digests. It does not approve changes or restart anything. Review any drift before continuing. Verify the current installed broker, proxy routes and dependencies. Confirm a free allowance for both email codes and backup storage. Confirm idle calls, one Synapse process, the existing tunnel, a tested encrypted backup and no outstanding closure, payment or restore work. Keep public access closed during preparation. No new listener, account or subscription is required.
+2. Install the matching email, profile, erasure, Hardened and deployment modules together. With Synapse and the proxy stopped, run `python3 -B deploy/manage.py --state-dir "$state" prepare-profile-identity` once as the service owner. This creates an empty ledger and private marker. Keep the existing deployment identity secret and issuer.
+3. Add `"profile_replacement_v1": []` to the SMTP email module configuration. This enables lineage-aware login with no accounts eligible for new replacements. Add only the three exact POST paths above to the existing proxy matcher, preserving all other routes. Validate Caddy and recreate the single-file proxy mount. Verify unauthenticated requests are denied. Keep public ingress closed until private checks pass.
+4. Before adding any original `vx_` localpart to the allowlist, exercise backup and recovery on an unpublished host. The manager prints a checkpoint combining the encrypted archive digest and signed profile head. Independently verify and retain the latest checkpoint off-host. A supported restore requires the **same complete archive** as source and `--closures-from`, plus `--profile-checkpoint` from independent custody. Never mix versions. If the authoritative current history is uncertain, keep sign-in closed. Verify the restored provider inventory and signed cohort before lifting the restore hold.
+5. Enable only approved disposable identities first. Test on physical phones including linked devices, interrupted retirement, sign-in and new recovery. The pilot admits up to 20 original IDs with 16 rotations per identity and 4,096 ledger entries. An empty allowlist stops new replacements while preserving existing bindings and retries. Once used, never downgrade to a broker that ignores this ledger.
+6. Before wider rollout, establish independent checkpoint retention after every accepted transition, confirm live mail capacity, verify sidecar mailbox and call cleanup, and exercise disaster recovery on the deployed stack. These steps remain operator work.
+
+## Local verification
+
+Development mode accepts only `profile_replacement_test_accounts` containing disposable `@example.test` addresses and refuses a configured payment provider. Run the following from the server directory in its test environment.
 
 ```sh
-PYTHONPATH=.:tests python -B -m unittest test_start_fresh test_erasure_endpoint test_email_state test_hardened test_hardened_pilot
+PYTHONPATH=.:tests python -B -m unittest test_start_fresh test_start_fresh_profiles test_start_fresh_profiles_loopback test_erasure_endpoint test_email_state test_hardened test_hardened_pilot
 ```
 
-The Start fresh suite uses temporary databases, synthetic addresses, an in-process mailer, simulated Synapse lifecycle methods and a read-only billing fixture. It checks original receipt signatures and account binding, rejection of unsupported requests, new-address verification, replay handling and retained closures after recovery. It makes no network requests.
+The isolated loopback test uses real Synapse, a temporary mailbox and a throwaway issuer. Other tests use local billing transcripts. No live email, payment, production account or cloud resource is needed.

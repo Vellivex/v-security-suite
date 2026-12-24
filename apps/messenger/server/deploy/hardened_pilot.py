@@ -66,11 +66,24 @@ def membership(stack, frozen_file, digest, count, release_pin, action, recover_s
         key = signing_key(data)
         if pin(key) != expected:
             raise ValueError("Published Android public key and installed issuer differ")
-        active = active_pairs(stack, frozen)
+        from vellivex_profile_state import verified_profiles
+        identities = verified_profiles(data, secret)
+        def current_pair(pair):
+            user, registered = pair
+            profile = identities.get(user[1:].split(":", 1)[0])
+            if not profile:
+                return pair
+            original_ts, target, target_ts = profile
+            if original_ts != registered:
+                raise ValueError("Profile registration differs from the frozen membership")
+            return ("@" + target + ":" + stack.meta["domain"], target_ts)
+        lookup = [current_pair(pair) for pair in frozen]
+        active = active_pairs(stack, lookup)
         with closing(sqlite3.connect((data / "email.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             closed = {row[0] for row in db.execute("SELECT localpart FROM erasure_authorizations "
                                                    "WHERE state IN ('pending','complete')")}
-        eligible = [(u, ts) for u, ts in frozen if (u, ts) in active and u[1:].split(":", 1)[0] not in closed]
+        eligible = [original for original, live in zip(frozen, lookup)
+                    if live in active and live[0][1:].split(":", 1)[0] not in closed]
         identities = {binding(secret, u): ts for u, ts in frozen}
         current = {binding(secret, u) for u, _ in eligible}
         if store.exists():

@@ -50,8 +50,9 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
     val linksReady=CompletableDeferred<Unit>()
     val outgoing=Channel<JSONObject>(6)
     private val main=Handler(Looper.getMainLooper())
-    private var captureAllowed=false
-    private var closed=false
+    @Volatile private var captureAllowed=false
+    @Volatile private var closed=false
+    private val movingMasks = CallMaskTracking()
     private val page=MessengerGroupCallPage(video,"messenger-group-call","group.html",setOf("group.mjs","protocol.mjs","mesh.mjs"),
         "MessengerGroupCall",{captureAllowed && voiceAllowed() && maskAllowed()},{failed()})
 
@@ -60,6 +61,9 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
     @Keep
     internal inner class Bridge {
         private fun whenOpen(block:()->Unit){main.post { if(!closed) block() }}
+        @JavascriptInterface fun trackMask(width: Int, height: Int, setup: String, luma: String): String =
+            if (setup == "clear" || (captureAllowed && !closed && maskOnStart))
+                movingMasks.process(width,height,setup,luma) else ""
         @JavascriptInterface fun toggleVideoControls() = whenOpen { if (captureAllowed) overlay.tap() }
         @JavascriptInterface fun callActivity(seat:Int,value:String) {
             if (seat in 0..1 && value.length <= 6) whenOpen { if (captureAllowed) events.receive(seat, value) }
@@ -110,6 +114,7 @@ internal class MessengerGroupCallWebView(val video:Boolean,private val stateChan
         if(closed)return
         closed=true
         captureAllowed=false
+        movingMasks.close()
         speaker=-1
         page.close("""if(window.groupCommand) window.groupCommand('{"op":"stop"}')""")
         ready.cancel();contribution.cancel();verified.cancel();linksReady.cancel();outgoing.close()

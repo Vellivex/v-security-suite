@@ -29,6 +29,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
@@ -243,27 +244,31 @@ private fun EmergencyConsequences() {
 @Composable
 internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> Unit, onUninstall: () -> Unit, message: String? = null,
     onFinish: (() -> Unit)? = null) {
+    val app = LocalContext.current.applicationContext as? MessengerApplication
+    val replacing = remember(phase) { runCatching { app?.emergency?.ticket?.isProfileReplacement() == true }.getOrDefault(false) }
     Surface(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(when (phase) {
                 ErasurePhase.LocalPurgeRequired -> "Removing local Messenger data"
-                ErasurePhase.PendingServer -> "Account deletion pending"
-                ErasurePhase.NeedsAttention -> "Account deletion needs attention"
-                ErasurePhase.Completed -> "Account closure confirmed"
+                ErasurePhase.PendingServer -> if (replacing) "New profile pending" else "Account deletion pending"
+                ErasurePhase.NeedsAttention -> if (replacing) "Check your profile request" else "Account deletion needs attention"
+                ErasurePhase.Completed -> if (replacing) "New profile ready" else "Account closure confirmed"
                 else -> "Checking deletion status"
             }, style = MaterialTheme.typography.headlineMedium)
             Text(when (phase) {
                 ErasurePhase.LocalPurgeRequired -> "Messenger is clearing this phone’s conversation data, session and encryption keys. Keep the app installed."
                 ErasurePhase.PendingServer -> "Local Messenger data has been cleared. Messenger will retry the account request when this phone is online. Keep the app installed and its storage intact until confirmation."
-                ErasurePhase.NeedsAttention -> "The server has not confirmed account deletion. Keep Messenger installed and retry."
-                ErasurePhase.Completed -> if (onFinish != null) "Your Messenger account is closed and this phone’s Messenger data has been cleared."
+                ErasurePhase.NeedsAttention -> "The server has not confirmed your request. Keep Messenger installed and retry."
+                ErasurePhase.Completed -> if (replacing) "Your old profile is retired. This phone’s Messenger data has been cleared. Your email and billing stay linked to your new profile."
+                    else if (onFinish != null) "Your Messenger account is closed and this phone’s Messenger data has been cleared."
                     else "The server has confirmed account deactivation. Other participants may retain their copies of messages. Android will ask you to confirm uninstalling this app."
                 else -> "Messenger could not confirm the saved deletion status. Keep the app installed and retry."
             })
             message?.let { PinMessage(it) }
             if (phase == ErasurePhase.Completed && onFinish != null) {
-                Text("Choose Done to return to sign-in. Verify a different, unused email for a new account with fresh keys.")
+                Text(if (replacing) "Choose Done and verify the same email again. Set up fresh recovery keys and verify your contacts."
+                    else "Choose Done to return to sign-in. Verify a different, unused email for a new account with fresh keys.")
                 Button(onClick = onFinish) { Text("Done") }
             }
             else if (phase == ErasurePhase.Completed) Button(onClick = onUninstall) { Text("Uninstall Messenger") }

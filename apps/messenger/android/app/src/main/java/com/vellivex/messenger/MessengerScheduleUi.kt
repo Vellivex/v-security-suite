@@ -132,7 +132,9 @@ internal fun ScheduledMessagesDialog(
             queue?.forEach { item ->
                 val room = visibleRoom(item)
                 Text(room?.title ?: "Unavailable conversation", fontWeight = FontWeight.SemiBold)
-                if (room != null) Text(parseChatDisplay(item.body).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (room != null) HeldMessage(item.body) {
+                    Text(parseChatDisplay(item.body).text, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
                 val timeLabel = dayTime.format(Instant.ofEpochMilli(item.whenMillis).atZone(zone))
                 Text(if (item.waitingForEncryption) "Queued $timeLabel" else timeLabel)
                 if (item.waitingForEncryption && item.status == OutboxStatus.Pending) {

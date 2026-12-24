@@ -30,7 +30,51 @@ window.VellivexCameraMask = (camera, rear, failed) => {
   const track = output.captureStream(15).getVideoTracks()[0];
   if (!track || track === camera) throw Error();
   let closed = false, panel, handle, boxes = [full], cover = false;
+  const bridge = window.MessengerCall || window.MessengerGroupCall;
+  const scan = document.createElement('canvas');
+  const reader = scan.getContext('2d',{alpha:false,willReadFrequently:true});
+  const frozen = document.createElement('canvas');
+  let tracking = false;
+  function clearTracking() {
+    if (!tracking) return;
+    tracking = false;
+    boxes = [full];
+    cover = true;
+    try { bridge.trackMask(0,0,'clear',''); } catch {}
+  }
+  // Only sample the already drawn frame. Sampling the source video again can
+  // produce a different frame while we wait for the local detector.
+  function locate(setup = '', image = frame) {
+    const scale = Math.min(1,240/Math.max(width,height));
+    const w = 2*Math.floor(width*scale/2), h = 2*Math.floor(height*scale/2);
+    if (Math.min(w,h) < 32) throw Error();
+    if (scan.width !== w || scan.height !== h) { scan.width = w; scan.height = h; }
+    reader.drawImage(image,0,0,w,h);
+    const rgba = reader.getImageData(0,0,w,h).data;
+    const grey = new Uint8Array(w*h);
+    try {
+      for (let i=0; i<grey.length; i++) {
+        grey[i] = (77*rgba[4*i]+150*rgba[4*i+1]+29*rgba[4*i+2])>>8;
+      }
+      let sample = '';
+      for (let i=0; i<grey.length; i+=4096) sample += String.fromCharCode(...grey.subarray(i,i+4096));
+      const matches = JSON.parse(bridge.trackMask(w,h,setup,btoa(sample)));
+      if (!Array.isArray(matches) || !matches.length || matches.length>12) throw Error();
+      return matches.map(b => {
+        if (!Array.isArray(b) || b.length !== 4 || !b.every(q=>Number.isFinite(q) && q>=0 && q<=1) ||
+            b[2]<=b[0] || b[3]<=b[1]) throw Error();
+        return {x:b[0], y:b[1], w:b[2]-b[0], h:b[3]-b[1]};
+      });
+    } finally {
+      grey.fill(0);
+      rgba.fill(0);
+      reader.clearRect(0,0,w,h);
+    }
+  }
   function closeEditor() {
+    frozen.remove();
+    frozen.width = frozen.height = 1;
+    source.style.display = 'block';
     panel?.remove();
     panel = undefined;
     source.remove();
@@ -38,6 +82,7 @@ window.VellivexCameraMask = (camera, rear, failed) => {
   function close() {
     if (closed) return;
     closed = true;
+    clearTracking();
     closeEditor();
     clearInterval(handle);
     camera.onended = track.onended = null;
@@ -45,7 +90,7 @@ window.VellivexCameraMask = (camera, rear, failed) => {
     track.stop();
     source.pause();
     source.srcObject = null;
-    for (const surface of [output,frame,tiny]) surface.width = surface.height = 1;
+    for (const surface of [output,frame,tiny,scan]) surface.width = surface.height = 1;
   }
   function failure() { if (!closed) { close(); failed(); } }
   function mask({x,y,w,h}) {
@@ -73,24 +118,31 @@ window.VellivexCameraMask = (camera, rear, failed) => {
       if (camera.readyState !== 'live') throw Error();
       if (!source.videoWidth || !source.videoHeight || source.readyState < 2) return;
       if (width !== source.videoWidth || height !== source.videoHeight) {
+        clearTracking();
         boxes = [full];
         closeEditor();
         reset(source.videoWidth,source.videoHeight);
       }
       ctx.drawImage(source,0,0,width,height);
-      for (const box of panel || !boxes.length ? [full] : boxes) mask(box);
+      const areas = panel ? [] : tracking ? locate() : boxes;
+      if (!areas.length || tracking && areas.some(b=>b.w===1 && b.h===1)) {
+        ctx.fillStyle = 'black';
+        ctx.fillRect(0,0,width,height);
+      } else for (const box of areas) mask(box);
       safe.drawImage(frame,0,0);
     } catch { failure(); }
   }
   function edit() {
     if (closed || panel) return;
+    clearTracking();
     const dialog = panel = document.createElement('div');
     dialog.id = 'mask-editor';
     dialog.setAttribute('role','dialog');
     dialog.setAttribute('aria-label','Adjust outgoing video mask');
-    dialog.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#0b131e;color:white;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:16px;font:16px system-ui;gap:8px;overflow:auto';
+    dialog.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#0b131e;color:white;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;padding:16px;font:16px system-ui;gap:8px;overflow:auto';
     const help = document.createElement('div');
-    help.textContent = 'Local preview only. Drag over each area to hide. Masks stay fixed if you move. The whole picture stays hidden while you edit.';
+    const fixedHelp = 'Drag over areas to hide. These masks stay fixed. Only you see this preview.';
+    help.textContent = fixedHelp;
     const stage = document.createElement('div');
     stage.style.cssText='position:relative;touch-action:none;flex-shrink:0';
     stage.style.width = 'min(88vw,' + (42*width/height) + 'vh)';
@@ -100,7 +152,7 @@ window.VellivexCameraMask = (camera, rear, failed) => {
     stage.append(source);
     const actions = document.createElement('div');
     actions.style.cssText='display:flex;flex-wrap:wrap;justify-content:center;gap:6px';
-    let draft = [], start;
+    let draft = [], start, mode = 'fixed';
     function button(label,click) {
       const b = document.createElement('button');
       b.style.cssText='background:#174572;border:none;border-radius:16px;color:white;padding:10px 14px;font:15px system-ui;min-height:44px';
@@ -128,7 +180,7 @@ window.VellivexCameraMask = (camera, rear, failed) => {
       return {x:Math.min(p.x,start.x),y:Math.min(p.y,start.y),w:Math.abs(p.x-start.x),h:Math.abs(p.y-start.y)};
     }
     stage.onpointerdown = e => {
-      if (start || draft.length >= 12 || !e.isPrimary) return;
+      if (mode === 'faces' || start || draft.length >= (mode === 'follow' ? 3 : 12) || !e.isPrimary) return;
       stage.setPointerCapture(e.pointerId);
       start = {...point(e),id:e.pointerId};
     };
@@ -141,12 +193,53 @@ window.VellivexCameraMask = (camera, rear, failed) => {
       paint(draft);
     };
     stage.onpointercancel = () => { start = undefined; paint(draft); };
+    function choose(value) {
+      start = undefined;
+      draft = [];
+      mode = value;
+      paint(draft);
+      frozen.remove();
+      frozen.width = frozen.height = 1;
+      source.style.display = 'block';
+      help.textContent = fixedHelp;
+      if (value === 'follow') {
+        frozen.width = width; frozen.height = height;
+        frozen.getContext('2d').drawImage(source,0,0,width,height);
+        frozen.style.cssText = source.style.cssText;
+        source.style.display = 'none';
+        stage.append(frozen);
+        help.textContent = 'Draw around up to three detailed objects. Follow can pick the wrong object. A lost match covers the picture until you edit again.';
+      } else if (value === 'faces') {
+        help.textContent = 'Masks detected faces on this phone. No match or fewer faces covers the picture. Faces can be missed. Whole frame is safer.';
+      }
+      for (const [key,control] of modes) {
+        control.setAttribute('aria-pressed',String(key === value));
+        control.style.background = key === value ? '#007363' : '#174572';
+      }
+    }
+    const modes = [];
+    if (typeof bridge?.trackMask === 'function' && reader) {
+      for (const [value,label] of [['fixed','Fixed'],['follow','Follow'],['faces','Faces']]) {
+        modes.push([value,button(label,()=>{ try { choose(value); } catch { failure(); } })]);
+      }
+      choose('fixed');
+    }
     button('Undo',()=>{ draft.pop(); paint(draft); });
-    button('Whole frame',()=>{ draft = [full]; paint(draft); });
+    button('Whole frame',()=>{ choose('fixed'); draft = [full]; paint(draft); });
     function apply(solid) {
       if (dialog !== panel || closed || start) return;
-      boxes = draft.length ? draft.map(b=>({...b,x:rear?b.x:1-b.w-b.x})) : [full];
+      if (mode === 'follow' && !draft.length) {
+        help.textContent = 'Select an object first, or choose Whole frame.';
+        return;
+      }
+      boxes = draft.length ? draft.map(b=>({...b,x:rear?b.x:Math.max(0,1-b.w-b.x)})) : [full];
       cover = solid;
+      if (mode !== 'fixed') {
+        const setup = mode === 'faces' ? 'faces' : JSON.stringify(
+          boxes.map(b=>[b.x,b.y,Math.min(1,b.x+b.w),Math.min(1,b.y+b.h)]));
+        tracking = true;
+        try { locate(setup, mode === 'faces' ? source : frozen); } catch { failure(); return; }
+      }
       closeEditor();
       draw();
     }
