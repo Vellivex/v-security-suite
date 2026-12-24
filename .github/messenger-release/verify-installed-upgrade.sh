@@ -28,7 +28,7 @@ done
 "${adb[@]}" shell wm dismiss-keyguard
 "${adb[@]}" install "$old"
 prior=$("${adb[@]}" shell dumpsys package "$app" | tr -d '\r')
-grep -q 'versionCode=50 ' <<< "$prior"
+grep -q 'versionCode=51 ' <<< "$prior"
 first_install=$(sed -n 's/^[[:space:]]*firstInstallTime=//p' <<< "$prior" | head -1)
 uid=$("${adb[@]}" shell pm list packages -U "$app" | tr -d '\r')
 [[ -n "$first_install" && "$uid" == *"uid:"* ]]
@@ -36,11 +36,11 @@ uid=$("${adb[@]}" shell pm list packages -U "$app" | tr -d '\r')
 grep -q 'Status: ok' "$RUNNER_TEMP/before-update.txt"
 "${adb[@]}" install -r "$new"
 current=$("${adb[@]}" shell dumpsys package "$app" | tr -d '\r')
-grep -q 'versionCode=51 ' <<< "$current"
+grep -q 'versionCode=52 ' <<< "$current"
 grep -Fq "firstInstallTime=$first_install" <<< "$current"
 [[ "$uid" == "$("${adb[@]}" shell pm list packages -U "$app" | tr -d '\r')" ]]
 "${adb[@]}" shell am force-stop "$app"
 "${adb[@]}" shell am start -W -n "$app/com.vellivex.messenger.MainActivity" | tee "$RUNNER_TEMP/after-update.txt"
 grep -q 'Status: ok' "$RUNNER_TEMP/after-update.txt"
 "${adb[@]}" shell pidof "$app"
-echo 'The public Alpha50 upgraded in place to Alpha51 and launched. Android retained the app UID and first-install time.'
+echo 'The public Alpha51 upgraded in place to Alpha52 and launched. Android retained the app UID and first-install time.'
