@@ -1,0 +1,32 @@
+name: Check full source history for local Messenger packaging
+on:
+  push:
+    branches: [qa/messenger-roster46-source-check]
+permissions: {}
+jobs:
+  history:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Validate every reachable public source commit and retain the checked branch
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin https://github.com/Vellivex/v-security-suite.git
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+          git checkout --detach 3a0d43949b90e1cb41cfd6d0a778cd3fa3268e92
+          test "$(git rev-parse HEAD^{tree})" = "533f03d48e473c22c1388e00ebc438a9195be1b5"
+          python3 scripts/install-public-identity-hooks.py
+          python3 scripts/public_identity_check.py --history all --history-content --require-head-identity
+          git branch verified-messenger HEAD
+          git bundle create "$RUNNER_TEMP/verified.bundle" refs/heads/verified-messenger
+          git bundle verify "$RUNNER_TEMP/verified.bundle"
+          sha256sum "$RUNNER_TEMP/verified.bundle"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: checked-public-source
+          path: ${{ runner.temp }}/verified.bundle
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
