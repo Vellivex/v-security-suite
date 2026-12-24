@@ -148,7 +148,8 @@ progress = {"bootstrap_stage", "signin_stage", "peer_stage", "session_saved", "s
             "signed_in_devices", "verified_pairs", "joined_room_members",
             "service_discovered", "widget_join_gestures", "verified_widgets", "audio_directions",
             "video_directions", "hangups", "volatile_membership", "private_widgets",
-            "private_noncontacts", "private_stage"}
+            "private_noncontacts", "private_stage", "private_step", "private_pending",
+            "private_joined", "private_host_count"}
 progress.update("media_" + stage for stage in (
     "observed", "join_clicked", "token_requested", "token_denied", "admitted", "capture_audio", "capture_video",
     "peer_created", "connected", "key_requested", "received_key", "protected_tracks",

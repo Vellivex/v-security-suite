@@ -172,11 +172,14 @@ class MessengerConferenceMediaTest {
                     val fresh = if (peer?.role == "A") MatrixRepository(context,freshNamespace,newFixtureClient) else null
                     try {
                         clients.forEach { it.closeRoom() }
+                        check(clients.all { it.state.value.verification == null && it.state.value.selectedRoomId == null })
+                        report("conference_private_step",1)
                         if (fresh != null) {
                             val challenge = checkNotNull(fresh.requestCode(origin,"$freshNamespace@example.test"))
                             assertTrue(fresh.verifyCode(mailbox.mailboxCode(challenge)))
                             mailbox.createRecoveryFor(fresh).fill('\u0000')
                             fresh.state.first { it.recovery == MessengerRecovery.Ready && it.connection == MessengerConnection.Synced }
+                            report("conference_private_step",2)
                             directRoom(caller,fresh)
                             caller.closeRoom()
                             fresh.closeRoom()
@@ -191,7 +194,13 @@ class MessengerConferenceMediaTest {
                                 client.state.value.selectedRoomId == null && client.state.value.verification == null
                         }
                         report("conference_private_stage",1)
-                        val (privateId, invitation) = privateInvitation(invited,peer)
+                        val (privateId, invitation) = try {
+                            privateInvitation(invited,peer)
+                        } finally {
+                            report("conference_private_pending",invited.sumOf { it.pendingPrivateCopies.value }.coerceAtMost(999))
+                            report("conference_private_joined",actor.rosterGroups.value.singleOrNull()?.members?.size ?: 0)
+                            report("conference_private_host_count",caller.rosterGroups.value.singleOrNull()?.members?.size ?: 0)
+                        }
                         assertTrue(sameRooms())
                         if (peer != null) {
                             peer.privateCaller(actor)
@@ -289,7 +298,7 @@ class MessengerConferenceMediaTest {
         // Private groups open from the inbox. Keep every direct chat closed
         // throughout invitation, delivery and the call, just as in that UI.
         withTimeout(85_000L) {
-            for (client in clients) {
+            for ((index,client) in clients.withIndex()) {
                 val required = if (client === caller) others else setOf(owner)
                 while (true) {
                     client.refreshRooms()
@@ -300,23 +309,29 @@ class MessengerConferenceMediaTest {
                         } }) break
                     delay(1_000L)
                 }
+                report("conference_private_step",10 + index)
             }
         }
         report("conference_private_stage",2)
         peer?.barrier("private-ready")
+        report("conference_private_step",20)
         suspend fun receive(client: MatrixRepository): String {
             val group = client.rosterGroups.first { groups -> groups.any { it.status == PrivateRosterStatus.Invited } }
                 .single { it.status == PrivateRosterStatus.Invited }
+            report("conference_private_step",30 + clients.indexOf(client))
             assertTrue(client.acceptPrivateGroup(group.id))
+            report("conference_private_step",40 + clients.indexOf(client))
             return group.id
         }
         val id = if (host) {
             val contacts = groupInviteContacts(caller.state.value).filter { it.id in others }
             assertEquals(3,contacts.size)
             val created = checkNotNull(caller.createPrivateGroup("Private conference fixture",contacts))
+            report("conference_private_step",21)
             for (other in clients.drop(1)) assertEquals(created,receive(other))
             created
         } else receive(caller)
+        report("conference_private_step",50)
         val roster = caller.rosterGroups.first { all -> all.any {
             it.id == id && it.status == PrivateRosterStatus.Joined && it.members.size == 4
         } }.single { it.id == id }
@@ -324,6 +339,7 @@ class MessengerConferenceMediaTest {
         if (host) {
             val offer = PrivateCallInvite.create(privateCallScope(id,owner,roster.members,roster.revision),true)
             assertTrue(caller.postPrivateGroup(id,offer.content(),offer.expires,roster.revision))
+            report("conference_private_step",51)
         }
         suspend fun confirmed(client: MatrixRepository): PrivateCallInvite {
             val joined = client.rosterGroups.first { all -> all.any { it.id == id && it.messages.any { row ->
@@ -331,6 +347,7 @@ class MessengerConferenceMediaTest {
             } } }.single { it.id == id }
             val invite = joined.messages.mapNotNull { PrivateCallInvite.parse(it.content) }.single()
             assertTrue(invite.fits(joined,checkNotNull(client.state.value.userId)))
+            report("conference_private_step",60 + clients.indexOf(client))
             return invite
         }
         val invite = confirmed(caller)

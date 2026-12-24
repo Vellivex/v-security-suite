@@ -49,12 +49,25 @@ internal class ConferenceDevicePeer(
         otherCaller = await("peer/public-id") { it.optBoolean("ready") }.getString("value")
     }
 
+    // The comparison result stays on screen until the user taps Done.
+    // Dismiss only a finished comparison with the expected contact.
+    private suspend fun dismissCompleted(local: MatrixRepository, expected: String) {
+        val done = checkNotNull(local.state.value.verification)
+        check(done.userId == expected && done.stage == MessengerVerificationStage.Done)
+        local.cancelVerification(done)
+        check(local.state.value.verification == null)
+    }
+
     suspend fun joinGroup(clients: List<MatrixRepository>): String {
         val caller = clients.first()
         val host = role == "A"
         progress(1)
         if (host) {
-            for (guest in clients.drop(1)) verifyPair(caller, guest, directRoom(caller, guest))
+            for (guest in clients.drop(1)) {
+                verifyPair(caller, guest, directRoom(caller, guest))
+                dismissCompleted(caller,checkNotNull(guest.state.value.userId))
+                dismissCompleted(guest,checkNotNull(caller.state.value.userId))
+            }
         }
         for (round in 0..2) {
             val participant = if (host) clients[round] else caller
@@ -120,7 +133,9 @@ internal class ConferenceDevicePeer(
         assertTrue("The two devices showed different verification codes",
             await("sas/verify-$round") { it.optBoolean("ready") }.getBoolean("match"))
         local.confirmVerification()
-        local.state.first { it.selectedRoom?.id == room && it.canSend }
+        local.state.first { it.selectedRoom?.id == room && it.canSend &&
+            it.selectedRoom?.firstContact == false && it.verification?.stage == MessengerVerificationStage.Done }
+        dismissCompleted(local,other)
         barrier("verified-$round")
         return other
     }
