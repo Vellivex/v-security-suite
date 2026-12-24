@@ -19,6 +19,44 @@ class MessengerContactCodeTest {
     private val a = MessengerContactCode.from(alice, key(0), bob, key(1))
     private val b = MessengerContactCode.from(bob, key(1), alice, key(0))
 
+    @Test fun anEarlierPairRequiresSeparateAcknowledgementAfterRestart() {
+        val changed = MessengerContactCode.from(alice, key(0), bob, key(2))
+        val seen = ComparedContactCodes().observeVerified(bob, a, true, null)
+        val replacement = seen.remember(bob, changed, changed)
+        val saved = ComparedContactCodes.decode(replacement.flag(bob, ContactComparison.Disagreement).encode())
+        assertTrue(saved.revisited(bob, a))
+        assertFalse(saved.revisited(bob, changed))
+        assertFalse(saved.revisited(alice, a))
+        assertFalse(saved.permitsDirectoryRefresh(bob))
+        assertEquals(ContactComparison.Changed, saved.compare(bob, a))
+        assertEquals(ContactComparison.Disagreement, saved.compare(bob, changed))
+        assertTrue(runCatching { saved.remember(bob, a, a) }.isFailure)
+        assertTrue(runCatching { saved.remember(bob, a, changed, true) }.isFailure)
+        assertTrue(runCatching { saved.remember(bob, changed, changed, true) }.isFailure)
+        val back = saved.remember(bob, a, a, true)
+        assertTrue(back.sameRecords(ComparedContactCodes.decode(back.encode())))
+        assertFalse(back.revisited(bob, a))
+        assertTrue(back.revisited(bob, changed))
+        assertEquals(ContactComparison.Same, back.compare(bob, a))
+        assertTrue(back.remember(bob, a, a).sameRecords(back))
+        assertFalse(back.toString().contains(changed.digits))
+    }
+
+    @Test fun priorPairsAreBoundedAndMalformedHistoryFailsClosed() {
+        val codes = (1..11).map { MessengerContactCode.from(alice, key(it), bob, key(it + 1)) }
+        var records = ComparedContactCodes()
+        for (code in codes) records = records.remember(bob, code, code)
+        val restored = ComparedContactCodes.decode(records.encode())
+        for ((index, code) in codes.withIndex()) assertEquals(index in 2..9, restored.revisited(bob, code))
+        assertFalse(records.encode().decodeToString().contains(key(5)))
+        for (list in listOf(emptyList(), listOf("invalid"), listOf(codes.last().digits),
+            listOf(a.digits, a.digits), codes.take(9).map { it.digits }, listOf(1))) {
+            val broken = JSONObject(records.encode().decodeToString())
+            broken.getJSONObject(bob).put("replaced", JSONArray(list))
+            assertTrue(runCatching { ComparedContactCodes.decode(broken.toString().encodeToByteArray()) }.isFailure)
+        }
+    }
+
     @Test fun localContinuityCannotGrantTrustReplaceManualChecksOrClearWarnings() {
         val fresh = ComparedContactCodes()
         val changed = MessengerContactCode.from(alice, key(0), bob, key(2))

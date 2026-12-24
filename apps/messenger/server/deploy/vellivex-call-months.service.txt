@@ -1,0 +1,17 @@
+[Unit]
+Description=Issue approved Vellivex call allowances on existing Stockholm namespaces
+After=network-online.target time-sync.target
+ConditionPathExists=/var/lib/vellivex-turn-budget/call-months-v1.json
+ConditionPathExists=/var/lib/vellivex-conference-budget/call-months-v1.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B -E -s /usr/local/lib/vellivex-calls/call_months.py issue both
+TimeoutStartSec=90s
+Restart=no
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vellivex-turn-budget /var/lib/vellivex-conference-budget
+PrivateTmp=yes
+UMask=0077

@@ -84,6 +84,7 @@ class MessengerSavedSessionTest {
                 assertTrue(repository.state.value.codeRequested)
                 assertFalse(repository.verifyCode("12345678"))
                 assertEquals(3, probe.authRequests.size)
+                assertTrue("Sign-in and connection requests must omit device-specific user agents", probe.genericAgents)
                 val failed = repository.state.value
                 assertTrue(failed.hasSavedSession)
                 assertTrue(failed.needsSessionRestore)
@@ -144,6 +145,8 @@ private class LoginThenFailProbe : AutoCloseable {
     private val executor = Executors.newSingleThreadExecutor()
     val baseUrl = "http://127.0.0.1:${socket.localPort}"
     val authRequests = CopyOnWriteArrayList<String>()
+    @Volatile var genericAgents = true
+        private set
 
     init {
         executor.submit {
@@ -154,7 +157,16 @@ private class LoginThenFailProbe : AutoCloseable {
                     val request = input.readLine()?.split(' ') ?: return@use
                     val method = request.getOrNull(0)
                     val path = request.getOrNull(1) ?: return@use
-                    while (!input.readLine().isNullOrEmpty()) { /* Request payloads are never retained. */ }
+                    var agents = 0
+                    while (true) {
+                        val line = input.readLine()
+                        if (line.isNullOrEmpty()) break
+                        if (line.startsWith("User-Agent:", ignoreCase = true)) {
+                            agents++
+                            if (line.substringAfter(':').trim() != "Vellivex-Android") genericAgents = false
+                        }
+                    }
+                    if (agents != 1) genericAgents = false
                     val (status, body) = when {
                         method == "POST" && path.endsWith("/request") -> {
                             authRequests += "request"

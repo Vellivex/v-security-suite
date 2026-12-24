@@ -58,7 +58,7 @@ internal fun readMessengerReleases(): MessengerUpdate {
         connection.connectTimeout = 7_000
         connection.readTimeout = 7_000
         connection.setRequestProperty("Accept", "application/vnd.github+json")
-        connection.setRequestProperty("User-Agent", "Vellivex-Android")
+        connection.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
         require(connection.responseCode == 200)
         require(connection.contentLengthLong <= MAX_METADATA)
         return connection.inputStream.use { input ->

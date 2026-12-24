@@ -43,7 +43,8 @@ internal class PrivateCallInvite private constructor(val slot: String, val expir
         .put(PRIVATE_CALL_FIELD, JSONObject().put("v",1).put("slot",slot).put("scope",scope).put("video",video))
 
     fun fits(thread: PrivateRoster, owner: String, now: Long = System.currentTimeMillis()): Boolean {
-        if (!current(now) || thread.status != PrivateRosterStatus.Joined || owner !in thread.members) return false
+        if (!current(now) || thread.paused || thread.keyConflict ||
+            thread.status != PrivateRosterStatus.Joined || owner !in thread.members) return false
         if (scope != runCatching { privateCallScope(thread.id, thread.creator, thread.members, thread.revision) }.getOrNull()) return false
         return thread.messages.any {
             it.confirmed && it.sender in thread.members && it.sender !in thread.readOnly && it.expires > now &&

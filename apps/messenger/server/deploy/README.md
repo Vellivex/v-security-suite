@@ -4,6 +4,8 @@ This bundle runs pinned Synapse 1.165.0 with PostgreSQL 17.12 and Caddy 2.11.9 o
 
 Use an always-on host with free disk space, Docker Engine and Compose v2, Python 3.12, and a dedicated Matrix hostname. Real email codes need an authenticated implicit-TLS SMTP identity for a verified sender. Confirm the sender's account plan, shared usage and overage settings before activating it. The existing website has its own mail budget and the Messenger broker cannot enforce that account-wide limit. No hosting or sending service is provisioned by these files.
 
+The optional [monthly call budgets](CALL-MONTHS.md) cover the existing Stockholm relay and conference namespaces after the trials. They require a separate finite approval and remain disabled by default.
+
 ## Install the private instance
 
 Work from a permanent checkout of the reviewed release. Run the commands as an unprivileged host account with Docker access. Keep state outside the checkout. Put the SMTP password in a separate private file owned by that account, with mode 0600.

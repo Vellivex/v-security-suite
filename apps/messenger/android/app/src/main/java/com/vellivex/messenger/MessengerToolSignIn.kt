@@ -37,6 +37,7 @@ internal fun authorizeMessengerTool(proof: String) {
     try {
         connection.instanceFollowRedirects = false
         connection.useCaches = false
+        connection.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
         connection.connectTimeout = 8000
         connection.readTimeout = 10000
         connection.requestMethod = "POST"

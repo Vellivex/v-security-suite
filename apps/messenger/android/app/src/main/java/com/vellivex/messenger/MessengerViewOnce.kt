@@ -48,6 +48,7 @@ internal fun viewOnceRequest(session: Session, origin: String, body: JSONObject)
         http.requestMethod = "POST"
         http.instanceFollowRedirects = false
         http.useCaches = false
+        http.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
         http.connectTimeout = 10_000
         http.readTimeout = 10_000
         http.doOutput = true

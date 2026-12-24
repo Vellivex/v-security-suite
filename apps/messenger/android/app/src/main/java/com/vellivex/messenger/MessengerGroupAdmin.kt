@@ -160,6 +160,7 @@ internal class GroupAdminHttp(origin: String, private val session: Session, room
         try {
             http.instanceFollowRedirects = false
             http.useCaches = false
+            http.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
             http.connectTimeout = 6_000
             http.readTimeout = 8_000
             http.requestMethod = method

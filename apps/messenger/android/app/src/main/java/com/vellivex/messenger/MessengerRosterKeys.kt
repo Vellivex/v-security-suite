@@ -29,6 +29,11 @@ internal fun rosterKeyView(raw: JSONObject): RosterKeyView? {
         catch (_: IllegalArgumentException) { null }
 }
 
+// Validate the binding even when an out-of-order packet must wait for a
+// future roster. An invalid or wrongly scoped claim is never evidence.
+internal fun validRosterClaim(raw: JSONObject, revision: Long): Boolean =
+    !raw.has(VIEW_FIELD) || rosterKeyView(raw)?.revision == revision
+
 internal fun rosterMessageBody(raw: JSONObject): JSONObject {
     if (rosterKeyView(raw) == null) return raw
     return JSONObject(raw.toString()).also { it.remove(VIEW_FIELD) }
@@ -62,14 +67,21 @@ internal data class RosterKeyCheck(val available: Boolean = false, val matching:
 internal fun compareRosterViews(owner: String, group: PrivateRoster, local: RosterKeyView?,
     now: Long): RosterKeyCheck {
     if (!group.direct || group.paused || group.status != PrivateRosterStatus.Joined ||
-        owner !in group.members || local == null || local.revision != group.revision) return RosterKeyCheck()
+        owner !in group.members || group.members.size !in 3..GROUP_MAX_MEMBERS) return RosterKeyCheck()
+    val mine = local?.takeIf { it.revision == group.revision }
+    if (group.keyConflict) return RosterKeyCheck(available = mine != null, different = true)
     val peers = mutableSetOf<String>()
+    val claims = mutableSetOf<String>()
     for (post in group.messages) {
         val view = post.keyView ?: continue
         if (view.revision != group.revision || post.sender == owner || post.sender !in group.members ||
             post.sender in group.readOnly || post.expires <= now || !post.confirmed || post.uncertain) continue
-        if (view.digest != local.digest) return RosterKeyCheck(available = true, different = true)
+        if (mine != null && view.digest != mine.digest) return RosterKeyCheck(available = true, different = true)
         peers.add(post.sender)
+        claims.add(view.digest)
     }
-    return RosterKeyCheck(available = true, matching = peers.size)
+    // Two authenticated writers can disagree even before the last direct
+    // chat is ready. Agreement between writers cannot verify our own keys.
+    return if (mine == null) RosterKeyCheck(different = peers.size > 1 && claims.size > 1)
+        else RosterKeyCheck(available = true, matching = peers.size)
 }

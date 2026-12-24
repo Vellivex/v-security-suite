@@ -13,6 +13,10 @@ import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Session
 import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 
+// Keep device model, OS build and app version out of the default HTTP headers.
+// Use the same unversioned product token for the SDK and app-owned requests.
+internal const val MESSENGER_USER_AGENT = "Vellivex-Android"
+
 internal class MessengerFailure(message: String) : Exception(message)
 
 private val messengerEmailPattern = Regex("[^@\\s]+@[^@\\s]+\\.[^@\\s]+")
@@ -147,6 +151,7 @@ internal class MessengerEmailAuth(context: Context) {
             readTimeout = 15_000
             instanceFollowRedirects = false
             useCaches = false
+            setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
             setRequestProperty("Accept", "application/json")
             if (accessToken != null) setRequestProperty("Authorization", "Bearer $accessToken")
         }

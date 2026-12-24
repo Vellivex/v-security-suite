@@ -8,18 +8,18 @@ import org.json.JSONObject
 // Exact authorised Stockholm host. Never include it in unauthenticated requests.
 // The trial is separately metered and time limited by the relay firewall.
 private const val TRIAL_HOST_SHA256 = "df0c6f26b374260a62b70623e35e23ba636fa5b17928d90c28db211e812c11c3"
-internal const val CALL_TRIAL_END_SECONDS = 1_801_440_000L // 1 February 2027 at 00:00 UTC, exclusive
+internal const val CALL_TRIAL_END_SECONDS = 1_809_129_600L // 1 May 2027 at 00:00 UTC, exclusive
 
 internal fun callTrialNotice(conference: Boolean, nowSeconds: Long = System.currentTimeMillis() / 1000L): String =
     when {
         nowSeconds >= CALL_TRIAL_END_SECONDS ->
-            "The Stockholm trial ended on 31 January 2027. Check call services for current availability."
+            "The approved Stockholm call period ended on 30 April 2027. Check call services for current availability."
         conference ->
-            "When available, the single conference room shares 384 MiB across all callers. The trial can run until 31 January 2027. " +
-                "A full room can use this in minutes. Choose voice to save data."
+            "When available, everyone shares one conference room and 384 MiB. From February through 30 April 2027 this is a monthly limit. " +
+                "Calls can stop earlier. A full room can use this in minutes. Choose voice to save data."
         else ->
-            "The Stockholm relay shares 1 GiB across accounts. When available, one conference of up to 20 people shares a separate 384 MiB. " +
-                "Trials end by 31 January 2027 and can close earlier. Check availability before calling."
+            "The Stockholm relay shares 1 GiB across accounts. One conference of up to 20 people shares a separate 384 MiB. " +
+                "From February through 30 April 2027 these are monthly limits. Service can stop earlier. Check availability before calling."
     }
 
 internal fun authorisedTrialTurn(url: String, homeserver: URI, now: Long, pin: String = TRIAL_HOST_SHA256): Boolean {

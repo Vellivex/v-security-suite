@@ -13,7 +13,7 @@ from conference_gate import LIMIT, LOCAL, MEDIA_PORT
 from conference_units import render
 from manage import check_private, fsync_tree, private_read, write_config, atomic_write
 from release_contacts import DOMAIN, MODULES, Refused, ingress
-from turn_stage import trial_host
+from turn_stage import stockholm_host, trial_host
 
 GROUP = "vellivex_group_calls.GroupCallRelay"
 SOCKET = "unix//run/vellivex-sfu/signal.sock"
@@ -68,13 +68,13 @@ def synapse_candidate(current):
     return result
 
 
-def media_candidate(public, local):
+def media_candidate(public, local, *, monthly=False):
     """Keep control on loopback. The dedicated network interface is for UDP media only."""
     address, interface = IPv4Address(public), IPv4Address(local)
     if (not address.is_global or address.is_multicast or address.is_reserved
             or not any(interface in network for network in PRIVATE)):
         raise ValueError("Expected a public Stockholm IPv4 and private media interface IPv4.")
-    discovery = trial_host(str(address))
+    discovery = stockholm_host(str(address)) if monthly else trial_host(str(address))
     # An empty list makes LiveKit advertise third-party STUN. Android still filters by the
     # signalling hostname and therefore will omit the approved but distinct EC2 hostname.
     return {
@@ -120,7 +120,7 @@ def proxy_candidate(raw):
     return "".join(lines)
 
 
-def stage(snapshot, destination, public, synapse_uid, **limits):
+def stage(snapshot, destination, public, synapse_uid, *, monthly=False, **limits):
     """Read a frozen private snapshot and write only the additions plus a candidate Caddyfile."""
     check_private(snapshot.lstat(), stat.S_ISDIR, snapshot)
     check_private(destination.parent.lstat(), stat.S_ISDIR, destination.parent)
@@ -128,7 +128,7 @@ def stage(snapshot, destination, public, synapse_uid, **limits):
         raise ValueError("Use a new destination.")
     if snapshot.resolve() in destination.resolve().parents:
         raise ValueError("Keep the destination outside the source snapshot.")
-    media = media_candidate(public, LOCAL)
+    media = media_candidate(public, LOCAL, monthly=monthly)
     units = render(synapse_uid)
     proxy = proxy_candidate(private_read(snapshot / "Caddyfile", strip=False).encode())
     synapse = synapse_candidate(json.loads(private_read(snapshot / "homeserver.yaml")))
@@ -136,6 +136,11 @@ def stage(snapshot, destination, public, synapse_uid, **limits):
     # No copies of SMTP, TURN, database or user data. This is a fragment, never a full homeserver file.
     changes = {"experimental_features": {"msc4143_enabled": True}, "matrix_rtc": synapse["matrix_rtc"],
                "update_existing_module": {"module": GROUP, "config": {"conference": relay["config"]["conference"]}}}
+    if monthly:
+        from call_months import CAPS
+        cap = CAPS["conference"]
+        if limits.setdefault("approved_bytes", cap) > cap:
+            raise ValueError("Use at most the monthly conference ceiling.")
     report = resources(**limits)
     with TemporaryDirectory(dir=destination.parent) as scratch:
         path = Path(scratch)
@@ -159,10 +164,11 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     parser.add_argument("--public", required=True, help="Reviewed Stockholm public IPv4")
     parser.add_argument("--synapse-uid", type=int, required=True, help="Verified numeric Synapse service UID")
+    parser.add_argument("--monthly", action="store_true", help="Stage a pinned offline candidate without a grant.")
     parser.add_argument("--seconds", type=int, default=600)
     parser.add_argument("--video-kbps", type=int, default=400)
     parser.add_argument("--remote-videos", type=int, default=1)
-    parser.add_argument("--approved-bytes", type=int, default=LIMIT, help="Separate conference allowance for estimation")
+    parser.add_argument("--approved-bytes", type=int, default=argparse.SUPPRESS, help="Separate conference allowance for estimation")
     try:
         print(json.dumps(stage(**vars(parser.parse_args())), sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, Refused, StopIteration):

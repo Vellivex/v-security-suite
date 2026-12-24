@@ -138,7 +138,7 @@ internal fun PrivateRoster.linkBinding(actor: String): String {
 }
 
 internal fun PrivateRoster.acceptsRequests(actor: String): Boolean =
-    creator == actor && status == PrivateRosterStatus.Joined && !paused && actor in members &&
+    creator == actor && status == PrivateRosterStatus.Joined && !paused && !keyConflict && actor in members &&
         members.size + pending.size < GROUP_MAX_MEMBERS
 
 internal fun PrivateRoster.canReview(actor: String, applicant: String, request: MessengerGroupRequest,

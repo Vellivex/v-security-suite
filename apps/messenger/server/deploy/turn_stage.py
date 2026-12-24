@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import secrets
 
-from manage import Stack, atomic_write, locked, private_read, write_config
 from turn_budget import ADDRESS, PRIVATE_DESTINATIONS
 
 DOMAIN = "turn.vellivex.com"
@@ -35,27 +34,39 @@ def safe_unit_path(text):
 
 STOCKHOLM_HOST_DIGEST = "df0c6f26b374260a62b70623e35e23ba636fa5b17928d90c28db211e812c11c3"
 TRIAL_END = 1798761600  # 1 January 2027 at 00:00 UTC
+FIRST_MONTH = "2027-02"
 
 
-def trial_host(public, *, withdraw=False):
+def stockholm_host(public):
+    """Validate the existing host independently of any grant or trial dates."""
     if not ipaddress.IPv4Address(public).is_global:
         raise ValueError("Use the existing instance public IPv4.")
     hostname = "ec2-" + public.replace(".", "-") + ".eu-north-1.compute.amazonaws.com"
     if hashlib.sha256(hostname.encode("ascii")).hexdigest() != STOCKHOLM_HOST_DIGEST:
         raise ValueError("This address does not belong to the approved relay stage.")
+    return hostname
+
+
+def trial_host(public, *, withdraw=False):
+    hostname = stockholm_host(public)
     if not withdraw and not 1797897600 <= time.time() < TRIAL_END:
         raise ValueError("The approval for this stage is outside its test period.")
     return hostname
 
 
-def stage(path, public, certificate=None, private_key=None, *, stockholm=False):
+def stage(path, public, certificate=None, private_key=None, *, stockholm=False, monthly=False):
     if not ipaddress.IPv4Address(public).is_global:
         raise ValueError("Use the existing instance public IPv4.")
     if bool(certificate) != bool(private_key):
         raise ValueError("TLS needs an existing certificate and matching key.")
-    host = trial_host(public) if stockholm else DOMAIN
+    if monthly:
+        # Offline candidate only. Neither this file nor discovery is a network grant.
+        host = stockholm_host(public)
+        stockholm = True
+    else:
+        host = trial_host(public) if stockholm else DOMAIN
     if stockholm and certificate:
-        raise ValueError("The Stockholm trial only permits port 3478.")
+        raise ValueError("The Stockholm relay only permits port 3478.")
     # A previous or incomplete stage cannot be overwritten or reused accidentally.
     path.mkdir(mode=0o700)
     key = secrets.token_hex(32)
@@ -98,13 +109,20 @@ def stage(path, public, certificate=None, private_key=None, *, stockholm=False):
     ]))
 
 
-def discovery(path, state, enable, reload_synapse=None, *, stockholm_ip=None):
+def discovery(path, state, enable, reload_synapse=None, *, stockholm_ip=None, approved_month=None):
+    from manage import atomic_write, locked, private_read, write_config
     with locked(state):
         target = state/"synapse/homeserver.yaml"
         original = private_read(target, strip=False)
         current = json.loads(original)
         update = json.loads(private_read(path/"synapse-turn.json"))
-        host = trial_host(stockholm_ip, withdraw=not enable) if stockholm_ip else DOMAIN
+        if approved_month is not None:
+            if (not enable or not stockholm_ip or approved_month < FIRST_MONTH or
+                    approved_month != time.strftime("%Y-%m", time.gmtime(time.time()))):
+                raise ValueError("Publish only for this approved UTC month on the Stockholm host.")
+            host = stockholm_host(stockholm_ip)
+        else:
+            host = trial_host(stockholm_ip, withdraw=not enable) if stockholm_ip else DOMAIN
         plain = [f"turn:{host}:3478?transport=udp", f"turn:{host}:3478?transport=tcp"]
         with_tls = [*plain, f"turns:{DOMAIN}:5349?transport=tcp"]
         if (set(update) != TURN_KEYS or update["turn_shared_secret_path"] != KEY_PATH
@@ -149,8 +167,12 @@ def main():
     modes=p.add_subparsers(dest="cmd",required=True)
     make=modes.add_parser("stage")
     make.add_argument("--public-ip",required=True); make.add_argument("--tls-cert"); make.add_argument("--tls-key")
-    make.add_argument("--stockholm-trial", action="store_true")
-    for mode in (make,modes.add_parser("publish-discovery"),modes.add_parser("withdraw-discovery")):
+    modes_host = make.add_mutually_exclusive_group()
+    modes_host.add_argument("--stockholm-trial", action="store_true")
+    modes_host.add_argument("--stockholm-monthly", action="store_true", help="Stage a pinned offline candidate.")
+    publish = modes.add_parser("publish-discovery")
+    publish.add_argument("--approved-month", help="Explicitly publish the pinned endpoint after a monthly grant.")
+    for mode in (make, publish, modes.add_parser("withdraw-discovery")):
         mode.add_argument("--stage-dir",type=Path,required=True)
         if mode is not make:
             mode.add_argument("--stockholm-ip", help="Use the pinned temporary hostname for this existing instance IPv4.")
@@ -160,10 +182,13 @@ def main():
     args=p.parse_args()
     os.umask(0o077)
     if args.cmd=="stage":
-        stage(args.stage_dir,args.public_ip,args.tls_cert,args.tls_key,stockholm=args.stockholm_trial)
+        stage(args.stage_dir, args.public_ip, args.tls_cert, args.tls_key,
+              stockholm=args.stockholm_trial, monthly=args.stockholm_monthly)
     else:
+        from manage import Stack
         reload_synapse = Stack(args.state_dir.absolute()).reload_synapse if args.reload_synapse else None
-        discovery(args.stage_dir, args.state_dir, args.cmd == "publish-discovery", reload_synapse, stockholm_ip=args.stockholm_ip)
+        discovery(args.stage_dir, args.state_dir, args.cmd == "publish-discovery", reload_synapse,
+                  stockholm_ip=args.stockholm_ip, approved_month=getattr(args, "approved_month", None))
     print("The requested TURN configuration operation completed.")
 
 

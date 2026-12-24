@@ -10,7 +10,7 @@ import re
 import subprocess
 
 from conference_gate import INSIDE, LOCAL, MEDIA_PORT, NAMESPACE, apply, close_rules, initial_rules
-from turn_stage import trial_host
+from turn_stage import stockholm_host, trial_host
 
 HOST = "vxsfu-host"
 SUBNET = ipaddress.IPv4Network(LOCAL + "/30", strict=False)
@@ -70,8 +70,18 @@ def down():
     RECEIPT.unlink()
 
 
-def up(uplink, private, public):
-    trial_host(public)
+def up(uplink, private, public, *, monthly=False):
+    if monthly:
+        # Recreate only a closed namespace on the approved host. This grants no bytes.
+        from call_months import Calendar
+        stockholm_host(public)
+        budget = Calendar()
+        with budget.locked():
+            record, now, end = budget.current()
+            if not record or now["utc"] >= end:
+                raise ValueError("No approved calendar month is active.")
+    else:
+        trial_host(public)
     script, forwards = rules(uplink, private)
     links = json.loads(run("ip", "-j", "-4", "addr", "show", "dev", uplink))
     routes = json.loads(run("ip", "-j", "-4", "route", "show", "table", "all"))
@@ -113,6 +123,7 @@ if __name__ == "__main__":
     create = sub.add_parser("up")
     for field in ("uplink", "private", "public"):
         create.add_argument("--" + field, required=True)
+    create.add_argument("--monthly", action="store_true", help="Rebuild closed under an active month approval.")
     sub.add_parser("down")
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -121,6 +132,6 @@ if __name__ == "__main__":
     with open("/run/vellivex-sfu-network.lock", "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command == "up":
-            up(args.uplink, args.private, args.public)
+            up(args.uplink, args.private, args.public, monthly=args.monthly)
         else:
             down()

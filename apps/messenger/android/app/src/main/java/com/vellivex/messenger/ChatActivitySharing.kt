@@ -8,8 +8,32 @@ internal data class ChatSharing(val read: Boolean = false, val typing: Boolean =
 internal class ChatVisit(val account: String, val roomId: String) {
     @Volatile var visible = true
     var lastRead: String? = null
+        private set
+    private var lastReadAt = 0L
+    private var renewTypingAt = 0L
     var refreshReceiptsAt = 0L
     var receiptPositions: Map<String, Set<String>> = emptyMap()
+
+    // Keep an active indicator alive without sending the composition cadence.
+    fun typingDue(now: Long) = visible && now >= renewTypingAt
+    fun typingSent(now: Long) { renewTypingAt = now + 8_000L }
+    fun typingStopped() { renewTypingAt = 0L }
+
+    // Trust timeline order over equal or skewed clocks. If an older page has
+    // fallen out of the loaded window, require a newer server timestamp.
+    fun canAdvance(messages: List<MessengerMessage>, id: String, recorded: Set<String> = emptySet()): Boolean {
+        if (!visible || lastRead == id || id in recorded || visibleReadTarget(messages, setOf(id)) != id) return false
+        val target = messages.indexOfLast { it.id == id }
+        if (recorded.isNotEmpty() && messages.indexOfLast { it.id in recorded } >= target) return false
+        val prior = lastRead ?: return true
+        val previous = messages.indexOfLast { it.id == prior }
+        return if (previous >= 0) target > previous else messages[target].timestampMillis > lastReadAt
+    }
+
+    fun readSent(message: MessengerMessage) {
+        lastRead = message.id
+        lastReadAt = message.timestampMillis
+    }
 }
 
 // Keep a single cursor per verified account for this foreground visit only. Expand
@@ -67,6 +91,10 @@ internal fun visibleReadTarget(messages: List<MessengerMessage>, visibleIds: Set
 internal fun visibleTimedTexts(messages: List<MessengerMessage>, visibleIds: Set<String>): List<MessengerMessage> =
     messages.filter { it.waitingForRead && !it.own && it.delivery == MessengerDelivery.Received &&
         it.openWindowMillis == 0L && it.text.isEmpty() && validPollEventId(it.id) && it.id in visibleIds }
+
+// A public read receipt also requires the end of the message to be visible.
+internal fun readableReceiptRow(offset: Int, height: Int, viewportStart: Int, viewportEnd: Int) =
+    offset.toLong() + height <= viewportEnd && readableRow(offset, height, viewportStart, viewportEnd)
 
 internal fun readableRow(offset: Int, height: Int, viewportStart: Int, viewportEnd: Int): Boolean {
     if (height <= 0 || viewportStart >= viewportEnd) return false

@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+import call_months
 from conference_gate import INSIDE, LOCAL, MEDIA_PORT, close_rules, grant_rules, initial_rules
 
 # Like the TURN integration, both addresses belong exclusively to disconnected namespaces.
@@ -69,7 +70,7 @@ def main():
         return subprocess.run(["ip", *args], text=True, check=True, capture_output=True, timeout=10, **kw).stdout
 
     def nft(script):
-        run("netns", "exec", a, "nft", "-f", "-", input=script)
+        run("netns", "exec", a, "nft", "-f", "-", input=script, env={**os.environ, "TZ": "UTC"})
 
     def packets():
         table = json.loads(run("netns", "exec", a, "nft", "-j", "list", "chain", "inet", "vx_sfu", "grant"))
@@ -124,6 +125,14 @@ def main():
             assert ping()
             nft(close_rules())
             assert not ping()
+            table = json.loads(run("netns", "exec", a, "nft", "-j", "list", "table", "inet", "vx_sfu"))
+            call_months.check_gate("conference", table["nftables"])
+            now = int(time.time())
+            nft(call_months.rules("conference", 4096, now, now + 10))
+            assert ping()
+            ping(100)
+            assert not ping()
+            nft(close_rules())
             print("PASS conference UDP, private control bridge, combined ceiling, expiry and closure")
         finally:
             for child in children:

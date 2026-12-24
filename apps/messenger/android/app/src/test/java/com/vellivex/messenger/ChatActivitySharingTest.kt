@@ -60,4 +60,48 @@ class ChatActivitySharingTest {
         assertTrue(group.copy(canReadHistory = false).activityPeers(alice).isEmpty())
         assertTrue(group.copy(peerVerified = false).activityPeers(alice).isEmpty())
     }
+
+    @Test fun receiptsSkipSliversAndMessagesWhoseEndIsStillOffscreen() {
+        assertFalse(readableReceiptRow(-39, 40, 0, 100))
+        assertFalse(readableReceiptRow(-50, 200, 0, 100))
+        assertFalse(readableReceiptRow(80, 40, 0, 100))
+        assertTrue(readableReceiptRow(-100, 200, 0, 100))
+        assertTrue(readableReceiptRow(60, 40, 0, 100))
+    }
+
+    @Test fun typingRenewsAtIntervalsAndRestartsImmediatelyAfterStopping() {
+        val visit = ChatVisit(alice, room.id)
+        assertTrue(visit.typingDue(1))
+        visit.typingSent(1)
+        for (now in 2L..8_000L step 100L) assertFalse(visit.typingDue(now))
+        assertTrue(visit.typingDue(8_001))
+        visit.typingSent(8_001)
+        assertFalse(visit.typingDue(8_100))
+        visit.typingStopped()
+        assertTrue(visit.typingDue(8_101))
+        visit.visible = false
+        assertFalse(visit.typingDue(99_000))
+    }
+
+    @Test fun existingOrLaterPublicReceiptsPreventDuplicatesAndBackwardUpdates() {
+        val visit = ChatVisit(alice, room.id)
+        val first = message("\$first", false)
+        val second = message("\$second", false)
+        val third = message("\$third", false)
+        val own = message("\$own", true)
+        val messages = listOf(first, second, third, own)
+        assertFalse(visit.canAdvance(messages, own.id))
+        assertFalse(visit.canAdvance(messages, "local"))
+        assertFalse(visit.canAdvance(messages, first.id, setOf(second.id)))
+        assertFalse(visit.canAdvance(messages, second.id, setOf(second.id)))
+        assertTrue(visit.canAdvance(messages, second.id, setOf(first.id)))
+        visit.readSent(second)
+        assertFalse(visit.canAdvance(messages, first.id))
+        assertFalse(visit.canAdvance(messages, second.id))
+        assertTrue(visit.canAdvance(messages, third.id))
+        assertFalse(visit.canAdvance(listOf(first), first.id))
+        assertTrue(visit.canAdvance(listOf(third.copy(timestampMillis = 2)), third.id))
+        visit.visible = false
+        assertFalse(visit.canAdvance(messages, third.id))
+    }
 }

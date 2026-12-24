@@ -273,3 +273,107 @@ internal fun MessengerRoom.mayShareProfile(owner: String): Boolean =
 internal fun MessengerRoom.sameProfileRecipient(owner: String, current: MessengerRoom?): Boolean =
     mayShareProfile(owner) && current != null && current.mayShareProfile(owner) &&
         id == current.id && peerId == current.peerId && contactKeyRevision == current.contactKeyRevision
+
+// These overrides never travel with the user's profile or backup. A missing
+// field follows the SDK's existing value, including labels set before upgrade.
+// An explicit false must override a server label just as an explicit true does.
+internal data class InboxMark(
+    val pinned: Boolean? = null,
+    val archived: Boolean? = null,
+    val unread: Boolean? = null,
+    val readCount: ULong = 0uL,
+    val readTime: Long = 0L,
+) {
+    init {
+        require(readTime >= 0 && (unread == false || (readCount == 0uL && readTime == 0L)))
+        require(readCount > 0uL || readTime == 0L)
+    }
+
+    // Clearing a local badge must never indefinitely suppress future messages.
+    // Compare both SDK count and the last inbound event time. When an SDK
+    // snapshot is incomplete, prefer a visible unread badge over losing one.
+    fun unreadAt(marked: Boolean, count: ULong, latestIncoming: Long?): Boolean = when (unread) {
+        true -> true
+        null -> marked || count > 0uL
+        false -> count > 0uL && (count != readCount || latestIncoming == null ||
+            (latestIncoming != 0L && latestIncoming != readTime))
+    }
+
+    fun needsStamp(count: ULong) = unread == false && count > 0uL && count == readCount
+
+    fun edit(sync: Boolean, pin: Boolean?, archive: Boolean?, mark: Boolean?,
+        count: ULong = 0uL, time: Long = 0L): InboxMark {
+        val clear = mark == false && !sync
+        return copy(
+            pinned = if (pin == null) pinned else pin.takeUnless { sync },
+            archived = if (archive == null) archived else archive.takeUnless { sync },
+            unread = if (mark == null) unread else mark.takeUnless { sync },
+            readCount = if (mark == null) readCount else if (clear) count else 0uL,
+            readTime = if (mark == null) readTime else if (clear && count > 0uL) time else 0L,
+        )
+    }
+
+    fun json() = JSONObject().apply {
+        pinned?.let { put("p", it) }
+        archived?.let { put("a", it) }
+        unread?.let { put("u", it) }
+        if (unread == false) put("count", readCount.toString()).put("time", readTime)
+    }
+    override fun toString() = "InboxMark(private)"
+
+    companion object {
+        fun parse(json: JSONObject): InboxMark {
+            fun bit(key: String) = if (json.has(key)) json.get(key) as Boolean else null
+            val unread = bit("u")
+            val count = if (unread == false) (json.get("count") as String).toULong() else 0uL
+            val time = if (unread == false) {
+                val value = json.get("time")
+                require(value is Int || value is Long)
+                (value as Number).toLong()
+            } else 0L
+            val item = InboxMark(bit("p"), bit("a"), unread, count, time)
+            require(item != InboxMark() && item.json().length() == json.length())
+            return item
+        }
+    }
+}
+
+internal class InboxMarks(val sync: Boolean = false, entries: Map<String, InboxMark> = emptyMap()) {
+    private val rows = entries.toMap()
+    init {
+        require(rows.size <= 8192 && rows.all { (id, item) -> BlockList.Groups.valid(id) && item != InboxMark() })
+    }
+
+    operator fun get(id: String): InboxMark = rows[id] ?: InboxMark()
+    fun syncFuture(enabled: Boolean) = InboxMarks(enabled, rows)
+    fun sameSettings(other: InboxMarks) = sync == other.sync && rows == other.rows
+
+    fun apply(changes: Map<String, InboxMark>): InboxMarks {
+        val updated = rows.toMutableMap()
+        for ((id, mark) in changes) {
+            require(BlockList.Groups.valid(id))
+            if (mark == InboxMark()) updated.remove(id) else updated[id] = mark
+        }
+        return InboxMarks(sync, updated)
+    }
+
+    fun encode(): ByteArray {
+        val saved = JSONObject()
+        rows.forEach { (id, mark) -> saved.put(id, mark.json()) }
+        return JSONObject().put("version", 1).put("sync", sync).put("marks", saved)
+            .toString().encodeToByteArray().also { require(it.size <= 1024 * 1024) }
+    }
+    override fun toString() = "InboxMarks(private)"
+
+    companion object {
+        fun decode(clear: ByteArray): InboxMarks {
+            require(clear.size in 1..1024 * 1024)
+            val obj = JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
+            require(obj.length() == 3 && obj.opt("version") == 1)
+            val entries = obj.getJSONObject("marks")
+            require(entries.length() <= 8192)
+            return InboxMarks(obj.get("sync") as Boolean,
+                entries.keys().asSequence().associateWith { InboxMark.parse(entries.getJSONObject(it)) })
+        }
+    }
+}

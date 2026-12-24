@@ -177,6 +177,7 @@ internal class MessengerHardenedAccess(context: Context, namespace: String = "de
             try {
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
+                conn.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
                 conn.requestMethod = "POST"
                 conn.connectTimeout = 10_000
                 conn.readTimeout = 20_000
