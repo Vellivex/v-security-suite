@@ -1,0 +1,11 @@
+[Unit]
+Description=Check finite Vellivex monthly call approvals on the existing host
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* *:00:05 UTC
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

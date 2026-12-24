@@ -131,6 +131,7 @@ internal class MessengerSafetyHttp(auth: MessengerEmailAuth, private val session
         try {
             http.instanceFollowRedirects = false
             http.useCaches = false
+            http.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
             http.requestMethod = method
             http.connectTimeout = if (accountData) 3_000 else 8_000
             http.readTimeout = if (accountData) 4_000 else 15_000

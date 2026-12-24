@@ -1229,6 +1229,10 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     val query = search.orEmpty().trim()
     val inbox = LocalInbox.current
     val inboxScope = rememberCoroutineScope()
+    var showInboxPrivacy by remember(inbox) { mutableStateOf(false) }
+    if (showInboxPrivacy && inbox != null && inbox.owner == state.userId) {
+        InboxPrivacyDialog(inbox) { showInboxPrivacy = false }
+    }
     var accountTimerOpen by remember(state.userId) { mutableStateOf(false) }
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
@@ -1358,6 +1362,10 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                             onClick = { options = false; privateList = true })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
                     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
+                    if (inbox != null && inbox.owner == state.userId)
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Inbox privacy") },
+                            enabled = state.recovery == MessengerRecovery.Ready,
+                            onClick = { options = false; showInboxPrivacy = true })
                 }
             }
         }

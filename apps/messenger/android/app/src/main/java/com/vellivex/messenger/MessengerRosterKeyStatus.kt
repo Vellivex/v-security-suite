@@ -14,6 +14,11 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun RosterKeyStatus(repository: MatrixRepository, group: PrivateRoster, details: Boolean) {
     if (!group.direct || group.paused || group.status != PrivateRosterStatus.Joined || group.members.size < 3) return
+    if (group.keyConflict) {
+        Text("Group keys or roles disagree. Posts, uploads and calls are paused on this phone.",
+            color = VxCoral, style = MaterialTheme.typography.bodyMedium)
+        return
+    }
     var check by remember(group.id,group.revision) { mutableStateOf(RosterKeyCheck()) }
     LaunchedEffect(repository,group.id,group.revision,group.messages.lastOrNull()?.id) {
         while (true) {
@@ -22,7 +27,7 @@ internal fun RosterKeyStatus(repository: MatrixRepository, group: PrivateRoster,
         }
     }
     if (check.different) {
-        Text("Group keys or roles disagree. Before sharing more, compare contact codes separately and check the member list.",
+        Text("Group keys or roles disagree. Review Members before sharing.",
             color = VxCoral, style = MaterialTheme.typography.bodyMedium)
     } else if (details) {
         Text(when {

@@ -108,10 +108,12 @@ internal fun chatActivityStatus(repository: MatrixRepository?, state: MessengerS
         try {
             while (visit.visible) {
                 val layout = list.layoutInfo
-                val visible = layout.visibleItemsInfo.filter {
-                    it.offset + it.size in (layout.viewportStartOffset + 1)..layout.viewportEndOffset
-                }.mapNotNullTo(mutableSetOf()) { it.key as? String }
-                val target = if (sharing.read) visibleReadTarget(messages, visible) else null
+                val target = if (sharing.read && !list.isScrollInProgress) {
+                    val visible = layout.visibleItemsInfo.filter {
+                        readableReceiptRow(it.offset, it.size, layout.viewportStartOffset, layout.viewportEndOffset)
+                    }.mapNotNullTo(mutableSetOf()) { it.key as? String }
+                    visibleReadTarget(messages, visible)
+                } else null
                 val typing = editTime > startedAt && SystemClock.elapsedRealtime() - editTime < 3_500
                 try {
                     status = withTimeoutOrNull(3_000) {

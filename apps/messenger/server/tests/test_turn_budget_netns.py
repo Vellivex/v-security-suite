@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Privileged synthetic CI only. Both ends live in newly created namespaces with no external route."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from uuid import uuid4
 from datetime import datetime, timezone, timedelta
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"deploy"))
+import call_months
 from turn_budget import ADDRESS, Budget, initial_rules, closed_rules
 from turn_network import self_relay_rules
 
@@ -25,7 +27,7 @@ def main():
     def run(*cmd, **kwargs):
         return subprocess.run(cmd,text=True,check=True,**kwargs)
     def apply(rules):
-        run("ip","netns","exec",relay,"nft","-f","-",input=rules)
+        run("ip","netns","exec",relay,"nft","-f","-",input=rules, env={**os.environ, "TZ": "UTC"})
     def burst(sender,receiver,source,destination,port,count=25):
         receiver_code="""import socket,sys,time
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind((sys.argv[1],int(sys.argv[2])));s.settimeout(.06)
@@ -85,6 +87,16 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 try:bgt.grant(1,30)
                 except ValueError:pass
                 else:raise AssertionError("Exhausted journal allowed a further grant")
+            # Same disconnected pair, now using the monthly worker's actual rules.
+            entries = json.loads(run("ip", "netns", "exec", relay, "nft", "-j", "list", "table",
+                                     "inet", "vx_budget", capture_output=True).stdout)["nftables"]
+            call_months.check_gate("relay", entries)
+            start_epoch = int(time.time())
+            apply(call_months.rules("relay", 1024, start_epoch, start_epoch + 30))
+            assert burst(peer, relay, other, ADDRESS, 3478, 2) == 2
+            assert 0 < burst(relay, peer, ADDRESS, other, 9900) < 6
+            assert burst(peer, relay, other, ADDRESS, 3478) == 0
+            apply(closed_rules())
             # Both edges use the namespace transit address, even for a relay
             # socket on the advertised public IP. No packets leave this pair.
             public = "11.22.33.45"

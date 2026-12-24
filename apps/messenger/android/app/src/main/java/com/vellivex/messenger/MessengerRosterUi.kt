@@ -65,7 +65,9 @@ internal fun PrivateRosterRow(group: PrivateRoster, open: () -> Unit) {
                     PrivateRosterStatus.Joined -> "Private group · " + group.members.size + " joined" +
                         if (group.pending.isEmpty()) "" else " · " + group.pending.size + " invited"
                 }
-                Text(label, color = VxSky, style = MaterialTheme.typography.bodySmall)
+                if (group.keyConflict) Text("Group keys disagree · Sharing paused", color = VxCoral,
+                    style = MaterialTheme.typography.bodySmall)
+                else Text(label, color = VxSky, style = MaterialTheme.typography.bodySmall)
             }
             Text(if (group.status == PrivateRosterStatus.Invited) "Review" else "Open",color = VxSky)
         }
@@ -99,7 +101,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     var denied by remember(group.id,group.revision) { mutableStateOf(false) }
     var draft by remember(group.id,group.revision) { mutableStateOf<MessengerMediaDraft?>(null) }
     var pickedFor by remember(group.id) { mutableStateOf<Long?>(null) }
-    val canWrite = online && !group.paused && isJoined && group.members.size >= 2 && owner !in group.readOnly
+    val canWrite = online && group.canPost(owner)
     val canAct = online && !working && !state.busy
     val attachment = draft
     val opened = preview
@@ -207,6 +209,12 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     LazyColumn(Modifier.weight(1f),verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
                             Text("Host · " + group.creator, fontWeight = FontWeight.Bold)
+                            if (group.keyConflict) {
+                                Text("Compare contact codes separately and check who belongs in this group. A member can report a wrong result.")
+                                Text("Sharing resumes after the host changes members or permissions. This does not verify identities. If in doubt, leave or start a new group.")
+                                Text("Unsent copies were cancelled. Others may already have received a copy.",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
                             if (group.direct) {
                                 Text("Each member needs a direct chat with every other member. The host sends invitations and applies admin changes. Calls reveal active participants to the call service.")
                                 Text("Offline phones may send to the previous list until they receive an update.",
@@ -238,7 +246,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                 }
                             }
                         }
-                        if (host && !group.paused && group.members.size + group.pending.size < GROUP_MAX_MEMBERS && eligible.isNotEmpty()) {
+                        if (group.acceptsRequests(owner) && eligible.isNotEmpty()) {
                             item { Text("Invite a contact",fontWeight = FontWeight.Bold) }
                             items(eligible,key = { it.id }) { contact ->
                                 OutlinedButton(enabled = canAct,onClick = {
@@ -252,6 +260,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     if (media != null) MessengerMediaPreview(media.meta,opened.second)
                 } else {
                     Text(when {
+                        group.keyConflict -> "Open Members to review this group."
                         group.direct && group.unsent.isNotEmpty() -> "Delivery pending · Check Members for connections"
                         group.direct -> "Encrypted · Direct delivery between members"
                         queued > 0 -> "Private group deliveries pending · " + queued

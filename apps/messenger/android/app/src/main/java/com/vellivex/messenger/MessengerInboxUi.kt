@@ -222,6 +222,47 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
 private enum class ReviewStep { Details, Block, Decline }
 
 @Composable
+internal fun InboxPrivacyDialog(inbox: InboxController, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var choice by remember(inbox) { mutableStateOf<Boolean?>(null) }
+    var busy by remember(inbox) { mutableStateOf(true) }
+    var failed by remember(inbox) { mutableStateOf(false) }
+    LaunchedEffect(inbox) {
+        choice = inbox.repository.inboxSync(inbox.owner)
+        failed = choice == null
+        busy = false
+    }
+    val synced = choice
+    AlertDialog(properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { if (!busy) close() },
+        title = { Text("Inbox privacy") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (synced != null) {
+                    Text(if (synced) "Sync is on" else "On this phone only", style = MaterialTheme.typography.titleMedium)
+                    Text("By default, new pins, archive choices and manual read or unread marks stay on this phone until you sign out.")
+                    Text("Sync lets the Messenger server see those changes and share them with your other devices. Marking a chat as read also tells the server how far you’ve read.")
+                    Text("Switching affects future changes only. Existing local choices still apply here. Earlier synced choices remain on the server.")
+                    Text("You can manage read receipts and typing indicators separately in each chat.")
+                } else if (busy) Text("Checking your settings…")
+                if (failed) Text("Could not confirm your setting. Close and try again.", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        confirmButton = {
+            if (synced != null) TextButton(enabled = !busy && !failed, onClick = {
+                busy = true
+                scope.launch {
+                    val saved = inbox.repository.setInboxSync(inbox.owner, synced, !synced)
+                    busy = false
+                    if (saved) close() else failed = true
+                }
+            }) { Text(if (synced) "Keep on this phone" else "Sync future changes") }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Close") } })
+}
+
+@Composable
 internal fun InboxRequestReview(room: MessengerRoom, state: MessengerState, inbox: InboxController) {
     val request = room.inboxRequest(inbox.owner)?.takeIf { it.current(state) } ?: return
     var step by remember(request) { mutableStateOf<ReviewStep?>(null) }

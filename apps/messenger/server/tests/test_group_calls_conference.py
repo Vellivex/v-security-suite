@@ -2,7 +2,7 @@
 """Exercise admissions on a disposable media control plane with no external connections."""
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from synapse.api.errors import Codes, SynapseError
 from vellivex_conference import (
@@ -53,6 +53,71 @@ class ConferenceRecovery(unittest.IsolatedAsyncioTestCase):
         call = await self.ticket(actor)
         self.rooms[call.name][call.grants[actor.user].identity] = f"PA_{actor.token_id}"
         return call
+
+    async def test_rejected_idle_ticket_does_not_touch_the_control_socket(self):
+        self.auth.policy.side_effect = lambda room, actors: {}
+        with self.assertRaises(SynapseError):
+            await self.ticket(self.actors[0])
+        self.auth.rpc.assert_not_called()
+
+    async def test_idle_control_traffic_pauses_but_ticket_rechecks_and_active_calls_still_sweep(self):
+        await self.auth.periodic_sweep()
+        self.auth.rpc.reset_mock()
+        for _ in range(50):
+            await self.auth.periodic_sweep()
+        self.auth.rpc.assert_not_called()
+        self.rooms[ROOM_PREFIX + "late"] = {}
+        active = await self.seat(self.actors[0])
+        self.assertEqual(set(self.rooms), {active.name})
+        self.down.add("rooms")
+        await self.auth.periodic_sweep()
+        self.assertTrue(active.retired)
+        self.assertFalse(self.auth.sessions)
+        self.auth.rpc.reset_mock()
+        await self.auth.periodic_sweep()
+        self.auth.rpc.assert_not_called()
+        self.down.clear()
+        self.auth.idle_check = 0
+        await self.auth.periodic_sweep()
+        self.assertFalse(self.rooms)
+
+    async def test_outage_limits_waiters_and_repeated_provider_calls(self):
+        actor = self.actors[0]
+        self.auth.pending = 2 * PARTICIPANTS
+        with self.assertRaises(SynapseError) as cap:
+            await self.ticket(actor)
+        self.assertEqual(cap.exception.code, 429)
+        self.auth.pending = 0
+        self.auth.rpc = ConferenceAuthority.rpc.__get__(self.auth)
+        control = self.auth.api.defer_to_thread = AsyncMock(side_effect=TimeoutError("private provider response"))
+        with self.assertRaises(TimeoutError):
+            await self.ticket(actor)
+        for _ in range(3):
+            with self.assertRaises(SynapseError) as paused:
+                await self.ticket(actor)
+            self.assertEqual(paused.exception.code, 503)
+        control.assert_awaited_once()
+        self.assertEqual(self.auth.pending, 0)
+        self.assertFalse(self.auth.sessions)
+        self.auth.retry_after = 0
+        control.side_effect = lambda fn, op, **kw: self.rpc(op, **kw)
+        self.assertTrue(await self.ticket(actor))
+        self.assertEqual(self.auth.pending, 0)
+
+    async def test_periodic_check_is_single_flight_and_uses_monotonic_time(self):
+        self.auth.sweeping = True
+        await self.auth.periodic_sweep()
+        self.auth.rpc.assert_not_called()
+        self.auth.sweeping = False
+        with patch("vellivex_conference.time", monotonic=Mock(return_value=1000)) as timer:
+            await self.auth.periodic_sweep()
+            self.auth.rpc.reset_mock()
+            timer.monotonic.return_value = 1299
+            await self.auth.periodic_sweep()
+            self.auth.rpc.assert_not_called()
+            timer.monotonic.return_value = 1300
+            await self.auth.periodic_sweep()
+            self.auth.rpc.assert_awaited_once_with("rooms")
 
     async def test_one_room_can_serve_twenty_but_another_room_waits_for_cleanup(self):
         for actor in self.actors[:PARTICIPANTS]:

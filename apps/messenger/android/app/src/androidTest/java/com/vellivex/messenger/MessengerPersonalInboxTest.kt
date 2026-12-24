@@ -93,6 +93,32 @@ class MessengerPersonalInboxTest {
             withTimeout(30_000) { client.state.first { s -> s.rooms.any { it.id == room && !it.archived && it.unread } } }
             assertTrue(client.changeInboxStatus(room, unread = false))
             withTimeout(30_000) { client.state.first { s -> s.rooms.any { it.id == room && !it.unread } } }
+            assertTrue(client.setConversationPinned(room, true))
+            assertEquals(false, client.inboxSync(owner))
+            val store = MessengerSessionStore(context, id)
+            val session = checkNotNull(store.read())
+            val storeId = session.storeId
+            session.storeKey.fill(0)
+            val labels = store.loadInboxMarks(storeId)
+            assertFalse(labels.sync)
+            assertEquals(true, labels[room].pinned)
+            assertEquals(false, labels[room].archived)
+            assertEquals(false, labels[room].unread)
+            assertFalse(client.setInboxSync("@other:example.test", false, true))
+            assertTrue(client.setInboxSync(owner, false, true))
+            assertFalse(client.setInboxSync(owner, false, false))
+            assertEquals(true, client.inboxSync(owner))
+            assertEquals(labels[room], store.loadInboxMarks(storeId)[room])
+            // Only a future explicit edit releases the matching override.
+            assertTrue(client.changeInboxStatus(room, archived = true))
+            withTimeout(30_000) { client.state.first { s -> s.rooms.any { it.id == room && it.archived } } }
+            assertEquals(labels[room].copy(archived = null), store.loadInboxMarks(storeId)[room])
+            assertTrue(client.setInboxSync(owner, true, false))
+            assertTrue(client.changeInboxStatus(room, archived = false))
+            client.refreshRooms()
+            val local = client.state.value.rooms.single { it.id == room }
+            assertTrue(local.pinned && !local.archived && !local.unread)
+            assertEquals(labels[room], store.loadInboxMarks(storeId)[room])
             assertTrue(client.openRoom(room))
             withTimeout(60_000) { client.state.first { s -> s.messages.any { it.text == "Personal note $id" } } }
         } finally {

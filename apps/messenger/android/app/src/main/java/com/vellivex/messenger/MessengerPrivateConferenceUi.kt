@@ -36,7 +36,7 @@ private class PrivateConferenceChoice(val invite: PrivateCallInvite, val video: 
 internal fun PrivateConferenceControls(state: MessengerState, repository: MatrixRepository,
     thread: PrivateRoster, onStatus: (String) -> Unit) {
     val owner = state.userId ?: return
-    if (thread.status != PrivateRosterStatus.Joined || owner !in thread.members ||
+    if (thread.paused || thread.keyConflict || thread.status != PrivateRosterStatus.Joined || owner !in thread.members ||
         thread.members.size !in 2..GROUP_MAX_MEMBERS) return
     // Losing the reviewed membership tears down the whole call, even when
     // another eligible roster of the same size replaces it.
@@ -84,7 +84,7 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
     }
     fun allowed(choice: PrivateConferenceChoice): Boolean {
         val latest = repository.currentPrivateRoster(thread.id) ?: return false
-        if (latest.status != PrivateRosterStatus.Joined || latest.members != thread.members ||
+        if (latest.keyConflict || latest.status != PrivateRosterStatus.Joined || latest.members != thread.members ||
             latest.revision != thread.revision || !choice.invite.current() || owner !in latest.members) return false
         return if (choice.send) owner !in latest.readOnly else choice.invite.fits(latest,owner)
     }

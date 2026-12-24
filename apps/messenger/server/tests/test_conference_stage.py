@@ -66,6 +66,16 @@ class ConferenceStage(unittest.TestCase):
         self.assertEqual((self.snapshot / "Caddyfile").read_bytes(), self.proxy)
         self.assertEqual(self.home, json.loads((self.snapshot / "homeserver.yaml").read_text()))
 
+    def test_monthly_candidate_models_the_smaller_conference_ceiling_and_stays_offline(self):
+        with patch.object(plan, "stockholm_host", return_value="discovery.invalid"):
+            report = plan.stage(self.snapshot, self.root / "out", "11.22.33.44", 1001, monthly=True)
+            self.assertEqual(report["separate_conference_bytes"], 384 * 1024**2)
+            self.assertFalse(report["activation_enabled"])
+            with self.assertRaises(ValueError):
+                plan.stage(self.snapshot, self.root / "more", "11.22.33.44", 1001,
+                           monthly=True, approved_bytes=384 * 1024**2 + 1)
+            self.assertFalse((self.root / "more").exists())
+
     def test_single_volatile_transport_only(self):
         before = deepcopy(self.home)
         staged = plan.synapse_candidate(self.home)

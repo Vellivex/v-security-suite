@@ -188,6 +188,7 @@ internal class MessengerContactDirectory(private val session: Session, auth: Mes
         try {
             http.instanceFollowRedirects = false
             http.useCaches = false
+            http.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
             http.requestMethod = "POST"
             http.doOutput = true
             http.connectTimeout = 4_000

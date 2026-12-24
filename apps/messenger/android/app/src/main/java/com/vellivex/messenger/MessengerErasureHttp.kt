@@ -18,6 +18,7 @@ internal class MessengerErasureHttp(context: Context) {
             conn.readTimeout = 20_000
             conn.instanceFollowRedirects = false
             conn.useCaches = false
+            conn.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("Accept", "application/json")

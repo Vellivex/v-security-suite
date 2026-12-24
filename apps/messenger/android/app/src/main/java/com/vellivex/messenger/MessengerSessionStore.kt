@@ -195,6 +195,16 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         return now
     }
 
+    // Separate authenticated record so a stale profile/folder save can never
+    // overwrite a privacy choice or send markers to a subsequent account.
+    fun loadInboxMarks(storeId: String): InboxMarks =
+        readRecord(storeId, "inbox-marks") { InboxMarks.decode(it) } ?: InboxMarks()
+
+    fun saveInboxMarks(storeId: String, value: InboxMarks) {
+        writeRecord(storeId, "inbox-marks", value.encode())
+        check(value.sameSettings(loadInboxMarks(storeId)))
+    }
+
     fun loadInbox(storeId: String): PersonalInbox =
         readRecord(storeId, "inbox45") { PersonalInbox.parse(it) } ?: PersonalInbox()
 

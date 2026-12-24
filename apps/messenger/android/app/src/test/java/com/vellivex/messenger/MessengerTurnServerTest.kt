@@ -22,11 +22,11 @@ class MessengerTurnServerTest {
         assertTrue(authorisedTrialTurn(url, origin, current, pin))
         assertTrue(authorisedTrialTurn(url.replace("udp", "tcp"), origin, current, pin))
         assertFalse(authorisedTrialTurn(url, origin, current))
-        val cutOff = java.time.Instant.parse("2027-02-01T00:00:00Z").epochSecond
+        val cutOff = java.time.Instant.parse("2027-05-01T00:00:00Z").epochSecond
         assertEquals(cutOff, CALL_TRIAL_END_SECONDS)
         for (transport in listOf("udp", "tcp")) {
             val endpoint = url.replace("udp", transport)
-            for (timestamp in listOf(1_797_897_600L, 1_798_761_600L, cutOff - 1L))
+            for (timestamp in listOf(1_797_897_600L, 1_798_761_600L, 1_801_440_000L, 1_806_000_000L, cutOff - 1L))
                 assertTrue(authorisedTrialTurn(endpoint, origin, timestamp, pin))
             for (timestamp in listOf(0L, 1_797_897_599L, cutOff, cutOff + 1L, Long.MAX_VALUE))
                 assertFalse(authorisedTrialTurn(endpoint, origin, timestamp, pin))
@@ -37,13 +37,13 @@ class MessengerTurnServerTest {
             assertFalse(authorisedTrialTurn(other, origin, current, pin))
     }
 
-    @Test fun theTrialIsOneSharedAllowanceAndDoesNotDisableOtherValidatedRoutes() {
+    @Test fun theTrialUsesMonthlySharedAllowancesAndDoesNotDisableOtherValidatedRoutes() {
         for (conference in listOf(false, true)) {
             val notice = callTrialNotice(conference, CALL_TRIAL_END_SECONDS - 1)
             assertTrue(notice.contains("384 MiB"))
             assertFalse(notice.contains("512 MiB"))
             assertEquals(!conference, notice.contains("1 GiB"))
-            assertTrue(notice.contains("31 January 2027"))
+            assertTrue(notice.contains("30 April 2027"))
             assertTrue(callTrialNotice(conference, CALL_TRIAL_END_SECONDS).contains("ended"))
         }
         val route = "turn:turn.vellivex.com:3478?transport=udp"

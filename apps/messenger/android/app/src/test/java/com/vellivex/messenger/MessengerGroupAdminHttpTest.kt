@@ -102,6 +102,9 @@ class MessengerGroupAdminHttpTest {
         val lines = header.toString().trimEnd().split("\r\n")
         val (method, route) = lines.first().split(' ')
         val fields = lines.drop(1).associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
+        assertTrue("Use a generic user agent on each read and write",
+            lines.count { it.startsWith("User-Agent:", ignoreCase = true) } == 1 &&
+                fields["user-agent"] == "Vellivex-Android")
         val length = fields["content-length"]?.toInt() ?: 0
         check(length in 0..16_384)
         val body = ByteArray(length)

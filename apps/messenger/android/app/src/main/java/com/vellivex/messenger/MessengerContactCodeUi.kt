@@ -101,6 +101,7 @@ internal fun ContactCodeDialog(account: String, room: MessengerRoom, repository:
 private fun ContactCodeSession(account: String, room: MessengerRoom, peer: String,
     repository: MatrixRepository, close: () -> Unit) {
     var current by remember { mutableStateOf<MessengerContactCode?>(null) }
+    var revisited by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(true) }
     var confirming by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
@@ -125,7 +126,9 @@ private fun ContactCodeSession(account: String, room: MessengerRoom, peer: Strin
         current = null
         status = null
         confirming = false
-        current = repository.contactCode(account, room.id, peer)
+        val review = repository.reviewContactCode(account, room.id, peer)
+        current = review?.code
+        revisited = review?.revisited == true
         working = false
     }
     LifecycleResumeEffect(Unit) {
@@ -191,7 +194,7 @@ private fun ContactCodeSession(account: String, room: MessengerRoom, peer: Strin
                         CircularProgressIndicator(Modifier.size(30.dp))
                         Text("Checking both keys…")
                     } else if (code != null) {
-                        ContactCodeReview(room, code, status, confirming,
+                        ContactCodeReview(room, code, status, confirming, revisited = revisited,
                             scan = {
                                 // A cancelled rescan cannot erase a mismatch or revive an old match.
                                 if (status == ContactCodeResult.Match) status = null
@@ -201,7 +204,8 @@ private fun ContactCodeSession(account: String, room: MessengerRoom, peer: Strin
                                 if (!working && current === code && confirming && room.canSaveComparison(status)) {
                                     working = true
                                     scope.launch {
-                                        if (repository.rememberContactComparison(account, room.id, peer, code)) close()
+                                        if (repository.rememberContactComparison(account, room.id, peer, code,
+                                                acceptReturn = revisited)) close()
                                         else {
                                             current = null
                                             status = ContactCodeResult.Stale
@@ -235,7 +239,8 @@ internal fun MessengerRoom.canSaveComparison(result: ContactCodeResult?): Boolea
 
 @Composable
 internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, status: ContactCodeResult?,
-    confirming: Boolean, scan: () -> Unit, retry: () -> Unit, confirm: (Boolean) -> Unit, save: () -> Unit) {
+    confirming: Boolean, scan: () -> Unit, retry: () -> Unit, confirm: (Boolean) -> Unit, save: () -> Unit,
+    revisited: Boolean = false) {
     var lines by remember(code, status) { mutableStateOf(false) }
     val canSave = room.canSaveComparison(status)
     val warning = when (room.contactComparison) {
@@ -244,7 +249,9 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
         ContactComparison.Unavailable -> "The previous key check is unavailable. Sending and calls stay paused until the check succeeds."
         else -> null
     }
-    if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+    if (revisited) Text("An older security code has returned. Either account may have reverted to an earlier key. Confirm the change in person before saving.",
+        color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+    else if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
     if (warning == null && (status == null || status == ContactCodeResult.Match)) {
         if (room.contactComparison == ContactComparison.Same)
             Text("Matches the comparison saved on this phone.", color = VxBlue, style = MaterialTheme.typography.titleSmall)
@@ -276,9 +283,16 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
         }
     }
     if (confirming && canSave) {
+        var acknowledged by remember(code, revisited, status) { mutableStateOf(false) }
+        if (revisited) FilterChip(selected = acknowledged, onClick = { acknowledged = !acknowledged },
+            label = { Text("I confirmed the return to this older code in person") })
         Text("Save only if the codes match. This phone will keep the comparison until sign-out and ask the server for both public keys when you open this chat online, start a call or answer one. If the check fails, sending and calls pause. A changed key or conflicting result requires a new comparison even if the old code returns.",
             style = MaterialTheme.typography.bodyMedium)
-        Button(onClick = save, modifier = Modifier.fillMaxWidth()) { Text("Codes match, remember on this phone") }
+        Text("Up to eight earlier code fingerprints stay encrypted on this phone until sign-out.",
+            style = MaterialTheme.typography.bodySmall)
+        Button(onClick = save, enabled = !revisited || acknowledged, modifier = Modifier.fillMaxWidth()) {
+            Text("Codes match, remember on this phone")
+        }
         TextButton(onClick = { confirm(false) }) { Text("Cancel") }
         return
     }

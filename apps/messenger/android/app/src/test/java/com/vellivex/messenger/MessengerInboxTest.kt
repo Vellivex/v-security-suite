@@ -283,4 +283,75 @@ class MessengerInboxTest {
             assertFalse(changed.sameProfileRecipient(owner, target))
         }
     }
+
+    @Test fun privateInboxMarksPreserveOlderLabelsAndNeverUploadWhenToggling() {
+        val room = "!chat:example.test"
+        val legacy = InboxMarks()
+        assertFalse(legacy.sync)
+        val old = legacy[room]
+        assertNull(old.pinned)
+        assertNull(old.archived)
+        assertTrue(old.unreadAt(true, 0uL, null))
+        assertTrue(old.unreadAt(false, 1uL, null))
+        assertFalse(old.unreadAt(false, 0uL, null))
+        val labels = old.edit(false, false, true, false, 3uL, 123)
+        val kept = legacy.apply(mapOf(room to labels))
+        assertEquals(InboxMark(), legacy[room])
+        val restored = InboxMarks.decode(kept.encode())
+        assertTrue(kept.sameSettings(restored))
+        assertFalse(kept.sameSettings(restored.syncFuture(true)))
+        assertFalse(kept.sameSettings(legacy))
+        assertEquals(false, restored[room].pinned)
+        assertEquals(true, restored[room].archived)
+        assertEquals(labels, restored[room])
+        assertFalse(restored.toString().contains(room))
+        val enabled = InboxMarks.decode(restored.syncFuture(true).encode())
+        assertTrue(enabled.sync)
+        assertEquals(labels, enabled[room])
+        // A successful server archive write only releases the local archive override.
+        val released = enabled[room].edit(enabled.sync, null, false, null)
+        assertNull(released.archived)
+        assertEquals(labels.copy(archived = null), released)
+        val local = enabled.apply(mapOf(room to released)).syncFuture(false)
+        assertFalse(local.sync)
+        assertEquals(released, local[room])
+        assertEquals(labels, enabled[room])
+        val empty = local.apply(mapOf(room to released.edit(true, true, null, true)))
+        assertEquals(InboxMark(), InboxMarks.decode(empty.encode())[room])
+    }
+
+    @Test fun manualReadMarksAllowNewMessagesAndUncertainSnapshotsThrough() {
+        val mark = InboxMark().edit(false, null, null, false, 5uL, 1_000L)
+        assertTrue(mark.needsStamp(5uL))
+        assertFalse(mark.needsStamp(6uL))
+        assertFalse(mark.unreadAt(true, 5uL, 1_000L))
+        assertFalse(mark.unreadAt(true, 0uL, null))
+        assertFalse(mark.unreadAt(true, 5uL, 0L)) // outgoing echo
+        assertTrue(mark.unreadAt(false, 6uL, 1_000L))
+        assertTrue(mark.unreadAt(false, 5uL, 1_001L))
+        assertTrue(mark.unreadAt(false, 5uL, null))
+        val manuallyUnread = mark.edit(false, null, null, true)
+        assertTrue(manuallyUnread.unreadAt(false, 0uL, null))
+        assertEquals(InboxMark(unread = true), manuallyUnread)
+        val clear = manuallyUnread.edit(false, null, null, false)
+        assertTrue(clear.unreadAt(false, 1uL, 2_000L))
+        assertFalse(clear.unreadAt(true, 0uL, null))
+    }
+
+    @Test fun invalidPrivateMarksCannotOptInToSync() {
+        val id = "!chat:example.test"
+        val saved = InboxMarks(entries = mapOf(id to InboxMark(pinned = true)))
+        fun record() = org.json.JSONObject(saved.encode().decodeToString())
+        fun rejects(value: org.json.JSONObject) {
+            assertTrue(runCatching { InboxMarks.decode(value.toString().encodeToByteArray()) }.isFailure)
+        }
+        rejects(record().put("sync", "true"))
+        rejects(record().put("sync", 1))
+        rejects(record().put("version", 9))
+        rejects(record().apply { remove("sync") })
+        rejects(record().apply { getJSONObject("marks").getJSONObject(id).put("p", "false") })
+        rejects(record().apply { getJSONObject("marks").getJSONObject(id).put("u", false) })
+        rejects(record().apply { getJSONObject("marks").put("@user:example.test", InboxMark(pinned = true).json()) })
+        assertTrue(runCatching { InboxMarks.decode(byteArrayOf(1)) }.isFailure)
+    }
 }

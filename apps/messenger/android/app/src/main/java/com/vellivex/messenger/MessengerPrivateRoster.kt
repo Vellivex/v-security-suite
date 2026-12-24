@@ -39,15 +39,17 @@ internal data class PrivateRoster(
     val messages: List<PrivateRosterMessage>, val revision: Long,
     val paused: Boolean = false, val direct: Boolean = false,
     val admins: Set<String> = setOf(creator), val awaiting: Set<String> = emptySet(),
-    val unsent: Set<String> = emptySet(),
+    val unsent: Set<String> = emptySet(), val keyConflict: Boolean = false,
 ) {
+    fun canPost(actor: String): Boolean = !paused && !keyConflict && status == PrivateRosterStatus.Joined &&
+        members.size >= 2 && actor in members && actor !in readOnly
     override fun toString() = "PrivateRoster(redacted)"
 }
 
 internal class PrivateDelivery(val id: String, val peer: String, val content: JSONObject,
     // Reconnects must catch up on the creator's roster channel as well as
     // the target's direct channel before releasing an independent copy.
-    val authority: String? = null) {
+    val authority: String? = null, val directGroup: String? = null) {
     override fun toString() = "PrivateDelivery(redacted)"
 }
 
@@ -144,7 +146,7 @@ private data class Group(
     val waiting: List<Pair<Long, Post>> = emptyList(),
     val direct: Boolean = false,
     val admins: Set<String> = setOf(creator), val awaiting: Set<String> = emptySet(),
-    val attempt: Long = 0L,
+    val attempt: Long = 0L, val keyConflict: Boolean = false,
 ) {
     override fun toString() = "Group(redacted)"
     fun paused(blocked: Set<String>) = blocked.isNotEmpty() &&
@@ -154,7 +156,7 @@ private data class Group(
         val visible = if (paused) emptyList() else messages.filterNot { it.sender in blocked }
         return PrivateRoster(id, creator, title, members.keys.sorted(), pending.keys.sorted(),
             readOnly.toSet(), status, visible.sortedBy { it.at }.map(Post::view), revision, paused, direct,
-            admins.toSet(), awaiting.toSet(), unsent)
+            admins.toSet(), awaiting.toSet(), unsent, keyConflict)
     }
     fun pack() = JSONObject().put("id", id).put("creator", creator).put("title", title)
         .put("status", status.name).put("members", members.json()).put("pending", pending.json())
@@ -174,6 +176,7 @@ private data class Group(
         .apply {
             if (direct) put("direct", true).put("admins", JSONArray(admins.sorted()))
                 .put("awaiting", JSONArray(awaiting.sorted())).put("attempt", attempt)
+            if (direct && keyConflict) put("keyConflict", true)
         }
     companion object {
         fun unpack(obj: JSONObject): Group {
@@ -199,7 +202,8 @@ private data class Group(
                         admission = if (direct) it.positive("admission") else 0L)
                 },
                 direct, if (direct) users("admins") else setOf(obj.str("creator")),
-                if (direct) users("awaiting") else emptySet(), if (direct) obj.number("attempt") else 0L)
+                if (direct) users("awaiting") else emptySet(), if (direct) obj.number("attempt") else 0L,
+                direct && obj.opt("keyConflict") == true)
         }
     }
 }
@@ -361,6 +365,26 @@ internal class PrivateRosterBook private constructor(
         }
     }
 
+    // A conflict belongs to this local account and roster revision only.
+    // Commit it and cancel pending content in one protected write. Keep no
+    // extra message, key or reporter data after the original post expires.
+    @Synchronized fun checkKeys(id: String, revision: Long, local: RosterKeyView?,
+        now: Long = System.currentTimeMillis()): RosterKeyCheck {
+        check(!failed)
+        val group = requireNotNull(ledger.groups[id])
+        require(group.revision == revision)
+        val result = compareRosterViews(owner, group.view(blocked, emptySet()), local, now)
+        if (!result.different || group.keyConflict) return result
+        val draft = ledger.draft()
+        val cancelled = draft.queue.filter { it.group == id && it.kind == "direct" }.map { it.post }.toSet()
+        draft.queue.removeAll { it.group == id && it.kind == "direct" }
+        draft.groups[id] = group.copy(keyConflict = true, messages = group.messages.map {
+            if (it.id in cancelled) it.copy(uncertain = true) else it
+        })
+        commit(draft)
+        return result
+    }
+
     // Call on opening the book and whenever the account or local block list
     // changes. The policy itself belongs to the existing safety store. A copy
     // already submitted to the service cannot be recalled. Unsubmitted posts
@@ -455,7 +479,7 @@ internal class PrivateRosterBook private constructor(
 
     @Synchronized fun invite(id: String, peer: String) {
         val group = creatorGroup(id)
-        require(peer !in group.members && peer !in group.pending && group.ticket < Long.MAX_VALUE - 1)
+        require(!group.keyConflict && peer !in group.members && peer !in group.pending && group.ticket < Long.MAX_VALUE - 1)
         checkAudience((group.members.keys - owner) + group.pending.keys + peer, group.direct)
         val ticket = group.ticket + 1
         val draft = ledger.draft()
@@ -475,7 +499,7 @@ internal class PrivateRosterBook private constructor(
 
     private fun Ledger.changeRoster(group: Group) {
         require(group.creator == owner && group.revision < Long.MAX_VALUE - 1)
-        val revised = group.copy(revision = group.revision + 1)
+        val revised = group.copy(revision = group.revision + 1, keyConflict = false)
         if (group.direct) {
             // Every v3 peer, including the creator, cancels unsent copies
             // when the audience changes. Never rewrite a queued revision.
@@ -585,7 +609,7 @@ internal class PrivateRosterBook private constructor(
 
     private fun Group.checkPostScope(post: Post) {
         val row = post.view()
-        require(row.keyView == null || row.keyView.revision == revision)
+        require(validRosterClaim(JSONObject(post.body), revision))
         if (row.content.has(PRIVATE_CALL_FIELD)) {
             val invite = requireNotNull(PrivateCallInvite.parse(row.content))
             require(invite.expires == post.expires && invite.current(post.at) &&
@@ -597,7 +621,7 @@ internal class PrivateRosterBook private constructor(
         prune(now)
         val group = requireNotNull(ledger.groups[id])
         require(group.status == PrivateRosterStatus.Joined && owner in group.members && !group.paused(blocked) &&
-            group.members.size >= 2 && owner !in group.readOnly)
+            group.members.size >= 2 && owner !in group.readOnly && !group.keyConflict)
         require(now > 0 && expires > now && expires < Long.MAX_VALUE && expires - now <= MAX_AGE &&
             group.serial < Long.MAX_VALUE - 1)
         val host = owner == group.creator
@@ -649,7 +673,8 @@ internal class PrivateRosterBook private constructor(
         check(content.bytes() <= AUTOMATIC_MAX_CONTENT)
         val authority = if (batch.kind == "direct" && owner != batch.creator && target != batch.creator)
             batch.creator else null
-        return PrivateDelivery(batch.id + "." + protectedDigest(target), target, content, authority)
+        return PrivateDelivery(batch.id + "." + protectedDigest(target), target, content, authority,
+            if (batch.kind == "direct") batch.group else null)
     }
 
     @Synchronized fun outgoing(now: Long = System.currentTimeMillis()): List<PrivateDelivery> {
@@ -669,7 +694,7 @@ internal class PrivateRosterBook private constructor(
         if (target in blocked) return false
         if (batch.kind == "leave" || batch.kind == "revoke") return true
         val group = ledger.groups[batch.group] ?: return false
-        return !group.paused(blocked)
+        return !group.paused(blocked) && (batch.kind != "direct" || !group.keyConflict)
     }
 
     // Rendering the entire backlog as 99 JSON copies of every queued post
@@ -807,6 +832,7 @@ internal class PrivateRosterBook private constructor(
                 val revision = packet.positive("revision")
                 val post = Post.unpack(packet.getJSONObject("post")).copy(admission = packet.positive("admission"))
                 require(post.sender == sender && post.expires > now && post.at - now <= 300_000L &&
+                    validRosterClaim(JSONObject(post.body), revision) &&
                     privatePayloadAllowed(post.view().content, server, now))
                 require(group.status != PrivateRosterStatus.Invited && revision >= group.revision)
                 if (revision > group.revision) {
@@ -941,6 +967,9 @@ internal class PrivateRosterBook private constructor(
                 val active = cancelIndependent(group)
                 groups[group.id] = active.copy(members = roles, readOnly = readOnly, revision = revision,
                     status = PrivateRosterStatus.Joined, admins = admins, attempt = attempt,
+                    // Retries and higher revision numbers alone cannot lift a hold.
+                    keyConflict = active.keyConflict && roles.keys == active.members.keys &&
+                        readOnly == active.readOnly && admins == active.admins,
                     seen = active.seen.filterKeys { it in roles && roles[it] == active.members[it] },
                     waiting = group.waiting.filter { it.first > revision })
                 for ((target, post) in group.waiting.sortedBy { it.second.sequence }) {

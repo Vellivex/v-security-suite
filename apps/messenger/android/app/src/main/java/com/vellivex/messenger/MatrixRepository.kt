@@ -511,49 +511,125 @@ class MatrixRepository internal constructor(
         return id
     }
 
+    internal suspend fun inboxSync(owner: String): Boolean? =
+        operation<Boolean?>(null, "Could not read inbox privacy.") {
+            val c = requireConnection()
+            check(c.client.userId() == owner)
+            checkNotNull(c.inboxMarks).sync
+        }
+
+    internal suspend fun setInboxSync(owner: String, expected: Boolean, enabled: Boolean): Boolean =
+        operation(false, "Could not confirm inbox privacy. Reconnect before changing inbox settings.") {
+            val c = requireConnection()
+            val previous = checkNotNull(c.inboxMarks)
+            check(c.client.userId() == owner && previous.sync == expected)
+            // Never upload existing overrides when the switch changes.
+            val next = previous.syncFuture(enabled)
+            storeInboxMarks(c, next)
+            true
+        }
+
+    private fun storeInboxMarks(c: Connection, next: InboxMarks) {
+        // A failed write or authenticated readback must not leave a stale
+        // opt-in active in memory after someone asks to stop syncing.
+        try {
+            sessionStore.saveInboxMarks(c.storeId, next)
+            c.inboxMarks = next
+        } catch (failure: Exception) {
+            c.inboxMarks = null
+            throw failure
+        }
+    }
+
     internal suspend fun updateSelectedChats(owner: String, batch: InboxBatch): Int? =
         operation<Int?>(null, "Could not confirm the changes. Refresh your chats.") {
             val c = requireConnection()
             val initial = state.value
             check(c.client.userId() == owner && initial.canManageChats(owner) && batch.availableIn(initial.rooms))
-            var failed = 0
-            for (id in batch.ids) {
-                check(state.value.canManageChats(owner))
-                try {
-                    requireRoom(c, id).use { room ->
-                        val fresh = checkNotNull(roomSnapshot(c, room))
-                        check(fresh.id == id && fresh.membership == MessengerMembership.Joined)
-                        if (batch.action.needed(fresh)) when (batch.action) {
-                            InboxAction.Archive, InboxAction.Restore ->
-                                room.setIsLowPriority(batch.action == InboxAction.Archive, null)
-                            InboxAction.Read -> {
-                                room.markAsRead(org.matrix.rustcomponents.sdk.ReceiptType.READ_PRIVATE)
-                                room.setUnreadFlag(false)
-                            }
-                            InboxAction.Unread -> room.setUnreadFlag(true)
-                        }
-                    }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { failed++ }
+            when (batch.action) {
+                InboxAction.Archive, InboxAction.Restore ->
+                    writeInboxMarks(c, batch.ids, archive = batch.action == InboxAction.Archive, batch = batch)
+                InboxAction.Read, InboxAction.Unread ->
+                    writeInboxMarks(c, batch.ids, unread = batch.action == InboxAction.Unread, batch = batch)
             }
-            refresh(c)
-            failed
         }
 
     internal suspend fun changeInboxStatus(roomId: String, archived: Boolean? = null, unread: Boolean? = null): Boolean =
-        operation(false, "Could not update this conversation. Check your connection.") {
-            val c = requireConnection()
-            requireRoom(c, roomId).use { room ->
-                check(roomSnapshot(c, room)?.membership == MessengerMembership.Joined)
-                if (archived != null) room.setIsLowPriority(archived, null)
-                if (unread != null) {
-                    if (!unread) room.markAsRead(org.matrix.rustcomponents.sdk.ReceiptType.READ_PRIVATE)
-                    room.setUnreadFlag(unread)
-                }
-            }
-            refresh(c)
-            true
+        operation(false, "Could not update this conversation.") {
+            writeInboxMarks(requireConnection(), setOf(roomId), archive = archived, unread = unread) == 0
         }
+
+    // This is the SDK's local latest-event cache. Never fetch a timeline or
+    // send an acknowledgement to obtain a local unread baseline.
+    private suspend fun latestInboxStamp(room: Room): Long? {
+        val latest = try { room.latestEvent() } catch (_: ClientException) { return null }
+        return try {
+            when {
+                latest !is LatestEventValue.Remote -> null
+                latest.isOwn -> 0L
+                else -> latest.timestamp.toLong().takeIf { it > 0L }
+            }
+        } finally { latest.destroy() }
+    }
+
+    // Called under the repository gate. Missing or unreadable settings must
+    // never fall back to sending inbox changes to the service.
+    private suspend fun writeInboxMarks(c: Connection, ids: Set<String>, pin: Boolean? = null,
+        archive: Boolean? = null, unread: Boolean? = null, batch: InboxBatch? = null): Int {
+        val labels = checkNotNull(c.inboxMarks)
+        val owner = c.client.userId()
+        val changes = linkedMapOf<String, InboxMark>()
+        var failed = 0
+        for (id in ids) {
+            val current = state.value
+            check(connection === c && current.userId == owner && erasure.permitsSessionAccess())
+            if (batch != null) check(current.canManageChats(owner))
+            try {
+                val shown = current.rooms.single { it.id == id && it.membership == MessengerMembership.Joined }
+                requireRoom(c, id).use { room ->
+                    if (labels.sync) {
+                        val fresh = checkNotNull(roomSnapshot(c, room))
+                        check(fresh.id == id && fresh.membership == MessengerMembership.Joined)
+                        if (batch != null && !batch.action.needed(fresh)) return@use
+                        if (pin != null) room.setIsFavourite(pin, null)
+                        if (archive != null) room.setIsLowPriority(archive, null)
+                        if (unread != null) {
+                            if (!unread) room.markAsRead(ReceiptType.READ_PRIVATE)
+                            room.setUnreadFlag(unread)
+                        }
+                        changes[id] = labels[id].edit(true, pin, archive, unread)
+                    } else {
+                        if (batch != null && !batch.action.needed(shown)) return@use
+                        val info = room.roomInfo()
+                        try {
+                            check(info.membership == Membership.JOINED)
+                            val count = if (unread == false) info.numUnreadMessages.toULong() else 0uL
+                            val time = if (count > 0uL) checkNotNull(latestInboxStamp(room)) else 0L
+                            changes[id] = labels[id].edit(false, pin, archive, unread, count, time)
+                        } finally { info.destroy() }
+                    }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (batch == null) throw error
+                failed++
+            }
+        }
+        check(connection === c && erasure.permitsSessionAccess())
+        if (changes.any { (id, mark) -> labels[id] != mark }) {
+            val next = labels.apply(changes)
+            storeInboxMarks(c, next)
+        }
+        if (labels.sync) refresh(c)
+        else mutableState.update { current ->
+            if (current.userId != owner) current
+            else current.copy(rooms = current.rooms.map {
+                if (it.id !in changes || it.membership != MessengerMembership.Joined) it else
+                    it.copy(pinned = pin ?: it.pinned, archived = archive ?: it.archived, unread = unread ?: it.unread)
+            }.sortedWith(compareByDescending<MessengerRoom> { it.pinned }.thenBy { it.title.lowercase() }.thenBy { it.id }))
+        }
+        return failed
+    }
 
     // Group IDs, names, author labels, membership and revisions exist only in a
     // local encrypted record and in the authenticated inner direct payload.
@@ -577,10 +653,30 @@ class MatrixRepository internal constructor(
         ).also { c.privateBook = it }).also { it.applyBlocks(c.safety.policy.blocked) }
     }
 
-    private fun updatePrivate(c: Connection, book: PrivateRosterBook): List<PrivateRoster> {
+    // Check fresh inbound evidence even outside the chat, including during
+    // an active call. No network lookup or shared list of contacts is needed.
+    private suspend fun updatePrivate(c: Connection, book: PrivateRosterBook): List<PrivateRoster> {
+        book.applyBlocks(c.safety.policy.blocked)
+        val groups = book.groups()
+        val owner = c.client.userId()
+        var changed = false
+        for (group in groups) {
+            if (group.keyConflict || !group.direct || group.paused ||
+                group.messages.none { it.keyView?.revision == group.revision && it.sender != owner }) continue
+            // A temporarily unavailable local identity must not suppress a
+            // membership update or a disagreement between other writers.
+            val view = try { currentRosterKeys(c,group) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+            if (observeRosterKeys(c,book,group,view).different) changed = true
+        }
+        return publishPrivate(c,book,if (changed) book.groups() else groups)
+    }
+
+    private fun publishPrivate(c: Connection, book: PrivateRosterBook,
+        source: List<PrivateRoster> = book.groups()): List<PrivateRoster> {
         val blocked = c.safety.policy.blocked
-        book.applyBlocks(blocked)
-        val groups = book.groups().filter { it.creator !in blocked && (it.paused || it.members.none(blocked::contains)) }
+        val groups = source.filter { it.creator !in blocked && (it.paused || it.members.none(blocked::contains)) }
         val left = book.pendingCount()
         if (connection !== c || closed || !erasure.permitsSessionAccess()) return emptyList()
         rosterView.value = groups
@@ -636,6 +732,10 @@ class MatrixRepository internal constructor(
                             gate.withLock {
                                 val book = privateBook(c)
                                 if (!book.current(copy)) return@withLock
+                                copy.directGroup?.let { id ->
+                                    val group = checkNotNull(currentPrivateRoster(id))
+                                    requireConsistentRoster(c,book,group)
+                                }
                                 if (!privateAuthorityReady(c,copy.authority)) {
                                     paused.add(copy.peer)
                                     return@withLock
@@ -885,6 +985,7 @@ class MatrixRepository internal constructor(
         gate.withLock {
             val c = safetySession(owner)
             val group = checkNotNull(currentPrivateRoster(id))
+            requireConsistentRoster(c,privateBook(c),group)
             check(invite.fits(group,owner))
             val host = if (owner != group.creator) group.creator else
                 group.members.first { it != owner && privateDirect(c,it) != null }
@@ -897,7 +998,7 @@ class MatrixRepository internal constructor(
                 fun current(): Boolean {
                     if (!automaticActive(c) || !invite.current() || state.value.userId != owner) return false
                     val latest = currentPrivateRoster(id) ?: return false
-                    if (latest.revision != group.revision || latest.creator != group.creator ||
+                    if (latest.keyConflict || latest.revision != group.revision || latest.creator != group.creator ||
                         latest.status != PrivateRosterStatus.Joined || latest.members != group.members ||
                         latest.readOnly != group.readOnly) return false
                     if (latest.messages.none { it.confirmed && it.id == activeMessage.id &&
@@ -913,6 +1014,7 @@ class MatrixRepository internal constructor(
                         check(current() && seats.size in 1 until CONFERENCE_LIMIT && seats.all {
                             it.user in group.members && it.user != owner && isOtherLocalUser(c,it.user)
                         })
+                        requireConsistentRoster(c,privateBook(c),checkNotNull(currentPrivateRoster(id)))
                         val codes = seats.associate { peer ->
                             val code = checkNotNull(sdkContactCode(c,peer.user,true))
                             checkNotNull(verifiedMemberRevision(c,peer.user))
@@ -1033,13 +1135,44 @@ class MatrixRepository internal constructor(
         return if (automaticActive(c)) localRosterView(group,owner,keys) else null
     }
 
+    // The repository gate keeps the group and local directory snapshot
+    // together. Never wait for the chat's periodic indicator to block a send.
+    private fun observeRosterKeys(c: Connection, book: PrivateRosterBook, group: PrivateRoster,
+        view: RosterKeyView?): RosterKeyCheck {
+        val now = System.currentTimeMillis()
+        val result = compareRosterViews(c.client.userId(),group,view,now)
+        if (!result.different || group.keyConflict) return result
+        return try {
+            book.checkKeys(group.id,group.revision,view,now)
+        } catch (failure: Exception) {
+            // A stale published roster must not keep a call alive after a
+            // detected conflict could not be written to protected storage.
+            if (connection === c) rosterView.value = emptyList()
+            throw failure
+        }
+    }
+
+    private suspend fun requireConsistentRoster(c: Connection, book: PrivateRosterBook,
+        group: PrivateRoster): RosterKeyView? {
+        if (!group.direct) return null
+        check(!group.keyConflict)
+        val view = currentRosterKeys(c,group)
+        if (observeRosterKeys(c,book,group,view).different) {
+            publishPrivate(c,book)
+            fail("Group keys or roles disagree. Review Members before sharing.")
+        }
+        return view
+    }
+
     internal suspend fun rosterKeyCheck(id: String, revision: Long): RosterKeyCheck = withContext(Dispatchers.IO) {
         try {
             gate.withLock {
                 val c = connection ?: return@withLock RosterKeyCheck()
                 val g = currentPrivateRoster(id)?.takeIf { it.revision == revision } ?: return@withLock RosterKeyCheck()
-                val view = currentRosterKeys(c,g)
-                compareRosterViews(c.client.userId(),g,view,System.currentTimeMillis())
+                val book = privateBook(c)
+                val result = observeRosterKeys(c,book,g,currentRosterKeys(c,g))
+                if (result.different && !g.keyConflict) publishPrivate(c,book)
+                result
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { RosterKeyCheck() }
@@ -1051,7 +1184,7 @@ class MatrixRepository internal constructor(
         require(g.members.none(c.safety.policy.blocked::contains) &&
             (expectedRevision == null || expectedRevision == g.revision) && g.members.size >= 2)
         require(privatePayloadAllowed(content,c.client.userIdServerName(),now))
-        val checkedContent = withRosterKeys(content,currentRosterKeys(c,g))
+        val checkedContent = withRosterKeys(content,requireConsistentRoster(c,book,g))
         check(automaticActive(c))
         book.post(id,checkedContent,System.currentTimeMillis(),minOf(expires,now + PRIVATE_GROUP_LIFETIME))
     }
@@ -1059,12 +1192,16 @@ class MatrixRepository internal constructor(
     internal suspend fun postPrivateMedia(id: String, revision: Long, draft: MessengerMediaDraft,
         caption: String, duration: Long): Boolean = mediaTransfer(false,"Could not send the file to this group.") {
         val c = requireConnection()
-        val group = checkNotNull(currentPrivateRoster(id))
-        check(group.revision == revision && group.status == PrivateRosterStatus.Joined &&
-            group.members.size >= 2 && c.client.userId() !in group.readOnly)
         val meta = attachmentMetadata(draft.name,draft.mime,draft.bytes.size.toLong(),draft.voice,draft.durationMillis)
         val upload = MatrixMediaUpload.seal(draft.bytes)
         val url = try {
+            // This transfer runs outside the main gate. Check immediately
+            // before upload, then recheck before publishing its decryption key.
+            gate.withLock {
+                val group = checkNotNull(currentPrivateRoster(id))
+                check(group.revision == revision && group.canPost(c.client.userId()))
+                requireConsistentRoster(c,privateBook(c),group)
+            }
             checkNotNull(withTimeoutOrNull(120_000L) { c.client.uploadMedia("application/octet-stream",upload.bytes,null) })
         } finally { upload.bytes.fill(0) }
         check(connection === c)
@@ -1623,16 +1760,8 @@ class MatrixRepository internal constructor(
     }
 
     suspend fun setConversationPinned(roomId: String, pinned: Boolean): Boolean =
-        operation(false, "Could not update the pinned conversation. Check your connection and try again.") {
-            val c = requireConnection()
-            requireRoom(c, roomId).use { room ->
-                if (roomSnapshot(c, room)?.membership != MessengerMembership.Joined) {
-                    fail("Open a joined conversation to pin it.")
-                }
-                room.setIsFavourite(pinned, null)
-            }
-            refresh(c)
-            true
+        operation(false, "Could not update the pinned conversation.") {
+            writeInboxMarks(requireConnection(), setOf(roomId), pin = pinned) == 0
         }
 
     suspend fun declineInvitation(roomId: String): Boolean = declineInvitation(roomId, null)
@@ -2978,14 +3107,21 @@ class MatrixRepository internal constructor(
         return checked
     }
 
+    internal class ContactReview(val code: MessengerContactCode, val revisited: Boolean)
+
+    internal suspend fun reviewContactCode(account: String, roomId: String, peer: String): ContactReview? =
+        checkContactCode(account, roomId, peer, null, false)
+
     internal suspend fun contactCode(account: String, roomId: String, peer: String): MessengerContactCode? =
-        checkContactCode(account, roomId, peer, null)
+        reviewContactCode(account, roomId, peer)?.code
 
     internal suspend fun rememberContactComparison(account: String, roomId: String, peer: String,
-        displayed: MessengerContactCode): Boolean = checkContactCode(account, roomId, peer, displayed) != null
+        displayed: MessengerContactCode, acceptReturn: Boolean = false): Boolean =
+        checkContactCode(account, roomId, peer, displayed, acceptReturn) != null
 
-    private suspend fun checkContactCode(account: String, roomId: String, peer: String, remember: MessengerContactCode?) =
-        operation<MessengerContactCode?>(null, "Could not check both contact keys. Reconnect and try again.") {
+    private suspend fun checkContactCode(account: String, roomId: String, peer: String,
+        remember: MessengerContactCode?, acceptReturn: Boolean) =
+        operation<ContactReview?>(null, "Could not check both contact keys. Reconnect and try again.") {
             val c = safetySession(account)
             fun eligible(): Boolean {
                 val s = state.value
@@ -3002,9 +3138,12 @@ class MatrixRepository internal constructor(
             refresh(c)
             if (code == null || !eligible() || !requireRoom(c, roomId).use { hasJoinedPair(it) } ||
                 sdkContactCode(c, peer, false)?.qr != code.qr) return@operation null
+            val baseline = comparisons(c) ?: return@operation null
+            val revisited = baseline.revisited(peer, code)
             if (remember != null) {
-                if (remember.qr != code.qr || c.contactMonitor.interrupted(peer)) return@operation null
-                val records = requireNotNull(comparisons(c)).remember(peer, remember, code)
+                if (remember.qr != code.qr || c.contactMonitor.interrupted(peer) || acceptReturn != revisited)
+                    return@operation null
+                val records = baseline.remember(peer, remember, code, acceptReturn)
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!eligible()) return@operation null
                 sessionStore.saveComparisons(c.storeId, records)
@@ -3015,7 +3154,7 @@ class MatrixRepository internal constructor(
                 if (!eligible() || state.value.selectedRoom?.contactComparison != ContactComparison.Same)
                     return@operation null
             }
-            code
+            ContactReview(code, revisited)
         }
 
     private suspend fun verificationRoom(c: Connection, roomId: String, peer: String): Pair<MessengerRoom, VerificationPair>? {
@@ -3300,6 +3439,7 @@ class MatrixRepository internal constructor(
             plain.key(saved.storeKey).use { sqlite ->
                 newSdkClientBuilder().use { root ->
                     root.homeserverUrl(base)
+                        .userAgent(MESSENGER_USER_AGENT)
                         .disableWellKnownLookup(true)
                         .sqliteStore(sqlite)
                         .slidingSyncVersionBuilder(SlidingSyncVersionBuilder.NATIVE)
@@ -3338,6 +3478,7 @@ class MatrixRepository internal constructor(
                 try {
                     val c = Connection(client, sync, client.getSessionVerificationController(), saved.storeId, recoveryConfirmed,
                         MessengerSafetyStore(directory, userId, saved.storeKey), sessionStore.establishConversationStart(saved))
+                    c.inboxMarks = try { sessionStore.loadInboxMarks(saved.storeId) } catch (_: Exception) { null }
                     connection = c
                     challenge = null
                     mutableState.update {
@@ -3638,7 +3779,8 @@ class MatrixRepository internal constructor(
         val joinedSelection = selectedRoom?.takeIf {
             it.id == state.value.selectedRoomId && it.encrypted && it.membership == MessengerMembership.Joined
         }
-        updateBackgroundSubscriptions(c, visible)
+        // Keep the local pin and display-name order out of subscription and timer requests.
+        updateBackgroundSubscriptions(c, visible.sortedBy { it.id })
         updateSdkRoomSubscriptions(c, visible, joinedSelection?.id)
         if (opened == null && joinedSelection != null && (!joinedSelection.isGroup || joinedSelection.canReadHistory)) {
             requireRoom(c, joinedSelection.id).use { attachTimeline(c,it,joinedSelection,
@@ -3737,7 +3879,7 @@ class MatrixRepository internal constructor(
         if (selectedRoomId != null) roomIds.add(selectedRoomId)
         if (roomIds == c.syncedRoomIds) return
         // The SDK replaces the complete set and can interrupt the current sync request.
-        c.sync.roomListService().use { it.setRoomSubscriptions(roomIds.toList()) }
+        c.sync.roomListService().use { it.setRoomSubscriptions(roomIds.sorted()) }
         c.syncedRoomIds = roomIds
     }
 
@@ -4648,8 +4790,12 @@ class MatrixRepository internal constructor(
             }
             val snapshot = if (!info.isDirect && !info.isDm) groupSnapshot(c, room, info, membership)
                 else directSnapshot(c, room, info, membership)
-            snapshot?.let { c.safety.policy.visibleRoom(it) }?.let { withTimerStatus(c, it) }?.copy(pinned = info.isFavourite, archived = info.isLowPriority,
-                unread = info.isMarkedUnread || info.numUnreadMessages > 0uL || membership == MessengerMembership.Invited)?.let { visible ->
+            val mark = if (membership == MessengerMembership.Joined) c.inboxMarks?.get(room.id()) ?: InboxMark() else InboxMark()
+            val count = info.numUnreadMessages.toULong()
+            val stamp = if (mark.needsStamp(count)) latestInboxStamp(room) else null
+            snapshot?.let { c.safety.policy.visibleRoom(it) }?.let { withTimerStatus(c, it) }?.copy(
+                pinned = mark.pinned ?: info.isFavourite, archived = mark.archived ?: info.isLowPriority,
+                unread = membership == MessengerMembership.Invited || mark.unreadAt(info.isMarkedUnread, count, stamp))?.let { visible ->
                 val channel = c.automatic[visible.id]
                 val ready = channel != null && isNotificationRoom(visible) && try {
                     channel.checked?.let { sameRoomRoster(it,visible) && it.contactKeyRevision == visible.contactKeyRevision } == true &&
@@ -5001,9 +5147,8 @@ class MatrixRepository internal constructor(
             (c.timerRetryAt[it.id] ?: 0L) <= now }.minByOrNull {
             when {
                 it.id == state.value.selectedRoomId -> 0
-                it.unread -> 1
-                it.id in c.safety.policy.sharedTimers -> 2
-                else -> 3
+                it.id in c.safety.policy.sharedTimers -> 1
+                else -> 2
             }
         } ?: return
         val id = target.id
@@ -5471,32 +5616,44 @@ class MatrixRepository internal constructor(
             val shareTyping = enabled.typing && sharing.typing
             val shareRead = enabled.read && sharing.read
             val messages = state.value.messages
-            val latestRead = visible?.takeIf { shareRead && it != visit.lastRead && visibleReadTarget(messages, setOf(it)) == it }
+            val latestRead = visible?.takeIf { shareRead && visit.canAdvance(messages, it) }
             requireRoom(c, visit.roomId).use { room ->
                 // Renewals and stop notices are also visible to the current room membership.
                 if (shareTyping && typing && visit.visible) {
-                    checkCanSend(c, slot, requireJoinedPeer = true)
-                    if (visit.visible) {
-                        typingVisit = ActiveTyping(visit, slot.room)
-                        room.typingNotice(true)
+                    if (visit.typingDue(android.os.SystemClock.elapsedRealtime())) {
+                        checkCanSend(c, slot, requireJoinedPeer = true)
+                        if (currentVisit(visit) === slot && chatPrivacy.chatSharing(visit.account, visit.roomId).typing) {
+                            typingVisit = ActiveTyping(visit, slot.room)
+                            room.typingNotice(true)
+                            visit.typingSent(android.os.SystemClock.elapsedRealtime())
+                        }
                     }
                 } else if (typingVisit?.visit === visit) {
                     val originalRoom = typingVisit?.room
                     typingVisit = null
+                    visit.typingStopped()
                     if (originalRoom === slot.room) {
                         checkCanSend(c, slot, requireJoinedPeer = true)
                         room.typingNotice(false)
                     }
                 }
                 if (latestRead != null && visit.visible) {
-                    checkCanSend(c, slot, requireJoinedPeer = true)
-                    // Typing or a membership lookup may have suspended while a message expired or was redacted.
-                    val target = state.value.messages.firstOrNull { it.id == latestRead }
-                    if (visit.visible && target != null && !target.bodyCovered && !target.own && target.delivery == MessengerDelivery.Received &&
-                        (target.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis() &&
-                        c.safety.policy.allows(visit.roomId, target.sender, target.id, target.timestampMillis)) {
-                        slot.timeline.sendReadReceipt(ReceiptType.READ, latestRead)
-                        visit.lastRead = latestRead
+                    // Also honour the local sync store across visits and devices.
+                    val recorded = setOfNotNull(
+                        room.loadUserReceipt(ReceiptType.READ, ReceiptThread.Unthreaded, visit.account)?.eventId,
+                        room.loadUserReceipt(ReceiptType.READ, ReceiptThread.Main, visit.account)?.eventId)
+                    if (visit.canAdvance(state.value.messages, latestRead, recorded)) {
+                        checkCanSend(c, slot, requireJoinedPeer = true)
+                        // A membership lookup may have suspended while this message expired or was redacted.
+                        val current = state.value.messages
+                        val target = current.singleOrNull { it.id == latestRead }
+                        if (currentVisit(visit) === slot && chatPrivacy.chatSharing(visit.account, visit.roomId).read &&
+                            target != null && visit.canAdvance(current, latestRead, recorded) &&
+                            (target.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis() &&
+                            c.safety.policy.allows(visit.roomId, target.sender, target.id, target.timestampMillis)) {
+                            slot.timeline.sendReadReceipt(ReceiptType.READ, latestRead)
+                            visit.readSent(target)
+                        }
                     }
                 }
                 val now = android.os.SystemClock.elapsedRealtime()
@@ -5519,6 +5676,7 @@ class MatrixRepository internal constructor(
         gate.withLock {
             val previous = typingVisit?.takeIf { it.visit === visit } ?: return@withLock
             typingVisit = null
+            visit.typingStopped()
             val c = connection ?: return@withLock
             // Let the server expire the notice if this conversation was closed, blocked or reopened.
             val slot = currentVisit(visit, ending = true)?.takeIf { it.room === previous.room } ?: return@withLock
@@ -5888,7 +6046,8 @@ class MatrixRepository internal constructor(
                     state.value.connection == MessengerConnection.Synced)
                 if (!c.historyRoomsReady.value) throw HistoryExportStopped(HistoryProblem.Rooms)
             }
-            val eligible = state.value.rooms.filter { it.canArchiveHistory() }
+            // Pagination is visible to the service. Do not export local pin or title order.
+            val eligible = state.value.rooms.filter { it.canArchiveHistory() }.sortedBy { it.id }
             var unavailable = 0
             val seen = mutableSetOf<Pair<String, String>>()
             for ((index, chat) in eligible.withIndex()) {
@@ -7261,6 +7420,7 @@ class MatrixRepository internal constructor(
         val safety: MessengerSafetyStore,
         val conversationStart: Long,
     ) {
+        @Volatile var inboxMarks: InboxMarks? = null
         var privateBook: PrivateRosterBook? = null
         val privateIncoming = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val privateReaders = kotlinx.coroutines.sync.Semaphore(3)

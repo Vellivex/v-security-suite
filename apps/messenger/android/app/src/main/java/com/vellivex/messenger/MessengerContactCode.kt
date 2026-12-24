@@ -135,7 +135,10 @@ internal fun MessengerRoom.retrySavedComparison(
     contactComparison == ContactComparison.Unavailable && held == ContactComparison.Unavailable
 
 internal class ComparedContactCodes private constructor(private val records: Map<String, Entry>) {
-    private data class Entry(val digest: String, val warning: ContactComparison? = null, val automatic: Boolean = false)
+    private data class Entry(val digest: String, val warning: ContactComparison? = null,
+        val automatic: Boolean = false, val replaced: List<String> = emptyList()) {
+        override fun toString() = "Entry(redacted)"
+    }
     constructor() : this(emptyMap())
 
     operator fun contains(peer: String) = peer in records
@@ -194,9 +197,19 @@ internal class ComparedContactCodes private constructor(private val records: Map
         return if (changes.isEmpty()) this else ComparedContactCodes(records + changes)
     }
 
-    fun remember(peer: String, displayed: MessengerContactCode, checked: MessengerContactCode?): ComparedContactCodes {
+    // Retain only distinct pair fingerprints that used to be pinned. No timestamps,
+    // raw master keys, network requests or history of unverified directory responses.
+    fun revisited(peer: String, code: MessengerContactCode): Boolean =
+        records[peer]?.replaced?.contains(code.digits) == true
+
+    fun remember(peer: String, displayed: MessengerContactCode, checked: MessengerContactCode?,
+        acceptReturn: Boolean = false): ComparedContactCodes {
         require(matrixUserId(peer) == peer && checked?.qr == displayed.qr)
-        return ComparedContactCodes(records + (peer to Entry(displayed.digits)))
+        require(acceptReturn == revisited(peer, displayed))
+        val old = records[peer]
+        val history = if (old == null) emptyList() else
+            (listOf(old.digest) + old.replaced).filterNot { it == displayed.digits }.take(MAX_HISTORY)
+        return ComparedContactCodes(records + (peer to Entry(displayed.digits, replaced = history)))
     }
 
     // Keep the original digest-only form for ordinary entries. Older readers reject
@@ -204,7 +217,9 @@ internal class ComparedContactCodes private constructor(private val records: Map
     fun encode() = JSONObject().also { json ->
         records.forEach { (id, saved) ->
             val warning = saved.warning
-            if (saved.automatic) json.put(id, JSONObject().put("digest", saved.digest).put("automatic", true))
+            if (saved.replaced.isNotEmpty()) json.put(id, JSONObject().put("digest", saved.digest)
+                .put("replaced", org.json.JSONArray(saved.replaced)).put("warning", warning?.name ?: "None"))
+            else if (saved.automatic) json.put(id, JSONObject().put("digest", saved.digest).put("automatic", true))
             else if (warning == null) json.put(id, saved.digest)
             else json.put(id, JSONObject().put("digest", saved.digest).put("warning", warning.name))
         }
@@ -214,6 +229,7 @@ internal class ComparedContactCodes private constructor(private val records: Map
     override fun toString() = "ComparedContactCodes(redacted)"
 
     companion object {
+        private const val MAX_HISTORY = 8
         private val validDigest = Regex("[0-9A-F]{64}")
         fun decode(clear: ByteArray): ComparedContactCodes {
             val input = JSONObject(clear.decodeToString(throwOnInvalidSequence = true))
@@ -222,17 +238,29 @@ internal class ComparedContactCodes private constructor(private val records: Map
                 val entry = when (val value = input.get(peer)) {
                     is String -> Entry(value)
                     is JSONObject -> {
-                        require(value.length() == 2)
+                        val past = if (value.has("replaced")) {
+                            require(value.length() == 3 && value.has("warning"))
+                            val array = value.getJSONArray("replaced")
+                            require(array.length() in 1..MAX_HISTORY)
+                            List(array.length()) { array.get(it) as String }.also { list ->
+                                require(list.distinct().size == list.size &&
+                                    list.all { validDigest.matches(it) && it != value.get("digest") })
+                            }
+                        } else {
+                            require(value.length() == 2)
+                            emptyList()
+                        }
                         if (value.has("automatic")) {
-                            require(value.get("automatic") == true)
+                            require(past.isEmpty() && value.get("automatic") == true)
                             Entry(value.get("digest") as String, automatic = true)
                         } else {
                             val warning = when (value.get("warning")) {
+                                "None" -> { require(past.isNotEmpty()); null }
                                 "Changed" -> ContactComparison.Changed
                                 "Disagreement" -> ContactComparison.Disagreement
                                 else -> throw IllegalArgumentException("Invalid contact warning")
                             }
-                            Entry(value.get("digest") as String, warning)
+                            Entry(value.get("digest") as String, warning, replaced = past)
                         }
                     }
                     else -> throw IllegalArgumentException("Invalid saved comparison")

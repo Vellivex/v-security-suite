@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -86,6 +87,23 @@ class MessengerContactCodeReviewTest {
         compose.onNodeWithText(local).assertDoesNotExist()
         compose.onNodeWithText(manual).assertDoesNotExist()
         compose.onNodeWithText("This phone detected a code change.", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun returningToAnOlderCodeNeedsAnExtraConfirmation() {
+        var saved = 0
+        compose.setContent { VxTheme {
+            Column(Modifier.width(240.dp).verticalScroll(rememberScrollState())) {
+                ContactCodeReview(room.copy(contactComparison = ContactComparison.Changed), code,
+                    ContactCodeResult.Match, true, scan = {}, retry = {}, confirm = {}, save = { saved++ },
+                    revisited = true)
+            }
+        } }
+        compose.onNodeWithText("An older security code has returned.", substring = true).performScrollTo().assertIsDisplayed()
+        val save = compose.onNodeWithText("Codes match, remember on this phone")
+        save.performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("I confirmed the return to this older code in person").performScrollTo().performClick()
+        save.performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(1, saved) }
     }
 
     @Test fun changingViewsNeverSavesAndAMismatchCannotBeConfirmedManually() {

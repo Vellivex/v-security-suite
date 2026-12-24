@@ -449,6 +449,7 @@ internal class MessengerCallHttp(context: Context, private val self: String, nam
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false
             connection.useCaches = false
+            connection.setRequestProperty("User-Agent", MESSENGER_USER_AGENT)
             connection.connectTimeout = if (group) 3500 else 6500
             connection.readTimeout = if (group) 3500 else 8500
             connection.doOutput = true

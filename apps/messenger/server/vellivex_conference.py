@@ -2,7 +2,7 @@
 """Opt-in local MatrixRTC admission and lease authority for a dedicated LiveKit server."""
 import asyncio
 import base64
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 import hashlib
@@ -235,6 +235,10 @@ class ConferenceAuthority:
         self.initialized = False
         self.power_edits = {}
         self.lock = DeferredLock()
+        self.pending = 0
+        self.retry_after = 0.0
+        self.idle_check = 0.0
+        self.sweeping = False
         # A 20-phone Wi-Fi group may share an address. Each phone coalesces roster reads at 2/s.
         # Keep these admissions isolated from ordinary/legacy call and email budgets.
         self.ip = AddressBudget(per_address=3000, total=18000)
@@ -247,7 +251,7 @@ class ConferenceAuthority:
         self.api.register_spam_checker_callbacks(check_event_for_spam=self.member_event)
         for path in ("token", "devices", "enable"):
             self.api.register_web_resource(BASE + path, ConferenceResource(self, path))
-        self.api.looping_background_call(self.sweep, 4000, desc="vellivex_check_conference_admission")
+        self.api.looping_background_call(self.periodic_sweep, 4000, desc="vellivex_check_conference_admission")
 
     async def check_initial_state(self, requester, config, is_requester_admin):
         for entry in config.get("initial_state", []):
@@ -336,7 +340,26 @@ class ConferenceAuthority:
                 **({"privateInvites": PRIVATE_INVITES} if self.private_invites else {})}
 
     async def rpc(self, operation, **fields):
-        return await self.api.defer_to_thread(self.media.request, operation, **fields)
+        try:
+            return await self.api.defer_to_thread(self.media.request, operation, **fields)
+        except Exception:
+            # A dead control bridge must not queue a separate four-second timeout per caller.
+            # Revocation and sweep work can still run while admissions are paused.
+            self.retry_after = time.monotonic() + 5
+            raise
+
+    @asynccontextmanager
+    async def admission(self):
+        if self.pending >= 2 * PARTICIPANTS * self.max_rooms:
+            raise limited()
+        self.pending += 1
+        try:
+            async with self.lock:
+                if time.monotonic() < self.retry_after:
+                    raise SynapseError(503, "Conference unavailable.", Codes.UNKNOWN)
+                yield
+        finally:
+            self.pending -= 1
 
     async def policy(self, room, actors):
         if room.startswith("vpc1."):
@@ -415,6 +438,18 @@ class ConferenceAuthority:
             raise denied()
         return allowed
 
+    async def periodic_sweep(self):
+        # Idle list requests also spend the shared signalling budget. Always sweep
+        # on startup, on the next tick with a call, and before creating a first room.
+        if self.sweeping or (not self.sessions and time.monotonic() < self.idle_check):
+            return
+        self.sweeping = True
+        try:
+            await self.sweep()
+            self.idle_check = time.monotonic() + (300 if self.initialized else 30)
+        finally:
+            self.sweeping = False
+
     async def sweep(self):
         async with self.lock:
             try:
@@ -482,8 +517,7 @@ class ConferenceAuthority:
                     or body.get("server_name", "") not in ("", actor.user.split(":", 1)[1])):
                 raise denied()
             identity = identity_for(actor.user, member)
-        async with self.lock:
-            await self.initialize()
+        async with self.admission():
             call = self.sessions.get(room)
             allowed = await self.current(room, call, actor) if call else await self.policy(room, {actor})
             if actor not in allowed:
@@ -501,6 +535,11 @@ class ConferenceAuthority:
                 return {"epoch": call.sid, "devices": sorted([g.actor.user, g.actor.device, active[g.identity], g.member]
                                                             for g in call.grants.values() if g.identity in active)}
             if call is None:
+                if not self.sessions:
+                    # A denied request shouldn't spend the metered socket allowance.
+                    # Never trust a cached idle room list for a new admission.
+                    self.initialized = False
+                await self.initialize()
                 if len(self.sessions) >= self.max_rooms:
                     raise limited()
                 call = Conference()
