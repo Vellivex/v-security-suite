@@ -6,13 +6,29 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 49 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha49/Vellivex-Messenger-0.1.0-alpha49-universal.apk)**
+**[Download Vellivex Messenger Alpha 50 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha50/Vellivex-Messenger-0.1.0-alpha50-universal.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 49. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 50. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 48. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 49. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Keep the private groups you created in Alpha 46 or 47. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Try a sealed text
+
+Update both phones and compare contact security codes in person. Save the comparison on each phone, then open Sealed texts from the chat menu. Both people must choose to publish their key and share a mailbox once. The other person needs to check the sealed inbox manually. Use fictional messages only.
+
+### Decide before publishing
+
+Joining the key log leaves permanent public hashes of your account ID and account key. People who know your ID can follow changes. Revoke the published key in Profile to add a withdrawal entry for the account. Closing a mailbox stops delivery to that mailbox. Neither action removes old public entries.
+
+### What sealed delivery hides
+
+A sealed text goes to an opaque mailbox without a sender account, token or room ID on that request. Setup still identifies the accounts. The service can observe the destination, network addresses, timing and sizes and may infer who is talking. Ordinary messages, groups, attachments and calls keep their existing delivery paths.
+
+### How to check the log
+
+Phones check the signed history and compare checkpoints inside encrypted exchanges. A disagreement pauses sealed delivery. Keep the phone signed in and compare codes if you see a warning. Vellivex operates the log and there is no independent witness yet. A consistent but frozen view may go undetected.
 
 ### Keep inbox choices on your phone
 
@@ -28,7 +44,7 @@ If group members report conflicting keys or roles for the same membership revisi
 
 ### What the server can see
 
-The service can see senders, account connections, IP addresses, timing and approximate sizes. Phone checks depend on the evidence each phone receives. They cannot detect every inconsistent response and there is no independently audited key directory.
+For regular chats, the service can see senders, account connections, IP addresses, timing and approximate sizes. Phone checks depend on the evidence each phone receives. They cannot detect every inconsistent response and there is no independently audited key directory.
 
 ### Try a new private group
 
@@ -61,11 +77,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 49](https://github.com/Vellivex/v-security-suite/blob/ded0df2ab68ddb8857465b954856eaeea875ec08/apps/messenger/docs/alpha49-android.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/ded0df2ab68ddb8857465b954856eaeea875ec08/apps/messenger) · [Previous release, Alpha 47](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha47)
+[Android guide for Alpha 50](https://github.com/Vellivex/v-security-suite/blob/5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb/apps/messenger/docs/alpha50-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb/apps/messenger) · [Previous release, Alpha 49](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha49)
 
-**APK size** 154,329,119 bytes
+**APK size** 154,427,423 bytes
 
-**APK SHA-256** `918150f4ed5ec308cc2e47a0b567c992bd1956c10321a1bfe804621a40ca5101`
+**APK SHA-256** `ea873dc62dc602f5a5b2f0728c953cea3463aa695cd057b0ceae25025b818d35`
 
 ## Other tools
 
