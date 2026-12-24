@@ -73,6 +73,9 @@ class SmtpMailer:
         message["To"] = email
         subject, operation = {
             "login": ("Your Vellivex Messenger sign-in code", "sign in to Messenger"),
+            "replace_v1": ("Confirm a fresh Messenger profile",
+                           "permanently retire your old profile and keep this email and Hardened billing. "
+                           "The service can link both profiles. This code cannot sign you in or cancel billing"),
             "enroll": ("Set up Vellivex Messenger account erasure", "enable permanent account erasure from your phone"),
             "close": ("Permanently delete your Vellivex Messenger account", "permanently delete your Messenger account now"),
             "close_with_uploads": ("Confirm account closure and removal of your Messenger uploads",
@@ -252,10 +255,17 @@ class VerifyCode(DirectServeJsonResource):
             self.module.state.consume, values["challenge_id"], values["code"]
         )
         invited = self.module.invited_localparts
-        if localpart is None or (invited is not None and localpart not in invited):
+        profiles = getattr(self.module.state, "profiles", None)
+        original = localpart
+        if profiles is not None and localpart is not None and invited is not None:
+            original = await api.defer_to_thread(profiles.original, localpart)
+        if localpart is None or (invited is not None and original not in invited):
             raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
         user_id = api.get_qualified_user_id(localpart)
         account = await api.get_userinfo_by_id(user_id)
+        if profiles is not None and not await api.defer_to_thread(
+                profiles.valid_login, localpart, account.creation_ts if account else None):
+            raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
         if account is not None and account.is_deactivated:
             # Native account state remains authoritative if OTP storage was reset or restored.
             raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
@@ -266,6 +276,9 @@ class VerifyCode(DirectServeJsonResource):
                 if error.errcode != Codes.USER_IN_USE or not await api.check_user_exists(user_id):
                     raise
         if await api.defer_to_thread(self.module.state.erasure_status, localpart) in ("pending", "complete"):
+            raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
+        if profiles is not None and not await api.defer_to_thread(
+                profiles.valid_login, localpart, account.creation_ts if account else None):
             raise SynapseError(403, "The code could not be verified. Request a fresh code.", Codes.FORBIDDEN)
         token = await api.create_login_token(user_id, duration_in_ms=TOKEN_LIFETIME_MS)
         return 200, {"login_token": token, "expires_in_ms": TOKEN_LIFETIME_MS}
@@ -325,6 +338,19 @@ class EmailCodeModule:
                     config["smtp_host"], bounded_int(config, "smtp_port", 465, 65535),
                     normalize_email(config["smtp_sender"]), username, password,
                 )
+            profiles = config.get("profile_replacement_test_accounts", [])
+            if (not isinstance(profiles, list) or len(profiles) > 20 or
+                    profiles and (mode != "dev" or config.get("hardened_billing"))):
+                raise ValueError("Replacement preview requires an isolated dev server without a payment provider")
+            profiles = frozenset(normalize_email(email) for email in profiles)
+            if any(not email.endswith("@example.test") for email in profiles):
+                raise ValueError("Replacement preview requires disposable development accounts")
+            pilot = config.get("profile_replacement_v1")
+            if "profile_replacement_v1" in config:
+                from vellivex_profile_state import LOCAL
+                if (mode != "smtp" or not isinstance(pilot, list) or len(pilot) > 20 or
+                        not all(isinstance(owner, str) and LOCAL.fullmatch(owner) for owner in pilot)):
+                    raise ValueError("Invalid profile replacement allowlist")
             preview = config.get("ultra_erasure_test_accounts", [])
             if not isinstance(preview, list) or (preview and mode != "dev"):
                 raise ValueError("Upload erasure preview requires disposable development accounts")
@@ -339,6 +365,8 @@ class EmailCodeModule:
             "hardened_billing": config.get("hardened_billing"),
             "invited_emails": invited,
             "ultra_erasure_test_accounts": preview,
+            "profile_replacement_test_accounts": profiles,
+            "profile_replacement_v1": pilot,
             "state": EmailState(database, otp_secret, identity_secret, **limits),
         }
 
@@ -349,11 +377,19 @@ class EmailCodeModule:
         self.dev = config["dev"]
         self.mailer = config["mailer"]
         self.state = config["state"]
+        preview = config.get("profile_replacement_test_accounts")
+        pilot = config.get("profile_replacement_v1")
+        if preview or pilot is not None:
+            from vellivex_profile_state import ProfileLedger
+            allowed = [self.state.original_localpart(email) for email in preview] if preview else pilot
+            self.state.profiles = ProfileLedger(self.state, allowed, prepare=bool(preview and not self.state.has_profile_ledger()))
+        elif self.state.has_profile_ledger() or self.state.database.with_name("profile-identity-v1").exists():
+            raise ConfigError("Profile preview storage cannot run with a legacy account mapping")
         self.ultra_erasure_accounts = frozenset(self.state.localpart_for(email)
                                                 for email in config.get("ultra_erasure_test_accounts", ()))
         self.invited_emails = config["invited_emails"]
         self.invited_localparts = (None if self.invited_emails is None else
-                                   frozenset(self.state.localpart_for(email) for email in self.invited_emails))
+                                   frozenset(self.state.original_localpart(email) for email in self.invited_emails))
         self.requests = AddressBudget(per_address=6, total=24)
         self.verifications = AddressBudget()
         self.mail_slots = DeferredSemaphore(2)
@@ -370,6 +406,9 @@ class EmailCodeModule:
         self.calls = CallRelay(api)
         from vellivex_hardened import HardenedBilling
         self.billing = HardenedBilling(self, config.get("hardened_billing"))
+        if self.state.profiles is not None:
+            from vellivex_profiles import ReplacementService
+            self.replacements = ReplacementService(self)
         from vellivex_tools_sso import MessengerToolsAccessResource
         MessengerToolsAccessResource(self)
         from vellivex_media_budget import register_media_budget

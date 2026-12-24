@@ -26,7 +26,8 @@ internal class MessengerErasureHttp(context: Context) {
             val bytes = body.toString().encodeToByteArray()
             try { conn.outputStream.use { it.write(bytes) } } finally { bytes.fill(0) }
             val status = conn.responseCode
-            if (status != 200 && !(route == "execute" && status == 202)) throw ErasureHttpFailure(status)
+            val replacement = route == "replace-v1/confirm" || route == "replace-v1/status"
+            if (status != 200 && !((route == "execute" || replacement) && status == 202)) throw ErasureHttpFailure(status)
             val response = conn.inputStream.use { input ->
                 val buf = ByteArray(4097)
                 var length = 0
@@ -38,7 +39,8 @@ internal class MessengerErasureHttp(context: Context) {
                 check(length in 1..4096)
                 JSONObject(buf.decodeToString(endIndex = length))
             }
-            if (route == "execute") {
+            if (replacement) check(response.opt("profile_replacement") == 1)
+            if (route == "execute" || replacement) {
                 check(status == 200 && response.getString("state") == "complete" ||
                     status == 202 && response.getString("state") == "pending")
             }

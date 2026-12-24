@@ -120,7 +120,7 @@ internal fun MessengerVaultRelayPanel(userId: String, relay: Boolean, onBack: ()
         }
     }
     AlertDialog(onDismissRequest = onBack, title = { Text(if (relay) "VRelay" else "VVault") },
-        text = { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        text = { PrivateClipboardProvider { Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (!relay) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = !decrypt, enabled = !busy, onClick = { if (decrypt) { reset(); decrypt = false } },
                     label = { Text("Encrypt") })
@@ -170,5 +170,5 @@ internal fun MessengerVaultRelayPanel(userId: String, relay: Boolean, onBack: ()
             }
             if (status.isNotEmpty()) Text(status)
             TextButton(onClick = { reset(); clearFileNotice() }) { Text("Clear") }
-        } }, confirmButton = { TextButton(onClick = onBack) { Text("Back") } })
+        } } }, confirmButton = { TextButton(onClick = onBack) { Text("Back") } })
 }

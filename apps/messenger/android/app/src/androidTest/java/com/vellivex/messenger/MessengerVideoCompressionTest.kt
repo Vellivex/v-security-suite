@@ -22,7 +22,9 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.Random
+import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -246,7 +248,11 @@ class MessengerVideoCompressionTest {
             assertEquals(Color.BLACK, first.getPixel(first.width / 4, first.height / 4))
         } finally { first.recycle() }
         assertTrue(runCatching { redactVideo(context, draft, before, emptyList()) }.isFailure)
-        val masked = redactVideo(context, draft, before, boxes)
+        // On the silent export deliberately select an object too small to
+        // track. The entire encoded clip must stay covered after losing it.
+        val protection = if (sound) boxes else boxes + VideoMask(.7,.7,.702,.702,false,MaskMovement.Follow)
+        if (!sound) assertTrue(runCatching { maskVideoFrame(draft,before,protection,1L) }.isFailure)
+        val masked = redactVideo(context, draft, before, protection)
         try {
             val after = inspectMaskVideo(masked)
             assertEquals(90, after.rotation)
@@ -260,6 +266,10 @@ class MessengerVideoCompressionTest {
                 try {
                     val pixel = frame.getPixel(frame.width / 4, frame.height / 4)
                     assertTrue(maxOf(Color.red(pixel), Color.green(pixel), Color.blue(pixel)) <= 32)
+                    if (!sound) {
+                        val far = frame.getPixel(3 * frame.width / 4,frame.height / 4)
+                        assertTrue(maxOf(Color.red(far), Color.green(far), Color.blue(far)) <= 32)
+                    }
                 } finally { frame.recycle() }
             }
         } finally { masked.bytes.fill(0) }
@@ -271,7 +281,7 @@ class MessengerVideoCompressionTest {
         val original = MessageDigest.getInstance("SHA-256").digest(draft.bytes)
         assertTrue(draft.needsVideoReview(null))
         assertFalse(draft.needsVideoReview(ApprovedVideo(draft, MessengerVoiceEffect.Original)))
-        for (effect in listOf(MessengerVoiceEffect.Lower, MessengerVoiceEffect.Higher)) {
+        for (effect in MessengerVoiceEffect.entries.filter { it != MessengerVoiceEffect.Original }) {
             val track = transformVoiceTrack(context, draft.bytes, effect)
             try {
                 assertNotNull(inspectMessengerMediaDuration(track, "audio/mp4"))
@@ -297,6 +307,18 @@ class MessengerVideoCompressionTest {
     @Test fun oversizedClipActuallyTranscodesWithAndWithoutAudioAndCancellationLeavesNoCopy() = runBlocking<Unit> {
         fun cachedFiles() = context.cacheDir.list()?.filter { it.startsWith("clip-") || it.startsWith("voice-effect-") }.orEmpty().toSet()
         val namesBefore = cachedFiles()
+        // Exercise the actual Android bridge, including native detection on
+        // a featureless frame, invalid input and lifecycle retirement.
+        val tracking = CallMaskTracking()
+        val grey = Base64.getEncoder().encodeToString(ByteArray(128*96) { 127 })
+        for (setup in listOf("faces","[[0.2,0.2,0.6,0.6]]")) {
+            val covered = JSONArray(tracking.process(128,96,setup,grey)).getJSONArray(0)
+            assertEquals(listOf(0.0,0.0,1.0,1.0), (0..3).map { covered.getDouble(it) })
+            assertEquals("", tracking.process(128,96,"",grey.drop(4)))
+            assertEquals("", tracking.process(128,96,"",grey))
+        }
+        tracking.close()
+        assertEquals("", tracking.process(128,96,"faces",grey))
         temporary().use { file ->
             generate(file)
             val input = ClipInput(file.fd, 0, file.length())

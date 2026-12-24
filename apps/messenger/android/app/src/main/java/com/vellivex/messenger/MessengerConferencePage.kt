@@ -23,14 +23,38 @@ internal fun conferenceWebViewSupported() = supportsHardenedWebProfiles() &&
     WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
     WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
 
-// Element Call can replace or reacquire its own capture tracks. Do not let
-// it bypass an effect chosen for this account or silently switch to raw audio.
-internal const val CONFERENCE_VOICE_UNAVAILABLE =
-    "Conference calls require Original voice. Video also requires an unmasked camera. Check voice and camera settings, or use an audio call with Original voice."
 
-internal fun conferenceVoiceAllowed(context: Context, owner: String, video: Boolean) =
-    groupVoiceEffect(context,owner,video) == MessengerVoiceEffect.Original &&
-        (!video || groupMaskOnStart(context, owner) == false)
+internal const val CONFERENCE_VOICE_UNAVAILABLE =
+    "Your chosen voice or camera protection is unavailable or has changed. Check voice and camera settings before joining."
+
+internal data class ConferenceMedia(val voice: MessengerVoiceEffect, val masked: Boolean) {
+    val protectedCapture get() = masked || voice != MessengerVoiceEffect.Original
+    fun notice(video: Boolean): String {
+        val camera = if (!video) "" else if (masked) " · Full picture blurred" else " · Unmasked camera"
+        return "Voice · " + voice.name + camera + if (protectedCapture)
+            ". These settings stay on for the call. If protection fails, the call ends." else ""
+    }
+}
+
+internal fun conferenceMedia(context: Context, owner: String, video: Boolean): ConferenceMedia? {
+    val voice = groupVoiceEffect(context,owner,video) ?: return null
+    val masked = if (video) groupMaskOnStart(context,owner) ?: return null else false
+    return ConferenceMedia(voice,masked)
+}
+
+/** Read only assets from the signed APK. Keep worklet code on the same
+ * origin as the widget, without enabling script blobs in its policy. */
+private fun Context.conferenceScript(file: String) =
+    assets.open("messenger-call/$file").bufferedReader().use { it.readText() }
+
+private fun Context.conferenceCapture(media: ConferenceMedia): String = buildString {
+    appendLine("(() => {")
+    appendLine(conferenceScript("voice-chain.js"))
+    appendLine(conferenceScript("camera-mask.js"))
+    appendLine(conferenceScript("conference-protection.js"))
+    appendLine("window.VellivexConferenceProtection('" + media.voice.name + "'," + media.masked + ");")
+    appendLine("})();")
+}
 
 /** The origin and page come exclusively from the signed APK. The SFU only handles encrypted media. */
 internal interface ConferenceWidgetHost {
@@ -45,10 +69,13 @@ internal class MessengerConferencePage(
     private val video: Boolean,
     private val available: () -> Boolean,
     private val failed: () -> Unit,
+    private val reviewed: ConferenceMedia = ConferenceMedia(MessengerVoiceEffect.Original,false),
 ) {
     private var view: WebView? = null
     private var retired = false
     private var icePolicyReady = false
+    private var captureReady = !reviewed.protectedCapture
+    private var captureFailed = false
 
     @SuppressLint("SetJavaScriptEnabled")
     fun create(context: Context): WebView {
@@ -84,6 +111,13 @@ internal class MessengerConferencePage(
                         if (request.method != "GET" || uri.encodedPath?.startsWith("/element-call/") != true ||
                             uri.pathSegments.any { it == "." || it == ".." || '/' in it || '\\' in it } ||
                             request.isForMainFrame && uri.encodedPath != "/element-call/index.html") return unavailable()
+                        if (uri.encodedPath == "/element-call/vellivex-voice-processor.js") {
+                            if (reviewed.voice == MessengerVoiceEffect.Original) return unavailable()
+                            val module = context.conferenceScript("voice-worklet-source.js")
+                                .substringAfter("String.raw`", "").substringBeforeLast("`;", "")
+                            if (module.isBlank()) return unavailable()
+                            return WebResourceResponse("text/javascript","utf-8",module.byteInputStream())
+                        }
                         // Pin state-event membership even if a previous local widget enabled experimental sticky events.
                         if (uri.encodedPath == "/element-call/config.json") {
                             val config = """{"matrix_rtc_mode":"compatibility"}""".byteInputStream()
@@ -105,7 +139,7 @@ internal class MessengerConferencePage(
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val valid = "${request.origin.scheme}://${request.origin.encodedAuthority}" == CONFERENCE_ORIGIN &&
                         (browser.url?.startsWith("$CONFERENCE_ENTRY#?") == true) && !retired && icePolicyReady && available() &&
-                        conferenceVoiceAllowed(context,session.ownId,video)
+                        captureReady && !captureFailed && conferenceMedia(context,session.ownId,video) == reviewed
                     val resources = request.resources
                     if (valid && resources.isNotEmpty() && resources.all {
                             it == PermissionRequest.RESOURCE_AUDIO_CAPTURE || video && it == PermissionRequest.RESOURCE_VIDEO_CAPTURE
@@ -117,15 +151,25 @@ internal class MessengerConferencePage(
                     when (val raw = message.data) {
                         "conference-ice-ready" -> icePolicyReady = true
                         "conference-ice-unavailable" -> failed()
-                        else -> if (!icePolicyReady || raw == null || !session.submit(raw)) failed()
+                        "conference-effects-ready" -> if (!captureFailed) captureReady = true
+                        "conference-effects-unavailable" -> {
+                            captureFailed = true
+                            captureReady = false
+                            failed()
+                        }
+                        else -> if (!icePolicyReady || !captureReady || raw == null || !session.submit(raw)) failed()
                     }
                 }
             }
-            WebViewCompat.addDocumentStartJavaScript(browser, conferenceIcePolicy(service), setOf(CONFERENCE_ORIGIN))
             if (video && (context.applicationContext as? MessengerApplication)?.alertPreferences?.reduceCallVideo == true) {
                 val limits = context.assets.open("messenger-call/conference-data.js").bufferedReader().use { it.readText() }
                 WebViewCompat.addDocumentStartJavaScript(browser, limits, setOf(CONFERENCE_ORIGIN))
             }
+            // Guard the final capture entry point after the optional video limits.
+            if (reviewed.protectedCapture) {
+                WebViewCompat.addDocumentStartJavaScript(browser, context.conferenceCapture(reviewed), setOf(CONFERENCE_ORIGIN))
+            }
+            WebViewCompat.addDocumentStartJavaScript(browser, conferenceIcePolicy(service), setOf(CONFERENCE_ORIGIN))
             WebViewCompat.addDocumentStartJavaScript(browser, """
                 addEventListener('message', event => {
                     if (event.origin !== location.origin || event.source !== window) return;

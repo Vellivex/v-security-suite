@@ -36,6 +36,10 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
     LaunchedEffect(userId) {
         try {
             val draft = withContext(Dispatchers.IO) { journal.voluntarySetup(userId) }
+            if (draft?.action == PROFILE_REPLACEMENT) {
+                error = "A Start fresh request is saved. Only a separate deletion code can close this account."
+                return@LaunchedEffect
+            }
             challenge = draft?.challenge.orEmpty()
             submitted = draft?.submitted == true
             removeUploads = draft?.action == "close_with_uploads"

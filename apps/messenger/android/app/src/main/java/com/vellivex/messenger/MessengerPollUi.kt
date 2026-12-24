@@ -39,12 +39,16 @@ internal fun NewMessengerPollDialog(close: () -> Unit, create: (MessengerPoll, (
     val poll = newMessengerPoll(question, choices, multiple)
     AlertDialog(onDismissRequest = { if (!sending) close() }, title = { Text("New poll") }, text = {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(question, { if (it.length <= MAX_POLL_QUESTION) question = it },
-                singleLine = true, enabled = !sending, label = { Text("Question") }, modifier = Modifier.fillMaxWidth())
+            PrivateClipboardProvider {
+                OutlinedTextField(question, { if (it.length <= MAX_POLL_QUESTION) question = it },
+                    singleLine = true, enabled = !sending, label = { Text("Question") }, modifier = Modifier.fillMaxWidth())
+            }
             choices.forEachIndexed { index, choice ->
-                OutlinedTextField(choice, { text ->
-                    if (text.length <= MAX_POLL_CHOICE) choices = choices.toMutableList().also { it[index] = text }
-                }, singleLine = true, enabled = !sending, label = { Text("Option ${index + 1}") }, modifier = Modifier.fillMaxWidth())
+                PrivateClipboardProvider {
+                    OutlinedTextField(choice, { text ->
+                        if (text.length <= MAX_POLL_CHOICE) choices = choices.toMutableList().also { it[index] = text }
+                    }, singleLine = true, enabled = !sending, label = { Text("Option ${index + 1}") }, modifier = Modifier.fillMaxWidth())
+                }
             }
             Row {
                 if (choices.size < MAX_POLL_CHOICES) TextButton(onClick = { choices = choices + "" }, enabled = !sending) { Text("Add option") }
@@ -74,10 +78,12 @@ internal fun MessengerPollCard(poll: MessengerPoll, enabled: Boolean, end: (() -
     var showVotes by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(if (poll.closed) "Poll ended" else "Poll", style = MaterialTheme.typography.labelSmall)
-        Text(poll.question, fontWeight = FontWeight.SemiBold)
-        poll.choices.forEachIndexed { index, label ->
-            val count = poll.totals[index]
-            Text("$label · $count ${if (count == 1) "vote" else "votes"}" + if (index in poll.mine) " · Your vote" else "")
+        HeldMessage(poll) {
+            Text(poll.question, fontWeight = FontWeight.SemiBold)
+            poll.choices.forEachIndexed { index, label ->
+                val count = poll.totals[index]
+                Text("$label · $count ${if (count == 1) "vote" else "votes"}" + if (index in poll.mine) " · Your vote" else "")
+            }
         }
         Text("${poll.voterCount} ${if (poll.voterCount == 1) "voter" else "voters"}", style = MaterialTheme.typography.bodySmall)
         Row {

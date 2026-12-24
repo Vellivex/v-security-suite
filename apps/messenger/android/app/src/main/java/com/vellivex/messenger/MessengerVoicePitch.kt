@@ -6,7 +6,7 @@ import kotlin.math.roundToInt
 /**
  * Apply a pitch effect only to the input provided by the user. Two overlapping
  * variable delays crossfade as one reaches the edge of its 32 ms window. The
- * two read heads advance at 4/5 or 5/4 speed, without changing the number of
+ * two read heads advance at the selected speed, without changing the number of
  * output frames. Channels share the clock, never each other's audio.
  *
  * Use one instance per recording. No allocation per frame, no PCM on disk.
@@ -18,7 +18,7 @@ internal class MessengerVoicePitch(effect: MessengerVoiceEffect, rate: Int, priv
         require(effect != MessengerVoiceEffect.Original)
     }
 
-    private val step = if (effect == MessengerVoiceEffect.Lower) 4 else -5
+    private val step = effect.delayTicks
     private val half = rate * 16 / 1000
     private val span = 2 * half * TICKS
     private val frames = 2 * half + 2

@@ -263,7 +263,7 @@ internal fun MessengerVoiceRecorder(owner: String, current: () -> Boolean,
                 selected == null -> "Choose a voice for this note. The saved choice couldn’t be read."
                 validUntil == 0L && selected != MessengerVoiceEffect.Original ->
                     "The saved effect requires Hardened. Choose Original to record without it."
-                validUntil == 0L -> "Lower and Higher require Hardened access."
+                validUntil == 0L -> "Pitch effects require Hardened access."
                 else -> "Effects change pitch on this phone. Listeners may still recognise your voice."
             }, style = MaterialTheme.typography.bodySmall)
         }

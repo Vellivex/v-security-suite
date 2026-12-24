@@ -261,7 +261,7 @@ internal fun RestoredChatBubble(
             if (line.body.isNotBlank()) StyledChatText(line.body)
             line.attachment?.let { attachment ->
                 var open by remember(archive, line) { mutableStateOf(false) }
-                TextButton(onClick = { open = true }) { Text("Preview " + safeMediaName(attachment.name)) }
+                TextButton(onClick = { open = true }) { Text(if (LocalHoldToRead.current) "Preview attachment" else "Preview " + safeMediaName(attachment.name)) }
                 if (open) Dialog(onDismissRequest = { open = false },
                     properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)) {
                     var bytes by remember(archive, line) { mutableStateOf<ByteArray?>(null) }

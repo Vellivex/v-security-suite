@@ -103,9 +103,11 @@ internal fun PhotoBatchReview(batch: PhotoBatch, online: Boolean, send: () -> Un
             }
             if (!batch.viewOnce) {
                 var invalid by remember { mutableStateOf(false) }
-                OutlinedTextField(photo.caption, { invalid = !photo.updateCaption(it) },
-                    modifier = Modifier.fillMaxWidth(), label = { Text("Caption for photo ${index + 1}") },
-                    maxLines = 4, isError = invalid)
+                PrivateClipboardProvider {
+                    OutlinedTextField(photo.caption, { invalid = !photo.updateCaption(it) },
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Caption for photo ${index + 1}") },
+                        maxLines = 4, isError = invalid)
+                }
                 if (invalid) Text("Use up to 1,024 bytes without hidden text controls.")
             }
         }

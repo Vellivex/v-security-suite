@@ -296,7 +296,7 @@ private fun InboxMessageTile(
             val detail = listOfNotNull(sender, "Archived".takeIf { room.archived }).joinToString(" · ")
             if (detail.isNotEmpty()) Text(detail, color = VxSky, fontSize = 12.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(snippet, color = VxWhite, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 21.sp)
+            Text(if (LocalHoldToRead.current) androidx.compose.ui.text.AnnotatedString("Preview hidden") else snippet, color = VxWhite, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 21.sp)
         }
     }
 }

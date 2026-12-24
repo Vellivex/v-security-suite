@@ -449,8 +449,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     var cleaned: MessengerMediaDraft? = null
                     try {
                         withContext(Dispatchers.Default) {
-                            val picture = editorBitmap(captured.bytes)
-                            try { cleaned = flattenedPhoto(picture) } finally { picture.recycle() }
+                            cleaned = requireNotNull(privatePhotoDraft(captured.name, captured.mime, captured.bytes))
                         }
                         draft = cleaned
                         cleaned = null
@@ -651,7 +650,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 }
                 if (info.kind == MessengerAttachmentKind.Image) {
                     OutlinedButton(enabled = progress == null, onClick = { editing = true }) { Text("Edit photo or blur faces") }
-                    Text("Apply edits to send a new JPEG without the original metadata.", style = MaterialTheme.typography.bodySmall)
+                    Text("Location and camera tags removed. Check the filename and image for identifying details.", style = MaterialTheme.typography.bodySmall)
                 }
                 if (info.kind == MessengerAttachmentKind.Video) {
                     VideoMaskButton(owner, progress == null) {
@@ -679,8 +678,10 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 val captionKeyboard = LocalConversationKeyboard.current
                 if (!sendOnce && !protectedMessageField(captionKeyboard, "Caption (optional)", caption,
                         { caption = it }, 1024, progress == null)) {
-                    OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
-                        modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
+                    PrivateClipboardProvider {
+                        OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
+                            modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
+                    }
                 }
                 progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
                 if (!sendOnce) {

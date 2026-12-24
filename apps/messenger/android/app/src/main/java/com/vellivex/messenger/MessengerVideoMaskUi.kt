@@ -87,6 +87,7 @@ internal fun MessengerVideoMaskEditor(owner: String, approval: ApprovedVideo, di
     val accept by rememberUpdatedState(replace)
     var info by remember { mutableStateOf<ClipInfo?>(null) }
     var cover by remember { mutableStateOf(false) }
+    var following by remember { mutableStateOf(false) }
     var regions by remember { mutableStateOf<List<VideoMask>>(emptyList()) }
     var thumb by remember { mutableFloatStateOf(0f) }
     var position by remember { mutableFloatStateOf(0f) }
@@ -95,6 +96,9 @@ internal fun MessengerVideoMaskEditor(owner: String, approval: ApprovedVideo, di
     val progress = remember { MutableStateFlow(0) }
     val percent by progress.collectAsState()
     val clip = info
+    val hasTrack = regions.any { it.movement == MaskMovement.Follow }
+    val trackLimit = regions.count { it.movement == MaskMovement.Follow } >= MAX_FOLLOW_AREAS
+    val hasFaces = regions.any { it.movement == MaskMovement.Faces }
     val time = ((clip?.durationUs ?: 0L) * position.toDouble()).toLong()
     var picture by remember(clip, regions, time) { mutableStateOf<Bitmap?>(null) }
     val visible = picture
@@ -147,23 +151,44 @@ internal fun MessengerVideoMaskEditor(owner: String, approval: ApprovedVideo, di
     Column(Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Hide details in a video", style = MaterialTheme.typography.titleLarge)
-        Text("Drag over a face or any area. Boxes stay fixed for the entire video. Check the path of anything that moves.")
+        Text("Drag over an area for a fixed mask, choose Follow to track it from the first frame, or detect faces in every frame.")
         Box(Modifier.fillMaxWidth().heightIn(min = 128.dp, max = 320.dp), contentAlignment = Alignment.Center) {
-            if (visible != null) MaskImage(visible, cover, !exporting && thumb == position &&
-                regions.size < MAX_VIDEO_MASKS) { regions = regions + it }
+            if (visible != null) key(following) { MaskImage(visible, cover, !exporting && thumb == position &&
+                regions.size < MAX_VIDEO_MASKS && (!following || !trackLimit)) { box ->
+                regions = regions + if (following)
+                    VideoMask(box.left,box.top,box.right,box.bottom,box.cover,MaskMovement.Follow)
+                else box
+            } }
             else if (error == null) CircularProgressIndicator()
         }
         if (clip != null) {
             val seconds = (thumb * clip.durationUs / 1_000_000).toInt()
             Text("Check frame at ${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}  ·  ${regions.size} of $MAX_VIDEO_MASKS areas")
-            Slider(value = thumb, onValueChange = { thumb = it }, enabled = !exporting,
+            Slider(value = thumb, onValueChange = { thumb = it }, enabled = !exporting && !hasTrack && !following,
                 onValueChangeFinished = { position = thumb })
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(!cover, { cover = false }, { Text("Blur") }, enabled = !exporting)
                 FilterChip(cover, { cover = true }, { Text("Cover") }, enabled = !exporting)
                 TextButton(enabled = !exporting && regions.isNotEmpty(), onClick = { regions = regions.dropLast(1) }) { Text("Undo") }
             }
-            Text("Use Cover for sensitive details. Blur can leave clues. Sound stays as reviewed.", style = MaterialTheme.typography.bodySmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(following, onCheckedChange = { selected ->
+                    following = selected
+                    if (selected) { thumb = 0f; position = 0f }
+                }, enabled = !exporting && (following || !trackLimit))
+                Text("Follow the next area from the first frame")
+            }
+            OutlinedButton(onClick = {
+                regions = regions + VideoMask(0.0,0.0,1.0,1.0,cover,MaskMovement.Faces)
+            }, enabled = !exporting && !hasFaces && regions.size < MAX_VIDEO_MASKS) {
+                Text(if (hasFaces) "Following detected faces" else if (cover) "Cover faces automatically" else "Blur faces automatically")
+            }
+            if (following || hasTrack) {
+                Text("Select up to three distinct, detailed objects. A lost selection covers the rest of the clip. Review the finished video before sending.", style = MaterialTheme.typography.bodySmall)
+            }
+            if (hasFaces || following || hasTrack) {
+                Text("Tracking can miss faces or follow the wrong object. Uncertain frames are covered. Use full cover for sensitive scenes.", style = MaterialTheme.typography.bodySmall)
+            } else Text("Use Cover for sensitive details. Blur can leave clues. Sound stays as reviewed.", style = MaterialTheme.typography.bodySmall)
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (exporting) {

@@ -2,6 +2,7 @@ package com.vellivex.messenger
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -146,7 +147,12 @@ internal fun PrivateGroupsDialog(state: MessengerState, owner: String, repositor
         ThreadPage.Finished -> "Sent $sent of " + selected.size
     }
     AlertDialog(onDismissRequest = { back() }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
-        containerColor = VxPanel, title = { Text(heading, color = VxWhite) },
+        containerColor = VxPanel, title = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(heading, modifier = Modifier.weight(1f), color = VxWhite)
+                MessengerLockButton()
+            }
+        },
         text = {
             key(page) {
                 when (page) {
@@ -221,8 +227,10 @@ internal fun PrivateGroupComposer(current: PrivateThread?, rows: List<PrivateThr
                 if (rows.isEmpty()) Text("The creator’s message is no longer available. Check the direct chats.", color = VxCoral)
                 else if (selected.isEmpty()) Text("To reply, you need one encrypted direct chat per person. Check all contacts first.", color = VxCoral)
             }
-            OutlinedTextField(value = body, onValueChange = { if (it.length <= 4096) write(it) }, maxLines = 5,
-                label = { Text(if (current == null) "First message" else "Reply to everyone") }, modifier = Modifier.fillMaxWidth())
+            PrivateClipboardProvider {
+                OutlinedTextField(value = body, onValueChange = { if (it.length <= 4096) write(it) }, maxLines = 5,
+                    label = { Text(if (current == null) "First message" else "Reply to everyone") }, modifier = Modifier.fillMaxWidth())
+            }
             if (body.isNotEmpty() && (body.contains("||") || !privateCopyTextAllowed(body) ||
                 !privateCopyTextAllowed(privateThreadPrefix(title) + body)))
                 Text("Use a shorter plain text without spoiler markers.", color = VxCoral)
@@ -251,7 +259,7 @@ internal fun PrivateGroupComposer(current: PrivateThread?, rows: List<PrivateThr
             items(rows) { row ->
                 Column {
                     Text(row.message.sender, color = VxBlue, style = MaterialTheme.typography.bodySmall)
-                    Text(row.text, color = VxWhite)
+                    HeldMessage(row.text) { Text(row.text, color = VxWhite) }
                 }
             }
             if (rows.isNotEmpty()) {

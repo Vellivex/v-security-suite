@@ -2451,10 +2451,15 @@ class MatrixRepository internal constructor(
 
     suspend fun forwardMessage(roomId: String, messageId: String, destinationId: String): Boolean {
         val message = state.value.messages.firstOrNull { it.id == messageId && it.canForward() } ?: return false
-        val attachment = message.attachment
-        val data = if (attachment != null) readAttachment(roomId, messageId) ?: return false else null
+        val source = message.attachment
+        val data = if (source != null) readAttachment(roomId, messageId) ?: return false else null
+        var cleaned: MessengerMediaDraft? = null
         return try {
             mediaTransfer(false, "Could not forward this message. Check both conversations and try again.") {
+                // Received files were prepared by a different sender. Apply our photo policy again.
+                val photo = if (source != null && data != null) privatePhotoDraft(source.name, source.mimeType, data) else null
+                cleaned = photo
+                val attachment = if (photo != null) attachmentMetadata(photo.name, photo.mime, photo.bytes.size.toLong(), false, null) else source
                 val target = operation<ForwardPlan?>(null, "Verify the recipient before forwarding.") {
                     val c = requireConnection()
                     val slot = opened?.takeIf { it.room.id == roomId } ?: fail("Open the original conversation.")
@@ -2474,7 +2479,7 @@ class MatrixRepository internal constructor(
                 if (attachment != null && target.mediaLimit?.duration != null && attachment.kind == MessengerAttachmentKind.File)
                     require(privateDocumentReady(attachment, requireNotNull(data), null))
                 val content = if (data != null && attachment != null) {
-                    val upload = MatrixMediaUpload.seal(data)
+                    val upload = MatrixMediaUpload.seal(photo?.bytes ?: data)
                     val url = try {
                         withTimeoutOrNull(120_000) { c.client.uploadMedia("application/octet-stream", upload.bytes, null) }
                             ?: fail("Attachment upload timed out.")
@@ -2508,7 +2513,7 @@ class MatrixRepository internal constructor(
                     true
                 }
             }
-        } finally { data?.fill(0) }
+        } finally { cleaned?.bytes?.fill(0); data?.fill(0) }
     }
 
     internal suspend fun createPoll(roomId: String, draft: MessengerPoll): String? =

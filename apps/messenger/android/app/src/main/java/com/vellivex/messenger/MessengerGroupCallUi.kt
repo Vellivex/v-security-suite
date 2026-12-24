@@ -216,7 +216,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                 GroupCallChoice("Start muted", startMuted) { startMuted = it }
                 if (request.video) GroupCallChoice("Join without my camera", withoutCamera) { withoutCamera = it }
                 if (!withoutCamera && mask == null) Text(GROUP_MASK_UNAVAILABLE)
-                if (!withoutCamera && mask == true) Text("Your whole picture starts blurred. Adjust the mask during the call. The mask stays fixed when you move.")
+                if (!withoutCamera && mask == true) Text("Your whole picture starts blurred. Choose a fixed or moving mask during the call. Check your preview as you move.")
                 Text(buildString {
                     append(if (startMuted) "Your microphone starts muted." else "Your microphone turns on.")
                     if (request.video) append(if (withoutCamera)

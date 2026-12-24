@@ -349,7 +349,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                         if (!mine && hasGroupMention(media?.caption ?: row.content.optString("body"), owner))
                                             Text("Mentioned you", fontWeight = FontWeight.Bold, color = VxSky)
                                         if (media != null) {
-                                            if (media.caption.isNotBlank()) Text(media.caption)
+                                            if (media.caption.isNotBlank()) HeldMessage(media.caption) { Text(media.caption) }
                                             OutlinedButton(enabled = canAct,onClick = {
                                                 runAction {
                                                     val bytes = repository.readPrivateMedia(group.id,row.id)
@@ -359,8 +359,8 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                                         true
                                                     }
                                                 }
-                                            }) { Text("Open " + media.meta.name) }
-                                        } else Text(row.content.getString("body"))
+                                            }) { Text(if (LocalHoldToRead.current) "Open attachment" else "Open " + media.meta.name) }
+                                        } else HeldMessage(row.content) { Text(row.content.getString("body")) }
                                         val time = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(row.at))
                                         Text(when {
                                             row.uncertain -> "Delivery unconfirmed · " + time
@@ -428,8 +428,10 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                             val changeText: (String) -> Unit = { if (it.encodeToByteArray().size <= limit) text = it }
                             SecureComposer(chatKeyboard, text, changeText, Modifier.weight(1f),
                                 enabled = !working, label = label, maxBytes = limit) {
-                                OutlinedTextField(text, changeText, Modifier.weight(1f), enabled = !working,
-                                    maxLines = 4, label = { Text(label) })
+                                PrivateClipboardProvider {
+                                    OutlinedTextField(text, changeText, Modifier.weight(1f), enabled = !working,
+                                        maxLines = 4, label = { Text(label) })
+                                }
                             }
                             Button(enabled = canAct && (text.isNotBlank() || attachment != null) &&
                                 (reply == null || replying != null && attachment == null),onClick = {

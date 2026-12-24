@@ -48,6 +48,10 @@ class AccountErasure:
         info = await self.api.get_userinfo_by_id(user_id)
         if not self.regular_account(info) or info.is_deactivated:
             raise deny()
+        profiles = getattr(self.state, "profiles", None)
+        if profiles is not None and not await self.api.defer_to_thread(
+                profiles.valid_login, requester.user.localpart, info.creation_ts):
+            raise deny()
         return requester
 
     @staticmethod
@@ -116,6 +120,10 @@ class AccountErasure:
             raise deny()
         status = await self.api.defer_to_thread(self.state.erasure_status, requester.user.localpart, body.get("credential"))
         response = {"state": status}
+        profiles = getattr(self.state, "profiles", None)
+        if profiles is not None and "credential" not in body and status == "unarmed":
+            if await self.api.defer_to_thread(profiles.eligible, requester.user.localpart):
+                response["replace_profile_v1"] = True
         if self.upload_preview(requester.user.localpart):
             response["upload_erasure_preview"] = True
         return 200, response

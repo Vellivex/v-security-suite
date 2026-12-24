@@ -98,7 +98,7 @@ class MessengerRingingActivity : ComponentActivity() {
     private data class Ring(val video: Boolean, val expiresAt: Long, val group: Boolean)
 
     private fun liveCall(intent: Intent): Ring? {
-        if (app.emergency.phase().blocksMessenger || !app.alertPreferences.enabled.value ||
+        if (app.emergency.lock.quietUntilPin || app.emergency.phase().blocksMessenger || !app.alertPreferences.enabled.value ||
             !app.alertPreferences.callsAllowedNow()) return null
         val state = app.repository.state.value
         val self = state.userId ?: return null

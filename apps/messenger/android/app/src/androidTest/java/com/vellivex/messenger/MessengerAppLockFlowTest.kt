@@ -203,6 +203,39 @@ class MessengerAppLockFlowTest {
         }
     }
 
+    @Test fun coverOpensOnlyLocalNotesAndRelocksOnPauseAndRecreation() {
+        assertTrue(store.setCoverPin(TEST_PIN, "830956", "830956"))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertLocked()
+            enterPin("830956")
+            waitForText("Saved notes")
+            compose.onNodeWithText("Email address").assertDoesNotExist()
+            compose.onNodeWithText("Shopping").performClick()
+            waitForText("Bread, milk and coffee")
+            assertTrue(store.quietUntilPin)
+            scenario.moveToState(Lifecycle.State.STARTED)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            assertLocked()
+            enterPin("830956")
+            waitForText("Saved notes")
+            scenario.recreate()
+            assertLocked()
+            unlockToOnboarding()
+            assertFalse(store.quietUntilPin)
+        }
+    }
+
+    @Test fun strictPauseRelocksWhereNormalModeWouldOnlyCover() {
+        assertTrue(store.setLockOnPause(TEST_PIN, true))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            assertLocked()
+            unlockToOnboarding()
+            scenario.moveToState(Lifecycle.State.STARTED)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            assertLocked()
+        }
+    }
+
     private fun enterPin(digits: String) {
         compose.onNodeWithTag("app_lock_pin").performTextReplacement(digits)
         compose.onNodeWithTag("app_lock_submit").performClick()

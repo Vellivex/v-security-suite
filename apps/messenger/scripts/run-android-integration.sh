@@ -443,6 +443,7 @@ run_incoming_call() {
 
 run_hardened_tests() {
   run_instrumentation MessengerSecureKeyboardTest || return 1
+  run_instrumentation MessengerPrivacyDeviceTest || return 1
   run_instrumentation MessengerVideoCompressionTest || return 1
   local kdir="$messenger_dir/android/keyboard/build/outputs/apk" klog="$evidence_dir/KeyboardPrivacyTest.log"
   "${adb[@]}" install -t "$kdir/debug/keyboard-debug.apk" || return 1

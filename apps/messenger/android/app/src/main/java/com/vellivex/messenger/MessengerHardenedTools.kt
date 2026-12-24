@@ -54,14 +54,16 @@ import java.time.format.DateTimeFormatter
 private const val TOOLS_ORIGIN = "https://www.vellivex.com"
 @Composable
 internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
-    onUsePackage: (String) -> Unit, initialPackage: String? = null) {
+    onUsePackage: (String) -> Unit, initialPackage: String? = null,
+    lockTools: (@Composable (Boolean) -> Unit)? = null) {
     // Drop picker callbacks, pending sign-in work and private tool UI with the signed-in account.
-    key(userId) { HardenedOverview(userId, onClose, onUsePackage, initialPackage) }
+    key(userId) { HardenedOverview(userId, onClose, onUsePackage, initialPackage, lockTools) }
 }
 
 @Composable
 private fun HardenedOverview(userId: String, onClose: () -> Unit,
-    onUsePackage: (String) -> Unit, initialPackage: String?) {
+    onUsePackage: (String) -> Unit, initialPackage: String?,
+    lockTools: (@Composable (Boolean) -> Unit)?) {
     val context = LocalContext.current
     val access = remember(context, userId) { MessengerHardenedAccess(context) }
     var until by remember(userId) { mutableStateOf<Long?>(null) }
@@ -215,7 +217,7 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
                     if (fileNotice.isNotEmpty()) Text(fileNotice, color = VxBlue)
                     HardenedSection("Your access") {
                         if (expiry == null) {
-                            Text("Hardened adds voice effects, V Cipher, VVault, VRelay, VGuard and optional emergency deletion. Everyday Messenger and App Lock stay free.")
+                            Text("Hardened adds Hold to read, a decoy PIN, voice effects, masking and offline tools. Everyday Messenger and App Lock stay free.")
                             if (subscription?.state == "available")
                                 Text("£4.99 per month", style = MaterialTheme.typography.titleMedium)
                             if (!access.issuerConfigured) Text("Activation is unavailable in this build.")
@@ -263,6 +265,12 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
                         }
                     }
 
+                    HardenedSection("Privacy dashboard") {
+                        MessengerPrivacyDashboard(userId, expiry != null)
+                    }
+                    if (lockTools != null) HardenedSection("Lock & cover") {
+                        lockTools(expiry != null)
+                    }
                     HardenedSection("Preferences") {
                         MessengerVoicePreferences(userId, expiry != null)
                         HorizontalDivider(color = VxMuted.copy(alpha = .13f))
@@ -286,7 +294,7 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
                                 HardenedToolButton(entry) { if (canUse()) selected = entry }
                         }
                         HardenedSection("Account") {
-                            Text("Starting fresh permanently closes this account and ends its Hardened access.",
+                            Text("Review your options before resetting. Closing this account ends its Hardened access.",
                                 style = MaterialTheme.typography.bodyMedium, color = VxMuted)
                             OutlinedButton(onClick = { if (canUse()) startFresh = true }, enabled = !busy,
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = VxCoral),
@@ -330,6 +338,13 @@ internal fun HardenedGuide(onClose: () -> Unit) {
     AlertDialog(onDismissRequest = onClose, title = { Text("How Hardened works") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Hardened works inside Messenger. Your account unlocks the tools on this phone. Opening Hardened while online checks your access and refreshes the offline expiry when eligible.")
+            Text("Screen privacy", style = MaterialTheme.typography.titleMedium)
+            Text("Turn on Hold to read to conceal message text and hide previews. Hold the label or focus it and hold Enter. Lift to hide. Review Android access in Privacy dashboard. These tools cannot guarantee protection against spyware or a camera.")
+            Text("Lock & cover", style = MaterialTheme.typography.titleMedium)
+            Text("Set up App Lock to use Lock now and silence alerts. A separate decoy PIN opens sample notes. You can also choose to lock as soon as Messenger pauses. Use your regular PIN to return.")
+            Text("Voice and pictures", style = MaterialTheme.typography.titleMedium)
+            Text("Choose voice effects separately for voice notes, recorded videos, audio calls and video calls. Review recordings before sending. Effects can leave your voice recognisable. Check every mask as people move and use a solid cover for details that must stay hidden.")
+            Text("Messenger removes camera and location tags from imported photos. A filename, caption or visible landmark may still identify you. Documents and videos can contain metadata.")
             Text("V Cipher · two phones", style = MaterialTheme.typography.titleMedium)
             Text("Keep private keys on a separate offline phone. Messenger carries encrypted packages and public contact cards. Compare fingerprints before sharing.")
             Text("VVault and VRelay · one phone", style = MaterialTheme.typography.titleMedium)
@@ -339,7 +354,7 @@ internal fun HardenedGuide(onClose: () -> Unit) {
             Text("Optional emergency PIN", style = MaterialTheme.typography.titleMedium)
             Text("Set up emergency deletion under Profile → App Lock. Entering the separate PIN immediately starts clearing Messenger on this phone and queues account closure. It requires current Hardened access, even offline. Keep Messenger installed until closure is confirmed. Other people’s copies and earlier backups can remain.")
             Text("Start fresh", style = MaterialTheme.typography.titleMedium)
-            Text("Use your regular App Lock PIN and an email code to permanently close this account. You can then verify a new, unused email and set up new keys. This loses your existing Hardened access. Keeping your address and access together requires support from the service.")
+            Text("Use your regular PIN and an email code to start over. Closing your account ends Hardened access and requires a different email. Where the service supports it, you can keep your email and billing with fresh keys. The service can link both profiles. Turn off emergency deletion first for that option.")
             Text("Online tools", style = MaterialTheme.typography.titleMedium)
             Text("Hosted tools connect to their own sites and may need a separate sign-in. VNumber SMS inboxes are public. Keep verification codes and sensitive messages out of them.")
         } }, confirmButton = { TextButton(onClick = onClose) { Text("Back") } })
@@ -410,12 +425,14 @@ private fun CipherRelayPanel(initialPackage: String?, onUsePackage: (String) -> 
     Text("V Cipher Relay", Modifier.semantics { heading() }, color = VxBlue,
         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     Text("Carry encrypted messages and public contact cards between phones. Keep Vault keys, backups and conversation passphrases on the offline device.")
-    OutlinedTextField(input, {
-        if (it.length <= MessengerCipherRelay.LIMIT) {
-            input = it; item = null
-        }
-    }, label = { Text("Encrypted package, public card or QR frame") }, maxLines = 4,
-        modifier = Modifier.fillMaxWidth())
+    PrivateClipboardProvider {
+        OutlinedTextField(input, {
+            if (it.length <= MessengerCipherRelay.LIMIT) {
+                input = it; item = null
+            }
+        }, label = { Text("Encrypted package, public card or QR frame") }, maxLines = 4,
+            modifier = Modifier.fillMaxWidth())
+    }
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(onClick = { readTransfer(input) }, enabled = input.isNotBlank() && !reading,

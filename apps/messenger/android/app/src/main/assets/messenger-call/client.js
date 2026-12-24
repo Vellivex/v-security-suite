@@ -33,7 +33,7 @@
   // Capture stays local. The sender sees exactly one track and the original
   // is disabled before creating any requested processing chain.
   async function selectVoice(choice, switching) {
-    if (closed || !microphone || !['Original','Lower','Higher'].includes(choice)) throw Error();
+    if (closed || !microphone || !['Original','Lower','Higher','Deep','Bright'].includes(choice)) throw Error();
     const old = stream.getAudioTracks()[0];
     old.enabled = false;
     microphone.enabled = false;
@@ -830,7 +830,7 @@
   window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false, saveData = false, keys, voice = 'Original', maskAtStart = false) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
-    if (!['Original','Lower','Higher'].includes(voice)) return fail('voice');
+    if (!['Original','Lower','Higher','Deep','Bright'].includes(voice)) return fail('voice');
     chosenVoice = voice;
     maskEnabled = maskAtStart === true;
     frameKeys = keys;

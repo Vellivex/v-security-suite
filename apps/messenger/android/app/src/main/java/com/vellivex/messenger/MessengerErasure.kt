@@ -84,7 +84,7 @@ internal class MessengerErasure(
                 return@synchronized result
             }
         }
-        if (pin.verify(pinCode)) MessengerUnlockResult.Unlocked else MessengerUnlockResult.Denied
+        pin.unlock(pinCode, acceptEmergency = false)
     }
 
     internal fun permitsSessionAccess(): Boolean = synchronized(disk) {
@@ -239,12 +239,39 @@ internal class MessengerErasure(
             .optBoolean("upload_erasure_preview", false)
     }
 
-    fun requestVoluntaryClosure(userId: String, email: String, removeUploads: Boolean = false): String = safe {
+    fun profileReplacementAvailable(userId: String): Boolean = safe {
+        val session = owner()
+        check(session.userId == userId)
+        val response = http.post(session.homeserverUrl, "status", JSONObject(), session.accessToken)
+        val current = owner()
+        check(current.userId == userId && current.deviceId == session.deviceId && current.homeserverUrl == session.homeserverUrl)
+        response.opt("replace_profile_v1") == true && response.opt("state") == "unarmed"
+    }
+
+    fun requestVoluntaryClosure(userId: String, email: String, removeUploads: Boolean = false): String =
+        requestVoluntaryAction(userId, email, if (removeUploads) "close_with_uploads" else "close")
+
+    fun requestProfileReplacement(userId: String, email: String): String =
+        requestVoluntaryAction(userId, email, PROFILE_REPLACEMENT)
+
+    private fun requireReplacement(userId: String) {
+        if (phase() != ErasurePhase.Off || hardenedUntil(userId) == null || !pin.enabled)
+            throw MessengerFailure("Check App Lock, emergency deletion and Hardened access before replacing your profile.")
+    }
+
+    private fun requestVoluntaryAction(userId: String, email: String, action: String): String = safe {
         synchronized(enrollment) {
             if (!isValidMessengerEmail(email.trim())) throw MessengerFailure("Enter your account email.")
             val session = owner()
             check(session.userId == userId)
-            val action = if (removeUploads) "close_with_uploads" else "close"
+            val replacement = action == PROFILE_REPLACEMENT
+            if (replacement) {
+                requireReplacement(userId)
+                if (!profileReplacementAvailable(userId)) throw MessengerFailure("Keeping this email is unavailable.")
+            }
+            val earlier = voluntarySetup(userId)
+            if (earlier?.submitted == true && earlier.action != action && reconcileVoluntaryClosure())
+                throw MessengerFailure("Your earlier request has already been accepted.")
             val draft = synchronized(disk) {
                 check(namespace !in signingOut && !phase().blocksMessenger && !pin.emergencyPending)
                 val previous = voluntarySetup(userId)
@@ -256,8 +283,10 @@ internal class MessengerErasure(
                     ErasureTicket(ErasurePhase.Preparing, session.homeserverUrl, receipt, userId, session.deviceId, action)
                 }
             }
-            val id = http.post(session.homeserverUrl, "request", JSONObject().put("action", action).put("email", email.trim()),
-                session.accessToken).getString("challenge_id")
+            val body = JSONObject().put("email", email.trim())
+            if (!replacement) body.put("action", action)
+            val route = if (replacement) "replace-v1/request" else "request"
+            val id = http.post(session.homeserverUrl, route, body, session.accessToken).getString("challenge_id")
             check(id.length in 1..256)
             synchronized(disk) {
                 requireOwner(draft, owner())
@@ -268,13 +297,23 @@ internal class MessengerErasure(
         }
     }
 
-    fun confirmVoluntaryClosure(userId: String, challenge: String, code: String): Unit = safe {
+    fun confirmVoluntaryClosure(userId: String, challenge: String, code: String) =
+        confirmVoluntaryAction(userId, challenge, code, false)
+
+    fun confirmProfileReplacement(userId: String, challenge: String, code: String) =
+        confirmVoluntaryAction(userId, challenge, code, true)
+
+    private fun confirmVoluntaryAction(userId: String, challenge: String, code: String, replacement: Boolean): Unit = safe {
         synchronized(enrollment) {
             val session = owner()
             val draft = synchronized(disk) {
                 check(namespace !in signingOut && !phase().blocksMessenger && !pin.emergencyPending)
                 val saved = checkNotNull(voluntarySetup(userId))
                 requireOwner(saved, session)
+                if (replacement) {
+                    check(saved.action == PROFILE_REPLACEMENT)
+                    requireReplacement(userId)
+                } else check(saved.action == "close" || saved.action == "close_with_uploads")
                 check(challenge.isNotEmpty() && challenge == saved.challenge && code.matches(Regex("[0-9]{8}")))
                 saved.copy(submitted = true).also(closureDraft::write)
             }
@@ -282,10 +321,14 @@ internal class MessengerErasure(
             // durable handoff. No worker can submit consent or create a deletion authorization.
             runCatching { scheduleClosureCheck(true) }
             try {
-                check(draft.action == "close" || draft.action == "close_with_uploads")
-                val body = JSONObject().put("action", draft.action).put("challenge_id", challenge).put("code", code)
-                    .put("credential", draft.credential)
-                check(http.post(draft.origin, "confirm", body, session.accessToken).getString("state") == "pending")
+                val body = JSONObject().put("challenge_id", challenge).put("code", code).put("credential", draft.credential)
+                if (replacement) {
+                    body.put("consent", "retire_profile_keep_email_and_billing_v1")
+                    http.post(draft.origin, "replace-v1/confirm", body, session.accessToken)
+                } else {
+                    body.put("action", draft.action)
+                    check(http.post(draft.origin, "confirm", body, session.accessToken).getString("state") == "pending")
+                }
                 adoptVoluntaryClosure(draft)
             } catch (error: Exception) {
                 // A lost reply or revoked token can follow a successful commit. The random receipt
@@ -303,7 +346,9 @@ internal class MessengerErasure(
         val draft = synchronized(disk) { closureDraft.read() }
         if (draft.phase == ErasurePhase.Off || !draft.submitted) return@synchronized false
         try {
-            http.post(draft.origin, "execute", JSONObject().put("credential", draft.credential))
+            check(draft.action in setOf("close", "close_with_uploads", PROFILE_REPLACEMENT))
+            http.post(draft.origin, if (draft.action == PROFILE_REPLACEMENT) "replace-v1/status" else "execute",
+                JSONObject().put("credential", draft.credential))
         } catch (error: ErasureHttpFailure) {
             if (error.status == 403) return@synchronized false
             throw error
@@ -323,7 +368,8 @@ internal class MessengerErasure(
             if (same && !primary.phase.blocksMessenger && !pin.emergencyPending && namespace in signingOut)
                 throw IOException("Sign-out is in progress.")
             val adopt = same && !primary.phase.blocksMessenger && !pin.emergencyPending
-            if (adopt) save(ErasureTicket(ErasurePhase.LocalPurgeRequired, draft.origin, draft.credential, voluntary = true))
+            if (adopt) save(ErasureTicket(ErasurePhase.LocalPurgeRequired, draft.origin, draft.credential,
+                action = if (draft.action == PROFILE_REPLACEMENT) PROFILE_REPLACEMENT else "", voluntary = true))
             if (adopt || !same || primary.phase.blocksMessenger) closureDraft.clearClosureDraft()
             adopt
         }
@@ -331,6 +377,10 @@ internal class MessengerErasure(
     }
 
     fun isVoluntaryClosure(): Boolean = synchronized(disk) { file.read().voluntary }
+
+    fun isProfileReplacement(): Boolean = synchronized(disk) {
+        file.read().let { it.voluntary && it.action == PROFILE_REPLACEMENT }
+    }
 
     /** The Activity must authenticate the emergency PIN first. No network access occurs here. */
     fun beginErase(): Unit = safe {
@@ -391,7 +441,8 @@ internal class MessengerErasure(
         val t = synchronized(disk) { file.read() }
         if (t.phase != ErasurePhase.PendingServer) return true
         val next = try {
-            val state = http.post(t.origin, "execute", JSONObject().put("credential", t.credential)).getString("state")
+            val route = if (t.voluntary && t.action == PROFILE_REPLACEMENT) "replace-v1/status" else "execute"
+            val state = http.post(t.origin, route, JSONObject().put("credential", t.credential)).getString("state")
             if (state == "complete") ErasurePhase.Completed else return false
         } catch (e: ErasureHttpFailure) {
             if (e.status in setOf(408, 425, 429) || e.status in 500..599) return false
@@ -402,7 +453,7 @@ internal class MessengerErasure(
             ErasurePhase.NeedsAttention
         }
         synchronized(disk) {
-            if (file.read() == t) save(if (next == ErasurePhase.Completed) ErasureTicket(next, voluntary = t.voluntary) else t.copy(phase = next))
+            if (file.read() == t) save(if (next == ErasurePhase.Completed) ErasureTicket(next, action = t.action, voluntary = t.voluntary) else t.copy(phase = next))
         }
         return true
     }

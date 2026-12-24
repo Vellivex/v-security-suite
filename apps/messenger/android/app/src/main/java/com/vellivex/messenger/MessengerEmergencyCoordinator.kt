@@ -1,9 +1,6 @@
 package com.vellivex.messenger
 
 import android.app.NotificationManager
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.os.Build
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -78,7 +75,7 @@ internal class MessengerEmergencyCoordinator(private val app: MessengerApplicati
         if (ticket.phase() != ErasurePhase.LocalPurgeRequired) return false
         MessengerBackgroundSyncService.stop(app)
         app.getSystemService(NotificationManager::class.java)?.cancelAll()
-        clearRecoveryClipboard()
+        runCatching { MessengerPrivateClipboard.clearOwned(app) }
         val toolsRetired = clearHardenedWebProfiles(app)
         // Each category gets an attempt on every pass, even if another cleanup is still pending.
         val sessionCleared = app.repository.purgeForEmergency()
@@ -91,17 +88,6 @@ internal class MessengerEmergencyCoordinator(private val app: MessengerApplicati
         return true
     }
 
-    private fun clearRecoveryClipboard() {
-        val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return
-        try {
-            if (clipboard.primaryClipDescription?.extras?.containsKey("com.vellivex.messenger.recovery_clip") == true) {
-                if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
-                else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-            }
-        } catch (_: SecurityException) {
-            // Android restricts access to the clipboard after the app leaves the foreground.
-        }
-    }
 }
 
 internal suspend fun MessengerApplication.finishEmergencyLocalPurge(): Boolean = emergency.finishLocalPurge()

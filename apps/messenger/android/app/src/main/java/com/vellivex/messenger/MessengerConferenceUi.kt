@@ -37,7 +37,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private data class ConferenceChoice(val service: ConferenceService, val video: Boolean, val review: ConferenceReview)
+private data class ConferenceChoice(val service: ConferenceService, val video: Boolean, val review: ConferenceReview, val media: ConferenceMedia)
 private const val REVIEW_CHANGED = "The group or account changed. Check the members again before joining."
 
 @Composable
@@ -132,7 +132,8 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
     }
     fun review(video: Boolean) {
         if (checking || pending != null || approved != null || !unlocked()) return
-        if (!conferenceVoiceAllowed(context,owner,video)) {
+        val media = conferenceMedia(context,owner,video)
+        if (media == null) {
             onStatus(CONFERENCE_VOICE_UNAVAILABLE)
             return
         }
@@ -141,7 +142,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
             try {
                 val selected = repository.reviewConference(owner, room)
                 if (unlocked() && repository.conferenceReviewCurrent(selected) && offer?.service == endpoint)
-                    asking = ConferenceChoice(endpoint, video, selected)
+                    asking = ConferenceChoice(endpoint, video, selected, media)
                 else onStatus(REVIEW_CHANGED)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { onStatus("Couldn’t confirm the group members. Reconnect and check again.") }
@@ -187,6 +188,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
                         Text(callTrialNotice(conference = true))
                     }
                     Text("${reviewed.joined} joined the chat · ${reviewed.invited} invited · ${reviewed.members.size} of $GROUP_MAX_MEMBERS group places used")
+                    Text(choice.media.notice(choice.video))
                     Text("A place in the call is checked when you join.")
                     TextButton(onClick = { expanded = !expanded }) {
                         Text(if (expanded) "Hide member IDs" else "Review member IDs")
@@ -219,13 +221,13 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
         if (!foreground) return@LaunchedEffect
         approved = null
         if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) onStatus(REVIEW_CHANGED)
-        else if (!conferenceVoiceAllowed(context,owner,choice.video)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+        else if (conferenceMedia(context,owner,choice.video) != choice.media) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
         else if (unlocked() && granted(choice.video) && calls.claimGroupCall()) active = choice
         else onStatus("Unlock Messenger and finish your current call before joining.")
     }
     active?.let { choice ->
         DisposableEffect(Unit) { onDispose { calls.releaseGroupCall() } }
-        ConferenceCallWindow(room, choice.video, choice,
+        ConferenceCallWindow(room, choice.video, choice, choice.media,
             open = { repository.openConference(room.id, choice.service, choice.video, choice.review) },
             available = { unlocked() && granted(choice.video) }, recentsEnabled = true) { status ->
             active = null
@@ -235,7 +237,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
 }
 
 @Composable
-internal fun ConferenceCallWindow(room: MessengerRoom, video: Boolean, choice: Any,
+internal fun ConferenceCallWindow(room: MessengerRoom, video: Boolean, choice: Any, media: ConferenceMedia,
     open: suspend () -> MessengerConferenceSession, available: () -> Boolean, recentsEnabled: Boolean, finish: (String?) -> Unit) {
     val roomId = room.id
     val recents = (LocalContext.current.applicationContext as MessengerApplication).calls.recents
@@ -283,7 +285,7 @@ internal fun ConferenceCallWindow(room: MessengerRoom, video: Boolean, choice: A
                 if (current != null) {
                     val page = remember(current) {
                         MessengerConferencePage(current, video, { !leave && latestAvailable() },
-                            { latestFinish("The group call could not continue.") })
+                            { latestFinish("The group call could not continue.") }, media)
                     }
                     DisposableEffect(page) { onDispose { page.close() } }
                     AndroidView(factory = { context -> page.create(context).also { page.open() } }, modifier = Modifier.fillMaxWidth().weight(1f))

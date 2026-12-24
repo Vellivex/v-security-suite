@@ -192,7 +192,9 @@ internal fun ChatEditDialog(message: MessengerMessage, actions: MessengerChatAct
     var saving by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = close, title = { Text("Edit message") }, text = {
         if (!protectedMessageField(keyboard, "Message", draft, { draft = it }, 4096, !saving))
-            OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, label = { Text("Message") })
+            PrivateClipboardProvider {
+                OutlinedTextField(draft, { if (it.encodeToByteArray().size <= 4096) draft = it }, label = { Text("Message") })
+            }
     }, confirmButton = { TextButton(onClick = {
         saving = true
         actions.edit(message.id, draft) { ok -> saving = false; if (ok) { keyboard?.sent(); close() } }
@@ -206,7 +208,7 @@ internal fun ChatForwardDialog(message: MessengerMessage, rooms: List<MessengerR
     var sending by remember { mutableStateOf(false) }
     val recipient = rooms.find { it.id == selected }
     AlertDialog(onDismissRequest = close, title = { Text("Forward message") }, text = { Column {
-        Text(replySummary(message))
+        HeldMessage(message.id) { Text(replySummary(message)) }
         if (message.attachment != null) Text("Forwarding encrypts a new copy. The destination’s shared timer applies to supported attachments.")
         if (rooms.isEmpty()) Text("No other verified conversations.")
         LazyColumn(Modifier.heightIn(max = 230.dp)) {

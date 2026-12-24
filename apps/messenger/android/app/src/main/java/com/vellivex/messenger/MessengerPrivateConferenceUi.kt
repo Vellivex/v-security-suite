@@ -28,7 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private class PrivateConferenceChoice(val invite: PrivateCallInvite, val video: Boolean,
-    val service: ConferenceService, val send: Boolean) {
+    val service: ConferenceService, val send: Boolean, val media: ConferenceMedia) {
     override fun toString() = "PrivateConferenceChoice(redacted)"
 }
 
@@ -103,7 +103,8 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
         !sending && (existing != null || owner !in thread.readOnly)
     fun review(video: Boolean) {
         if (!ready || !unlocked()) return
-        if (!conferenceVoiceAllowed(context,owner,video)) {
+        val media = conferenceMedia(context,owner,video)
+        if (media == null) {
             onStatus(CONFERENCE_VOICE_UNAVAILABLE)
             return
         }
@@ -119,7 +120,7 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
                     onStatus("Private calls are unavailable on this server. Your group remains private.")
                     return@launch
                 }
-                val choice = PrivateConferenceChoice(existing ?: PrivateCallInvite.create(scope,video),video,service,existing == null)
+                val choice = PrivateConferenceChoice(existing ?: PrivateCallInvite.create(scope,video),video,service,existing == null,media)
                 if (unlocked() && allowed(choice)) asking = choice
                 else onStatus("Check the group and call invitation again.")
             } catch (e: CancellationException) { throw e }
@@ -150,6 +151,7 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
                     "Invitations use your encrypted direct chats with joined members. Check any pending connections in Members."
                     else "Only joined members receive the encrypted invitation. Delivery may wait for the host phone.")
                 Text("Up to $CONFERENCE_LIMIT people can join. The invitation and call expire one hour after creation. Anyone joining checks their microphone and camera in the lobby.")
+                Text(choice.media.notice(choice.video))
                 Text("The call service sees who requests a place and their IP addresses. It receives a random call ID. The group name and membership list stay on the phones.")
                 Text("Keep Messenger open and the phone unlocked. A change to group membership or permissions ends this call on your phone.")
                 if (choice.service.homeserver == "https://messenger.vellivex.com") Text(callTrialNotice(conference = true))
@@ -170,7 +172,7 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
     LaunchedEffect(approved,resumed) {
         val choice = approved ?: return@LaunchedEffect
         if (!resumed) return@LaunchedEffect
-        if (!conferenceVoiceAllowed(context,owner,choice.video)) {
+        if (conferenceMedia(context,owner,choice.video) != choice.media) {
             approved = null
             onStatus(CONFERENCE_VOICE_UNAVAILABLE)
             return@LaunchedEffect
@@ -214,7 +216,7 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
             MessengerRoom(thread.id,thread.title,null,MessengerMembership.Joined,true,true,isGroup = true,
                 members = thread.members.map { MessengerGroupMember(it,MessengerMembership.Joined,false) })
         }
-        ConferenceCallWindow(labels,choice.video,choice,
+        ConferenceCallWindow(labels,choice.video,choice,choice.media,
             open = { repository.openPrivateConference(owner,thread.id,choice.invite,choice.service,choice.video) },
             available = { unlocked() && granted(choice.video) && choice.invite.current() }, recentsEnabled = false) { message ->
             active = null
