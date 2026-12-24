@@ -29,6 +29,13 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
     internal val biometricKeyAlias = if (namespace == "primary") BIOMETRIC_KEY else "$BIOMETRIC_KEY.$namespace"
 
     val enabled: Boolean get() = guarded(onError = true) { read() != null }
+    // A changed PIN or a fresh enrolment must not inherit remembered backup access.
+    // Only a normally enrolled, authenticated record can identify this lock.
+    internal val historyEnrolment: String? get() = guarded<String?>(null) {
+        read()?.takeUnless { it.pending }?.let {
+            java.util.Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(it.salt))
+        }
+    }
     val relayAllowed: Boolean get() = guarded(false) { read()?.pending == false }
     val biometricEnabled: Boolean get() = guarded(false) { read()?.let { it.biometric && !it.pending } == true }
     val allowCallAnswer: Boolean get() = guarded(false) { read()?.let { it.allowCallAnswer && !it.pending } == true }

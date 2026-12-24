@@ -171,7 +171,18 @@ class MessengerConferenceMediaTest {
                     val freshNamespace = "conference-$label-4"
                     val fresh = if (peer?.role == "A") MatrixRepository(context,freshNamespace,newFixtureClient) else null
                     try {
-                        clients.forEach { it.closeRoom() }
+                        // The two-device phase explicitly compared contact codes.
+                        // Follow the UI's Done action only after a successful result.
+                        // Never dismiss a pending, failed or mismatched comparison.
+                        clients.forEach { client ->
+                            client.state.value.verification?.let { result ->
+                                assertEquals(MessengerVerificationStage.Done, result.stage)
+                                client.cancelVerification(result)
+                            }
+                            client.closeRoom()
+                            assertNull(client.state.value.selectedRoomId)
+                            assertNull(client.state.value.verification)
+                        }
                         if (fresh != null) {
                             val challenge = checkNotNull(fresh.requestCode(origin,"$freshNamespace@example.test"))
                             assertTrue(fresh.verifyCode(mailbox.mailboxCode(challenge)))

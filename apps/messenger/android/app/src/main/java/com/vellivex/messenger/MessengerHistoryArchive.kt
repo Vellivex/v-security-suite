@@ -46,7 +46,7 @@ internal fun MessengerRoom.canArchiveHistory() =
 
 internal fun MessengerMessage.eligibleForHistory() =
     id.startsWith('$') && groupRequest == null && !callRecord && callInvite == null && groupCallEvent == null &&
-        expiresAt == null && attachment?.viewOnce != true && !openedHere &&
+        expiresAt == null && !waitingForRead && openWindowMillis == 0L && attachment?.viewOnce != true && !openedHere &&
         (delivery == MessengerDelivery.Received || delivery == MessengerDelivery.Sent) &&
         (attachment != null || text.isNotBlank()) && messengerTransferName(text) == null
 
@@ -54,6 +54,8 @@ internal fun MessengerMessage.eligibleForHistory() =
 internal class HistoryLine(
     val room: String, val title: String, val id: String, val sender: String, val time: Long,
     val body: String, val attachment: MessengerAttachment? = null, val offset: Long = 0,
+    // Assigned only when reading the authenticated source, before scope filtering.
+    internal val sourceOrdinal: Int = -1,
 ) {
     // Memory only. Two scheduled archives can use the same key and byte offsets.
     // A stale preview must never display different media after replacing the local file.
@@ -173,7 +175,7 @@ internal fun readHistoryIndex(file: File, owner: String, code: String, checkActi
                     }
                     textBytes += decrypted.position() - before
                     require(textBytes <= HISTORY_TEXT_BYTES)
-                    val row = HistoryLine(room, title, id, sender, time, body, meta, decrypted.position())
+                    val row = HistoryLine(room, title, id, sender, time, body, meta, decrypted.position(), rows.size)
                     row.validate(owner)
                     require(ids.add(room to id))
                     if (meta != null) {

@@ -374,15 +374,26 @@ private suspend fun MatrixRepository.transferCheckedHistory(
             check(request.action == HistoryAction.Import && choice != null)
             HistoryOutcome(index.counts, phoneFile = HistoryPhoneFile.verified(this@transferCheckedHistory, stage, index, ::active))
         } else {
-            // Same directory and filesystem. Keep the previous local copy if authentication fails.
-            historyArchiveChanges.withLock {
-                checkSession()
-                check(request.action == HistoryAction.Import && choice != null && request.valid())
-                Files.move(stage.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            }
+            replaceCheckedHistory(saved, stage, request, choice, store, ::checkSession)
             HistoryOutcome(index.counts, index)
         }
     } finally { stage.delete() }
+}
+
+// Keep import finalisation in its own coroutine, as for a merge. Hold the
+// archive lock throughout revocation, revalidation and atomic replacement.
+private suspend fun MatrixRepository.replaceCheckedHistory(
+    saved: File, stage: File, request: HistorySelection, choice: HistoryChoice?, store: String,
+    checkSession: suspend () -> Unit,
+) {
+    historyArchiveChanges.withLock {
+        checkSession()
+        check(request.action == HistoryAction.Import && choice != null && request.valid())
+        forgetHistoryResume(request.owner, store)
+        checkSession()
+        check(request.valid())
+        Files.move(stage.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    }
 }
 
 // Keep the merge and its lock in one coroutine. The caller owns the input staging file.
@@ -421,6 +432,9 @@ private suspend fun MatrixRepository.combineCheckedHistories(
         })
         checkSession()
         check(saved.exists() == (existing != null) && consentCurrent(scope))
+        forgetHistoryResume(owner, store)
+        checkSession()
+        check(consentCurrent(scope))
         Files.move(combined.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         HistoryOutcome(verified.counts, verified)
     } finally { combined.delete() }

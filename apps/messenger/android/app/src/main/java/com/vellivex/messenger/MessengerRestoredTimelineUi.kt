@@ -69,7 +69,11 @@ internal class UnlockedHistory private constructor(
 internal fun MatrixRepository.consentCurrent(consent: RestoredChatScope) =
     consent.current(state.value, historyStoreId(consent.owner), safetyPolicy(consent.owner), blockSync.value.current)
 
-internal class ChatArchiveAccess {
+internal class ChatArchiveAccess(val historyUnlock: String? = null) {
+    var saved by mutableStateOf(false)
+    var resuming by mutableStateOf<kotlinx.coroutines.Job?>(null)
+    var saving: kotlinx.coroutines.Job? = null
+        private set
     var available by mutableStateOf(false)
     var requestedChat by mutableStateOf<RestoredChatScope?>(null)
     var opening by mutableStateOf<RestoredChatTarget?>(null)
@@ -78,8 +82,25 @@ internal class ChatArchiveAccess {
     var window = Any()
         private set
 
+    // Registered synchronously from the confirmation click, before any work can suspend.
+    fun startResumeAction(job: kotlinx.coroutines.Job, forgetting: Boolean) {
+        check(saved == forgetting && saving == null)
+        if (forgetting) {
+            resuming?.cancel()
+            resuming = null
+        } else saving = job
+    }
+
+    fun finishResumeAction(job: kotlinx.coroutines.Job) {
+        if (saving === job) saving = null
+    }
+
     fun lock() {
         window = Any()
+        saving?.cancel()
+        saving = null
+        resuming?.cancel()
+        resuming = null
         searchNavigation?.cancel()
         searchNavigation = null
         requestedChat = null
@@ -91,10 +112,10 @@ internal class ChatArchiveAccess {
 internal val LocalChatArchive = staticCompositionLocalOf<ChatArchiveAccess?> { null }
 
 @Composable
-internal fun rememberChatArchive(repository: MatrixRepository, owner: String?): ChatArchiveAccess {
+internal fun rememberChatArchive(repository: MatrixRepository, owner: String?, historyUnlock: String? = null): ChatArchiveAccess {
     val store = owner?.let { repository.historyStoreId(it) }
     val revision by MessengerErasure.revision.collectAsState()
-    val access = remember(repository, owner, store, revision) { ChatArchiveAccess() }
+    val access = remember(repository, owner, store, revision, historyUnlock) { ChatArchiveAccess(historyUnlock) }
     LifecycleResumeEffect(access) {
         onPauseOrDispose { access.lock() }
     }
@@ -113,6 +134,8 @@ internal fun rememberChatArchive(repository: MatrixRepository, owner: String?): 
             catch (_: Exception) { access.available = false }
         }
     }
+    if (owner != null && store != null && access.available)
+        RestoreRememberedHistory(repository, access, owner, store)
     return access
 }
 
@@ -138,20 +161,35 @@ internal fun RestoredInboxMenu(state: MessengerState, inbox: InboxController, ba
     DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Unlock restored chats") },
         enabled = consent != null && !state.busy, onClick = {
             dismiss()
-            if (consent != null && repository.consentCurrent(consent)) access.requestedChat = consent
+            if (consent != null && repository.consentCurrent(consent)) {
+                access.lock()
+                access.requestedChat = consent
+            }
         })
 }
 
 @Composable
 internal fun RestoredInboxStatus(inbox: InboxController) {
     val access = LocalChatArchive.current ?: return
+    if (access.resuming != null && access.unlocked == null) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("Checking saved history…", modifier = Modifier.weight(1f),
+                color = VxMuted, style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = { access.lock() }) { Text("Cancel", color = VxBlue) }
+        }
+        return
+    }
     val consent = access.unlocked?.consent ?: return
     if (consent.onlyRoom != null || consent.owner != inbox.owner || !inbox.repository.consentCurrent(consent)) return
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         Text("Restored copies · Read only", modifier = Modifier.weight(1f),
             color = VxMuted, style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = { access.lock() }) { Text("Lock history", color = VxBlue) }
+        HistoryResumeAction(inbox.repository, access, inbox.owner, allowSave = true)
+        TextButton(onClick = { access.lock() }) {
+            Text(if (access.saved) "Hide for now" else "Lock history", color = VxBlue)
+        }
     }
 }
 

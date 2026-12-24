@@ -30,7 +30,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Three isolated Android accounts, two existing direct chats, no pair comparison.
+ * Three isolated Android accounts, three existing direct chats, no pair comparison.
  * The companion script checks the entire persisted room history after shutdown.
  */
 @RunWith(AndroidJUnit4::class)
@@ -66,7 +66,9 @@ class MessengerPrivateRosterSynapseTest {
         val nonce = UUID.randomUUID().toString().take(12)
         val namespaces = listOf("owner", "reader", "writer").map { "roster-$nonce-$it" }
         val clients = namespaces.map { MatrixRepository(context, sessionNamespace = it) }.toMutableList()
-        val (owner, reader, writer) = clients
+        var owner = clients.first()
+        val reader = clients[1]
+        val writer = clients[2]
         var active by mutableStateOf<MatrixRepository?>(null)
         var opened by mutableStateOf(false)
         val evidence = context.cacheDir.resolve("private-roster-test.json")
@@ -82,9 +84,11 @@ class MessengerPrivateRosterSynapseTest {
             }
             val contacts = clients.drop(1).associate { directRoom(owner, it) to it.account }
             assertEquals(2, contacts.size)
+            val peerRoom = directRoom(writer,reader)
+            assertFalse(peerRoom in contacts)
             clients.forEach { it.closeRoom() }
             val roomsBefore = clients.map { client -> client.state.value.rooms.map { it.id }.toSet() }
-            assertEquals(listOf(2, 1, 1), roomsBefore.map { it.size })
+            assertEquals(listOf(2, 2, 2), roomsBefore.map { it.size })
             // Wait for normal background key setup, including unselected contacts.
             for ((index, client) in clients.withIndex()) {
                 withTimeout(90_000L) {
@@ -93,7 +97,7 @@ class MessengerPrivateRosterSynapseTest {
                         val state = client.state.value
                         assertNull(state.verification)
                         assertNull(state.selectedRoomId)
-                        if (state.rooms.count { it.id in contacts && it.automaticReady && it.firstContact &&
+                        if (state.rooms.count { it.id in roomsBefore[index] && it.automaticReady && it.firstContact &&
                                 it.peerVerified && it.contactKeyRevision != null && !it.isGroup &&
                                 !it.contactKeyChanged } == roomsBefore[index].size &&
                             state.connection == MessengerConnection.Synced) break
@@ -102,10 +106,11 @@ class MessengerPrivateRosterSynapseTest {
                 }
             }
             val creator = owner.account
+            val writerId = writer.account
             val participants = clients.map { it.account }.toSet()
             val title = "Hidden roster $nonce"
             val announce = "Protected group content $nonce"
-            val reply = "Relayed reply $nonce"
+            val reply = "Independent reply $nonce"
             val afterRemoval = "After removal $nonce"
             val name = "restricted-$nonce.txt"
             val caption = "Private file caption $nonce"
@@ -149,7 +154,7 @@ class MessengerPrivateRosterSynapseTest {
                 owner.awaitRoster(id, "acceptance") { guest.account in it.members }
             }
             for (client in clients) client.awaitRoster(id, "full roster") {
-                it.status == PrivateRosterStatus.Joined && it.members.toSet() == participants
+                it.direct && it.status == PrivateRosterStatus.Joined && it.members.toSet() == participants
             }
             assertFalse(writer.removePrivateMember(id, reader.account))
             assertFalse(reader.privateReadOnly(id, writer.account, true))
@@ -183,9 +188,31 @@ class MessengerPrivateRosterSynapseTest {
             }
             compose.runOnIdle { active = null }
             compose.waitForIdle()
+            owner.awaitRoster(id, "acknowledged permissions") { it.awaiting.isEmpty() }
+            // Stop the actual creator client. The reader must authenticate
+            // this post directly, before the creator session is reopened.
+            owner.close()
+            delay(2_000L)
             assertTrue(writer.sendText(id, reply))
-            owner.awaitRoster(id, "author") { it.hasText(writer.account, reply) }
-            reader.awaitRoster(id, "forwarded by owner") { it.hasText(writer.account, reply) }
+            val independent = reader.awaitRoster(id, "independent delivery while creator offline") {
+                it.hasText(writer.account, reply)
+            }
+            // Keep the exact comparison from this post before closing the writer client.
+            val replyKeyDigest = checkNotNull(independent.messages.single {
+                it.sender == writerId && it.content.optString("body") == reply
+            }.keyView).digest
+            val comparison = reader.rosterKeyCheck(id, independent.revision)
+            assertTrue("Three connected members should compare their current keys",comparison.available)
+            assertFalse("Unexpected group key or role mismatch",comparison.different)
+            assertEquals("Compare creator and writer independently",2,comparison.matching)
+            owner = MatrixRepository(context, sessionNamespace = namespaces.first())
+            clients[0] = owner
+            assertTrue(owner.restore())
+            withTimeout(60_000L) {
+                owner.state.first { it.recovery == MessengerRecovery.Ready &&
+                    it.connection == MessengerConnection.Synced && it.rooms.count { room -> room.id in contacts } == 2 }
+            }
+            owner.awaitRoster(id, "creator catches up") { it.hasText(writer.account, reply) }
             delay(10_500L)
             val revision = owner.privateGroups().single { it.id == id }.revision
             val file = MessengerMediaDraft(name, "text/plain", contents.encodeToByteArray())
@@ -219,6 +246,7 @@ class MessengerPrivateRosterSynapseTest {
             withTimeout(60_000L) {
                 while (reader.privateGroups().any { it.id == id }) delay(500L)
             }
+            owner.awaitRoster(id, "acknowledged removal") { it.awaiting.isEmpty() && reader.account !in it.members }
             // Reopen the remaining recipient's account after sending. Do not open the
             // direct chat to recover an invitation or force a timeline read.
             writer.close()
@@ -232,6 +260,7 @@ class MessengerPrivateRosterSynapseTest {
                 restored.state.first { it.recovery == MessengerRecovery.Ready &&
                     it.connection == MessengerConnection.Synced && it.rooms.any { room -> room.id in contacts } }
             }
+            assertEquals(writerId, restored.account)
             restored.awaitRoster(id, "new audience after restart") {
                 it.hasText(creator, afterRemoval) && it.hasText(creator, announce) && reader.account !in it.members
             }
@@ -241,8 +270,10 @@ class MessengerPrivateRosterSynapseTest {
             assertTrue(clients.none { client -> client.state.value.rooms.any { it.isGroup } })
             // Only synthetic data. Never export Matrix credentials, room keys, logs or message history.
             evidence.writeText(JSONObject().put("owner", creator).put("contacts", JSONObject(contacts))
+                .put("peerRoom",peerRoom)
                 .put("private", JSONArray(listOf(id, title, announce, reply, afterRemoval, name, caption,
-                    contents, PRIVATE_ROSTER_FIELD, PRIVATE_CALL_FIELD, call.scope, call.slot, call.proofId)))
+                    contents, PRIVATE_ROSTER_FIELD, PRIVATE_CALL_FIELD, call.scope, call.slot, call.proofId,
+                    "com.vellivex.member_keys.v1",replyKeyDigest)))
                 .put("fixtureFile", contents)
                 .put("ciphertextSha256", receivedHashes.single())
                 .toString())

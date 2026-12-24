@@ -606,6 +606,19 @@ class MatrixRepository internal constructor(
         state.value.rooms.singleOrNull { it.matchesVerifiedDirect(it.id,peer) && it.canPost &&
             it.contactKeyRevision != null && it.peerId !in c.safety.policy.blocked }
 
+    // A v3 member may send to other members even while the creator's
+    // phone is off. The creator's authenticated channel must have caught
+    // up on membership changes in this connection generation first.
+    private fun privateAuthorityReady(c: Connection, peer: String?): Boolean {
+        if (peer == null) return true
+        val direct = privateDirect(c,peer) ?: return false
+        val channel = c.automatic[direct.id]
+        if (channel != null && channel.checked?.sameVerifiedContact(direct) == true &&
+            channel.ready(setOf(peer)) && channel.privateComplete === channel.privateEpoch) return true
+        scheduleAutomatic(c,direct)
+        return false
+    }
+
     private fun drainPrivate(c: Connection) {
         if (!c.privateSending.compareAndSet(false,true)) return
         scope.launch {
@@ -623,6 +636,10 @@ class MatrixRepository internal constructor(
                             gate.withLock {
                                 val book = privateBook(c)
                                 if (!book.current(copy)) return@withLock
+                                if (!privateAuthorityReady(c,copy.authority)) {
+                                    paused.add(copy.peer)
+                                    return@withLock
+                                }
                                 val direct = checkNotNull(privateDirect(c,copy.peer))
                                 checkCanSendTo(c,direct,true)
                                 requireRoom(c,direct.id).use { room ->
@@ -638,7 +655,8 @@ class MatrixRepository internal constructor(
                                         RequestConfigOverride(retryLimit = 0uL, timeout = null)) { actual ->
                                         check(automaticActive(c) && channel === c.automatic[direct.id] &&
                                             channel.privateComplete === channel.privateEpoch && c.privateIncoming.isEmpty() &&
-                                            book.current(copy) && direct.sameVerifiedContact(actual) &&
+                                            privateAuthorityReady(c,copy.authority) && book.current(copy) &&
+                                            direct.sameVerifiedContact(actual) &&
                                             actual.matchesVerifiedDirect(direct.id,copy.peer) &&
                                             copy.peer !in c.safety.policy.blocked)
                                     }
@@ -753,7 +771,7 @@ class MatrixRepository internal constructor(
                             // Only defer posts. Never bypass a safety change,
                             // a roster revision or an encrypted store error.
                             val type = entry.content.optJSONObject(PRIVATE_ROSTER_FIELD)?.optString("kind")
-                            if (type != "post" && type != "relay") throw full
+                            if (type != "post" && type != "relay" && type != "direct") throw full
                             retryContent = true
                         }
                     }
@@ -951,7 +969,7 @@ class MatrixRepository internal constructor(
                 check(contact.matches(owner,checkNotNull(privateDirect(c,contact.id))))
             }
             val book = privateBook(c)
-            book.create(title,peers).also { updatePrivate(c,book) }
+            book.create(title,peers,direct = true).also { updatePrivate(c,book) }
         }
 
     private suspend fun changePrivate(id: String, action: suspend (Connection,PrivateRosterBook,PrivateRoster) -> Unit) =
@@ -977,6 +995,16 @@ class MatrixRepository internal constructor(
             check(!g.paused && (revision == null || g.revision == revision))
             b.readOnly(id,peer,value)
         }
+    internal suspend fun privateAdmin(id: String, peer: String, value: Boolean, revision: Long) =
+        changePrivate(id) { _,b,g ->
+            check(g.revision == revision && !g.paused)
+            b.admin(id,peer,value)
+        }
+    internal suspend fun retryPrivateRoster(id: String, revision: Long) =
+        changePrivate(id) { _,b,g ->
+            check(g.revision == revision && !g.paused)
+            b.retryRoster(id)
+        }
     internal suspend fun invitePrivateMember(id: String, contact: GroupInviteContact, revision: Long? = null) =
         changePrivate(id) { c,b,g ->
             check(!g.paused && (revision == null || g.revision == revision))
@@ -985,13 +1013,47 @@ class MatrixRepository internal constructor(
             b.invite(id,contact.id)
         }
 
+    // Use only already trusted direct contacts. Never submit the roster as a
+    // directory query, or learn an identity from a forwarded group message.
+    private suspend fun currentRosterKeys(c: Connection, group: PrivateRoster): RosterKeyView? {
+        if (!group.direct || group.paused || group.members.size < 3 || !automaticActive(c)) return null
+        val owner = c.client.userId()
+        val mine = c.client.encryption().use { enc ->
+            if (enc.verificationState() != VerificationState.VERIFIED) return@use null
+            enc.userIdentity(owner,false)?.use {
+                if (it.isVerified() && !it.hasVerificationViolation()) it.masterKey() else null
+            }
+        } ?: return null
+        val keys = mutableMapOf(owner to ContactKeyRevision(mine))
+        for (peer in group.members) {
+            if (peer == owner) continue
+            if (c.contactMonitor.interrupted(peer) || c.comparisonHolds.containsKey(peer)) return null
+            keys[peer] = privateDirect(c,peer)?.contactKeyRevision ?: return null
+        }
+        return if (automaticActive(c)) localRosterView(group,owner,keys) else null
+    }
+
+    internal suspend fun rosterKeyCheck(id: String, revision: Long): RosterKeyCheck = withContext(Dispatchers.IO) {
+        try {
+            gate.withLock {
+                val c = connection ?: return@withLock RosterKeyCheck()
+                val g = currentPrivateRoster(id)?.takeIf { it.revision == revision } ?: return@withLock RosterKeyCheck()
+                val view = currentRosterKeys(c,g)
+                compareRosterViews(c.client.userId(),g,view,System.currentTimeMillis())
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { RosterKeyCheck() }
+    }
+
     internal suspend fun postPrivateGroup(id: String, content: JSONObject, expires: Long = Long.MAX_VALUE,
         expectedRevision: Long? = null): Boolean = changePrivate(id) { c,book,g ->
         val now = System.currentTimeMillis()
         require(g.members.none(c.safety.policy.blocked::contains) &&
             (expectedRevision == null || expectedRevision == g.revision) && g.members.size >= 2)
         require(privatePayloadAllowed(content,c.client.userIdServerName(),now))
-        book.post(id,content,now,minOf(expires,now + PRIVATE_GROUP_LIFETIME))
+        val checkedContent = withRosterKeys(content,currentRosterKeys(c,g))
+        check(automaticActive(c))
+        book.post(id,checkedContent,System.currentTimeMillis(),minOf(expires,now + PRIVATE_GROUP_LIFETIME))
     }
 
     internal suspend fun postPrivateMedia(id: String, revision: Long, draft: MessengerMediaDraft,
@@ -1052,7 +1114,7 @@ class MatrixRepository internal constructor(
             check(automaticActive(c) && invitees.all { privateDirect(c,it) != null })
             val book = privateBook(c)
             beforeCreate()
-            return book.create(title,invitees).also { updatePrivate(c,book) }
+            return book.create(title,invitees,direct = true).also { updatePrivate(c,book) }
         }
         val pending = groupDrafts(c)
         beforeCreate()
@@ -1261,6 +1323,44 @@ class MatrixRepository internal constructor(
     internal suspend fun manageGroupLink(roomId: String, action: GroupLinkAction): String? =
         groupLinkStatus(roomId, action)?.url
 
+    // Creating a direct chat reveals the two accounts to the service. Only
+    // act on the exact member explicitly selected in this account and revision.
+    internal suspend fun connectPrivateMember(actor: String, id: String, revision: Long, peer: String, allowCreate: Boolean): String? =
+        operation(null, "Recheck the member and group before opening a direct chat.") {
+            val c = safetySession(actor)
+            val group = privateBook(c).groups().single { it.id == id }
+            check(automaticActive(c) && state.value.connection == MessengerConnection.Synced &&
+                group.direct && !group.paused && group.revision == revision &&
+                group.status == PrivateRosterStatus.Joined && actor in group.members &&
+                peer in group.members && isOtherLocalUser(c, peer) && peer !in c.safety.policy.blocked)
+            val existing = state.value.rooms.filter { !it.isGroup && it.encrypted && it.peerId == peer }
+            // A review gesture must never turn into a new invitation if the
+            // direct chat disappears between opening and confirming the dialog.
+            if (existing.isEmpty() && allowCreate) createOrFindDirect(c, peer) else existing.single().id
+        }
+
+    internal suspend fun rosterLinkStatus(actor: String, id: String, revision: Long, action: GroupLinkAction,
+        duration: GroupLinkDuration): GroupLinkStatus? = operation(null, "Check the group and its invitation link.") {
+            val c = safetySession(actor)
+            val group = privateBook(c).groups().single { it.id == id }
+            val links = sessionStore.groupLinks(c.storeId)
+            val scope = group.linkScope()
+            val binding = group.linkBinding(actor)
+            if (action == GroupLinkAction.Revoke) {
+                links.revoke(scope)
+                return@operation GroupLinkStatus()
+            }
+            check(group.revision == revision && automaticActive(c))
+            val available = group.acceptsRequests(actor) && state.value.connection == MessengerConnection.Synced
+            if (action != GroupLinkAction.Read) {
+                check(available && links.active(scope) == null)
+                links.issue(scope, binding, once = action == GroupLinkAction.CreateOnce, duration = duration)
+            }
+            val current = links.active(scope)?.takeIf { it.binding == binding } ?: return@operation GroupLinkStatus()
+            val url = if (available) GroupLink(actor, current.code).url() else ""
+            GroupLinkStatus(url, current.expires, current.once)
+        }
+
     private suspend fun Room.linkBinding(roomId: String, user: String): String {
         val power = stateEvents(StateEventType.RoomPowerLevels).single { it.stateKey.isEmpty() }
         val own = stateEvents(StateEventType.RoomMember).single { it.stateKey == user }
@@ -1378,6 +1478,21 @@ class MatrixRepository internal constructor(
         val contact = direct.groupInviteContact(c.client.userId()) ?: fail("Verify this contact again.")
         requireVerifiedContact(c, applicant, contact)
         checkCanSendTo(c, direct, requireJoinedPeer = true)
+        // Resolve the random request locally. A private roster identifier
+        // never becomes a homeserver room, shared URL or direct request field.
+        val actor = c.client.userId()
+        if (!legacyServerGroupFixture(c)) {
+            check(automaticActive(c) && state.value.connection == MessengerConnection.Synced &&
+                contact.matches(actor, checkNotNull(privateDirect(c, applicant))))
+            val now = System.currentTimeMillis()
+            val (roster, active) = privateBook(c).groups(now).mapNotNull { candidate ->
+                if (!candidate.acceptsRequests(actor)) return@mapNotNull null
+                val active = links.active(candidate.linkScope(), now) ?: return@mapNotNull null
+                if (candidate.canReview(actor, applicant, proof, active, now)) candidate to active else null
+            }.singleOrNull() ?: fail("Check the host phone, link, available places and pending invitations.")
+            return GroupReview(roster.id, roster.title, applicant, eventId, actor, active,
+                contact = contact, rosterRevision = roster.revision)
+        }
         val group = state.value.rooms.singleOrNull { it.isGroup && it.canInvite && links.current(it.id) == proof.code }
             ?: fail("Use the phone that created this link. Check it is active and the group has space.")
         if (group.members.any { it.userId == applicant }) fail("This contact has already joined or been invited.")
@@ -1407,6 +1522,23 @@ class MatrixRepository internal constructor(
                 return@operation true
             }
             if (expected != currentGroupRequest(c, expected.eventId)) fail("This request changed. Check the group before continuing.")
+            if (expected.rosterRevision != null) {
+                val book = privateBook(c)
+                val group = book.groups().single { it.id == expected.roomId }
+                check(automaticActive(c) && group.revision == expected.rosterRevision &&
+                    group.acceptsRequests(expected.actor) && expected.applicant !in group.pending &&
+                    expected.applicant !in group.members && state.value.connection == MessengerConnection.Synced &&
+                    checkNotNull(expected.contact).matches(expected.actor, checkNotNull(privateDirect(c, expected.applicant))))
+                // Consume under the same gate, before queuing the invitation.
+                // A declined request leaves even a one-use link available.
+                if (approve) check(links.claim(group.linkScope(), expected.link, group.linkBinding(expected.actor)))
+                check(links.decide(expected.eventId))
+                if (approve) {
+                    book.invite(group.id, expected.applicant)
+                    updatePrivate(c, book)
+                }
+                return@operation true
+            }
             if (approve) inviteVerified(c, expected.roomId, expected.applicant, checkNotNull(expected.contact)) { room ->
                 val binding = room.linkBinding(expected.roomId, expected.actor)
                 if (state.value.connection != MessengerConnection.Synced ||
@@ -5458,6 +5590,45 @@ class MatrixRepository internal constructor(
     internal fun historyStoreId(owner: String): String? = connection?.takeIf {
         !closed && it.recoveryConfirmed && state.value.userId == owner && state.value.recovery == MessengerRecovery.Ready
     }?.storeId
+
+    // Never access saved history credentials from the scheduled backup worker or a secondary account.
+    private fun requireHistorySession(owner: String, store: String) {
+        val c = requireConnection()
+        check(primarySession && erasure.permitsSessionAccess() && historyStoreId(owner) == store &&
+            c.client.userId() == owner && c.storeId == store)
+    }
+
+    internal suspend fun hasHistoryResume(owner: String, store: String): Boolean = withContext(Dispatchers.IO) {
+        gate.withLock {
+            requireHistorySession(owner, store)
+            sessionStore.hasHistoryResume(store)
+        }
+    }
+
+    internal suspend fun forgetHistoryResume(owner: String, store: String) = withContext(Dispatchers.IO) {
+        // Secondary sessions cannot create a grant. Their normal manual imports still work.
+        if (!primarySession) return@withContext
+        gate.withLock {
+            requireHistorySession(owner, store)
+            sessionStore.forgetHistoryResume(store)
+        }
+    }
+
+    internal suspend fun historyResume(owner: String, store: String, enrolment: String,
+        save: HistoryResumePlan? = null, saveAllowed: suspend () -> Boolean = { false }
+    ): HistoryResumePlan? = withContext(Dispatchers.IO) {
+        gate.withLock {
+            requireHistorySession(owner, store)
+            check(enrolment == MessengerAppLockStore(appContext).historyEnrolment)
+            if (save != null) {
+                check(save.permits(owner, store, enrolment) && saveAllowed())
+                val context = kotlinx.coroutines.currentCoroutineContext()
+                context.ensureActive()
+                sessionStore.writeHistoryResume(store, save) { context.ensureActive() }
+                save
+            } else sessionStore.readHistoryResume(store)?.takeIf { it.permits(owner, store, enrolment) }
+        }
+    }
 
     internal suspend fun historyFile(owner: String): java.io.File = withContext(Dispatchers.IO) {
         gate.withLock {

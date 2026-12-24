@@ -245,7 +245,8 @@ internal class AutomaticConversation private constructor(
             .put("sender",pair.owner).put("target",pair.peer).put("tag",bound.tag)
             .put("mine",protectedDigest(row.text("local"))).put("other",protectedDigest(row.text("remote")))
             .put("kind",kind).put("expires",expires).put("device",toDevice).put("content",content)
-        val clear = message.toString().encodeToByteArray()
+        val clear = if (kind == "data" && !toDevice) paddedMessageBytes(message.toString())
+            else message.toString().encodeToByteArray()
         val raw = try { SessionCipher(store,here,there).encrypt(clear) } finally { clear.fill(0) }
         check(raw.type == if (kind == "start") CiphertextMessage.PREKEY_TYPE else CiphertextMessage.WHISPER_TYPE)
         val ciphertext = raw.serialize().encoded()

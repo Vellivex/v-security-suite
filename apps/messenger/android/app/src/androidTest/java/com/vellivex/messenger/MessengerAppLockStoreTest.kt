@@ -11,6 +11,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.matrix.rustcomponents.sdk.Session
+import org.matrix.rustcomponents.sdk.SlidingSyncVersion
 
 @RunWith(AndroidJUnit4::class)
 class MessengerAppLockStoreTest {
@@ -23,6 +25,86 @@ class MessengerAppLockStoreTest {
     @After fun cleanUp() {
         android.util.AtomicFile(file).delete()
         KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(keyAlias) }
+    }
+
+    @Test fun historyGrantRequiresSameLockAndNeverSurvivesEmergency() {
+        assertTrue(store().historyEnrolment == null)
+        assertTrue(store().enroll(NORMAL))
+        val before = checkNotNull(store().historyEnrolment)
+        assertEquals(MessengerUnlockResult.Unlocked, store().unlock(NORMAL))
+        assertEquals(before, store().historyEnrolment)
+        assertTrue(store().changePin(NORMAL, OTHER))
+        val changed = checkNotNull(store().historyEnrolment)
+        assertFalse(before == changed)
+        assertTrue(store().disable(OTHER))
+        assertTrue(store().historyEnrolment == null)
+        assertTrue(store().enroll(OTHER))
+        assertFalse(changed == checkNotNull(store().historyEnrolment))
+        assertTrue(store().setEmergencyPin(OTHER, EMERGENCY, EMERGENCY))
+        assertEquals(MessengerUnlockResult.Emergency, store().unlock(EMERGENCY))
+        assertTrue(store().historyEnrolment == null)
+    }
+
+    @Test fun rememberedHistoryUsesSessionKeystoreAndForgettingLeavesArchiveIntact() {
+        assertTrue(store().enroll(NORMAL))
+        assertEquals(MessengerUnlockResult.Unlocked, store().unlock(NORMAL))
+        val reference = checkNotNull(store().historyEnrolment)
+        val account = "@me:example.test"
+        val peer = "@peer:example.test"
+        val scopes = MessengerSessionStore(context, namespace)
+        val session = scopes.newSession(Session(accessToken = "synthetic", refreshToken = null, userId = account,
+            deviceId = "QA", homeserverUrl = "https://example.test", oauthData = null,
+            slidingSyncVersion = SlidingSyncVersion.NATIVE))
+        try {
+            scopes.write(session)
+            val root = scopes.sdkDirectory(session)
+            val archive = File(root, "personal-history.vxh")
+            val key = newHistoryCode()
+            val room = MessengerRoom("!room:example.test", "Title", peer, MessengerMembership.Joined,
+                encrypted = true, peerVerified = true, contactKeyRevision = ContactKeyRevision("test"))
+            val state = MessengerState(account, recovery = MessengerRecovery.Ready,
+                connection = MessengerConnection.Synced, rooms = listOf(room))
+            val policy = MessengerSafetyPolicy(accountBlocks = AccountBlocks(emptySet(), emptySet()))
+            val id = session.storeId
+            val consent = checkNotNull(RestoredChatScope.verifiedChats(state, id, policy, true))
+            HistoryWriter(archive.outputStream(), account, key).use {
+                it.append(HistoryLine(room.id, "Title", "\$test", peer, 50L, "Restored text"), null)
+                it.finish(0)
+            }
+            val rows = checkNotNull(consent.project(readHistoryIndex(archive, account, key), policy))
+            val plan = HistoryResumePlan.create(archive, rows, key, consent, state, policy, true,
+                reference, {}) { true }
+            assertFalse(scopes.hasHistoryResume(id))
+            val interrupted = runCatching {
+                scopes.writeHistoryResume(id, plan) { throw java.util.concurrent.CancellationException("Locked") }
+            }
+            assertTrue(interrupted.exceptionOrNull() is java.util.concurrent.CancellationException)
+            assertFalse(scopes.hasHistoryResume(id))
+            assertFalse(File(root, "history-resume-v1.gcm.new").exists())
+            scopes.writeHistoryResume(id, plan)
+            val reopened = MessengerSessionStore(context, namespace)
+            val saved = checkNotNull(reopened.readHistoryResume(id))
+            assertTrue(saved.sameGrant(plan))
+            val record = File(root, "history-resume-v1.gcm")
+            val sealed = record.readBytes()
+            assertFalse(sealed.decodeToString().contains(key))
+            assertFalse(sealed.decodeToString().contains(account))
+            assertEquals("Restored text", saved.read(archive, consent) {}.rows.single().body)
+            sealed[sealed.lastIndex] = (sealed.last().toInt() xor 1).toByte()
+            record.writeBytes(sealed)
+            assertTrue(runCatching { reopened.readHistoryResume(id) }.isFailure)
+            reopened.forgetHistoryResume(id)
+            assertTrue(archive.isFile)
+            assertFalse(reopened.hasHistoryResume(id))
+            assertTrue(reopened.readHistoryResume(id) == null)
+            reopened.writeHistoryResume(id, plan)
+            reopened.clear()
+            assertFalse(archive.exists())
+            assertFalse(record.exists())
+        } finally {
+            session.storeKey.fill(0)
+            scopes.clear()
+        }
     }
 
     @Test fun authenticatesChangesAcrossFreshInstances() {

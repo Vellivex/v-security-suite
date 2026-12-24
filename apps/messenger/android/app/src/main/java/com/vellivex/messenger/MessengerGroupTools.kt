@@ -424,9 +424,9 @@ internal fun GroupRequestDialog(link: GroupLink, state: MessengerState, reposito
                 expired -> "This call link has expired or the time is incorrect. Check your clock or ask the host for a fresh link."
                 state.userId == link.owner -> "You created this link. Share it with a contact."
                 direct == null && forCall -> "Open a direct chat with this host in Messages. Reopen the link when encryption is ready."
-                direct == null -> "Open a direct chat with this admin. Reopen the link when encryption is ready to request an invitation."
+                direct == null -> "Check this ID. Continuing can send the host a direct chat invitation with your account ID. Reopen the link after the chat is ready to request a group invitation."
                 forCall -> "Send this host an encrypted request for a new group with one other person. Check who else is invited with the host first. Other members see your ID when you join. The call service sees active callers."
-                else -> "Check the admin’s ID. Requesting an invitation sends them an encrypted message. You decide whether to join if they approve."
+                else -> "Check the host’s ID. Send this account an encrypted request. Only the host can approve it. If you then join, the members will see your ID."
             })
             if (forCall && !expired && requester != link.owner) {
                 Text("You decide whether to join. Calls start separately in the group. Your microphone and camera stay off here.",
@@ -484,6 +484,7 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
             if (repository.decideGroupRequest(current, approve)) notice = when {
                 !approve -> "Request declined."
                 companion != null -> "Private invitations queued. Once both contacts join, open the group in Messages to call."
+                current.rosterRevision != null -> "Private invitation queued."
                 else -> "Invitation sent."
             }
             review = null
@@ -514,9 +515,16 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
         return
     }
     AlertDialog(onDismissRequest = { if (!waiting) review = null }, title = { Text("Review group request") },
-        text = { Text("Invite ${current.applicant} to ${current.title}? New encrypted names are shared after joining and verification. Accepting reserves a place until they respond." +
-            if (current.link.once) " This uses up the link even if delivery fails. Declining keeps it available." else "") },
-        confirmButton = { TextButton(enabled = !waiting, onClick = { decide(true) }) { Text("Approve and invite") } },
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text(current.applicant, fontWeight = FontWeight.Bold)
+            Text("Invite this contact to the following group?")
+            Text(current.title, fontWeight = FontWeight.Bold)
+            Text("The invitation shares the group name and holds a place. Members see each other’s IDs after joining.")
+            if (current.link.once) Text("Approving uses up the link even if delivery fails. Declining keeps it available.")
+        } },
+        confirmButton = { TextButton(enabled = !waiting && state.connection == MessengerConnection.Synced,
+            onClick = { decide(true) }) { Text("Approve and invite") } },
         dismissButton = { TextButton(enabled = !waiting, onClick = { decide(false) }) { Text("Decline request") } })
 }
 

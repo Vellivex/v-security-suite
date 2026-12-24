@@ -14,7 +14,9 @@ internal class RestoredChatScope private constructor(
     private fun unchanged(chat: MessengerRoom, source: MessengerRoom) =
         chat.peerId == source.peerId && chat.selfNotes == source.selfNotes &&
             chat.isGroup == source.isGroup && chat.members == source.members &&
-            chat.contactKeyRevision == source.contactKeyRevision && chat.contactComparison == source.contactComparison
+            chat.contactKeyRevision == source.contactKeyRevision && chat.contactComparison == source.contactComparison &&
+            chat.automaticContactCheck == source.automaticContactCheck && chat.firstContact == source.firstContact &&
+            chat.earlierTimersUnavailable == source.earlierTimersUnavailable
 
     fun inboxAccess(account: String, chat: MessengerRoom, policy: MessengerSafetyPolicy,
         verifying: String?): RestoredRoomAccess? {
