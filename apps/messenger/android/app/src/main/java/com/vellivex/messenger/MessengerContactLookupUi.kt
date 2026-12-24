@@ -49,6 +49,13 @@ internal fun readContactInvitation(value: String?): String? {
     return ContactInvite.parse(value)?.url() ?: vellivexInvitationContact(value)
 }
 
+// The parent immediately dispatches these links to GroupRequestDialog,
+// never to contact lookup or automatic creation. Call QRs stay in Calls.
+internal fun readConversationInvitation(value: String?): String? {
+    val input = value ?: return null
+    return parseGroupLink(input)?.takeIf { it.callExpires == null }?.url() ?: readContactInvitation(input)
+}
+
 @Composable
 internal fun StartContactDialog(account: String, repository: MatrixRepository, contact: String, external: Boolean,
     edit: (String) -> Unit, newGroup: () -> Unit, create: (String) -> Unit, close: () -> Unit) {
@@ -93,7 +100,7 @@ internal fun ContactLookupDialog(contact: String, external: Boolean, edit: (Stri
                                 withContext(Dispatchers.Default) {
                                     try {
                                         val bitmap = editorBitmap(frame.bytes)
-                                        try { readContactInvitation(readContactQr(bitmap, 448)) }
+                                        try { readConversationInvitation(readContactQr(bitmap, 448)) }
                                         finally { bitmap.recycle() }
                                     } catch (_: RuntimeException) { null }
                                     catch (_: java.io.IOException) { null }

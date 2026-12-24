@@ -185,7 +185,7 @@ internal fun NewGroupDialog(state: MessengerState, creating: Boolean, close: () 
             text = {
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(validName, fontWeight = FontWeight.SemiBold)
-                    Text("Check all ${recipients.size} IDs. Each person gets a separate encrypted invitation. Members see who joins. The host phone relays messages and must reconnect for delivery.",
+                    Text("Check all ${recipients.size} IDs. Each person gets a separate encrypted invitation. Members see who joins. Each member needs a direct chat with each other member for delivery. The host manages membership changes.",
                         style = MaterialTheme.typography.bodySmall)
                     for (contact in recipients) Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) { GroupContactIdentity(contact) }

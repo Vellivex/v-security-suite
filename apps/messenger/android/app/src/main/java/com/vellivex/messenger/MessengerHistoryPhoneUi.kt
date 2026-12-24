@@ -179,7 +179,7 @@ internal fun HistoryPhoneGuide(
             PhoneStep(2, "Sign in to the same Vellivex account and complete recovery. This step needs a connection and your account recovery key.")
             PhoneStep(3, "Choose the file below, enter its separate backup code and compare the totals with your old phone before restoring.")
             Button(onClick = receive, modifier = Modifier.fillMaxWidth()) { Text("Check received backup") }
-            Text("Restoring replaces this phone’s local archive. Live chats stay unchanged. Choose Show in verified chats to read the restored copies.",
+            Text("Choose Show in verified chats to see copies alongside new messages. Restoring replaces this phone’s archive. To reopen them automatically, enable App Lock, unlock Messenger and choose Remember in the inbox after showing your copies. Keep the backup code.",
                 color = VxMuted, fontSize = 13.sp, lineHeight = 18.sp)
         }
     }

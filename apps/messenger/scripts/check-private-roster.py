@@ -3,7 +3,8 @@
 """Check the private-group fixture's complete Matrix event history, including old state.
 
 Only use the disposable loopback fixture after stopping Synapse. Its three
-accounts started with two direct chats and no group or shared room. This test
+accounts started with three direct chats and no group or shared room.
+The earlier creator-forwarding fixture used two and is also checked in tests. This test
 can observe explicit disclosure. It does not test timing or traffic analysis.
 """
 from contextlib import closing
@@ -31,6 +32,12 @@ def inspect(db, fixture):
     require(len(rooms) == 2 and len(users) == 3, "Expected two established direct contacts")
     require(all(peer.startswith("@") and peer.endswith(":vellivex-dev.local") for peer in users),
             "Only the synthetic loopback fixture is supported")
+    pairs = {room: {owner, guest} for room, guest in rooms.items()}
+    if "peerRoom" in fixture:
+        peer_room = fixture["peerRoom"]
+        require(isinstance(peer_room, str) and peer_room.startswith("!") and peer_room not in pairs,
+                "Expected a distinct direct conversation between the two guests")
+        pairs[peer_room] = users - {owner}
     hidden = fixture["private"]
     require(len(hidden) >= 5 and all(isinstance(item, str) and len(item) >= 8 for item in hidden),
             "Missing local group or message comparison value")
@@ -59,15 +66,15 @@ def inspect(db, fixture):
         return text
 
     observed = {row[0] for row in db.execute("SELECT room_id FROM rooms")}
-    require(observed == set(rooms), "Test created a room outside the two existing direct chats")
-    members = {room: set() for room in rooms}
-    authors = {room: set() for room in rooms}
+    require(observed == set(pairs), "Test created a room outside the existing direct chats")
+    members = {room: set() for room in pairs}
+    authors = {room: set() for room in pairs}
     room_keys = set()
     events = 0
     for room, raw in db.execute("SELECT room_id, json FROM event_json"):
-        require(room in rooms, "Unexpected room in persisted event history")
+        require(room in pairs, "Unexpected room in persisted event history")
         event = json.loads(raw)
-        pair = {owner, rooms[room]}
+        pair = pairs[room]
         text = check_for_leak(event)
         require(not any(other in text for other in users - pair), "Foreign identity present in a direct event")
         require(event["sender"] in pair, "Sender outside direct pair")
@@ -90,9 +97,9 @@ def inspect(db, fixture):
                 "m.room.create", "m.room.power_levels", "m.room.join_rules", "m.room.history_visibility",
                 "m.room.guest_access", "m.room.server_acl",
             }, "Unexpected room state or cleartext timeline event")
-    require(room_keys == set(rooms), "A direct conversation was missing encryption state")
-    for room, contact in rooms.items():
-        require(members[room] == authors[room] == {owner, contact},
+    require(room_keys == set(pairs), "A direct conversation was missing encryption state")
+    for room, pair in pairs.items():
+        require(members[room] == authors[room] == pair,
                 "Both participants must have joined and submitted encrypted messages")
 
     # Matrix clients can also store out-of-band account data and device messages.
@@ -125,10 +132,11 @@ def inspect_upload(directory, fixture):
 def main():
     path = Path(sys.argv[1]).resolve(strict=True)
     fixture = json.load(sys.stdin)
+    require("peerRoom" in fixture, "Missing the two guests' direct chat")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         count = inspect(db, fixture)
     inspect_upload(path.parent / "media", fixture)
-    print(f"PASS two direct rooms, {count} encrypted events, encrypted file, no shared room or explicit roster in checked data")
+    print(f"PASS three direct rooms, {count} encrypted events, encrypted file, no shared room or explicit roster in checked data")
 
 
 if __name__ == "__main__":

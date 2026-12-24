@@ -239,6 +239,7 @@ private fun EncryptedHistoryPanel(
                 if (combining || combineCode != null) { input = ""; visible = false }
                 if (includeRestored) { input = ""; localInput = ""; visible = false }
                 if (outcome.history != null) {
+                    if (combining || request.action == HistoryAction.Import) access?.saved = false
                     access?.available = true
                     if (approved != null && access != null && approved.onlyRoom == null) {
                         // The archive is already valid on disk. A changed roster must not
@@ -336,6 +337,10 @@ private fun EncryptedHistoryPanel(
                             Text("Check or restore backups")
                         }
                         if (local) {
+                            if (access != null && access.saved) {
+                                Text("A backup code was saved on this phone. It can reopen eligible copies after App Lock if the file, lock and verified chats still match.")
+                                HistoryResumeAction(repository, access, owner, allowSave = false)
+                            }
                             if (access?.unlocked != null) TextButton(onClick = { access.lock() }) {
                                 Text("Hide restored messages in all chats")
                             }
@@ -348,9 +353,13 @@ private fun EncryptedHistoryPanel(
                                         try {
                                             access?.lock()
                                             val deleted = withContext(Dispatchers.IO) {
-                                                historyArchiveChanges.withLock { repository.historyFile(owner).delete() }
+                                                historyArchiveChanges.withLock {
+                                                    val file = repository.historyFile(owner)
+                                                    repository.forgetHistoryResume(owner, checkNotNull(file.parentFile).name)
+                                                    file.delete()
+                                                }
                                             }
-                                            if (deleted) { local = false; remove = false; access?.available = false } else error = "Could not remove the local archive."
+                                            if (deleted) { local = false; remove = false; access?.available = false; access?.saved = false } else error = "Could not remove the local archive."
                                         } catch (cancelled: CancellationException) { throw cancelled }
                                         catch (_: Exception) { error = "Could not remove the local archive." }
                                     }
@@ -490,7 +499,8 @@ internal fun RestoredChatNotice(allChats: Boolean = false) {
 
 private const val RESTORED_CHAT_EXPLANATION =
     "Read-only copies appear in currently verified chats and message search until you leave the app. " +
-        "Sender details come from the backup. Live messages take priority."
+        "Sender details come from the backup. Live messages take priority. " +
+        "After unlocking App Lock, choose Remember in the inbox to reopen copies on future unlocks."
 
 @Composable
 private fun ShowAfterRestore(repository: MatrixRepository, owner: String, approved: RestoredChatScope?,

@@ -32,6 +32,7 @@ import org.json.JSONObject
 internal const val PRIVATE_GROUP_LIFETIME = 28L * 86_400_000
 
 internal fun privatePayloadAllowed(body: JSONObject, server: String, now: Long): Boolean {
+    if (body.has(PRIVATE_INTERACTION)) return rosterInteraction(body, server) != null
     if (body.has(PRIVATE_CALL_FIELD)) return PrivateCallInvite.parse(body) != null
     if (isProtectedMediaContent(body)) return !body.has(EXPIRY_FIELD) && !body.has(VIEW_ONCE_FIELD) &&
         !body.has(PROFILE_SHARE_FIELD) && !body.has(FORWARDED_FIELD) &&
@@ -87,6 +88,11 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     var status by remember(group.id) { mutableStateOf("") }
     var text by remember(group.id,group.revision) { mutableStateOf("") }
     var duration by remember(group.id) { mutableLongStateOf(PRIVATE_GROUP_LIFETIME) }
+    var timer by remember(group.id, group.revision) { mutableStateOf(false) }
+    var link by remember(group.id, group.revision) { mutableStateOf(false) }
+    var action by remember(group.id, group.revision) { mutableStateOf<Pair<String,RosterAction>?>(null) }
+    var reply by remember(group.id, group.revision) { mutableStateOf<RosterTarget?>(null) }
+    var response by remember(group.id, group.revision) { mutableStateOf<RosterTarget?>(null) }
     var now by remember(group.id) { mutableLongStateOf(System.currentTimeMillis()) }
     var preview by remember(group.id) { mutableStateOf<Pair<String,ByteArray>?>(null) }
     var voice by remember(group.id,group.revision) { mutableStateOf(false) }
@@ -99,8 +105,16 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     val opened = preview
     DisposableEffect(attachment) { onDispose { attachment?.bytes?.fill(0) } }
     DisposableEffect(opened) { onDispose { opened?.second?.fill(0) } }
-    val visible = group.messages.filter { it.expires > now && privatePayloadAllowed(it.content,server,now) &&
-        repository.safetyPolicy(owner)?.blocked?.contains(it.sender) == false }
+    val blocked = repository.safetyPolicy(owner)?.blocked
+    val timeline = remember(group.messages, blocked, now, server) {
+        val allowed = group.messages.filter { it.expires > now && blocked != null && it.sender !in blocked &&
+            privatePayloadAllowed(it.content,server,now) }
+        rosterTimeline(allowed, server, now)
+    }
+    val visible = timeline.rows
+    val replying = reply?.let { target -> visible.singleOrNull {
+        it.reference() == target && it.canRespond() && it.sender in group.members
+    } }
     LaunchedEffect(group.id) {
         while (true) {
             delay(1_000L)
@@ -165,6 +179,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                 }
                 if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (!online) Text("Reconnecting. Sending is paused.")
+                if (isJoined && group.direct && !group.paused) RosterKeyStatus(repository, group, details = members)
                 if (status.isNotBlank()) Text(status, color = MaterialTheme.colorScheme.primary)
                 if (leaving) {
                     Text(if (host) "End the group for everyone? Copies already read may remain on other phones."
@@ -174,7 +189,9 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     TextButton(onClick = { leaving = false }) { Text("Cancel") }
                 } else if (!isJoined) {
                     Text("Invited by " + group.creator, fontWeight = FontWeight.Bold)
-                    Text("Joining shares your ID with the members. The host phone manages the list, relays messages and identifies their authors. The service sees direct traffic and active callers.")
+                    Text(if (group.direct)
+                        "Joining shares your account ID with all members. Open a direct chat with each member for delivery. The host manages the list. The service sees direct connections and active callers."
+                        else "Joining shares your ID with the members. The host phone manages the list, relays messages and identifies their authors. The service sees direct traffic and active callers.")
                     if (group.status == PrivateRosterStatus.Invited) {
                         Button(onClick = { runAction { repository.acceptPrivateGroup(group.id) } }, enabled = canAct) {
                             Text("Join private group")
@@ -190,7 +207,18 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     LazyColumn(Modifier.weight(1f),verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         item {
                             Text("Host · " + group.creator, fontWeight = FontWeight.Bold)
-                            Text("The host phone forwards posts. Members can see the joined list. An active call reveals its participants to the call service.")
+                            if (group.direct) {
+                                Text("Each member needs a direct chat with every other member. The host sends invitations and applies admin changes. Calls reveal active participants to the call service.")
+                                Text("Offline phones may send to the previous list until they receive an update.",
+                                    style = MaterialTheme.typography.bodySmall)
+                                if (host && group.awaiting.isNotEmpty()) {
+                                    Text("Waiting for " + group.awaiting.size + " member updates")
+                                    TextButton(enabled = canAct && !group.paused, onClick = {
+                                        runAction { repository.retryPrivateRoster(group.id, group.revision) }
+                                    }) { Text("Resend member updates") }
+                                }
+                            } else Text("Earlier group. The host forwards messages. Create a new group to send directly between members. An active call reveals participants to the call service.")
+                            if (host) TextButton(enabled = canAct, onClick = { link = true }) { Text("Group link and QR code") }
                             TextButton(onClick = { leaving = true }) { Text(if (host) "End group" else "Leave group") }
                         }
                         items(group.members + group.pending,key = { it }) { peer ->
@@ -200,17 +228,13 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                     Text(when (peer) {
                                         group.creator -> "Host"
                                         in group.pending -> "Invited"
+                                        in group.admins -> "Admin"
                                         in group.readOnly -> "Read only"
                                         else -> "Member"
                                     },color = VxSky)
-                                    if (host && peer != owner) Row {
-                                        if (!group.paused && peer !in group.pending) TextButton(enabled = canAct,onClick = {
-                                            runAction { repository.privateReadOnly(group.id,peer,peer !in group.readOnly,group.revision) }
-                                        }) { Text(if (peer in group.readOnly) "Allow posts" else "Read only") }
-                                        TextButton(enabled = canAct,onClick = {
-                                            runAction { repository.removePrivateMember(group.id,peer,group.revision) }
-                                        }) { Text(if (peer in group.pending) "Cancel invitation" else "Remove") }
-                                    }
+                                    if (peer in group.awaiting) Text("Update unconfirmed", style = MaterialTheme.typography.bodySmall)
+                                    if (peer in group.unsent) Text("Delivery pending", style = MaterialTheme.typography.bodySmall)
+                                    RosterMemberActions(group, owner, peer, state, canAct) { action = peer to it }
                                 }
                             }
                         }
@@ -227,8 +251,12 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     val media = visible.singleOrNull { it.id == opened.first }?.let { privateMedia(it,server) }
                     if (media != null) MessengerMediaPreview(media.meta,opened.second)
                 } else {
-                    Text(if (queued > 0) "Private group deliveries pending · " + queued
-                        else "Encrypted · Messages pass through the host phone",style = MaterialTheme.typography.bodySmall)
+                    Text(when {
+                        group.direct && group.unsent.isNotEmpty() -> "Delivery pending · Check Members for connections"
+                        group.direct -> "Encrypted · Direct delivery between members"
+                        queued > 0 -> "Private group deliveries pending · " + queued
+                        else -> "Encrypted · Messages pass through the host phone"
+                    }, style = MaterialTheme.typography.bodySmall)
                     if (group.members.size >= 2) PrivateConferenceControls(state,repository,group) { status = it }
                     LazyColumn(Modifier.weight(1f).fillMaxWidth(),state = list,reverseLayout = true,
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -246,6 +274,15 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                     Column(Modifier.padding(12.dp),verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                         Text(if (mine) "You" else row.sender, style = MaterialTheme.typography.labelMedium,
                                             fontWeight = FontWeight.Bold)
+                                        val reference = row.reference()
+                                        if (row.content.has(PRIVATE_INTERACTION)) {
+                                            val quoted = timeline.quotes[reference]
+                                            if (quoted != null) RosterQuote(quoted, owner)
+                                            else Text("Original message unavailable", style = MaterialTheme.typography.bodySmall)
+                                            HorizontalDivider()
+                                        }
+                                        if (!mine && hasGroupMention(media?.caption ?: row.content.optString("body"), owner))
+                                            Text("Mentioned you", fontWeight = FontWeight.Bold, color = VxSky)
                                         if (media != null) {
                                             if (media.caption.isNotBlank()) Text(media.caption)
                                             OutlinedButton(enabled = canAct,onClick = {
@@ -262,10 +299,23 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                         val time = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(row.at))
                                         Text(when {
                                             row.uncertain -> "Delivery unconfirmed · " + time
+                                            !row.confirmed && group.direct -> "Sending copies · " + time
                                             !row.confirmed -> "Waiting for host · " + time
                                             isCall -> time
                                             else -> time + " · Expires " + android.text.format.DateFormat.format("d MMM HH:mm",row.expires)
                                         },style = MaterialTheme.typography.labelSmall)
+                                        if (group.direct && row.canRespond()) {
+                                            val reactions = timeline.reactions[reference].orEmpty()
+                                            val respond = canWrite && attachment == null && row.sender in group.members
+                                            if (respond || reactions.isNotEmpty()) {
+                                                val counts = reactions.values.groupingBy { it }.eachCount()
+                                                TextButton(enabled = canAct, onClick = { response = reference }) {
+                                                    Text(if (counts.isEmpty()) "Reply or react" else counts.entries
+                                                        .joinToString("  ") { it.key + " " + it.value },
+                                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -273,31 +323,41 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     }
                     if (owner in group.readOnly) Text("Only other members can post.")
                     if (canWrite) {
+                        if (reply != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                if (replying != null) RosterQuote(replying, owner)
+                                else Text("This message is no longer available. Cancel the reply to send a new message.")
+                            }
+                            TextButton(enabled = !working, onClick = { reply = null }) { Text("Cancel reply") }
+                        }
                         if (attachment != null) Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(attachment.name,Modifier.weight(1f),maxLines = 1,overflow = TextOverflow.Ellipsis)
                             TextButton(enabled = !working,onClick = { draft = null }) { Text("Remove") }
                         }
-                        Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(enabled = canAct && attachment == null,onClick = {
+                        FlowRow(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween) {
+                            TextButton(enabled = canAct && attachment == null && reply == null,onClick = {
                                 pickedFor = group.revision
                                 picker.launch(arrayOf("*/*"))
                             }) { Text("Attach") }
-                            TextButton(enabled = canAct && attachment == null,onClick = { voice = true }) { Text("Voice") }
+                            TextButton(enabled = canAct && attachment == null && reply == null,onClick = { voice = true }) { Text("Voice") }
                             TextButton(enabled = canAct,onClick = { duration = when (duration) {
                                 PRIVATE_GROUP_LIFETIME -> 3_600_000L
                                 3_600_000L -> 86_400_000L
                                 else -> PRIVATE_GROUP_LIFETIME
-                            } }) { Text(when (duration) { 3_600_000L -> "1 hour"; 86_400_000L -> "1 day"; else -> "28 days" }) }
+                            } }) { Text(rosterTimeLabel(duration)) }
+                            TextButton(enabled = canAct, onClick = { timer = true }) { Text("Custom") }
                         }
+                        if (!working) RosterMentions(text, group.members, owner, if (attachment == null) 8192 else 1024) { text = it }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             OutlinedTextField(text,{ if (it.encodeToByteArray().size <= if (attachment == null) 8192 else 1024) text = it },
                                 Modifier.weight(1f),enabled = !working,maxLines = 4,label = { Text(if (attachment != null) "Caption" else "Message") })
-                            Button(enabled = canAct && (text.isNotBlank() || attachment != null),onClick = {
+                            Button(enabled = canAct && (text.isNotBlank() || attachment != null) &&
+                                (reply == null || replying != null && attachment == null),onClick = {
                                 runAction {
                                     val ok = if (attachment == null) repository.postPrivateGroup(group.id,
-                                        JSONObject().put("msgtype","m.text").put("body",text),System.currentTimeMillis()+duration,group.revision)
+                                        rosterText(text,reply),System.currentTimeMillis()+duration,group.revision)
                                     else repository.postPrivateMedia(group.id,group.revision,attachment,text,duration)
-                                    if (ok) { text = ""; draft = null }
+                                    if (ok) { text = ""; draft = null; reply = null }
                                     ok
                                 }
                             }) { Text("Send") }
@@ -306,6 +366,51 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                 }
             }
         }
+    }
+    if (isJoined && (members || group.paused) && link && host) key(group.id, group.revision, owner) {
+        RosterLinkDialog(group, owner, state, repository, now) { link = false }
+    }
+    if (canWrite && timer && !members) RosterTimerDialog({ timer = false }) { duration = it; timer = false }
+    if (isJoined && !group.paused && !members && !leaving) response?.let { target ->
+        val selected = visible.singleOrNull { it.reference() == target && it.canRespond() }
+        if (selected != null && group.direct) {
+            RosterResponses(timeline.reactions[target].orEmpty(), owner,
+                enabled = canWrite && canAct && selected.sender in group.members && attachment == null,
+                reply = { reply = target; response = null }, react = { emoji ->
+                    response = null
+                    runAction {
+                        repository.postPrivateGroup(group.id, rosterReaction(target, emoji), selected.expires, group.revision)
+                    }
+                }, dismiss = { response = null })
+        } else SideEffect { response = null }
+    }
+    if (isJoined && (members || group.paused)) action?.let { (peer, choice) ->
+        if (peer in group.members || peer in group.pending) {
+            RosterMemberReview(peer, choice, !host, group.direct, canAct, confirm = {
+                action = null
+                runAction {
+                    val ok = when (choice) {
+                        RosterAction.Open, RosterAction.Connect -> {
+                            val chat = repository.connectPrivateMember(owner, group.id, group.revision, peer,
+                                allowCreate = choice == RosterAction.Connect)
+                            if (chat != null && repository.state.value.userId == owner &&
+                                repository.state.value.rooms.any { it.id == chat && it.peerId == peer && !it.isGroup }) {
+                                repository.openRoom(chat).also { if (it) close() }
+                            } else false
+                        }
+                        RosterAction.Demote, RosterAction.Promote ->
+                            repository.privateAdmin(group.id, peer, choice == RosterAction.Promote, group.revision)
+                        RosterAction.Restrict, RosterAction.Allow ->
+                            repository.privateReadOnly(group.id, peer, choice == RosterAction.Restrict, group.revision)
+                        RosterAction.Remove, RosterAction.Cancel ->
+                            repository.removePrivateMember(group.id, peer, group.revision)
+                    }
+                    if (ok && !host && choice != RosterAction.Open && choice != RosterAction.Connect)
+                        status = "Change requested. Check the member list after the host reconnects."
+                    ok
+                }
+            }, dismiss = { action = null })
+        } else SideEffect { action = null }
     }
     if (voice && canWrite) MessengerVoiceRecorder(onDraft = { draft = it; voice = false },close = { voice = false },
         requestPermission = { microphone.launch(Manifest.permission.RECORD_AUDIO) },permissionDenied = denied)

@@ -123,7 +123,8 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
             finally { checking = false }
         }
     }
-    if (sending) Text("Waiting for the host to pass on the call invitation.")
+    if (sending) Text(if (thread.direct) "Sending encrypted call invitations to group members."
+        else "Waiting for the host to pass on the call invitation.")
     else if (existing != null || owner !in thread.readOnly) {
         Row {
             TextButton(onClick = { review(false) },enabled = ready) {
@@ -141,7 +142,9 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
             title = { Text(if (choice.send) "Invite the group to a $kind call?" else "Join by $kind?") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(thread.title + " · " + thread.members.size + " joined")
-                if (choice.send) Text("Only joined members receive the encrypted invitation. Delivery may wait for the host phone.")
+                if (choice.send) Text(if (thread.direct)
+                    "Invitations use your encrypted direct chats with joined members. Check any pending connections in Members."
+                    else "Only joined members receive the encrypted invitation. Delivery may wait for the host phone.")
                 Text("Up to $CONFERENCE_LIMIT people can join. The invitation and call expire one hour after creation. Anyone joining checks their microphone and camera in the lobby.")
                 Text("The call service sees who requests a place and their IP addresses. It receives a random call ID. The group name and membership list stay on the phones.")
                 Text("Keep Messenger open and the phone unlocked. A change to group membership or permissions ends this call on your phone.")

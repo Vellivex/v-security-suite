@@ -50,6 +50,26 @@ class PrivateRosterInspection(unittest.TestCase):
     def test_direct_only(self):
         self.assertEqual(inspect(self.db, self.fixture), 4)
 
+    def test_independent_members_require_exactly_their_own_pair(self):
+        self.fixture["peerRoom"] = "!third"
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+        self.db.execute("INSERT INTO rooms VALUES ('!third')")
+        self.event("!third", self.a, "m.room.encryption", {"algorithm": "m.megolm.v1.aes-sha2"}, "")
+        for account in (self.a, self.b):
+            self.event("!third", account, "m.room.member", {"membership": "join"}, account)
+            self.event("!third", account, "m.room.encrypted",
+                       {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "protected"})
+        self.assertEqual(inspect(self.db, self.fixture), 6)
+        self.event("!third", self.a, "m.room.member", {"membership": "invite"}, self.owner)
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_independent_members_cannot_reuse_a_creator_room(self):
+        self.fixture["peerRoom"] = "!one"
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
     def test_third_room(self):
         self.db.execute("INSERT INTO rooms VALUES ('!third')")
         with self.assertRaises(ValueError):
