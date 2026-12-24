@@ -118,6 +118,29 @@ class MessengerVolatileConferenceTest {
         return ConferenceWidgetRoster(room, ConferenceAudience("RM-1", "PA-A", seats), ids.toSet())
     }
 
+    @Test fun privateCallProjectsOnlyTheCurrentVerifiedSeatsOverTheDirectRenderingContext() {
+        val projection = MessengerVolatileConference(widget,room,me,sfu,{time},{time},privateCall = true)
+        val outsider = "@direct:fixture.test"
+        val anchor = JSONObject().put("room_id",room).put("type","m.room.member")
+            .put("state_key",outsider).put("sender",outsider)
+            .put("content",JSONObject().put("membership","join"))
+        val event = JSONObject().put("action","update_state").put("data",JSONObject().put("state",JSONArray().put(anchor)))
+        projection.filterDriver(event)
+        assertEquals(0,event.getJSONObject("data").getJSONArray("state").length())
+        projection.reply(request("send_event",send()),issued = true,leaving = false)
+        val addition = state(projection.refresh(roster()))
+        assertEquals(2,addition.length())
+        assertEquals(peer.user,addition.getJSONObject(0).getString("state_key"))
+        assertEquals("join",addition.getJSONObject(0).getJSONObject("content").getString("membership"))
+        assertEquals(CONFERENCE_MEMBER_EVENT,addition.getJSONObject(1).getString("type"))
+        assertFalse(projection.mayForward("send_event",send()))
+        val removal = state(projection.refresh(roster(listOf(me))))
+        assertEquals(2,removal.length())
+        assertEquals(0,removal.getJSONObject(0).getJSONObject("content").length())
+        assertEquals("leave",removal.getJSONObject(1).getJSONObject("content").getString("membership"))
+        projection.close()
+    }
+
     @Test fun driverGrantsOnlyRoomMetadataReadsAndRtcDiscoveryAndToken() {
         val members = WidgetEventFilter.StateWithType("m.room.member")
         val name = WidgetEventFilter.StateWithTypeAndStateKey("m.room.name", "")

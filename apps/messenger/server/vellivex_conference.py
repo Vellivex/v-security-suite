@@ -33,6 +33,22 @@ ROOM_PREFIX = "vx-conference-"
 SLOTS = ("m.call#ROOM", "m.call#room")
 MEMBER_EVENT = "org.matrix.msc3401.call.member"
 VOLATILE_PROTOCOL = "matrixrtc-volatile-v1"
+PRIVATE_INVITES = "direct-v1"
+PRIVATE_LIFETIME_MS = 60 * 60 * 1000
+PRIVATE_CLOCK_MS = 60 * 1000
+PRIVATE_SLOT = re.compile(r"vpc1\.([1-9][0-9]{12})\.([A-Za-z0-9_-]{43})")
+
+
+def private_slot_current(slot):
+    """A call-only, single-use-random locator from encrypted invitations, never a Matrix room ID."""
+    match = PRIVATE_SLOT.fullmatch(slot) if isinstance(slot, str) else None
+    if not match:
+        return False
+    remaining = int(match[1]) - int(time.time() * 1000)
+    if not 0 < remaining <= PRIVATE_LIFETIME_MS + PRIVATE_CLOCK_MS:
+        return False
+    nonce = base64.urlsafe_b64decode(match[2] + "=")
+    return len(nonce) == 32 and base64.urlsafe_b64encode(nonce).decode().rstrip("=") == match[2]
 
 # The packaged widget's legacy, sticky and stable conference event families.
 # Ordinary reactions, encrypted chat and the authenticated to-device path stay independent.
@@ -207,6 +223,12 @@ class ConferenceAuthority:
         self.max_rooms = config.get("max_rooms", MAX_ROOMS)
         if type(self.max_rooms) is not int or not 1 <= self.max_rooms <= MAX_ROOMS:
             raise ValueError("Conference max_rooms must be an integer between 1 and 6")
+        self.private_invites = config.get("private_invites", False)
+        if type(self.private_invites) is not bool or self.private_invites and (
+                not self.volatile_membership or self.max_rooms != 1 or
+                (self.transport != "wss://" + urlsplit(self.service).netloc and
+                 (self.service, self.transport) != ("https://localhost:8448", "wss://localhost:8449"))):
+            raise ValueError("Private invitations require a volatile single-room service on the same host")
         self.media = media if media is not None else MediaServer(config)
         self.sessions = {}
         self.initialized = False
@@ -309,12 +331,31 @@ class ConferenceAuthority:
         # An older client must reject this transport before trying a persistent membership write.
         return {"protocol": VOLATILE_PROTOCOL if self.volatile_membership else "matrixrtc",
                 "maxParticipants": PARTICIPANTS,
-                "serviceUrl": self.service, "sfuUrl": self.transport}
+                "serviceUrl": self.service, "sfuUrl": self.transport,
+                **({"privateInvites": PRIVATE_INVITES} if self.private_invites else {})}
 
     async def rpc(self, operation, **fields):
         return await self.api.defer_to_thread(self.media.request, operation, **fields)
 
     async def policy(self, room, actors):
+        if room.startswith("vpc1."):
+            # Only participating devices present this bearer invitation. Never look up
+            # a chat, roster, invitations or persistent join events for a private call.
+            # An admitted media seat is not sufficient to receive a frame key. Each
+            # endpoint independently requires the reviewed roster and device proofs.
+            if not self.private_invites or not private_slot_current(room):
+                return {}
+
+            def callers(txn):
+                result = {}
+                for actor in actors:
+                    chain = device_chain(txn, actor)
+                    if chain:
+                        result[actor] = ("private", chain)
+                return result
+
+            result = await self.api.run_db_interaction("vellivex_private_call_devices", callers)
+            return result if private_slot_current(room) else {}
         users = [a.user for a in actors]
         encrypt, rules, create, tomb = ((t, "") for t in (
             "m.room.encryption", "m.room.join_rules", "m.room.create", "m.room.tombstone"))
@@ -430,7 +471,8 @@ class ConferenceAuthority:
 
     async def handle(self, operation, body, actor):
         room = body.get("room_id" if operation == "token" else "room")
-        if not isinstance(room, str) or not re.fullmatch(r"![!-~]{1,254}", room):
+        private = self.private_invites and private_slot_current(room)
+        if not private and (not isinstance(room, str) or not re.fullmatch(r"![!-~]{1,254}", room)):
             raise invalid()
         if operation == "token":
             member = body["member_id"]
@@ -471,6 +513,12 @@ class ConferenceAuthority:
             existing = call.grants.get(actor.user)
             if existing and (existing.actor != actor or existing.identity != identity):
                 raise busy()
+            if private and not existing:
+                # The SFU still enforces 20 seats atomically. Avoid issuing a
+                # useless extra ticket to a full room and bound idle grants.
+                active = await self.active(call)
+                if len(active) >= PARTICIPANTS or len(call.grants) >= 100:
+                    raise limited()
             check = await self.current(room, call, actor)
             if actor not in check or check[actor] != allowed[actor]:
                 raise denied()

@@ -22,6 +22,7 @@ internal class MessengerVolatileConference(
     private val sfu: String,
     private val wall: () -> Long = System::currentTimeMillis,
     private val elapsed: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val privateCall: Boolean = false,
 ) : AutoCloseable {
     private data class Pending(val id: String, val duration: Long, val deadline: Long)
     private data class Peer(val seat: String, val event: JSONObject, val refresh: Long)
@@ -57,6 +58,9 @@ internal class MessengerVolatileConference(
         val content = JSONObject()
         when (type) {
             "m.room.member" -> {
+                // A private call uses a local direct-chat rendering context.
+                // Populate other identities only from authenticated live seats.
+                if (privateCall && key != local.user) return null
                 val membership = source.opt("membership") as? String ?: return null
                 if (membership !in setOf("join", "invite", "leave", "ban", "knock")) return null
                 content.put("membership", membership)
@@ -81,13 +85,16 @@ internal class MessengerVolatileConference(
     }
 
     // Keep the initial update, even when empty. The embedded client's initial sync awaits it.
-    fun filterDriver(message: JSONObject) {
+    @Synchronized fun filterDriver(message: JSONObject) {
         fun filter(data: JSONObject, field: String) {
             val list = data.getJSONArray(field)
             val allowed = JSONArray()
             for (i in 0 until list.length()) {
                 widgetState(list.getJSONObject(i))?.let { allowed.put(it) }
             }
+            if (privateCall && message.optString("action") == "org.matrix.msc2876.read_events" &&
+                message.optJSONObject("data")?.opt("type") == "m.room.member")
+                peers.keys.forEach { allowed.put(projectedMember(it,true)) }
             data.put(field, allowed)
         }
         when (message.optString("action")) {
@@ -109,6 +116,10 @@ internal class MessengerVolatileConference(
         JSONObject().put("event_id", "\$" + UUID.randomUUID()).put("room_id", room)
             .put("type", CONFERENCE_MEMBER_EVENT).put("state_key", stateKey).put("sender", id.user)
             .put("origin_server_ts", wall()).put("content", body)
+
+    private fun projectedMember(id: ConferenceDevice, joined: Boolean) =
+        event(id,id.user,JSONObject().put("membership",if (joined) "join" else "leave"))
+            .put("type","m.room.member")
 
     private fun membership(id: ConferenceDevice, created: Long, expires: Long): JSONObject =
         JSONObject().put("application", "m.call").put("call_id", "").put("scope", "m.room")
@@ -220,12 +231,14 @@ internal class MessengerVolatileConference(
         for (id in departed.keys) {
             peers.remove(id)
             state.put(event(id, key(id), JSONObject()))
+            if (privateCall) state.put(projectedMember(id,false))
         }
         for (id in devices) {
             // A seat replacement must be observed as a departure before a fresh join.
             if (id == local || departed.keys.any { it.user == id.user }) continue
             val previous = peers[id]
             if (previous != null && elapsed() < previous.refresh) continue
+            if (privateCall && previous == null) state.put(projectedMember(id,true))
             val now = wall()
             val created = previous?.event?.getJSONObject("content")?.getLong("created_ts") ?: now
             val body = membership(id, created, (now - created).coerceAtLeast(0L) + 30_000L)

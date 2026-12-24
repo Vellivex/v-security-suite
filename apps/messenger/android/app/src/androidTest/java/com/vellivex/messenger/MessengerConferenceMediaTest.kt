@@ -94,7 +94,7 @@ class MessengerConferenceMediaTest {
         }
         report("conference_bootstrap_stage", 6)
         try {
-            withTimeout(8 * 60_000L) {
+            withTimeout(12 * 60_000L) {
                 for ((index, repository) in clients.withIndex()) {
                     report("conference_signin_stage", 1)
                     report("conference_signin_stage", 2)
@@ -160,6 +160,20 @@ class MessengerConferenceMediaTest {
                 if (volatileMembership) {
                     checkPrivateRoomPowers(context, namespaces.first(), roomId)
                     report("conference_volatile_membership", callers.size)
+                    assertTrue(enabled.service.permitsPrivateCalls())
+                    peer?.barrier("matrix-call-ended")
+                    // The original room relinquishes the single server slot
+                    // after LiveKit's departure grace period and the next sweep.
+                    val earliest = android.os.SystemClock.elapsedRealtime() + 20_000L
+                    val prior = caller.state.value.rooms.map { it.id }.toSet()
+                    val (privateId, invitation) = privateInvitation(clients,peer)
+                    assertFalse(privateId in prior)
+                    assertEquals(prior,caller.state.value.rooms.map { it.id }.toSet())
+                    peer?.barrier("invite-confirmed")
+                    delay((earliest - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                    exerciseWidgets(context,callers,namespaces.first(),privateId,enabled.service,peer,invitation)
+                    assertEquals(prior,caller.state.value.rooms.map { it.id }.toSet())
+                    report("conference_private_widgets",callers.size)
                 }
             }
         } catch (error: Throwable) {
@@ -226,6 +240,51 @@ class MessengerConferenceMediaTest {
         return room
     }
 
+    private suspend fun privateInvitation(clients: List<MatrixRepository>, peer: ConferenceDevicePeer?):
+        Pair<String,PrivateCallInvite> = withTimeout(150_000L) {
+        val caller = clients.first()
+        val owner = checkNotNull(caller.state.value.userId)
+        val host = peer?.role != "B"
+        val target = peer?.otherCaller ?: checkNotNull(clients[1].state.value.userId)
+        fun direct(client: MatrixRepository, other: String) = client.state.value.rooms.single {
+            it.matchesVerifiedDirect(it.id,other)
+        }.id
+        assertTrue(caller.openRoom(direct(caller,target)))
+        if (host) for (other in clients.drop(1)) assertTrue(other.openRoom(direct(other,owner)))
+        peer?.barrier("private-ready")
+        suspend fun receive(client: MatrixRepository): String {
+            val group = client.rosterGroups.first { groups -> groups.any { it.status == PrivateRosterStatus.Invited } }
+                .single { it.status == PrivateRosterStatus.Invited }
+            assertTrue(client.acceptPrivateGroup(group.id))
+            return group.id
+        }
+        val id = if (host) {
+            val contacts = groupInviteContacts(caller.state.value)
+            assertEquals(3,contacts.size)
+            val created = checkNotNull(caller.createPrivateGroup("Private conference fixture",contacts))
+            for (other in clients.drop(1)) assertEquals(created,receive(other))
+            created
+        } else receive(caller)
+        val roster = caller.rosterGroups.first { all -> all.any {
+            it.id == id && it.status == PrivateRosterStatus.Joined && it.members.size == 4
+        } }.single { it.id == id }
+        if (host) {
+            val offer = PrivateCallInvite.create(privateCallScope(id,owner,roster.members,roster.revision),true)
+            assertTrue(caller.postPrivateGroup(id,offer.content(),offer.expires,roster.revision))
+        }
+        suspend fun confirmed(client: MatrixRepository): PrivateCallInvite {
+            val joined = client.rosterGroups.first { all -> all.any { it.id == id && it.messages.any { row ->
+                row.confirmed && PrivateCallInvite.parse(row.content) != null
+            } } }.single { it.id == id }
+            val invite = joined.messages.mapNotNull { PrivateCallInvite.parse(it.content) }.single()
+            assertTrue(invite.fits(joined,checkNotNull(client.state.value.userId)))
+            return invite
+        }
+        val invite = confirmed(caller)
+        for (other in clients.drop(1)) check(confirmed(other).proofId == invite.proofId)
+        id to invite
+    }
+
     private suspend fun awaitService(repository: MatrixRepository, room: String): ConferenceAvailability = withTimeout(45_000) {
         var available = repository.conferenceAvailability(room)
         while (available == null) {
@@ -248,8 +307,9 @@ class MessengerConferenceMediaTest {
 
     private suspend fun exerciseWidgets(
         context: Context, members: List<MatrixRepository>, senderNamespace: String, room: String, service: ConferenceService,
-        peer: ConferenceDevicePeer?,
+        peer: ConferenceDevicePeer?, privateInvite: PrivateCallInvite? = null,
     ) = coroutineScope {
+        val phase = if (privateInvite == null) "" else "private-"
         val activity = ActivityScenario.launch(ComponentActivity::class.java)
         val sessions = mutableListOf<MessengerConferenceSession>()
         val probes = mutableListOf<MessengerConferenceWidgetProbe>()
@@ -260,11 +320,14 @@ class MessengerConferenceMediaTest {
                 host.setContentView(layout)
             }
             try {
-                if (peer?.role == "B") peer.awaitArrival("first-caller")
+                if (peer?.role == "B") peer.awaitArrival(phase + "first-caller")
                 for (client in members) {
-                    val review = reviewedGroup(client, room)
-                    assertTrue(members.none { it !== client && it.conferenceReviewCurrent(review) })
-                    val session = client.openConference(room, service, video = true, review = review)
+                    val session = if (privateInvite == null) {
+                        val review = reviewedGroup(client, room)
+                        assertTrue(members.none { it !== client && it.conferenceReviewCurrent(review) })
+                        client.openConference(room, service, video = true, review = review)
+                    } else client.openPrivateConference(checkNotNull(client.state.value.userId),
+                        room,privateInvite,service,video = true)
                     sessions.add(session)
                     if (service.volatileMembership) {
                         assertEquals(listOf("intent=start_call"),
@@ -278,7 +341,7 @@ class MessengerConferenceMediaTest {
                     probe.attach(layout)
                     probe.join()
                     report("conference_widget_join_gestures", probes.size)
-                    if (peer?.role == "A") peer.arrive("first-caller")
+                    if (peer?.role == "A") peer.arrive(phase + "first-caller")
                 }
                 withTimeout(110_000) { probes.map { probe -> async { probe.awaitMedia() } }.awaitAll() }
             } finally {
@@ -295,9 +358,9 @@ class MessengerConferenceMediaTest {
                     }
                 }
             }
-            peer?.barrier("received-media")
+            peer?.barrier(phase + "received-media")
             val actor = checkNotNull(members.first().state.value.userId)
-            val roster = MessengerCallHttp(context, actor, senderNamespace, group = true).conferenceDevices(room)
+            val roster = MessengerCallHttp(context, actor, senderNamespace, group = true).conferenceDevices(privateInvite?.slot ?: room)
             val seats = roster.getJSONArray("devices")
             assertEquals("The SFU should admit only the two participating chat members", 2, seats.length())
             val activeUsers = (0 until seats.length()).map { seats.getJSONArray(it).getString(0) }.toSet()
@@ -306,7 +369,7 @@ class MessengerConferenceMediaTest {
             report("conference_audio_directions", probes.size)
             report("conference_video_directions", probes.size)
             report("conference_verified_widgets", probes.size)
-            peer?.barrier("checked-roster")
+            peer?.barrier(phase + "checked-roster")
             withTimeout(40_000) { probes.map { probe -> async { probe.hangUp() } }.awaitAll() }
             report("conference_hangups", probes.size)
         } finally {

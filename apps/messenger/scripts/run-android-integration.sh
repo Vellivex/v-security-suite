@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|private-roster|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -324,6 +324,24 @@ run_instrumentation() {
   fi
 }
 
+run_private_roster() {
+  # A fresh Synapse database lets us check all membership events, including
+  # short-lived invitations which disappear from the client after a sync.
+  local result=0
+  "$python" "$messenger_dir/scripts/tests/test-private-roster.py" || return 1
+  if start_synapse private-roster; then
+    run_instrumentation MessengerPrivateRosterSynapseTest -e messengerMailboxKey "$mailbox_key" || result=1
+  else
+    result=1
+  fi
+  stop_synapse
+  [[ $result == 0 ]] || return 1
+  "${adb[@]}" exec-out run-as "$test_app" cat cache/private-roster-test.json |
+    "$python" "$messenger_dir/scripts/check-private-roster.py" "$work_dir/private-roster/homeserver.sqlite" |
+    tee "$evidence_dir/PrivateRosterServer.log" || return 1
+  "${adb[@]}" shell run-as "$test_app" rm -f cache/private-roster-test.json
+}
+
 run_additional_attachment_send() {
   local permission
   for permission in READ_MEDIA_IMAGES READ_MEDIA_VIDEO READ_MEDIA_VISUAL_USER_SELECTED RECORD_AUDIO; do
@@ -401,6 +419,9 @@ run_hardened_tests() {
 }
 
 case "$suite" in
+  private-roster)
+    run_private_roster
+    exit ;;
   conference-capacity)
     run_conference_device
     exit ;;
@@ -605,6 +626,7 @@ if [[ $# == 1 ]]; then
   start_synapse groups --group-call-pilot
   run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || overall_status=1
   stop_synapse
+  run_private_roster || overall_status=1
   start_synapse additional-send
   if stage_media_open_fixture; then
     run_additional_attachment_send || overall_status=1

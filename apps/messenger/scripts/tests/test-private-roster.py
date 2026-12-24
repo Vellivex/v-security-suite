@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Negative controls for the server-side Android private group check."""
+import json
+from pathlib import Path
+import runpy
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+
+checks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "check-private-roster.py"))
+inspect = checks["inspect"]
+
+
+class PrivateRosterInspection(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE rooms(room_id TEXT);
+            CREATE TABLE event_json(room_id TEXT, json TEXT);
+            CREATE TABLE account_data(account_data_type TEXT, content TEXT);
+            CREATE TABLE room_account_data(room_id TEXT, content TEXT);
+            CREATE TABLE device_inbox(message_json TEXT);
+            CREATE TABLE local_media_repository(upload_name TEXT);
+        """)
+        self.owner, self.a, self.b = [f"@{name}:vellivex-dev.local" for name in ("owner", "a", "b")]
+        self.fixture = {
+            "owner": self.owner, "contacts": {"!one": self.a, "!two": self.b},
+            "private": ["private-id", "private title", "encrypted text", "second message", "private.tag"],
+        }
+        for room, peer in self.fixture["contacts"].items():
+            self.db.execute("INSERT INTO rooms VALUES (?)", (room,))
+            self.event(room, self.owner, "m.room.encryption", {"algorithm": "m.megolm.v1.aes-sha2"}, "")
+            for account in (self.owner, peer):
+                self.event(room, account, "m.room.member", {"membership": "join"}, account)
+                self.event(room, account, "m.room.encrypted", {"algorithm": "m.megolm.v1.aes-sha2",
+                                                                "ciphertext": "test-data"})
+
+    def event(self, room, actor, kind, content, key=None):
+        value = {"sender": actor, "type": kind, "content": content}
+        if key is not None:
+            value["state_key"] = key
+        self.db.execute("INSERT INTO event_json VALUES (?,?)", (room, json.dumps(value)))
+
+    def test_direct_only(self):
+        self.assertEqual(inspect(self.db, self.fixture), 4)
+
+    def test_third_room(self):
+        self.db.execute("INSERT INTO rooms VALUES ('!third')")
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_temporary_invitee_who_was_removed(self):
+        for action in ("invite", "leave"):
+            self.event("!one", self.owner, "m.room.member", {"membership": action}, self.b)
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_title_in_room_state(self):
+        self.event("!one", self.owner, "m.room.name", {"name": "private title"}, "")
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_roster_tag_beside_ciphertext(self):
+        self.event("!two", self.owner, "m.room.encrypted",
+                   {"ciphertext": "test", "algorithm": "m.megolm.v1.aes-sha2", "private.tag": "info"})
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_cleartext_timeline(self):
+        self.event("!two", self.owner, "m.room.message", {"body": "plain text"})
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_account_data_even_with_json_escaping(self):
+        self.db.execute("INSERT INTO account_data VALUES ('type', ?)", (r'{"v":"private\u002did"}',))
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_device_inbox(self):
+        self.db.execute("INSERT INTO device_inbox VALUES (?)", (json.dumps({"body": "second message"}),))
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_empty_event_history(self):
+        self.db.execute("DELETE FROM event_json")
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_file_name(self):
+        self.db.execute("INSERT INTO local_media_repository VALUES ('private title.txt')")
+        with self.assertRaises(ValueError):
+            inspect(self.db, self.fixture)
+
+    def test_plain_or_missing_file(self):
+        marker = "Confidential test document"
+        self.fixture["fixtureFile"] = marker
+        self.fixture["private"].append(marker)
+        with TemporaryDirectory() as path:
+            folder = Path(path)
+            with self.assertRaises(ValueError):
+                checks["inspect_upload"](folder, self.fixture)
+            (folder / "file").write_bytes(marker.encode())
+            with self.assertRaises(ValueError):
+                checks["inspect_upload"](folder, self.fixture)
+            (folder / "file").write_bytes(bytes(len(marker)))
+            checks["inspect_upload"](folder, self.fixture)
+
+
+if __name__ == "__main__":
+    unittest.main()

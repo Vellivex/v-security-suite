@@ -149,7 +149,7 @@ internal fun HostCallRequestDialog(owner: String, state: MessengerState, reposit
                 HostGuest(picked, enabled, true) { choice = null }
                 TextButton(enabled = enabled, onClick = { choice = null }) { Text("Choose another contact") }
                 Text("Send the link to a second contact. Once you approve their request, both people get an invitation to a new encrypted group. No earlier chat is shared.")
-                Text("The link includes your ID and works for one approval on this phone. The server and members can see group membership. Everyone must join and verify before calling. The group stays until you leave.",
+                Text("The link includes your ID and works for one approval on this phone. Each guest receives an encrypted invitation. Everyone needs the update. The call service sees the people who join a call.",
                     style = MaterialTheme.typography.bodySmall)
                 CallAction("Create 15-minute link", CallSymbol.Link, Modifier.fillMaxWidth(),
                     enabled = enabled && reason == null, solid = true) {

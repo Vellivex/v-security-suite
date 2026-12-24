@@ -425,7 +425,7 @@ internal fun GroupRequestDialog(link: GroupLink, state: MessengerState, reposito
                 state.userId == link.owner -> "You created this link. Share it with a contact."
                 direct == null && forCall -> "Open Messages and verify this host in a direct conversation. Reopen the link afterwards."
                 direct == null -> "First open a direct conversation with this admin and verify each other. Reopen the link afterwards to request an invitation."
-                forCall -> "Send this host an encrypted request for a new group with one other person. Check who else is invited with the host first. The server and group members can see your ID if the host invites you."
+                forCall -> "Send this host an encrypted request for a new group with one other person. Check who else is invited with the host first. Other members see your ID when you join. The call service sees active callers."
                 else -> "Check the admin’s ID. Requesting an invitation sends them an encrypted message. You decide whether to join if they approve."
             })
             if (forCall && !expired && requester != link.owner) {
@@ -499,7 +499,7 @@ internal fun GroupRequestButton(message: MessengerMessage, state: MessengerState
                 Text(current.applicant, fontWeight = FontWeight.SemiBold)
                 Text("Also invite", style = MaterialTheme.typography.labelMedium)
                 Text(companion, fontWeight = FontWeight.SemiBold)
-                Text("Both people receive a new encrypted group invitation. They can each decline. Check they agree to share their IDs with each other and the server.")
+                Text("Both people receive a new encrypted group invitation. They can each decline. Joining shares their IDs with members. The call service sees active callers.")
                 Text("No earlier chat is shared. Membership continues after the call. Everyone must join and verify each other, then start the call separately.",
                     style = MaterialTheme.typography.bodySmall)
                 Text(if (expired) "Link expired. Create another in Calls."
