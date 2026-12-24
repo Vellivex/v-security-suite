@@ -174,7 +174,27 @@ class MessengerOnboardingFlowTest {
                 assertTrue(sent.automaticProtected)
                 assertFalse(device.state.value.selectedRoom?.firstContact == true)
             }
-            assertTrue("The verified peer could not reply", peer.sendMessage(PEER_REPLY))
+            // Historical apps approve SAS asynchronously. Receiving the first
+            // text can precede the peer's own verification and timeline refresh.
+            // Wait for the original app's send gate, then attempt the reply once.
+            val historicalPeer = seedVersion != null && seedVersion >= 22L
+            if (historicalPeer) {
+                val ready = withTimeoutOrNull(60_000L) {
+                    peer.state.first { state ->
+                        val stage = state.verification?.stage
+                        (stage == null || stage == MessengerVerificationStage.Done) &&
+                            state.selectedRoomId == roomId && state.selectedRoom?.peerId == deviceId &&
+                            state.selectedRoom?.peerVerified == true && state.connection == MessengerConnection.Synced &&
+                            !state.busy && state.canSend
+                    }
+                }
+                checkNotNull(ready) {
+                    "Timed out waiting for the historical peer to reply. " + peerReadiness(peer.state.value, roomId)
+                }
+            }
+            val replied = peer.sendMessage(PEER_REPLY)
+            val diagnostic = if (!replied && historicalPeer) " " + peerReadiness(peer.state.value, roomId) else ""
+            assertTrue("The verified peer could not reply" + diagnostic, replied)
             compose.waitForText(PEER_REPLY)
             compose.onNodeWithText(PEER_REPLY).assertIsDisplayed()
 
@@ -1155,6 +1175,13 @@ private suspend fun Timeline.restoredEventCategory(eventId: String): RestoredEve
         event.destroy()
     }
 } ?: RestoredEventCategory("SDK lookup timed out")
+
+// Log only fixed enum names and booleans. Never include room IDs, contact
+// details, messages, verification values, or raw SDK errors in CI output.
+private fun peerReadiness(state: MessengerState, roomId: String): String =
+    "sync=${state.connection.name} stage=${state.verification?.stage?.name ?: "none"} " +
+        "sameRoom=${state.selectedRoomId == roomId} verified=${state.selectedRoom?.peerVerified == true} " +
+        "busy=${state.busy} canSend=${state.canSend} hasError=${state.error != null}"
 
 private suspend fun awaitPeer(
     peer: MatrixRepository,
