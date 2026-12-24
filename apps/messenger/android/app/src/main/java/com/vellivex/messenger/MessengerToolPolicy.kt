@@ -5,6 +5,10 @@ import java.net.URI
 private const val SITE = "www.vellivex.com"
 private const val BROKER = "call.vellivex.com"
 private const val CHALLENGE = "challenges.cloudflare.com"
+private val scannerResources = setOf(
+    "/offline/cipher/relay", "/apps/vault/crypto.js", "/apps/cipher/protocol.js", "/apps/cipher/qr.js",
+    "/apps/cipher/vendor/qrcodegen.js", "/apps/cipher/vendor/jsqr.js",
+)
 
 /** List only reviewed entry points. An offline Cipher Vault never runs on the online relay. */
 internal enum class HardenedTool(val title: String, val host: String? = null, val path: String = "/") {
@@ -21,10 +25,11 @@ internal enum class HardenedTool(val title: String, val host: String? = null, va
     PrivatePhone("VPhone Private", "private.vellivex.com");
 
     val entryUrl: String get() = "https://${requireNotNull(host)}$path"
+    val usesVaultFiles: Boolean get() = this == Vault || this == Relay
 
     private fun uri(url: String): URI? = try {
         URI(url).takeIf { it.scheme == "https" && it.rawUserInfo == null && it.host != null &&
-            it.port in setOf(-1, 443) }
+            (it.rawAuthority == it.host || it.rawAuthority == "${it.host}:443") }
     } catch (_: IllegalArgumentException) { null } catch (_: java.net.URISyntaxException) { null }
 
     fun isToolDocument(url: String): Boolean {
@@ -46,12 +51,21 @@ internal enum class HardenedTool(val title: String, val host: String? = null, va
         val uri = uri(url) ?: return false
         if (host == null) return false
         if (uri.host == SITE) {
-            val route = uri.normalize().path.trimEnd('/')
-            if (route in setOf("/apps/cipher/vault", "/offline/cipher/vault")) return false
+            if (host != SITE) return false
+            // The scanner, public SMS and disposable inbox share an origin. Keep their
+            // private API requests separate and never load the offline Vault document.
+            val path = uri.rawPath
+            if ('%' in path || ';' in path || "//" in path || uri.normalize().rawPath != path) return false
+            val route = path.trimEnd('/')
+            if (route.startsWith("/api/mail/") || route == "/api/mail") return this == Mail
+            if (route == "/api/public-sms" || route == "/api/public-sms-extra") return this == Number
+            if (route.startsWith("/offline/") || route.startsWith("/apps/"))
+                return route == this.path || this == CipherScanner && route in scannerResources
         }
         if (uri.host == CHALLENGE) return this == Mail
         if (uri.host == BROKER && uri.host != host) return uri.rawPath in setOf("/access", "/access-ui.js", "/access.css") ||
-            uri.rawPath.startsWith("/api/app-access/")
+            uri.rawPath.startsWith("/api/app-access/") && uri.normalize().rawPath == uri.rawPath &&
+                '%' !in uri.rawPath && ';' !in uri.rawPath
         return uri.host == host
     }
 

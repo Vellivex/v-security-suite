@@ -238,7 +238,7 @@ internal fun MessengerPhotoEditor(draft: MessengerMediaDraft, save: (MessengerMe
     }
     BackHandler(onBack = close)
     Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("Drag over the photo to ${tool.name.lowercase()}. Check every face. Use Cover to hide sensitive details.")
+        Text("Drag over a face or any area to ${tool.name.lowercase()}. Check every face. Use Cover to hide sensitive details.")
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
             preview?.let { image ->
                 var start by remember(image, tool) { mutableStateOf(Offset.Zero) }
@@ -319,7 +319,7 @@ internal fun MessengerPhotoEditor(draft: MessengerMediaDraft, save: (MessengerMe
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = close) { Text("Cancel") }
             TextButton(enabled = !working && changes.isNotEmpty(), onClick = { update(changes.dropLast(1)) }) { Text("Undo") }
-            Button(enabled = !working && preview != null, onClick = {
+            Button(enabled = !working && preview != null && changes.isNotEmpty(), onClick = {
                 val result = preview ?: return@Button
                 working = true
                 scope.launch {

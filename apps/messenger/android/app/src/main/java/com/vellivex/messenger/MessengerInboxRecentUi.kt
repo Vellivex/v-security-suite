@@ -6,7 +6,6 @@ import android.os.SystemClock
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -138,10 +137,12 @@ internal fun InboxRecentText(recent: InboxRecent, bright: Boolean) {
     val text = recent.line ?: return
     Text(buildAnnotatedString {
         recent.author?.let { author ->
-            withStyle(SpanStyle(color = VxBlue, fontWeight = FontWeight.SemiBold)) { append(author + " · ") }
+            withStyle(SpanStyle(color = if (bright) VxBlue else VxMuted, fontWeight = FontWeight.SemiBold)) {
+                append(author + " · ")
+            }
         }
         append(text)
     }, style = MaterialTheme.typography.bodyMedium, fontSize = 14.sp, lineHeight = 19.sp,
-        color = if (bright) VxWhite else Color(0xFFB5C7D5),
+        color = if (bright) VxWhite else VxMuted,
         maxLines = 1, overflow = TextOverflow.Ellipsis)
 }

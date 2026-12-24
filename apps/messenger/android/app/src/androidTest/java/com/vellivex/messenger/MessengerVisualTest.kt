@@ -103,6 +103,75 @@ class MessengerVisualTest {
         ))
     }
 
+    // Only fictional, locally constructed Compose content can enter the design report.
+    // The production Activity, any existing account, real PIN and saved media are never used.
+    @Test fun phoneLayoutReview() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val width = InstrumentationRegistry.getArguments().getString("visualWidth").orEmpty()
+        assumeTrue(width.isNotEmpty())
+        require(width in listOf("320", "390"))
+        val output = File(context.noBackupFilesDir, "design-review")
+        check(output.isDirectory || output.mkdirs())
+        val store = MessengerAppLockStore(context, "layout-" + UUID.randomUUID())
+        val thread = conversation()
+        val samples = listOf("lock", "large-lock", "welcome", "inbox", "chat")
+        val previews = listOf(ivy to "See you at ten!", kit to "Still up for a walk?", bea to "Thank you!").associate { (room, text) ->
+            val now = System.currentTimeMillis()
+            val msg = MessengerMessage("\$fixture", requireNotNull(room.peerId), text, now - 60000L, false,
+                MessengerDelivery.Received)
+            room.id to requireNotNull(InboxRecent.from(owner, room, msg, MessengerSafetyPolicy(), showText = true, now = now))
+        }
+        var sample by mutableStateOf(samples.first())
+        compose.setContent {
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val config = androidx.compose.ui.platform.LocalConfiguration.current
+            val scale = if (sample == "large-lock") 1.65f else 1f
+            val adjusted = androidx.compose.runtime.remember(config, scale) {
+                android.content.res.Configuration(config).also { it.fontScale = scale }
+            }
+            CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, scale),
+                androidx.compose.ui.platform.LocalConfiguration provides adjusted
+            ) {
+                VxTheme {
+                    Surface(Modifier.fillMaxSize().clipToBounds().testTag("layout-sample"), color = VxInk) {
+                        key(sample) {
+                            when (sample) {
+                                "lock", "large-lock" -> MessengerLockedScreen(store, true, {}, {},
+                                    { error("The design fixture never accepts a PIN") }, {})
+                                "welcome" -> SignInContent(state = MessengerState(), reset = {}, nearby = {})
+                                "inbox" -> Inbox(state, {}, {}, {}, {}, {}, recent = previews)
+                                else -> Chat(thread, back = {}, send = { _, _ -> }, retry = {},
+                                    verify = {}, join = {}, callControls = { MessengerCallControls(thread) {} },
+                                    media = ChatMediaActions(attach = {}, preview = {}, save = {}),
+                                    actions = MessengerChatActions(reply = { _, _, _ -> }, react = { _, _, _ -> }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (page in samples) {
+            compose.runOnIdle { sample = page }
+            compose.waitForIdle()
+            if (page.endsWith("lock")) {
+                fun bounds(tag: String) = compose.onNodeWithTag(tag, useUnmergedTree = true)
+                    .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val input = bounds("app_lock_pin")
+                val mark = bounds("app_lock_logo")
+                val button = bounds("app_lock_submit")
+                check(input.bottom <= mark.top && mark.bottom <= button.top && mark.height > 0f)
+                check(kotlin.math.abs(input.center.x - mark.center.x) < 3f)
+            }
+            val bitmap = compose.onNodeWithTag("layout-sample", useUnmergedTree = true)
+                .captureToImage().asAndroidBitmap()
+            check(bitmap.height > bitmap.width && bitmap.width == width.toInt() * 2)
+            File(output, "$page-$width.png").outputStream().use {
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        }
+    }
+
     @Test fun syntheticPhoneScreens() {
         val width = InstrumentationRegistry.getArguments().getString("visualWidth").orEmpty()
         assumeTrue(width.isNotEmpty())

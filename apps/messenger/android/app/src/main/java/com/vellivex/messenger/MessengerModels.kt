@@ -126,6 +126,7 @@ data class MessengerMessage(
     val openWindowMillis: Long = 0L,
     val waitingForRead: Boolean = false,
     val automaticProtected: Boolean = false,
+    val sealedDelivery: Boolean = false,
 ) {
     val messagePinned: Boolean get() = pinOrder >= 0
 }

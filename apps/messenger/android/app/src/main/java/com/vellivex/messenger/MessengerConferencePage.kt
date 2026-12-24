@@ -23,6 +23,15 @@ internal fun conferenceWebViewSupported() = supportsHardenedWebProfiles() &&
     WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
     WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
 
+// Element Call can replace or reacquire its own capture tracks. Do not let
+// it bypass an effect chosen for this account or silently switch to raw audio.
+internal const val CONFERENCE_VOICE_UNAVAILABLE =
+    "Conference calls require Original voice. Video also requires an unmasked camera. Check voice and camera settings, or use an audio call with Original voice."
+
+internal fun conferenceVoiceAllowed(context: Context, owner: String, video: Boolean) =
+    groupVoiceEffect(context,owner,video) == MessengerVoiceEffect.Original &&
+        (!video || groupMaskOnStart(context, owner) == false)
+
 /** The origin and page come exclusively from the signed APK. The SFU only handles encrypted media. */
 internal interface ConferenceWidgetHost {
     val url: String
@@ -95,7 +104,8 @@ internal class MessengerConferencePage(
             browser.webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val valid = "${request.origin.scheme}://${request.origin.encodedAuthority}" == CONFERENCE_ORIGIN &&
-                        (browser.url?.startsWith("$CONFERENCE_ENTRY#?") == true) && !retired && icePolicyReady && available()
+                        (browser.url?.startsWith("$CONFERENCE_ENTRY#?") == true) && !retired && icePolicyReady && available() &&
+                        conferenceVoiceAllowed(context,session.ownId,video)
                     val resources = request.resources
                     if (valid && resources.isNotEmpty() && resources.all {
                             it == PermissionRequest.RESOURCE_AUDIO_CAPTURE || video && it == PermissionRequest.RESOURCE_VIDEO_CAPTURE

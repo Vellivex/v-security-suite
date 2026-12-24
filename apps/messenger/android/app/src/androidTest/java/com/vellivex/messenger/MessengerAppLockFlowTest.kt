@@ -66,7 +66,12 @@ class MessengerAppLockFlowTest {
         val launcher = Intent.makeMainActivity(ComponentName(context, MainActivity::class.java))
         ActivityScenario.launch<MainActivity>(launcher).use { scenario ->
             assertLocked()
+            compose.onNodeWithTag("app_lock_logo").assertIsDisplayed()
             scenario.onActivity { activity ->
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    assertEquals(android.view.View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS,
+                        activity.window.decorView.importantForContentCapture)
+                }
                 val flags = activity.window.attributes.flags
                 assertTrue("The task preview must be protected", flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
             }

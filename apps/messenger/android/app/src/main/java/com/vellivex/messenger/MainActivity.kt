@@ -523,6 +523,7 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        window.protectVellivexContent()
         if (savedInstanceState != null) lockNote = "Android reopened Messenger."
         setContent {
             val cover = privacyCover
@@ -677,10 +678,10 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var showMediaSettings by remember { mutableStateOf(false) }
     var showHistory by remember(state.userId) { mutableStateOf(false) }
     var showNearby by remember(state.userId, state.hasSavedSession) { mutableStateOf(false) }
-    var showTools by remember { mutableStateOf(false) }
-    var toolsInput by remember { mutableStateOf<String?>(null) }
-    var chooseRecipientFor by remember { mutableStateOf<String?>(null) }
-    var stagedPackage by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showTools by remember(state.userId) { mutableStateOf(false) }
+    var toolsInput by remember(state.userId) { mutableStateOf<String?>(null) }
+    var chooseRecipientFor by remember(state.userId) { mutableStateOf<String?>(null) }
+    var stagedPackage by remember(state.userId) { mutableStateOf<Pair<String, String>?>(null) }
     var signOut by remember { mutableStateOf(false) }
     val canUseMessages = state.recovery == MessengerRecovery.Ready
     val inboxOwner = state.userId?.takeIf { canUseMessages }
@@ -978,11 +979,13 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
                     OutlinedButton(onClick = { copied = copyRecoveryKey(context, key) }, enabled = !busy) {
                         Text(if (copied) "Recovery key copied" else "Copy recovery key")
                     }
-                    OutlinedTextField(lastFour, { lastFour = it.take(4) }, label = { Text("Last 4 characters") },
-                        supportingText = { Text("Enter the last four characters from your saved copy.") },
-                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { if (lastFour.length == 4) confirm() }))
+                    if (!secureSecretField("Last 4 characters", lastFour, { lastFour = it }, !busy, 4)) {
+                        OutlinedTextField(lastFour, { lastFour = it.take(4) }, label = { Text("Last 4 characters") },
+                            supportingText = { Text("Enter the last four characters from your saved copy.") },
+                            singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { if (lastFour.length == 4) confirm() }))
+                    }
                     Button(onClick = confirm, enabled = !busy && lastFour.length == 4) { Text("I've saved my recovery key") }
                 }
                 TextButton(onClick = profile, enabled = !busy) { Text("Your profile") }
@@ -990,11 +993,13 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
             MessengerRecovery.KeyRequired -> {
                 Text("Recover your account", style = MaterialTheme.typography.headlineLarge)
                 Text("To link this phone, enter your saved recovery key. Update Messenger on the other phone and keep it signed in to retain its history. $RECOVERED_HISTORY_NOTE", color = Muted)
-                OutlinedTextField(enteredKey, { enteredKey = it.take(192) }, label = { Text("Recovery key") },
-                    singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { if (enteredKey.isNotBlank()) recover() }))
+                if (!secureSecretField("Recovery key", enteredKey, { enteredKey = it }, !busy, 192)) {
+                    OutlinedTextField(enteredKey, { enteredKey = it.take(192) }, label = { Text("Recovery key") },
+                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { if (enteredKey.isNotBlank()) recover() }))
+                }
                 Button(onClick = recover, enabled = !busy && enteredKey.isNotBlank()) { Text("Recover account") }
                 Text("Have a chat backup? After recovery, open Chat backups in your profile. You’ll need the file and its separate 64-character code.", color = Muted)
             }
@@ -1097,16 +1102,20 @@ internal fun SignInContent(
             dismissKeyboard()
         }
     }
-    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 700
-    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState())
+    val displaySpec = androidx.compose.ui.platform.LocalConfiguration.current
+    val compact = displaySpec.screenHeightDp < 700 || displaySpec.fontScale >= 1.3f || displaySpec.screenWidthDp < 350
+    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(
+        listOf(Color(0xFF122738), VxInk, VxInk))).imePadding().verticalScroll(rememberScrollState())
         .padding(horizontal = if (compact) 18.dp else 24.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 17.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Image(painterResource(R.drawable.ic_vellivex), "Vellivex", Modifier.size(36.dp))
+            Image(painterResource(R.drawable.ic_vellivex), "Vellivex", Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)))
             Text("vellivex", fontWeight = FontWeight.Bold, fontSize = 25.sp, letterSpacing = (-.7).sp)
             Spacer(Modifier.weight(1f))
-            Text("ALPHA", Modifier.clip(CircleShape).background(VxRaised).padding(12.dp,6.dp),
-                color = VxSky, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
+            if (displaySpec.fontScale < 1.35f) {
+                Text("ALPHA", Modifier.clip(CircleShape).background(VxBlue.copy(alpha = .1f)).padding(12.dp,6.dp),
+                    color = VxBlue, style = MaterialTheme.typography.labelSmall, letterSpacing = 1.5.sp)
+            }
         }
         VxGreeting(if (state.codeRequested) "Check your\ninbox." else "Your people.\nYour space.", compact)
         Text(if (pendingEmail != null) "Enter the one-time code sent to $pendingEmail."
@@ -1119,22 +1128,24 @@ internal fun SignInContent(
                 supportingText = if (inputError == SignInInputError.Email) ({ Text(inputError.message) }) else null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { submitEmail() }))
-            Button(onClick = submitEmail, enabled = !busy, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+            Button(onClick = submitEmail, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
                 Text("Continue with email", fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
             if (inputError == SignInInputError.Server) Text(inputError.message,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
         } else {
-            OutlinedTextField(code, {
-                code = it.filter { digit -> digit in '0'..'9' }.take(8)
-                onCode()
-            }, label = { Text("Eight-digit email code") }, singleLine = true, enabled = !busy,
-                modifier = Modifier.fillMaxWidth(), isError = inputError == SignInInputError.Code,
-                supportingText = if (inputError == SignInInputError.Code) ({ Text(inputError.message) }) else null,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submitCode() }))
+            if (!secureSecretField("Eight-digit email code", code, { code = it; onCode() }, !busy, 8, numeric = true)) {
+                OutlinedTextField(code, {
+                    code = it.filter { digit -> digit in '0'..'9' }.take(8)
+                    onCode()
+                }, label = { Text("Eight-digit email code") }, singleLine = true, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), isError = inputError == SignInInputError.Code,
+                    supportingText = if (inputError == SignInInputError.Code) ({ Text(inputError.message) }) else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submitCode() }))
+            }
             Button(onClick = submitCode, enabled = !busy,
-                modifier = Modifier.fillMaxWidth().height(54.dp)) { Text("Open Vellivex") }
+                modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) { Text("Open Vellivex") }
             TextButton(onClick = {
                 if (resend { code = "" }) dismissKeyboard()
             }, enabled = !busy) { Text("Send another code") }
@@ -1192,7 +1203,7 @@ internal fun SavedSessionScreen(state: MessengerState, busy: Boolean, restore: (
             Text(message, color = MaterialTheme.colorScheme.error, fontSize = 16.sp,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
-        Button(onClick = restore, enabled = !busy, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+        Button(onClick = restore, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
             Text("Restore session", fontWeight = FontWeight.SemiBold)
         }
         if (busy) Text("Restoring your saved session…", color = Muted, fontSize = 14.sp)
@@ -1282,21 +1293,28 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     }
     val list = rememberLazyListState()
     LaunchedEffect(mode, inbox?.selectedFolder, query) { list.scrollToItem(0) }
-    val short = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 480
-    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF132735), Ink, Ink)))) {
+    val display = androidx.compose.ui.platform.LocalConfiguration.current
+    val short = display.screenHeightDp < 480
+    val narrow = display.screenWidthDp < 360 || display.fontScale > 1.25f
+    val gutter = if (narrow) 14.dp else 20.dp
+    Column(Modifier.fillMaxSize().background(Ink)) {
         if (selection.active) {
             InboxSelectionHeader(selection, visible)
         } else if (search != null) {
             val focus = remember { FocusRequester() }
             val keyboard = LocalFocusManager.current
-            Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = gutter, top = 6.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { search = null }) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close conversation search")
                 }
                 OutlinedTextField(search.orEmpty(), { search = it.take(if (searchMessages) INBOX_QUERY_LIMIT else 512) },
                     label = { Text(if (searchMessages) "Text or filename" else "Name or Vellivex ID") },
                     singleLine = true, modifier = Modifier.weight(1f).focusRequester(focus),
-                    shape = RoundedCornerShape(21.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = VxPanel, unfocusedContainerColor = VxPanel,
+                        focusedBorderColor = Accent, unfocusedBorderColor = VxRaised),
                     trailingIcon = {
                         if (!search.isNullOrEmpty()) IconButton(onClick = { search = ""; focus.requestFocus() }) {
                             Icon(Icons.Outlined.Close, "Clear search")
@@ -1306,64 +1324,75 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                     keyboardActions = KeyboardActions(onSearch = { keyboard.clearFocus() }))
             }
             LaunchedEffect(Unit) { focus.requestFocus() }
-        } else Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = if (short) 0.dp else 14.dp,
-            bottom = if (short) 0.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("Messages", fontSize = if (short) 22.sp else 28.sp, letterSpacing = (-.75).sp,
-                    lineHeight = 32.sp, fontWeight = FontWeight.Bold)
+        } else Row(Modifier.fillMaxWidth().padding(start = gutter, end = if (narrow) 2.dp else 8.dp,
+            top = if (short) 0.dp else 12.dp, bottom = if (short) 0.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Messages", fontSize = when { short -> 22.sp; narrow -> 26.sp; else -> 32.sp },
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, letterSpacing = (-.9).sp, color = VxWhite,
+                    lineHeight = if (short) 26.sp else 36.sp, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     val connected = state.connection == MessengerConnection.Synced
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(if (connected) Accent else Muted))
-                    Text(connectionText(state.connection), color = if (connected) Accent else Muted,
-                        style = MaterialTheme.typography.labelMedium)
+                    Box(Modifier.size(8.dp).clip(CircleShape).then(if (connected) Modifier.background(Accent)
+                        else Modifier.border(1.5.dp, Muted, CircleShape)))
+                    Text(connectionText(state.connection), color = Muted,
+                        style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
                 }
             }
             IconButton(onClick = { search = "" }) {
-                Box(Modifier.size(39.dp).clip(CircleShape).background(VxRaised), Alignment.Center) {
-                    Icon(Icons.Outlined.Search, "Search chats", Modifier.size(23.dp))
+                Box(Modifier.size(40.dp).clip(CircleShape).background(VxPanel), Alignment.Center) {
+                    Icon(Icons.Outlined.Search, "Search chats", Modifier.size(23.dp), tint = VxWhite)
                 }
             }
             IconButton(onClick = profile, modifier = Modifier.semantics { contentDescription = "Your profile" }) {
-                VxAvatar(inbox?.value?.name?.ifBlank { null } ?: state.userId.orEmpty(), state.userId.orEmpty(), 38.dp)
+                VxAvatar(inbox?.value?.name?.ifBlank { null } ?: state.userId.orEmpty(), state.userId.orEmpty(), 40.dp)
             }
             Box {
-                IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Messaging options") }
-                DropdownMenu(expanded = options, onDismissRequest = { options = false }, containerColor = VxRaised) {
-                    if (canChoose) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Select chats") }, onClick = {
+                IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Messaging options", tint = Muted) }
+                DropdownMenu(expanded = options, onDismissRequest = { options = false },
+                    shape = RoundedCornerShape(20.dp), containerColor = VxPanel) {
+                    if (canChoose) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Select chats") },
+                        leadingIcon = { Icon(Icons.Outlined.CheckCircle, null) }, onClick = {
                         options = false
                         selection.ids = emptySet()
                     })
-                    if (inbox != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Note to Self") }, onClick = {
+                    if (inbox != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Note to Self") },
+                        leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = {
                         options = false
                         inboxScope.launch { inbox.repository.personalNotesRoom()?.let(open) }
                     })
                     if (inbox?.value != null) DropdownMenuItem(colors = vxMenuItemColors(), text = {
                         Text(if (inbox.previewsHidden) "Show chat previews" else "Hide chat previews")
-                    }, enabled = !inbox.writing, onClick = {
+                    }, leadingIcon = { Icon(Icons.Outlined.Email, null) }, enabled = !inbox.writing, onClick = {
                         options = false
                         inbox.togglePreviews()
                     })
                     if (inbox != null && inbox.owner == state.userId) DropdownMenuItem(colors = vxMenuItemColors(),
                         text = { Text("Default disappearing timer") },
-                        leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
+                        leadingIcon = { Icon(Icons.Outlined.DateRange, null) },
                         onClick = { options = false; accountTimerOpen = true })
+                    if (inbox != null) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = VxRaised)
                     if (inbox != null) RestoredInboxMenu(state, inbox, backups) { options = false }
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Earlier protected messages") },
                             modifier = Modifier.testTag("earlier-protected-messages"),
-                            leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
+                            leadingIcon = { Icon(Icons.Outlined.Lock, null) },
                             onClick = { options = false; earlierHistory = true })
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Contact checks") },
-                            leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = VxSky) },
+                            leadingIcon = { Icon(Icons.Outlined.CheckCircle, null) },
                             onClick = { options = false; reviewingContacts = true })
                     if (inbox != null && state.canReviewContacts(inbox.owner))
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Private list") },
+                            leadingIcon = { Icon(Icons.Outlined.Face, null) },
                             onClick = { options = false; privateList = true })
-                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") }, onClick = { options = false; nearby() })
-                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") }, onClick = { options = false; refresh() })
+                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nearby text") },
+                        leadingIcon = { VxNearbyGlyph() }, onClick = { options = false; nearby() })
+                    DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Refresh messages") },
+                        leadingIcon = { Icon(Icons.Outlined.Refresh, null) }, onClick = { options = false; refresh() })
                     if (inbox != null && inbox.owner == state.userId)
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Inbox privacy") },
+                            leadingIcon = { Icon(Icons.Outlined.Settings, null) },
                             enabled = state.recovery == MessengerRecovery.Ready,
                             onClick = { options = false; showInboxPrivacy = true })
                 }
@@ -1385,23 +1414,25 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
         }
         if (!short && inbox != null && !selection.active) InboxFilters(state, inbox)
         LazyColumn(state = list, modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp)) {
+            contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp)) {
             if (short && inbox != null && !selection.active) item { InboxFilters(state, inbox) }
             if (!selection.active) items(privateRows,key = { "private-" + it.id }) { group ->
                 PrivateRosterRow(group) { openPrivate(group.id) }
             }
             if (rooms.isEmpty() && privateRows.isEmpty()) item {
                 val first = query.isEmpty() && mode == InboxView.All && state.rooms.isEmpty()
-                Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = if (short) 6.dp else 29.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 26.dp, vertical = if (short) 6.dp else 30.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (!short) VxEmptyArt()
                     Text(if (first) "Your people. Your space." else "No matching conversations",
-                        fontSize = 21.sp, lineHeight = 27.sp, letterSpacing = (-.4).sp, fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center)
+                        fontSize = 23.sp, lineHeight = 29.sp, letterSpacing = (-.5).sp, fontWeight = FontWeight.SemiBold,
+                        color = VxWhite, textAlign = TextAlign.Center)
                     if (first) {
                         Text("Start a conversation with someone’s Vellivex ID, or share yours to get an invitation.",
-                            color = Muted, textAlign = TextAlign.Center, lineHeight = 22.sp)
-                        Button(onClick = profile) {
+                            modifier = Modifier.widthIn(max = 330.dp), color = Muted, textAlign = TextAlign.Center,
+                            fontSize = 15.sp, lineHeight = 22.sp)
+                        Button(onClick = profile, modifier = Modifier.padding(top = 6.dp).heightIn(min = 48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = VxRaised, contentColor = Accent)) {
                             Icon(Icons.Outlined.Share, null, Modifier.size(18.dp))
                             Spacer(Modifier.width(9.dp))
                             Text("Share my ID")
@@ -1414,12 +1445,12 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                 if (pinned.size == 1) {
                     val room = pinned.single()
                     VxRoomPanel(room, recent[room.id], contacts, state, inbox, selection, open, { declinedRoomId = it }, featured = true,
-                        modifier = Modifier.padding(horizontal = 14.dp).fillMaxWidth())
+                        modifier = Modifier.padding(horizontal = gutter).fillMaxWidth())
                 } else {
-                    LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LazyRow(contentPadding = PaddingValues(horizontal = gutter), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(pinned, key = { it.id }) { room ->
                             VxRoomPanel(room, recent[room.id], contacts, state, inbox, selection, open, { declinedRoomId = it }, featured = true,
-                                modifier = Modifier.width(268.dp))
+                                modifier = Modifier.width((display.screenWidthDp - 64).coerceIn(248,324).dp))
                         }
                     }
                 }
@@ -1429,7 +1460,11 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
             }
             items(ordinary, key = { it.id }) { room ->
                 VxRoomPanel(room, recent[room.id], contacts, state, inbox, selection, open, { declinedRoomId = it }, featured = false,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp))
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = gutter - 12.dp))
+                if (room.id != ordinary.last().id && room.membership != MessengerMembership.Invited) {
+                    HorizontalDivider(Modifier.padding(start = gutter + 62.dp, end = gutter),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .48f))
+                }
             }
         }
         selection.result?.let { message ->
@@ -1441,17 +1476,17 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
         if (selection.active && inbox != null) {
             InboxSelectionDock(selection, rooms, mode == InboxView.Archive, state, inbox)
         } else if (search == null) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (short) 2.dp else 8.dp)
-                .clip(RoundedCornerShape(27.dp)).background(VxPanel).border(1.dp, VxRaised, RoundedCornerShape(27.dp))
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceAround, verticalAlignment = Alignment.CenterVertically) {
+            HorizontalDivider(color = VxRaised)
+            Row(Modifier.fillMaxWidth().background(VxPanel)
+                .padding(horizontal = gutter, vertical = if (short) 2.dp else 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 VxDockButton("Chats", {
                     inbox?.choose(InboxView.All)
                     inboxScope.launch { list.animateScrollToItem(0) }
                 }, selected = true) { Icon(Icons.Outlined.Email, null) }
                 MessengerCallsButton(state, open, newCallGroup, startDirectCall)
                 VxDockButton("Nearby", nearby) { VxNearbyGlyph() }
-                FilledIconButton(onClick = newChat, modifier = Modifier.size(51.dp),
+                FilledIconButton(onClick = newChat, modifier = Modifier.size(52.dp), shape = RoundedCornerShape(17.dp),
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Ink)) {
                     Icon(Icons.Outlined.Edit, "New conversation")
                 }
@@ -1483,6 +1518,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var shareProfile by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showPins by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
     val room = state.selectedRoom
+    var showSealedStatus by remember(activityRepository,state.userId,room?.id,room?.contactKeyRevision) { mutableStateOf(false) }
     val sealedAvailable = activityRepository != null &&
         state.canOpenSealedTexts(BuildConfig.PRODUCTION_SERVER_URL, DIRECTORY_PIN.isNotBlank())
     var showSealed by remember(activityRepository, state.userId, room?.id, room?.peerId, room?.contactKeyRevision,
@@ -1498,6 +1534,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         state.canSend, room?.peerId, room?.contactKeyRevision, room?.contactKeyChanged) {
         MessengerTextDraftEditor()
     }
+    val chatKeyboard = rememberChatKeyboard(state.userId, state.selectedRoomId, editor) { editor.text = "" }
     val draft = editor.text
     var showFormatting by remember(editor) { mutableStateOf(false) }
     var showSchedule by remember(editor) { mutableStateOf(false) }
@@ -1537,10 +1574,13 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val chatScope = rememberCoroutineScope()
     if (drafts != null && session != null && draftAudience != null) SideEffect {
         drafts.sync(draftAudience, editor, session, defaultTimer, reply = replyTo != null,
-            timerOverride = nextTimer != null, imported = sharedPage != null || packageDraft != null,
+            timerOverride = nextTimer != null, imported = sharedPage != null || packageDraft != null || chatKeyboard.active,
             inheritsAccountTimer = personalTimers?.roomOverride == null)
     }
-    media?.selection?.let { pane -> pane(); return }
+    media?.selection?.let { pane ->
+        CompositionLocalProvider(LocalConversationKeyboard provides chatKeyboard) { pane() }
+        return
+    }
     media?.shares?.let { shares ->
         val replacing = draft.isNotBlank() || (shares.routed != null && room != null && drafts?.has(room) == true)
         SharedTextReview(shares, state, replacing) { text, title ->
@@ -1602,6 +1642,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             !room.isGroup && !room.selfNotes) ({ showProtection = false; showContactCode = true }) else null
         ChatProtectionDialog(room, state.connection == MessengerConnection.Synced, checkCode) { showProtection = false }
     }
+    if (showSealedStatus && activityRepository != null && room != null && account != null && !room.selfNotes) {
+        SealedDeliveryDialog(activityRepository,account,room) { showSealedStatus = false }
+    }
     if (showSealed && sealedAvailable && account != null && room != null) {
         val persistentTimer = if (savingTimer || sharedUnavailable) null else personalTimers?.review(null, sharedTimer)?.selected
         key(activityRepository, account, room.id, room.peerId, room.contactKeyRevision) {
@@ -1642,7 +1685,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
         !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
-            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && !showSealed && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
+            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && !showSealed && !showSealedStatus && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
@@ -1711,7 +1754,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 searching = false
             }
         } else restoredFocus.highlight ?: highlight?.takeIf { resultPosition(it) >= 0 }?.event
-        if (!searching) Row(Modifier.fillMaxWidth().background(Surface)
+        if (!searching) Row(Modifier.fillMaxWidth().background(
+            Brush.horizontalGradient(listOf(VxRaised, Surface, Surface)))
             .padding(horizontal = 4.dp, vertical = if (short) 2.dp else 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = back) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to messages", tint = VxWhite) }
             val alias = room?.privateNickname(inbox?.value?.privateContacts.orEmpty())
@@ -1722,8 +1766,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             val protection = room?.automaticStatus(state.connection == MessengerConnection.Synced)
             Column(Modifier.weight(1f).clickable(enabled = room?.encrypted == true && room.membership == MessengerMembership.Joined,
                 onClickLabel = "Encryption details") { showProtection = true }
-                .padding(start = if (showAvatar) 9.dp else 2.dp)) {
-                Text(heading, color = VxWhite, fontSize = 17.sp, lineHeight = 21.sp,
+                .heightIn(min = 48.dp).padding(start = if (showAvatar) 10.dp else 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
+                Text(heading, color = VxWhite, fontSize = if (compact) 17.sp else 18.sp, lineHeight = 22.sp,
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
                     room?.contactComparison?.requiresCheck == true -> room.contactCheckLabel()
@@ -1759,7 +1804,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         room.peerVerified -> Accent
                         else -> Muted
                     }
-                    Box(Modifier.size(36.dp).background(statusColor.copy(alpha = 0.12f), CircleShape), Alignment.Center) {
+                    Box(Modifier.size(38.dp).background(statusColor.copy(alpha = 0.1f), CircleShape)
+                        .border(1.dp, statusColor.copy(alpha = 0.2f), CircleShape), Alignment.Center) {
                         Icon(if (room.peerVerified && !room.firstContact && !checkNeeded) Icons.Outlined.CheckCircle else Icons.Outlined.Lock,
                             if (room.peerVerified || room.contactComparison.requiresCheck) "Check contact code" else "Verify contact",
                             modifier = Modifier.size(21.dp), tint = statusColor)
@@ -1825,7 +1871,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Scheduled messages") },
                             leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                             onClick = { options = false; showSchedule = true })
-                        if (state.canSend && messengerTransferName(draft) == null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Format text") },
+                        if (state.canSend && !chatKeyboard.active && messengerTransferName(draft) == null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Format text") },
                             leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = VxSky) },
                             onClick = { options = false; showFormatting = true })
                         if (activityRepository != null) HorizontalDivider(color = Muted.copy(alpha = 0.18f))
@@ -1871,7 +1917,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
                             enabled = state.connection == MessengerConnection.Synced && !state.busy,
                             onClick = { options = false; showContactCode = true })
-                    if (sealedAvailable) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Sealed texts") },
+                    if (activityRepository != null && !room.selfNotes && room.encrypted)
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Sealed delivery") },
+                            leadingIcon = { Icon(Icons.Outlined.Lock,null,tint = Accent) },
+                            enabled = !state.busy, onClick = { options = false; showSealedStatus = true })
+                    if (sealedAvailable) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Key log and separate inbox") },
                         leadingIcon = { Icon(Icons.Outlined.Email, null, tint = Accent) },
                         enabled = !state.busy, onClick = { options = false; showSealed = true })
                     if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat safety") },
@@ -1922,10 +1972,13 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         Text(RECOVERED_HISTORY_NOTE, color = Muted, fontSize = 12.sp,
                             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
                     }
+                    val noticeShape = RoundedCornerShape(18.dp)
                     Row(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 6.dp).widthIn(max = 440.dp)
-                        .background(Surface.copy(alpha = 0.9f), RoundedCornerShape(18.dp)).padding(14.dp, 10.dp),
+                        .background(Surface.copy(alpha = 0.96f), noticeShape)
+                        .border(1.dp, VxSky.copy(alpha = 0.14f), noticeShape).padding(12.dp, 10.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (room?.encrypted == true) Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = Accent)
+                        if (room?.encrypted == true) Icon(Icons.Outlined.Lock, null,
+                            Modifier.background(Accent.copy(alpha = 0.1f), CircleShape).padding(7.dp).size(16.dp), tint = Accent)
                         Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(room?.chatProtectionNotice(state.connection == MessengerConnection.Synced)
                                 ?: "This conversation cannot be used for private messages.",
@@ -1948,24 +2001,32 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 val sameDay = previous != null && chatDay(previous.timestampMillis) == chatDay(msg.timestampMillis)
                 val continuation = sameDay && previous.own == msg.own && previous.sender == msg.sender &&
                     msg.timestampMillis - previous.timestampMillis in 0L..180_000L
+                val next = (timeline.getOrNull(position + 1) as? ChatTimelineItem.Live)?.message
+                val continuesBelow = next != null && next.own == msg.own && next.sender == msg.sender &&
+                    next.timestampMillis - msg.timestampMillis in 0L..180_000L &&
+                    chatDay(next.timestampMillis) == chatDay(msg.timestampMillis)
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = if (msg.own) Alignment.End else Alignment.Start) {
                     if (!sameDay && msg.timestampMillis > 0L) {
-                        Surface(color = Surface, shape = CircleShape, modifier = Modifier.align(Alignment.CenterHorizontally)
-                            .padding(vertical = 7.dp)) {
-                            Text(chatDateLabel(msg.timestampMillis), modifier = Modifier.padding(horizontal = 15.dp, vertical = 5.dp),
-                                color = Color(0xFFD4E9F6), fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
+                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            HorizontalDivider(Modifier.weight(1f), color = VxSky.copy(alpha = 0.16f))
+                            Text(chatDateLabel(msg.timestampMillis), modifier = Modifier.background(Surface, CircleShape)
+                                .padding(horizontal = 14.dp, vertical = 5.dp),
+                                color = Muted, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium)
+                            HorizontalDivider(Modifier.weight(1f), color = VxSky.copy(alpha = 0.16f))
                         }
                     } else if (!continuation) Spacer(Modifier.height(5.dp))
                     val shape = RoundedCornerShape(
                         topStart = if (!msg.own && continuation) 6.dp else 21.dp,
                         topEnd = if (msg.own && continuation) 6.dp else 21.dp,
-                        bottomStart = if (msg.own) 21.dp else 6.dp, bottomEnd = if (msg.own) 6.dp else 21.dp)
+                        bottomStart = if (!msg.own && continuesBelow) 6.dp else 21.dp,
+                        bottomEnd = if (msg.own && continuesBelow) 6.dp else 21.dp)
                     val result = if (focusedResult == msg.id)
                         Modifier.testTag("focused_search_result").border(2.dp, Accent, shape) else Modifier
                     val base = if (msg.own) palette.bubble else VxRaised
                     val edge = if (msg.own) Accent else VxSky
-                    val sheen = remember(base, edge) {
-                        androidx.compose.ui.graphics.Brush.linearGradient(listOf(edge.copy(alpha = 0.075f), Color.Transparent))
+                    val sheen = remember(edge, msg.own) {
+                        Brush.verticalGradient(listOf(edge.copy(alpha = if (msg.own) 0.09f else 0.035f), Color.Transparent))
                     }
                     val canAct = actions != null && state.allowsMessageActions(msg)
                     val beginReply: (() -> Unit)? = if (canAct && msg.isReplyTargetAt(System.currentTimeMillis())) {
@@ -1980,8 +2041,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     Surface(color = base, contentColor = VxWhite, shape = shape,
                         modifier = Modifier.padding(start = if (msg.own) 22.dp else 0.dp, end = if (msg.own) 0.dp else 22.dp)
                             .widthIn(max = 410.dp).swipeReply(roomId, msg, beginReply)
-                            .then(result).border(1.dp, edge.copy(alpha = 0.13f), shape)) {
-                        Column(Modifier.background(sheen).padding(horizontal = 13.dp).padding(top = 10.dp, bottom = 6.dp),
+                            .then(result).border(1.dp, edge.copy(alpha = if (msg.own) 0.14f else 0.08f), shape)) {
+                        Column(Modifier.background(sheen).padding(horizontal = 14.dp).padding(top = 11.dp, bottom = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             if (room?.isGroup == true) Text(if (msg.own) "You" else msg.sender,
                                 color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -1989,9 +2050,12 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 Text("Mentioned you", color = Accent, fontSize = 12.sp)
                             msg.replyToId?.let { id ->
                                 val summary = remember(id, state.messages) { replySummary(state.messages.firstOrNull { it.id == id }) }
-                                Text("Reply to $summary", color = Accent, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 4.dp)
-                                        .background(Ink.copy(alpha = 0.42f), RoundedCornerShape(10.dp)).padding(10.dp, 7.dp))
+                                Row(Modifier.padding(bottom = 4.dp).height(IntrinsicSize.Min)
+                                    .clip(RoundedCornerShape(4.dp, 12.dp, 12.dp, 4.dp)).background(Ink.copy(alpha = 0.45f))) {
+                                    Spacer(Modifier.width(3.dp).fillMaxHeight().background(Accent))
+                                    Text("Reply to $summary", color = Accent, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(10.dp, 7.dp))
+                                }
                             }
                             val attachment = msg.attachment
                             val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
@@ -2048,11 +2112,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 val caption = messageCaption(msg, readers, room?.isGroup == true)
                                 val captionTint = when {
                                     msg.delivery == MessengerDelivery.Failed -> Color(0xFFFFB9BC)
-                                    msg.own -> Color(0xFFD2EBEA)
-                                    else -> Color(0xFFB5C9E2)
+                                    msg.own -> Color(0xFFD4EAFA)
+                                    else -> Muted
                                 }
-                                if (msg.automaticProtected) Icon(Icons.Outlined.Lock, "Automatically encrypted",
-                                    Modifier.padding(end = 4.dp).size(12.dp), tint = captionTint)
+                                if (msg.automaticProtected) Icon(Icons.Outlined.Lock, if (msg.sealedDelivery) "Sealed delivery" else "Automatically encrypted",
+                                    Modifier.padding(end = 4.dp).size(14.dp), tint = if (msg.sealedDelivery) Accent else captionTint)
                                 Column(Modifier.weight(1f, fill = false), horizontalAlignment = Alignment.End) {
                                     if (msg.forwarded || msg.edited) Text(when {
                                         msg.forwarded && msg.edited -> "Forwarded · Edited"
@@ -2061,7 +2125,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                     }, color = captionTint, fontSize = 11.sp, lineHeight = 15.sp)
                                     if (room?.isGroup == true && msg.own && account != null && msg.delivery == MessengerDelivery.Sent)
                                         GroupReceiptCaption(account, room, msg, activity, sharing?.read == true, caption, captionTint)
-                                    else Text(caption, fontSize = 11.sp, lineHeight = 15.sp, color = captionTint)
+                                    else Text(caption, fontSize = 12.sp, lineHeight = 16.sp, color = captionTint)
                                 }
                                 val safety = activityRepository != null && !state.busy &&
                                     msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)
@@ -2152,13 +2216,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 PreviewComposer(link, sharedPage?.takeIf { it.first == draft }?.second, preview) { preview = it }
             }
             if (room?.isGroup == true) GroupMentionSuggestions(room, account, draft) { editor.text = it }
-            Row(Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-                .padding(horizontal = if (compact) 6.dp else 10.dp, vertical = if (short) 5.dp else 10.dp),
+            val composerShape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
+            Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(VxRaised, Surface)), composerShape)
+                .padding(horizontal = if (compact) 6.dp else 12.dp, vertical = if (short) 5.dp else 10.dp),
                 verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (media != null) IconButton(onClick = media.attach, enabled = !state.busy && !media.transferring && replyTo == null,
                     modifier = Modifier.padding(bottom = 4.dp).size(48.dp),
-                    colors = IconButtonDefaults.iconButtonColors(containerColor = Color(0xFF243650),
-                        contentColor = Color(0xFFC9E4FA))) {
+                    colors = IconButtonDefaults.iconButtonColors(containerColor = Accent.copy(alpha = 0.12f),
+                        contentColor = Accent)) {
                     Icon(Icons.Outlined.Add, "Attach media or file", Modifier.size(25.dp))
                 }
                 val draftPackage = remember(draft) { messengerTransferName(draft) }
@@ -2168,20 +2233,23 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     TextButton(onClick = { editor.text = ""; sharedPage = null }) { Text("Remove package") }
                 } else key(editor) {
                     CompositionLocalProvider(androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides null) {
-                        OutlinedTextField(draft, {
+                        val changeText: (String) -> Unit = {
                             if (it != editor.text && it.encodeToByteArray().size <= 4096) {
                                 editor.text = it
                                 if (it.isEmpty()) sharedPage = null
                                 lastEditAt = if (it.isBlank()) 0L else android.os.SystemClock.elapsedRealtime()
                             }
-                        }, placeholder = { Text("Write a message", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        }
+                        SecureComposer(chatKeyboard, draft, changeText, Modifier.weight(1f)) {
+                        OutlinedTextField(draft, changeText, placeholder = { Text("Write a message", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = VxWhite, unfocusedTextColor = VxWhite,
                                 focusedContainerColor = Ink, unfocusedContainerColor = Ink, cursorColor = Accent,
-                                focusedBorderColor = Accent.copy(alpha = 0.65f), unfocusedBorderColor = Color(0xFF2C405C),
+                                focusedBorderColor = Accent.copy(alpha = 0.8f), unfocusedBorderColor = VxSky.copy(alpha = 0.2f),
                                 focusedPlaceholderColor = Muted, unfocusedPlaceholderColor = Muted),
                             modifier = Modifier.weight(1f), shape = RoundedCornerShape(26.dp),
                             maxLines = if (short || fontScale > 1.3f) 2 else 5)
+                        }
                     }
                 }
                 FilledIconButton(onClick = {
@@ -2192,6 +2260,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     val target = replyTo
                     val overrideAtSend = nextTimer
                     val accepted = {
+                        if (draftPackage == null) chatKeyboard.sent()
                         if (draftPackage == null && nextTimer === overrideAtSend) nextTimer = null
                         if (editor.revision === sent && replyTo == target) {
                             sent.clear(); replyTo = null; sharedPage = null; lastEditAt = 0L
@@ -2208,7 +2277,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     ((replyTo == null && (draftPackage != null || effectiveTimer?.duration == null)) ||
                         state.connection == MessengerConnection.Synced),
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Ink,
-                        disabledContainerColor = Color(0xFF254B55), disabledContentColor = Color(0xFF94BDCE)),
+                        disabledContainerColor = Muted.copy(alpha = 0.12f), disabledContentColor = VxDisabled),
                     modifier = Modifier.padding(bottom = 2.dp).size(52.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.Send, "Send message", Modifier.size(23.dp))
                 }
@@ -2226,7 +2295,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         showPins = false
         goToPinnedMessage(index)
     }
-    if (showFormatting && state.canSend) ChatFormattingDialog(draft, close = { showFormatting = false }) {
+    if (showFormatting && state.canSend && !chatKeyboard.active) ChatFormattingDialog(draft, close = { showFormatting = false }) {
         editor.text = it
         if (it.isEmpty()) sharedPage = null
         showFormatting = false
@@ -2244,7 +2313,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     }
     if (polls != null && showPoll && room?.isGroup == true) NewMessengerPollDialog(close = { showPoll = false }, create = polls.create)
     if (actions != null) {
-        state.messages.find { it.id == editId }?.let { ChatEditDialog(it, actions) { editId = null } }
+        state.messages.find { it.id == editId }?.let { ChatEditDialog(it, actions, chatKeyboard) { editId = null } }
         state.messages.find { it.id == forwardId }?.let { message ->
             ChatForwardDialog(message, state.rooms.filter { it.isForwardDestination(room?.id) }, actions) { forwardId = null }
         }
@@ -2326,8 +2395,14 @@ private fun groupSummary(room: MessengerRoom): String {
 
 @Composable
 private fun VxInboxHeading(title: String) {
-    Text(title, Modifier.padding(start = 19.dp, top = 10.dp, bottom = 7.dp),
-        style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Muted)
+    val screen = androidx.compose.ui.platform.LocalConfiguration.current
+    val gutter = if (screen.screenWidthDp < 360 || screen.fontScale > 1.25f) 14.dp else 20.dp
+    Row(Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 12.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+            letterSpacing = .15.sp, color = Muted)
+        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
+    }
 }
 
 @Composable
@@ -2339,20 +2414,18 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
     val warning = !room.encrypted || (!room.isGroup && !room.selfNotes &&
         (room.contactComparison.requiresCheck || room.contactKeyChanged || room.contactComparison == ContactComparison.Changed))
     val verified = !warning && !invited && !room.isGroup && !room.selfNotes && room.peerVerified && !room.firstContact
-    val shape = RoundedCornerShape(if (featured) 24.dp else 20.dp)
+    val shape = RoundedCornerShape(if (featured || invited) 20.dp else 16.dp)
     val hasDraft = !warning && LocalTextDrafts.current?.has(room, state.verification?.userId) == true
     val canChoose = inbox != null && inbox.owner == state.userId && room.membership == MessengerMembership.Joined
     val chosen = canChoose && room.id in selection.ids.orEmpty()
     val panel = when {
-        chosen -> Modifier.background(Brush.horizontalGradient(listOf(Color(0xFF24566A), Color(0xFF18324A))))
-            .vxContours().border(1.5.dp, Accent, shape)
-        featured -> Modifier.background(Brush.horizontalGradient(listOf(Color(0xFF1B414F), Color(0xFF182E40))))
-            .vxContours().border(1.dp, Accent.copy(alpha=.22f), shape)
-        invited -> Modifier.background(VxPanel).border(1.dp, VxSky.copy(alpha=.4f), shape)
-        room.unread -> Modifier.background(Color(0xFF192B40))
-        else -> Modifier.background(VxPanel)
+        chosen -> Modifier.background(VxPanel).background(Accent.copy(alpha = .13f)).border(1.5.dp, Accent, shape)
+        featured -> Modifier.background(VxPanel).background(Brush.linearGradient(
+            listOf(Accent.copy(alpha = .11f), Color.Transparent))).border(1.dp, Accent.copy(alpha = .18f), shape)
+        invited -> Modifier.background(VxPanel).border(1.dp, VxSky.copy(alpha = .28f), shape)
+        else -> Modifier
     }
-    Column(modifier.clip(shape).then(panel)) {
+    Column(modifier.padding(vertical = if (invited) 5.dp else 0.dp).clip(shape).then(panel)) {
         val rowAction = when {
             selection.active -> Modifier.semantics { if (canChoose) selected = chosen }
                 .clickable(enabled = canChoose && !selection.running, role = Role.Checkbox) { selection.toggle(room.id) }
@@ -2360,32 +2433,27 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
                 onLongClick = { selection.toggle(room.id) })
             else -> Modifier.clickable { open(room.id) }
         }
-        Row(Modifier.fillMaxWidth().then(rowAction)
-            .padding(start = 12.dp, end = 1.dp, top = if (featured) 19.dp else 12.dp, bottom = if (featured) 19.dp else 12.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+        Row(Modifier.fillMaxWidth().then(rowAction).heightIn(min = if (featured) 96.dp else 78.dp)
+            .padding(start = 12.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             Box {
-                VxAvatar(alias ?: room.title, room.id, if (featured) 54.dp else 47.dp,
+                VxAvatar(alias ?: room.title, room.id, if (featured) 52.dp else 50.dp,
                     group = room.isGroup, notes = room.selfNotes)
-                if (room.unread) Box(Modifier.align(Alignment.TopEnd).size(14.dp).clip(CircleShape)
-                    .background(Accent).border(2.dp, VxPanel, CircleShape).semantics { contentDescription = "Unread" })
+                if (room.unread) Box(Modifier.align(Alignment.TopEnd).size(15.dp).clip(CircleShape)
+                    .background(Accent).border(2.dp, if (featured || chosen) VxPanel else Ink, CircleShape)
+                    .semantics { contentDescription = "Unread" })
             }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f).padding(end = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(alias ?: room.title, modifier = Modifier.weight(1f, fill = false),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, color = VxWhite,
-                            fontWeight = if (room.unread || featured) FontWeight.Bold else FontWeight.SemiBold,
-                            fontSize = if (featured) 18.sp else 16.sp)
-                        if (verified) Icon(Icons.Outlined.CheckCircle, "Contact verified", Modifier.size(15.dp), tint = Accent)
-                        else if (room.automaticReady && !warning && !invited && room.peerVerified)
-                            Icon(Icons.Outlined.Lock, "Automatic encryption ready", Modifier.size(15.dp), tint = Accent)
-                    }
-                    if (recent != null) Text(inboxTimeLabel(recent.time, System.currentTimeMillis()),
-                        modifier = Modifier.widthIn(max = 72.dp), color = if (room.unread) Accent else Muted,
-                        fontWeight = if (room.unread) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                    Text(alias ?: room.title, modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = VxWhite,
+                        fontWeight = if (room.unread) FontWeight.Bold else FontWeight.SemiBold,
+                        fontSize = if (featured) 18.sp else 17.sp, lineHeight = 22.sp, letterSpacing = (-.2).sp)
+                    if (verified) Icon(Icons.Outlined.CheckCircle, "Contact verified", Modifier.size(16.dp), tint = Accent)
+                    else if (room.automaticReady && !warning && !invited && room.peerVerified)
+                        Icon(Icons.Outlined.Lock, "Automatic encryption ready", Modifier.size(15.dp), tint = VxDisabled)
                 }
                 if (hasDraft) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Icon(Icons.Outlined.Edit, null, Modifier.size(14.dp), tint = VxSky)
@@ -2405,22 +2473,29 @@ private fun VxRoomPanel(room: MessengerRoom, recent: InboxRecent?, contacts: Map
                     warning || verified || room.firstContact -> room.contactCheckLabel()
                     else -> "Checking contact keys"
                 }, color = when {
-                    warning -> Color(0xFFFFABAB)
+                    warning -> MaterialTheme.colorScheme.error
                     invited -> VxSky
-                    room.unread -> Accent
+                    room.unread -> VxWhite
                     else -> Muted
-                }, fontSize = 13.sp, lineHeight = 17.sp)
+                }, fontSize = 14.sp, lineHeight = 19.sp)
             }
-            if (selection.active) {
-                Box(Modifier.size(48.dp), Alignment.Center) {
-                    if (chosen) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(26.dp), tint = Accent)
-                    else if (canChoose) Box(Modifier.size(22.dp).border(1.5.dp, VxMuted, CircleShape))
-                }
-            } else if (inbox != null && room.membership == MessengerMembership.Joined) {
-                RoomInboxMenu(room, inbox)
-            } else if (!room.encrypted && invited) {
-                TextButton(onClick = { decline(room.id) }, enabled = !state.busy) { Text("Decline") }
-            } else Spacer(Modifier.width(2.dp))
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                if (recent != null) Text(inboxTimeLabel(recent.time, System.currentTimeMillis()),
+                    modifier = Modifier.widthIn(max = 74.dp).padding(horizontal = 4.dp),
+                    color = if (room.unread) Accent else VxDisabled,
+                    fontWeight = if (room.unread) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                if (selection.active) {
+                    Box(Modifier.size(48.dp), Alignment.Center) {
+                        if (chosen) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(26.dp), tint = Accent)
+                        else if (canChoose) Box(Modifier.size(22.dp).border(1.5.dp, VxMuted, CircleShape))
+                    }
+                } else if (inbox != null && room.membership == MessengerMembership.Joined) {
+                    RoomInboxMenu(room, inbox)
+                } else if (!room.encrypted && invited) {
+                    TextButton(onClick = { decline(room.id) }, enabled = !state.busy) { Text("Decline") }
+                } else Spacer(Modifier.width(2.dp))
+            }
         }
         if (inbox != null && invited && !selection.active) {
             // Reviewing a request must never trigger the navigation or acceptance gesture above.
@@ -2463,62 +2538,103 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
         securePolicy = SecureFlagPolicy.SecureOn)) {
         CompositionLocalProvider(LocalContentColor provides VxWhite) {
-            Column(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.fillMaxSize().background(Ink).safeDrawingPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.widthIn(max = 660.dp).fillMaxWidth().heightIn(min = 60.dp)
+                    .padding(start = 4.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Done") }
-                    Text("Your Vellivex ID", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    TextButton(onClick = signOut) { Text("Sign out", color = VxCoral) }
+                    Text("Your Vellivex ID", Modifier.weight(1f).padding(horizontal = 6.dp),
+                        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = signOut, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Sign out", color = VxCoral)
+                    }
                 }
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                HorizontalDivider(color = VxMuted.copy(alpha = .13f))
+                Column(Modifier.weight(1f).widthIn(max = 660.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                        .background(Brush.linearGradient(listOf(Color(0xFF204053), VxPanel, Color(0xFF1B3048))))
-                        .vxContours().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Image(qr, "QR code for your public contact ID", Modifier.size(180.dp)
-                            .clip(RoundedCornerShape(16.dp)).background(Color.White).padding(8.dp),
-                            filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
-                        Text(userId, textAlign = TextAlign.Center, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                        Button(onClick = {
-                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, invitation)
-                            }, "Share your Vellivex ID"))
-                        }) {
-                            Icon(Icons.Outlined.Share, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Share invitation")
+                        .background(Brush.linearGradient(listOf(Color(0xFF173753), VxPanel)))
+                        .border(1.dp, VxBlue.copy(alpha = .18f), RoundedCornerShape(24.dp))
+                        .padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        val contactCode: @Composable () -> Unit = {
+                            Image(qr, "QR code for your public contact ID", Modifier.size(166.dp)
+                                .clip(RoundedCornerShape(15.dp)).background(Color.White).padding(9.dp),
+                                filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
+                        }
+                        val shareId: @Composable () -> Unit = {
+                            Text(userId, textAlign = TextAlign.Center, fontSize = 14.sp,
+                                lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+                            Button(onClick = {
+                                context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, invitation)
+                                }, "Share your Vellivex ID"))
+                            }, modifier = Modifier.heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
+                                Icon(Icons.Outlined.Share, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Share invitation", textAlign = TextAlign.Center)
+                            }
+                        }
+                        val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                            if (maxWidth >= 386.dp && fontScale <= 1.20f) {
+                                Row(verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                                    contactCode()
+                                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(14.dp)) { shareId() }
+                                }
+                            } else {
+                                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    contactCode()
+                                    shareId()
+                                }
+                            }
                         }
                         Text("Your invitation contains your contact ID. Your email and encryption keys stay private.",
-                            color = VxWhite, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center)
+                            color = VxMuted, fontSize = 13.sp, lineHeight = 19.sp, textAlign = TextAlign.Center)
                     }
-                    if (recoveryReady) key(userId) { ContactDirectoryEntry(userId, safetyRepository) }
-                    if (recoveryReady) LocalInbox.current?.let { LocalProfileButton(it) }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
-                        VxProfileTile("App Lock", VxBlue, Modifier.weight(1f), openAppLock) { Icon(Icons.Outlined.Lock, null) }
+                    if (recoveryReady) {
+                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            key(userId) { ContactDirectoryEntry(userId, safetyRepository) }
+                            LocalInbox.current?.let { LocalProfileButton(it) }
+                        }
+                    }
+                    VxProfileHeading("Privacy and storage")
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(VxPanel)) {
+                        VxProfileTile("App Lock", VxBlue, Modifier.fillMaxWidth(), openAppLock) {
+                            Icon(Icons.Outlined.Lock, null)
+                        }
                         if (recoveryReady) {
-                            VxProfileTile("Media and storage", VxSky, Modifier.weight(1f), mediaSettings) {
+                            VxProfileTile("Hardened tools", VxBlue, Modifier.fillMaxWidth(), tools) {
+                                Icon(Icons.Outlined.Star, null)
+                            }
+                            VxProfileTile("Media and storage", VxSky, Modifier.fillMaxWidth(), mediaSettings) {
                                 Icon(Icons.Outlined.Settings, null)
                             }
-                        } else VxProfileTile("Set up recovery", VxSky, Modifier.weight(1f), setupRecovery) {
+                            VxProfileTile("Chat backups", VxSky, Modifier.fillMaxWidth(), history) {
+                                Icon(Icons.Outlined.Email, null)
+                            }
+                        } else VxProfileTile("Set up recovery", VxSky, Modifier.fillMaxWidth(), setupRecovery) {
                             Icon(Icons.Outlined.CheckCircle, null)
                         }
                     }
                     if (recoveryReady) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(IntrinsicSize.Min)) {
-                            VxProfileTile("Chat backups", Color(0xFFFFBE99), Modifier.weight(1f), history) {
-                                Icon(Icons.Outlined.Email, null)
-                            }
-                            VxProfileTile("Hardened tools", Color(0xFF8FC9FF), Modifier.weight(1f), tools) {
-                                Icon(Icons.Outlined.Star, null)
-                            }
-                        }
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(VxPanel).padding(18.dp),
+                        VxProfileHeading("Recovery and safety")
+                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(VxPanel).padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Recovery is set up", color = Accent, fontWeight = FontWeight.SemiBold)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = VxBlue)
+                                Text("Recovery is set up", color = VxWhite, fontWeight = FontWeight.SemiBold)
+                            }
                             Text("Keep your saved key somewhere private. $RECOVERED_HISTORY_NOTE",
-                                color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
+                                color = Muted, fontSize = 14.sp, lineHeight = 21.sp)
+                            HorizontalDivider(color = VxMuted.copy(alpha = .12f))
                             MessengerSafetySettings(userId, safetyRepository)
                         }
                         val alertStatus = when {
@@ -2527,19 +2643,29 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
                             alertsRunning -> "Background alerts are on"
                             else -> "Background alerts are paused"
                         }
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(VxPanel).padding(18.dp),
+                        VxProfileHeading("Notifications")
+                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(VxPanel).padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(alertStatus, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            Text(alertStatus, fontWeight = FontWeight.SemiBold, fontSize = 17.sp,
+                                color = if (alertsRequested && !alertsAllowed) VxCoral else VxWhite)
                             Text("Alerts say “New Vellivex message”. Android controls sound, banners and lock-screen display. Reopen Messenger after force-stopping it.",
-                                color = Muted, fontSize = 13.sp, lineHeight = 20.sp)
-                            Text("Enable background alerts to ring for incoming calls while Messenger is in the background.", fontSize = 13.sp)
-                            OutlinedButton(onClick = toggleAlerts) { Text(if (alertsRequested) "Stop background alerts" else "Enable background alerts") }
+                                color = Muted, fontSize = 14.sp, lineHeight = 21.sp)
+                            Text("Enable background alerts to ring for incoming calls while Messenger is in the background.",
+                                fontSize = 14.sp, lineHeight = 21.sp)
+                            OutlinedButton(onClick = toggleAlerts, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                Text(if (alertsRequested) "Stop background alerts" else "Enable background alerts",
+                                    textAlign = TextAlign.Center)
+                            }
+                            HorizontalDivider(color = VxMuted.copy(alpha = .12f))
                             MessengerNotificationOptions()
                             MessengerAlertReadiness(alertsRequested, alertsRunning)
                         }
                         MessengerUpdateCard(updateCheck)
                     }
-                    TextButton(onClick = deleteAccount) { Text("Delete account", color = VxCoral) }
+                    HorizontalDivider(color = VxMuted.copy(alpha = .12f))
+                    TextButton(onClick = deleteAccount, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Delete account", color = VxCoral)
+                    }
                     Text("Vellivex Messenger ${BuildConfig.VERSION_NAME}\nFree core messaging", color = Muted,
                         fontSize = 12.sp, textAlign = TextAlign.Center)
                 }
@@ -2549,14 +2675,22 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
 }
 
 @Composable
+private fun VxProfileHeading(title: String) {
+    Text(title, Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp).semantics {
+        this[androidx.compose.ui.semantics.SemanticsProperties.Heading] = Unit
+    }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = VxBlue)
+}
+
+@Composable
 private fun VxProfileTile(title: String, tint: Color, modifier: Modifier, action: () -> Unit, icon: @Composable () -> Unit) {
-    Column(modifier.fillMaxHeight().clip(RoundedCornerShape(19.dp)).background(VxPanel)
-        .clickable(role = Role.Button, onClick = action).padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(11.dp)) {
-        Box(Modifier.size(40.dp).clip(RoundedCornerShape(13.dp)).background(tint.copy(alpha=.13f)), Alignment.Center) {
+    Row(modifier.clickable(role = Role.Button, onClick = action).heightIn(min = 64.dp)
+        .padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.size(40.dp).clip(RoundedCornerShape(13.dp)).background(tint.copy(alpha = .12f)), Alignment.Center) {
             CompositionLocalProvider(LocalContentColor provides tint, content = icon)
         }
-        Text(title, style = MaterialTheme.typography.titleSmall, color = VxWhite)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = VxWhite)
+        Text("›", Modifier.clearAndSetSemantics {}, color = VxMuted, fontSize = 25.sp)
     }
 }
 

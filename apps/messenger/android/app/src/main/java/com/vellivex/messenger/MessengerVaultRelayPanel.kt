@@ -1,7 +1,6 @@
 package com.vellivex.messenger
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -9,6 +8,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
@@ -21,11 +21,26 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+
+internal fun readVaultTransfer(stream: InputStream): String {
+    val packet = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    while (true) {
+        val n = stream.read(buf)
+        if (n < 0) break
+        require(n > 0 && packet.size() + n <= MessengerVVault.MAX_INPUT)
+        packet.write(buf, 0, n)
+    }
+    return packet.toByteArray().decodeToString(throwOnInvalidSequence = true).also(MessengerVVault::validate)
+}
 
 @Composable
-internal fun MessengerVaultRelayPanel(relay: Boolean, onBack: () -> Unit, onUsePackage: (String) -> Unit,
-    initialPackage: String? = null) {
-    val resolver = LocalContext.current.contentResolver
+internal fun MessengerVaultRelayPanel(userId: String, relay: Boolean, onBack: () -> Unit, onUsePackage: (String) -> Unit,
+    initialPackage: String? = null, canUse: () -> Boolean, fileNotice: String = "", clearFileNotice: () -> Unit = {}) {
+    val context = LocalContext.current
+    val files = (LocalActivity.current as? MainActivity)?.toolFilePickers
+    val tool = if (relay) HardenedTool.Relay else HardenedTool.Vault
     val scope = rememberCoroutineScope()
     var decrypt by remember { mutableStateOf(!relay && initialPackage != null) }
     var input by remember { mutableStateOf(initialPackage.orEmpty()) }
@@ -34,10 +49,8 @@ internal fun MessengerVaultRelayPanel(relay: Boolean, onBack: () -> Unit, onUseP
     var status by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var generation by remember { mutableLongStateOf(0L) }
-    // Only ciphertext may cross the document picker. All secrets stay in unsaved UI state.
-    var export by remember { mutableStateOf<String?>(null) }
     fun reset() { generation++; input = ""; passphrase = ""; output = ""; status = ""; busy = false }
-    fun invalidate() { generation++; output = ""; status = "" }
+    fun invalidate() { generation++; output = ""; status = ""; clearFileNotice() }
 
     LifecycleStartEffect(Unit) { onStopOrDispose { reset() } }
     LaunchedEffect(generation) {
@@ -47,47 +60,32 @@ internal fun MessengerVaultRelayPanel(relay: Boolean, onBack: () -> Unit, onUseP
             status = "Cleared after two minutes of inactivity."
         }
     }
-    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        val ciphertext = export
-        export = null
-        if (uri?.scheme == "content" && ciphertext != null) scope.launch {
+    val returned = files?.state?.result
+    LaunchedEffect(returned) {
+        val item = returned ?: return@LaunchedEffect
+        if (item.request.owner != userId || item.request.tool != tool || item.request.export != null ||
+            !canUse() || files?.state?.take(item) != true) return@LaunchedEffect
+        val uri = item.uri ?: return@LaunchedEffect
+        reset()
+        decrypt = !relay
+        val id = generation
+        busy = true
+        // Consuming the result above removes it from composition. Keep the import scoped to this panel.
+        scope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    checkNotNull(resolver.openOutputStream(uri, "wt")).bufferedWriter(Charsets.UTF_8).use { it.write(ciphertext) }
+                val text = withContext(Dispatchers.IO) {
+                    require(isExternalToolDocument(context, uri))
+                    checkNotNull(context.contentResolver.openInputStream(uri)).use(::readVaultTransfer)
                 }
-                status = "Encrypted file saved."
+                if (generation == id && canUse()) { input = text; busy = false; generation++ }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { status = "Couldn’t save the encrypted file." }
-        }
-    }
-    val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri?.scheme == "content") {
-            reset()
-            val id = generation
-            busy = true
-            scope.launch {
-                try {
-                    val text = withContext(Dispatchers.IO) {
-                        checkNotNull(resolver.openInputStream(uri)).use { stream ->
-                            val packet = ByteArrayOutputStream()
-                            val buf = ByteArray(8192)
-                            while (true) {
-                                val n = stream.read(buf)
-                                if (n < 0) break
-                                require(packet.size() + n <= MessengerVVault.MAX_INPUT)
-                                packet.write(buf, 0, n)
-                            }
-                            packet.toByteArray().decodeToString(throwOnInvalidSequence = true).also(MessengerVVault::validate)
-                        }
-                    }
-                    if (generation == id) { input = text; generation++ }
-                } catch (e: CancellationException) { throw e }
-                catch (_: Exception) { if (generation == id) status = "Choose a valid VVault file." }
-                finally { if (generation == id || generation == id + 1) busy = false }
-            }
+            catch (_: Exception) { if (generation == id) status = "Choose a valid VVault file." }
+            finally { if (generation == id) busy = false }
         }
     }
     fun process() {
+        if (!canUse() || busy) return
+        clearFileNotice()
         val source = input
         val secret = passphrase
         val id = ++generation
@@ -104,7 +102,7 @@ internal fun MessengerVaultRelayPanel(relay: Boolean, onBack: () -> Unit, onUseP
                         else -> MessengerVVault.encrypt(source, secret)
                     }
                 }
-                if (generation == id) {
+                if (generation == id && canUse()) {
                     output = result
                     passphrase = ""
                     input = ""
@@ -129,17 +127,28 @@ internal fun MessengerVaultRelayPanel(relay: Boolean, onBack: () -> Unit, onUseP
                 FilterChip(selected = decrypt, enabled = !busy, onClick = { if (!decrypt) { reset(); decrypt = true } },
                     label = { Text("Decrypt") })
             }
-            if (relay || decrypt) TextButton(onClick = { load.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Open encrypted file") }
-            OutlinedTextField(input, { value ->
-                if (value.length <= (if (relay || decrypt) MessengerVVault.MAX_INPUT else MessengerVVault.MAX_PLAINTEXT)) {
-                    input = value; invalidate()
-                }
-            }, label = { Text(if (relay || decrypt) "Encrypted package" else "Message") },
-                enabled = !busy, maxLines = 4, modifier = Modifier.fillMaxWidth())
-            if (!relay) OutlinedTextField(passphrase, { if (it.length <= 1024) { passphrase = it; invalidate() } },
-                visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                label = { Text("Passphrase") }, supportingText = if (!decrypt) { { Text("Use at least 14 characters. Share the passphrase separately.") } } else null,
-                enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
+            if (fileNotice.isNotEmpty()) Text(fileNotice)
+            if (relay || decrypt) TextButton(onClick = {
+                if (canUse()) try {
+                    clearFileNotice()
+                    checkNotNull(files).pick(userId, tool, arrayOf("*/*"))
+                } catch (_: RuntimeException) { status = "Couldn’t open the file picker." }
+            }, enabled = !busy) { Text("Open encrypted file") }
+            CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                OutlinedTextField(input, { value ->
+                    if (value.length <= (if (relay || decrypt) MessengerVVault.MAX_INPUT else MessengerVVault.MAX_PLAINTEXT)) {
+                        input = value; invalidate()
+                    }
+                }, label = { Text(if (relay || decrypt) "Encrypted package" else "Message") },
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                    enabled = !busy, maxLines = 4, modifier = Modifier.fillMaxWidth())
+                if (!relay && !secureSecretField("Passphrase", passphrase, { passphrase = it; invalidate() }, !busy, 1024))
+                OutlinedTextField(passphrase, { if (it.length <= 1024) { passphrase = it; invalidate() } },
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    label = { Text("Passphrase") }, supportingText = if (!decrypt) { { Text("Use at least 14 characters. Share the passphrase separately.") } } else null,
+                    enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
+            }
             Button(onClick = ::process, enabled = !busy && input.isNotEmpty() && (relay || decrypt || passphrase.length >= 14)) {
                 Text(when { busy -> "Working…"; relay -> "Check package"; decrypt -> "Decrypt message"; else -> "Encrypt message" })
             }
@@ -149,12 +158,17 @@ internal fun MessengerVaultRelayPanel(relay: Boolean, onBack: () -> Unit, onUseP
                     SelectionContainer { Text(output) }
                 } else {
                     Text(if (relay) "VVault package format checked." else "Message encrypted.")
-                    if (MessengerVVault.isChatPackage(output)) Button(onClick = { onUsePackage(output) }) { Text("Use in chat") }
+                    if (MessengerVVault.isChatPackage(output)) Button(onClick = { if (canUse()) onUsePackage(output) }) { Text("Use in chat") }
                     else Text("This package is too large for a chat message. Save it and send it as an attachment.")
-                    OutlinedButton(onClick = { export = output; save.launch("message.vvault") }) { Text("Save encrypted file") }
+                    OutlinedButton(onClick = {
+                        if (canUse()) try {
+                            clearFileNotice()
+                            checkNotNull(files).exportVault(userId, tool, output)
+                        } catch (_: Exception) { status = "Couldn’t save the encrypted file." }
+                    }) { Text("Save encrypted file") }
                 }
             }
             if (status.isNotEmpty()) Text(status)
-            TextButton(onClick = { reset(); export = null }) { Text("Clear") }
+            TextButton(onClick = { reset(); clearFileNotice() }) { Text("Clear") }
         } }, confirmButton = { TextButton(onClick = onBack) { Text("Back") } })
 }

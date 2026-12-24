@@ -21,6 +21,8 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,9 +31,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -175,19 +179,27 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
     var original by remember(inbox) { mutableStateOf<String?>(null) }
     val local = inbox.value
     val requests = state.rooms.count { it.membership == MessengerMembership.Invited }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+    val display = LocalConfiguration.current
+    val gutter = if (display.screenWidthDp < 360 || display.fontScale > 1.25f) 14.dp else 20.dp
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = gutter),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         val chips = FilterChipDefaults.filterChipColors(
-            containerColor = VxRaised, labelColor = VxMuted, selectedContainerColor = VxBlue,
-            selectedLabelColor = VxInk,
+            containerColor = VxPanel, labelColor = VxMuted, selectedContainerColor = VxBlue.copy(alpha = .16f),
+            selectedLabelColor = VxBlue,
         )
         for (mode in InboxView.entries.filter { it != InboxView.Custom }) {
-            FilterChip(selected = mode == inbox.view, shape = CircleShape, colors = chips, border = null, onClick = { inbox.choose(mode) },
-                label = { Text(if (mode == InboxView.Requests && requests > 0) "Requests · $requests" else mode.title) })
+            val active = mode == inbox.view
+            FilterChip(selected = active, shape = CircleShape, colors = chips, border = null,
+                onClick = { inbox.choose(mode) },
+                label = { Text(if (mode == InboxView.Requests && requests > 0) "Requests · $requests" else mode.title,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium) })
         }
+        if (!local?.folderOrder.isNullOrEmpty())
+            VerticalDivider(Modifier.height(20.dp), color = MaterialTheme.colorScheme.outlineVariant)
         local?.folderOrder?.forEach { name ->
             FilterChip(selected = inbox.selectedFolder == name, shape = CircleShape, colors = chips, border = null, label = {
-                Text(if (name.equals(InboxView.Requests.title, ignoreCase = true)) "Folder · $name" else name)
+                Text(if (name.equals(InboxView.Requests.title, ignoreCase = true)) "Folder · $name" else name,
+                    fontWeight = if (inbox.selectedFolder == name) FontWeight.Bold else FontWeight.Medium)
             },
                 onClick = { inbox.choose(InboxView.Custom, name) })
         }
@@ -198,18 +210,19 @@ internal fun InboxFilters(state: MessengerState, inbox: InboxController) {
         TextButton(enabled = local != null && !inbox.writing, onClick = { original = null; editing = true }) { Text("New folder") }
     }
     if (inbox.view == InboxView.Requests) {
-        Row(Modifier.fillMaxWidth().toggleable(
+        Row(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 6.dp)
+            .clip(MaterialTheme.shapes.medium).background(VxPanel).toggleable(
             value = local?.separateRequests == true,
             enabled = local != null && !inbox.writing,
             role = Role.Switch,
             onValueChange = { separate ->
                 if (local != null && inbox.value === local) inbox.save(local.copy(separateRequests = separate)) {}
             },
-        ).padding(horizontal = 18.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+        ).padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text("Keep requests separate", style = MaterialTheme.typography.titleSmall)
                 Text("Show invitations only here on this phone. Your existing chats stay where they are.",
-                    style = MaterialTheme.typography.bodySmall)
+                    style = MaterialTheme.typography.bodySmall, color = VxMuted)
                 if (inbox.failure) Text("Could not save this setting.", color = MaterialTheme.colorScheme.error)
             }
             Switch(checked = local?.separateRequests == true, onCheckedChange = null,
@@ -441,8 +454,9 @@ internal fun RoomInboxMenu(room: MessengerRoom, inbox: InboxController) {
     Box {
         IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp).semantics {
             contentDescription = "Conversation options for ${room.title}"
-        }) { Text("•••", color = VxMuted) }
-        DropdownMenu(expanded = show, onDismissRequest = { show = false }, containerColor = VxRaised) {
+        }) { Icon(Icons.Outlined.MoreVert, null, modifier = Modifier.size(20.dp), tint = VxDisabled) }
+        DropdownMenu(expanded = show, onDismissRequest = { show = false }, containerColor = VxPanel,
+            shape = MaterialTheme.shapes.medium) {
             if (canEdit) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nickname and note") }, enabled = !inbox.writing, onClick = {
                 show = false
                 editContact = true

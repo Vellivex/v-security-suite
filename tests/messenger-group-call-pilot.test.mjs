@@ -159,3 +159,109 @@ test('unexpected camera capture ends an audio-only session before preview or neg
   assert.equal(seats[0].signal.aborted,true);
   assert.ok(tracks.every(track=>track.stopped));
 });
+
+test('a missing or interrupted voice effect cannot publish the original mic to either group peer',async t=>{
+  let processing;
+  let original;
+  const browser={
+    document:{visibilityState:'visible',addEventListener(){}},
+    window:{addEventListener(){},VellivexVoiceChain:(...args)=>processing(...args)},
+    navigator:{mediaDevices:{async getUserMedia(){
+      const tracks=[original];
+      return {getTracks:()=>tracks,getVideoTracks:()=>[],getAudioTracks:()=>tracks,
+        removeTrack(track){assert.equal(track,original);tracks.pop();},
+        addTrack(track){tracks.push(track);}};
+    }}},
+  };
+  for (const [key,value] of Object.entries(browser)) {
+    const prior=Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,key,prior);else delete globalThis[key];});
+  }
+  for(const reason of ['missing','original','cancelled']) {
+    const {room,seats,agree}=await fixture(false);
+    await agree();
+    const track=()=>({kind:'audio',readyState:'live',enabled:true,stop(){this.readyState='ended';}});
+    original=track();
+    const processed=track();
+    let failed=0,started=0;
+    processing=async(input,effect)=>{
+      assert.equal(input.enabled,false);
+      assert.equal(effect,'Higher');
+      if(reason==='missing')throw Error('Voice unavailable');
+      if(reason==='cancelled')seats[0].close();
+      return {track:reason==='original'?input:processed,mute(){},close(){processed.stop();}};
+    };
+    const mesh=new GroupCallMesh(seats[0],{
+      frameProtection:async()=>({close(){},attach(){started++;}}),voiceEffect:'Higher',onVoiceFailure(){failed++;},
+      authority:{subscribe:()=>()=>{},read:async()=>room},onClose(){},onLocal(){started++;},send(){started++;},
+    });
+    await assert.rejects(mesh.start());
+    assert.equal(started,0);
+    assert.equal(seats[0].signal.aborted,true);
+    assert.equal(original.readyState,'ended');
+    if(reason!=='missing')assert.equal(processed.readyState,'ended');
+    assert.equal(failed,reason==='cancelled'?0:1);
+    for(const seat of seats)seat.close();
+  }
+});
+
+test('group video publishes only the masked track and stops on a mask failure',async t=>{
+  let camera,mic,maskCamera;
+  const browser={
+    document:{visibilityState:'visible',addEventListener(){}},
+    window:{addEventListener(){},VellivexCameraMask:(...args)=>maskCamera(...args)},
+    navigator:{mediaDevices:{async getUserMedia(){
+      const video=[camera];
+      return {getTracks:()=>[mic,...video],getVideoTracks:()=>video,getAudioTracks:()=>[mic],
+        removeTrack(track){assert.equal(track,camera);video.pop();},
+        addTrack(track){video.push(track);}};
+    }}},
+  };
+  for(const [key,value] of Object.entries(browser)) {
+    const prior=Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,key,prior);else delete globalThis[key];});
+  }
+  for(const reason of ['missing','raw','cancelled','runtime']) {
+    const {room,seats,agree}=await fixture(true);
+    await agree();
+    const track=kind=>({kind,readyState:'live',enabled:true,stop(){this.readyState='ended';}});
+    camera=track('video');mic=track('audio');
+    const masked=track('video');
+    let failed=0,preview=0,negotiating=0,edited=0,fail;
+    maskCamera=(source,rear,callback)=>{
+      assert.equal(source,camera);
+      assert.equal(rear,false);
+      if(reason==='missing')throw Error('Mask unavailable');
+      if(reason==='cancelled')seats[0].close();
+      fail=callback;
+      return {track:reason==='raw'?camera:masked,edit(){edited++;},close(){masked.stop();source.stop();}};
+    };
+    const mesh=new GroupCallMesh(seats[0],{
+      frameProtection:async()=>({close(){},attach(){negotiating++;}}),maskOnStart:true,onMaskFailure(){failed++;},
+      authority:{subscribe:()=>()=>{},read:async()=>room},onClose(){},send(){negotiating++;},
+      onLocal(stream){
+        preview++;
+        assert.deepEqual(stream.getVideoTracks(),[masked]);
+        assert.equal(stream.getTracks().includes(camera),false);
+        mesh.setCamera(false);
+        assert.equal(camera.enabled,false);
+        assert.equal(masked.enabled,false);
+        mesh.setCamera(true);
+        mesh.editMask();
+        fail();
+      },
+    });
+    await assert.rejects(mesh.start());
+    assert.equal(negotiating,0);
+    assert.equal(edited,reason==='runtime'?1:0);
+    assert.equal(preview,reason==='runtime'?1:0);
+    assert.equal(seats[0].signal.aborted,true);
+    assert.equal(camera.readyState,'ended');
+    assert.equal(mic.readyState,'ended');
+    if(reason!=='missing')assert.equal(masked.readyState,'ended');
+    assert.equal(failed,reason==='cancelled'?0:1);
+    for(const seat of seats)seat.close();
+  }
+});

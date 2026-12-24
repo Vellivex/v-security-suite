@@ -1,5 +1,6 @@
 package com.vellivex.messenger
 
+import android.graphics.Color
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
@@ -20,6 +21,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -201,8 +203,100 @@ class MessengerVideoCompressionTest {
         }
     }
 
+    private fun trackDigest(bytes: ByteArray, type: String, expectedTracks: Int): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        VoiceTrackSource(bytes).use { source ->
+            val reader = MediaExtractor()
+            try {
+                reader.setDataSource(source)
+                assertEquals(expectedTracks, reader.trackCount)
+                val index = requireNotNull(reader.track(type))
+                val format = reader.getTrackFormat(index)
+                if (type == "video/") assertEquals(90, format.getInteger(MediaFormat.KEY_ROTATION))
+                else {
+                    assertEquals(MediaFormat.MIMETYPE_AUDIO_AAC, format.getString(MediaFormat.KEY_MIME))
+                    assertEquals(1, format.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+                    assertEquals(16_000, format.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                }
+                reader.selectTrack(index)
+                val packet = ByteBuffer.allocateDirect(2 * 1024 * 1024)
+                var count = 0
+                while (reader.sampleTrackIndex >= 0) {
+                    val size = reader.readClear(packet)
+                    packet.position(0)
+                    packet.limit(size)
+                    digest.update(packet)
+                    count++
+                    if (!reader.advance()) break
+                }
+                assertTrue(count > 1)
+            } finally { reader.release() }
+        }
+        return digest.digest()
+    }
+
+    private suspend fun checkVideoMasks(draft: MessengerMediaDraft, sound: Boolean) {
+        val before = inspectMaskVideo(draft)
+        assertEquals(90, before.rotation)
+        val tracks = if (sound) 2 else 1
+        val boxes = listOf(VideoMask(0.0, 0.0, 0.5, 0.5, true), VideoMask(0.55, 0.55, 0.95, 0.95, false))
+        val first = maskVideoFrame(draft, before, boxes, 0L)
+        try {
+            assertTrue(first.width < first.height)
+            assertEquals(Color.BLACK, first.getPixel(first.width / 4, first.height / 4))
+        } finally { first.recycle() }
+        assertTrue(runCatching { redactVideo(context, draft, before, emptyList()) }.isFailure)
+        val masked = redactVideo(context, draft, before, boxes)
+        try {
+            val after = inspectMaskVideo(masked)
+            assertEquals(90, after.rotation)
+            assertNotSame(draft.bytes, masked.bytes)
+            assertTrue(masked.bytes.size in 1..MAX_ATTACHMENT_BYTES)
+            assertFalse(trackDigest(masked.bytes, "video/", tracks).contentEquals(trackDigest(draft.bytes, "video/", tracks)))
+            if (sound) assertArrayEquals(trackDigest(draft.bytes, "audio/", tracks), trackDigest(masked.bytes, "audio/", tracks))
+            for (time in listOf(0L, after.durationUs / 2, after.durationUs)) {
+                // Decode the actual exported picture with no preview overlays.
+                val frame = maskVideoFrame(masked, after, emptyList(), time)
+                try {
+                    val pixel = frame.getPixel(frame.width / 4, frame.height / 4)
+                    assertTrue(maxOf(Color.red(pixel), Color.green(pixel), Color.blue(pixel)) <= 32)
+                } finally { frame.recycle() }
+            }
+        } finally { masked.bytes.fill(0) }
+    }
+
+    private suspend fun checkVoiceEffects(draft: MessengerMediaDraft) {
+        val video = trackDigest(draft.bytes, "video/", 2)
+        val sound = trackDigest(draft.bytes, "audio/", 2)
+        val original = MessageDigest.getInstance("SHA-256").digest(draft.bytes)
+        assertTrue(draft.needsVideoReview(null))
+        assertFalse(draft.needsVideoReview(ApprovedVideo(draft, MessengerVoiceEffect.Original)))
+        for (effect in listOf(MessengerVoiceEffect.Lower, MessengerVoiceEffect.Higher)) {
+            val track = transformVoiceTrack(context, draft.bytes, effect)
+            try {
+                assertNotNull(inspectMessengerMediaDuration(track, "audio/mp4"))
+                assertFalse(sound.contentEquals(trackDigest(track, "audio/", 1)))
+            } finally { track.fill(0) }
+            val changed = transformVideoVoice(context, draft, effect)
+            try {
+                assertNotSame(draft, changed)
+                assertEquals("video/mp4", changed.mime)
+                assertTrue(changed.bytes.size in 1..MAX_ATTACHMENT_BYTES)
+                assertEquals(changed.durationMillis, inspectMessengerMediaDuration(changed.bytes, changed.mime))
+                assertArrayEquals(video, trackDigest(changed.bytes, "video/", 2))
+                assertFalse(sound.contentEquals(trackDigest(changed.bytes, "audio/", 2)))
+                val choice = ApprovedVideo(changed, effect)
+                assertTrue(draft.needsVideoReview(choice))
+                assertFalse(changed.needsVideoReview(choice))
+                if (effect == MessengerVoiceEffect.Higher) checkVideoMasks(changed, true)
+            } finally { changed.bytes.fill(0) }
+        }
+        assertArrayEquals(original, MessageDigest.getInstance("SHA-256").digest(draft.bytes))
+    }
+
     @Test fun oversizedClipActuallyTranscodesWithAndWithoutAudioAndCancellationLeavesNoCopy() = runBlocking<Unit> {
-        val namesBefore = context.cacheDir.list()?.filter { it.startsWith("clip-") }.orEmpty().toSet()
+        fun cachedFiles() = context.cacheDir.list()?.filter { it.startsWith("clip-") || it.startsWith("voice-effect-") }.orEmpty().toSet()
+        val namesBefore = cachedFiles()
         temporary().use { file ->
             generate(file)
             val input = ClipInput(file.fd, 0, file.length())
@@ -216,10 +310,18 @@ class MessengerVideoCompressionTest {
             assertTrue(cancelled)
             for (keepSound in listOf(true, false)) {
                 val draft = compressClip(context, input, info, keepSound)
-                try { checkCopy(draft, info, keepSound) } finally { draft.bytes.fill(0) }
+                try {
+                    checkCopy(draft, info, keepSound)
+                    assertEquals(!keepSound, silentVideo(draft.bytes))
+                    if (keepSound) checkVoiceEffects(draft)
+                    else {
+                        checkVideoMasks(draft, false)
+                        assertTrue(runCatching { transformVideoVoice(context, draft, MessengerVoiceEffect.Lower) }.isFailure)
+                    }
+                } finally { draft.bytes.fill(0) }
             }
             assertEquals(info, inspectClip(input))
         }
-        assertEquals(namesBefore, context.cacheDir.list()?.filter { it.startsWith("clip-") }.orEmpty().toSet())
+        assertEquals(namesBefore, cachedFiles())
     }
 }

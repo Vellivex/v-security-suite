@@ -34,14 +34,23 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import java.util.Locale
 
+/** Keep ordinary screen capture, content collection and untrusted overlays off Messenger.
+ * Accessibility remains available. The device owner still needs to trust enabled services. */
+internal fun android.view.Window.protectVellivexContent() {
+    if (android.os.Build.VERSION.SDK_INT >= 31) setHideOverlayWindows(true)
+    if (android.os.Build.VERSION.SDK_INT >= 30) {
+        decorView.importantForContentCapture = android.view.View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+    }
+}
+
 internal val VxInk = Color(0xFF0C151B)
-internal val VxPanel = Color(0xFF14212B)
-internal val VxRaised = Color(0xFF20323F)
+internal val VxPanel = Color(0xFF13212D)
+internal val VxRaised = Color(0xFF1D3141)
 // Same blue as the launch icon and web/brand/vellivex-mark.svg.
 internal val VxBlue = Color(0xFFA5E5ED)
 internal val VxSky = Color(0xFF91C8FF)
 internal val VxWhite = Color(0xFFF0F6F9)
-internal val VxMuted = Color(0xFFC4D6E1)
+internal val VxMuted = Color(0xFFB5CBD9)
 internal val VxDisabled = Color(0xFF9BB1BF)
 internal val VxCoral = Color(0xFFFF868D)
 
@@ -56,10 +65,23 @@ private val messengerKeyboard = PlatformTextInputInterceptor { request, next ->
     })
 }
 
+private val typeScale = Typography().let { base ->
+    base.copy(
+        headlineMedium = base.headlineMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-.65).sp),
+        headlineSmall = base.headlineSmall.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-.45).sp),
+        titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-.3).sp),
+        titleMedium = base.titleMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
+        bodyLarge = base.bodyLarge.copy(letterSpacing = .1.sp, lineHeight = 23.sp),
+        bodyMedium = base.bodyMedium.copy(letterSpacing = .1.sp, lineHeight = 21.sp),
+        labelLarge = base.labelLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = .1.sp),
+    )
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun VxTheme(content: @Composable () -> Unit) {
     MaterialTheme(
+        typography = typeScale,
         colorScheme = darkColorScheme(
             primary = VxBlue, onPrimary = VxInk, primaryContainer = Color(0xFF254B55),
             onPrimaryContainer = Color(0xFFD1F5FA), secondary = VxSky, onSecondary = VxInk,
@@ -70,7 +92,11 @@ internal fun VxTheme(content: @Composable () -> Unit) {
             surfaceContainer = VxPanel, surfaceContainerHigh = VxRaised,
             surfaceContainerHighest = Color(0xFF28434E), surfaceTint = VxBlue,
             outline = Color(0xFF6F8B9C), outlineVariant = Color(0xFF344956),
-            error = Color(0xFFFFA0A5), onError = VxInk,
+            error = Color(0xFFFFACB1), onError = VxInk,
+            errorContainer = Color(0xFF46232F), onErrorContainer = Color(0xFFFFD9DA),
+            tertiary = Color(0xFFA5E8C8), onTertiary = VxInk,
+            tertiaryContainer = Color(0xFF193F37), onTertiaryContainer = Color(0xFFCFF8DE),
+            inverseSurface = VxWhite, inverseOnSurface = VxInk, inversePrimary = Color(0xFF155363),
         ),
         shapes = Shapes(small = RoundedCornerShape(14.dp), medium = RoundedCornerShape(18.dp),
             large = RoundedCornerShape(24.dp), extraLarge = RoundedCornerShape(28.dp)),
@@ -152,11 +178,13 @@ internal fun Modifier.vxContours() = clip(RoundedCornerShape(24.dp)).drawBehind 
 
 @Composable
 internal fun VxGreeting(title: String, compact: Boolean = false) {
-    Box(Modifier.fillMaxWidth().vxContours().background(Brush.horizontalGradient(
-        listOf(Color(0xFF1B2D3B), Color(0xFF234958).copy(alpha=.44f))))
+    Box(Modifier.fillMaxWidth().background(Brush.linearGradient(
+        listOf(Color(0xFF1B374B), Color(0xFF11303C))), RoundedCornerShape(24.dp)).vxContours()
         .padding(horizontal = 21.dp, vertical = if (compact) 15.dp else 24.dp)) {
-        Text(title, fontSize = if (compact) 28.sp else 36.sp, lineHeight = if (compact) 32.sp else 40.sp,
-            fontWeight = FontWeight.SemiBold, letterSpacing = (-1.1).sp, color = VxWhite)
+        val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+        val size = when { scale > 1.35f -> 23; compact -> 28; else -> 36 }
+        Text(title, fontSize = size.sp, lineHeight = (size + 5).sp,
+            fontWeight = FontWeight.SemiBold, letterSpacing = (-.85).sp, color = VxWhite)
     }
 }
 

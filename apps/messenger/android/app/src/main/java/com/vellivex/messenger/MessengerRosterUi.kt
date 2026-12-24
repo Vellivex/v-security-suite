@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -88,7 +90,8 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     var leaving by remember(group.id) { mutableStateOf(false) }
     var working by remember(group.id) { mutableStateOf(false) }
     var status by remember(group.id) { mutableStateOf("") }
-    var text by remember(group.id,group.revision) { mutableStateOf("") }
+    var text by remember(owner,group.id,group.revision) { mutableStateOf("") }
+    val chatKeyboard = rememberChatKeyboard(owner, "private/" + group.id, group.revision) { text = "" }
     var duration by remember(group.id) { mutableLongStateOf(PRIVATE_GROUP_LIFETIME) }
     var timer by remember(group.id, group.revision) { mutableStateOf(false) }
     var link by remember(group.id, group.revision) { mutableStateOf(false) }
@@ -100,13 +103,25 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     var voice by remember(group.id,group.revision) { mutableStateOf(false) }
     var denied by remember(group.id,group.revision) { mutableStateOf(false) }
     var draft by remember(group.id,group.revision) { mutableStateOf<MessengerMediaDraft?>(null) }
+    var approvedVideo by remember(owner,group.id,group.revision) { mutableStateOf<ApprovedVideo?>(null) }
     var pickedFor by remember(group.id) { mutableStateOf<Long?>(null) }
     val canWrite = online && group.canPost(owner)
     val canAct = online && !working && !state.busy
     val attachment = draft
+    val videoPending = attachment?.needsVideoReview(approvedVideo) == true
+    val attachMeta = attachment?.let { attachmentMetadata(it.name, it.mime, it.bytes.size.toLong(), it.voice, it.durationMillis) }
+    val editable = attachMeta?.kind in setOf(MessengerAttachmentKind.Image, MessengerAttachmentKind.Video)
+    var editing by remember(attachment) { mutableStateOf(false) }
+    var reviewing by remember(attachment) { mutableStateOf(editable) }
+    fun sameDraft() = editing && draft === attachment && repository.state.value.userId == owner &&
+        repository.currentPrivateRoster(group.id)?.let { it.canPost(owner) && it.revision == group.revision } == true
+    fun discardDraft() { draft = null; approvedVideo = null }
     val opened = preview
     DisposableEffect(attachment) { onDispose { attachment?.bytes?.fill(0) } }
     DisposableEffect(opened) { onDispose { opened?.second?.fill(0) } }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+        if (editing || reviewing || draft?.mime?.startsWith("video/") == true) discardDraft()
+    }
     val blocked = repository.safetyPolicy(owner)?.blocked
     val timeline = remember(group.messages, blocked, now, server) {
         val allowed = group.messages.filter { it.expires > now && blocked != null && it.sender !in blocked &&
@@ -160,6 +175,9 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     LaunchedEffect(visible.lastOrNull()?.id) { if (visible.isNotEmpty()) list.scrollToItem(0) }
     val dismiss: () -> Unit = {
         when {
+            videoPending || editing && attachMeta?.kind == MessengerAttachmentKind.Video -> discardDraft()
+            editing -> editing = false
+            reviewing -> reviewing = false
             preview != null -> preview = null
             leaving -> leaving = false
             members -> members = false
@@ -175,7 +193,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     TextButton(onClick = dismiss) { Text("Back") }
                     Text(group.title,Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleMedium,fontWeight = FontWeight.Bold)
-                    if (isJoined && !group.paused && opened == null) TextButton(onClick = { members = !members }) {
+                    if (isJoined && !group.paused && opened == null && !videoPending && !reviewing) TextButton(onClick = { members = !members }) {
                         Text(if (members) "Chat" else "Members · " + group.members.size)
                     }
                 }
@@ -254,6 +272,44 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                 }) { Text(contact.id) }
                             }
                         }
+                    }
+                } else if (attachment != null && videoPending) {
+                    VideoVoiceReview(owner, attachment, discard = { draft = null }) { selected ->
+                        if (draft !== attachment || repository.currentPrivateRoster(group.id)?.revision != group.revision ||
+                            repository.state.value.userId != owner) false
+                        else {
+                            approvedVideo = selected
+                            draft = selected.draft
+                            true
+                        }
+                    }
+                } else if (attachment != null && editing && attachMeta?.kind == MessengerAttachmentKind.Video) {
+                    val prior = approvedVideo
+                    if (prior == null || prior.draft !== attachment) LaunchedEffect(attachment) { discardDraft() }
+                    else MessengerVideoMaskEditor(owner, prior, discard = ::discardDraft) { changed ->
+                        if (!sameDraft() || approvedVideo !== prior || changed.draft === attachment) false
+                        else {
+                            approvedVideo = changed
+                            draft = changed.draft
+                            true
+                        }
+                    }
+                } else if (attachment != null && editing && attachMeta?.kind == MessengerAttachmentKind.Image) {
+                    MessengerPhotoEditor(attachment, save = { changed ->
+                        check(sameDraft() && changed !== attachment)
+                        draft = changed
+                    }, close = { editing = false })
+                } else if (attachment != null && reviewing && attachMeta != null) {
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Review attachment", style = MaterialTheme.typography.titleMedium)
+                        Text(mediaDetails(attachMeta))
+                        MessengerMediaPreview(attachMeta, attachment.bytes)
+                        if (attachMeta.kind == MessengerAttachmentKind.Image) {
+                            OutlinedButton(enabled = canWrite, onClick = { editing = true }) { Text("Edit photo or blur faces") }
+                        } else VideoMaskButton(owner, canWrite) { editing = true }
+                        Button(enabled = canWrite, onClick = { reviewing = false }) { Text("Use this copy") }
+                        TextButton(onClick = ::discardDraft) { Text("Discard attachment") }
                     }
                 } else if (opened != null) {
                     val media = visible.singleOrNull { it.id == opened.first }?.let { privateMedia(it,server) }
@@ -341,7 +397,16 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                         }
                         if (attachment != null) Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(attachment.name,Modifier.weight(1f),maxLines = 1,overflow = TextOverflow.Ellipsis)
-                            TextButton(enabled = !working,onClick = { draft = null }) { Text("Remove") }
+                            approvedVideo?.takeIf { it.draft === attachment && it.effect != MessengerVoiceEffect.Original }?.let {
+                                Text("Voice · " + it.effect.name, style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (editable) TextButton(enabled = !working, onClick = { reviewing = true }) { Text("Review") }
+                            TextButton(enabled = !working,onClick = { draft = null; approvedVideo = null }) { Text("Remove") }
+                        }
+                        if (attachment?.voice == true) {
+                            val meta = attachmentMetadata(attachment.name, attachment.mime, attachment.bytes.size.toLong(),
+                                true, attachment.durationMillis)
+                            MessengerMediaPreview(meta, attachment.bytes)
                         }
                         FlowRow(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween) {
                             TextButton(enabled = canAct && attachment == null && reply == null,onClick = {
@@ -358,15 +423,23 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                         }
                         if (!working) RosterMentions(text, group.members, owner, if (attachment == null) 8192 else 1024) { text = it }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            OutlinedTextField(text,{ if (it.encodeToByteArray().size <= if (attachment == null) 8192 else 1024) text = it },
-                                Modifier.weight(1f),enabled = !working,maxLines = 4,label = { Text(if (attachment != null) "Caption" else "Message") })
+                            val label = if (attachment != null) "Caption" else "Message"
+                            val limit = if (attachment == null) 8192 else 1024
+                            val changeText: (String) -> Unit = { if (it.encodeToByteArray().size <= limit) text = it }
+                            SecureComposer(chatKeyboard, text, changeText, Modifier.weight(1f),
+                                enabled = !working, label = label, maxBytes = limit) {
+                                OutlinedTextField(text, changeText, Modifier.weight(1f), enabled = !working,
+                                    maxLines = 4, label = { Text(label) })
+                            }
                             Button(enabled = canAct && (text.isNotBlank() || attachment != null) &&
                                 (reply == null || replying != null && attachment == null),onClick = {
                                 runAction {
+                                    if (editing || reviewing || draft !== attachment || attachment?.needsVideoReview(approvedVideo) == true)
+                                        return@runAction false
                                     val ok = if (attachment == null) repository.postPrivateGroup(group.id,
                                         rosterText(text,reply),System.currentTimeMillis()+duration,group.revision)
                                     else repository.postPrivateMedia(group.id,group.revision,attachment,text,duration)
-                                    if (ok) { text = ""; draft = null; reply = null }
+                                    if (ok) { chatKeyboard.sent(); text = ""; draft = null; approvedVideo = null; reply = null }
                                     ok
                                 }
                             }) { Text("Send") }
@@ -421,6 +494,22 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
             }, dismiss = { action = null })
         } else SideEffect { action = null }
     }
-    if (voice && canWrite) MessengerVoiceRecorder(onDraft = { draft = it; voice = false },close = { voice = false },
-        requestPermission = { microphone.launch(Manifest.permission.RECORD_AUDIO) },permissionDenied = denied)
+    if (voice && canWrite) key(owner, group.id, group.revision) {
+        Dialog(onDismissRequest = { voice = false }, properties = DialogProperties(usePlatformDefaultWidth = false,
+            securePolicy = SecureFlagPolicy.SecureOn, dismissOnClickOutside = false)) {
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    MessengerVoiceRecorder(owner, current = {
+                        repository.state.value.userId == owner &&
+                            repository.currentPrivateRoster(group.id)?.let {
+                                it.revision == group.revision && it.canPost(owner)
+                            } == true
+                    }, onDraft = { draft = it; voice = false }, close = { voice = false }, requestPermission = {
+                        voice = false
+                        microphone.launch(Manifest.permission.RECORD_AUDIO)
+                    }, permissionDenied = denied)
+                }
+            }
+        }
+    }
 }

@@ -151,6 +151,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     private val onRouteHint: (DirectCallStage) -> Unit = {},
     private val onRelayAudio: (Boolean) -> Unit = {},
     private val onPlaybackPaused: (Boolean) -> Unit = {},
+    private val onVoiceChanged: (MessengerVoiceEffect) -> Unit = {},
     private val onCameraUnavailable: () -> Unit = {}) {
     val events = MessengerLiveCallEvents()
     val ready = CompletableDeferred<Unit>()
@@ -209,9 +210,12 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
                 onCameraUnavailable()
             }
         } }
+        @JavascriptInterface fun voiceChanged(value: String) { handler.post {
+            if (!closed) MessengerVoiceEffect.entries.firstOrNull { it.name == value }?.let(onVoiceChanged)
+        } }
         @JavascriptInterface fun failure(reason: String) { handler.post {
             if (!closed) fail(when (reason) {
-                "network", "negotiation", "route", "protection" -> reason
+                "network", "negotiation", "route", "protection", "voice" -> reason
                 else -> "media"
             })
         } }
@@ -305,7 +309,8 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
     }
 
     @Synchronized fun start(caller: Boolean, allowStun: Boolean, invite: MessengerCallInvite, mediaRelay: JSONObject? = null,
-        relayOnly: Boolean = false, preferTcp: Boolean = false, reduceVideo: Boolean = false) {
+        relayOnly: Boolean = false, preferTcp: Boolean = false, reduceVideo: Boolean = false,
+        voice: MessengerVoiceEffect = MessengerVoiceEffect.Original, maskAtStart: Boolean = false) {
         check(!closed && !started)
         require(!relayOnly || mediaRelay != null)
         require(invite.video == video)
@@ -313,7 +318,7 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         onlyRelay = relayOnly
         started = true
         val relay = if (allowStun || relayOnly) mediaRelay?.toString() ?: "null" else "null"
-        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp},$reduceVideo,$media)")
+        run("window.callStart($caller,$video,$allowStun,$relay,$relayOnly,$cameraAllowed,$audioOnly,${relayOnly && preferTcp},$reduceVideo,$media,${JSONObject.quote(voice.name)},$maskAtStart)")
     }
     fun receive(json: String) = run("window.callReceive(JSON.parse(${JSONObject.quote(json)}))", json)
     fun networkChanged() {
@@ -329,7 +334,11 @@ internal class MessengerCallWebView(private val video: Boolean, val onStatus: (S
         try { web.evaluateJavascript("window.callResumeAudio?.()", null) }
         catch (_: RuntimeException) { fail("media") }
     }
+    fun changeVoice(effect: MessengerVoiceEffect) = run("window.callVoice(${JSONObject.quote(effect.name)})")
     fun mute(value: Boolean) = run("window.callMute($value)")
+    fun mask(value: Boolean) {
+        if (cameraAllowed && video && !audioOnly) run("window.callMask($value)")
+    }
     fun switchCamera() {
         if (cameraAllowed && video) run("window.callSwitchCamera()")
     }

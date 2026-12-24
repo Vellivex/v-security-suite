@@ -1,6 +1,24 @@
 package com.vellivex.messenger
 
 import android.os.SystemClock
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,12 +75,15 @@ private const val PIN_LENGTH = 6
 @Composable
 internal fun PinField(
     label: String, value: String, onChange: (String) -> Unit, enabled: Boolean,
-    modifier: Modifier = Modifier, onDone: (() -> Unit)? = null,
+    modifier: Modifier = Modifier, branded: Boolean = false, onDone: (() -> Unit)? = null,
 ) {
+    if (secureSecretField(label, value, onChange, enabled, PIN_LENGTH, numeric = true, modifier = modifier, branded = branded)) return
     OutlinedTextField(
         value = value,
         onValueChange = { input -> if (input.length <= PIN_LENGTH && input.all { it in '0'..'9' }) onChange(input) },
         label = { Text(label) },
+        leadingIcon = if (branded) ({ Icon(Icons.Outlined.Lock, null, tint = VxBlue) }) else null,
+        shape = RoundedCornerShape(17.dp),
         singleLine = true,
         enabled = enabled,
         visualTransformation = PasswordVisualTransformation(),
@@ -93,6 +114,24 @@ internal fun retrySeconds(store: MessengerAppLockStore, revision: Int): Long {
 @Composable
 internal fun PinMessage(message: String) {
     Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+internal fun VxPinMark(compact: Boolean, modifier: Modifier = Modifier) {
+    val size = if (compact) 44.dp else 68.dp
+    val edge = VxBlue.copy(alpha = .23f)
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Spacer(Modifier.weight(1f).height(1.dp)
+            .background(Brush.horizontalGradient(listOf(Color.Transparent, edge))))
+        Image(
+            painter = painterResource(R.drawable.ic_vellivex), contentDescription = "Vellivex",
+            modifier = Modifier.size(size).clip(CircleShape).background(VxInk)
+                .border(1.dp, edge, CircleShape).padding(if (compact) 8.dp else 12.dp),
+        )
+        Spacer(Modifier.weight(1f).height(1.dp)
+            .background(Brush.horizontalGradient(listOf(edge, Color.Transparent))))
+    }
 }
 
 @Composable
@@ -136,23 +175,40 @@ internal fun MessengerLockedScreen(
             }
         }
     }
-    Surface(Modifier.fillMaxSize()) {
-        // Keep the button anchored as the IME animates. The column can scroll on
-        // small screens and in landscape. Status changes appear below the target.
-        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal = 24.dp, vertical = 16.dp),
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val compact = configuration.screenHeightDp < 680 || configuration.screenWidthDp <= 350 ||
+        configuration.fontScale >= 1.3f
+    val gap = if (compact) 10.dp else 16.dp
+    Surface(Modifier.fillMaxSize(), color = VxInk) {
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+            listOf(Color(0xFF152D3C), VxInk, VxInk)
+        )).systemBarsPadding().imePadding().padding(horizontal = if (compact) 16.dp else 24.dp),
             contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Messenger is locked", style = MaterialTheme.typography.headlineMedium)
+            // Keep PIN, mark and submit in a single scrollable column. No biometric
+            // callback, status message or animated keyboard can cover the button.
+            Column(Modifier.widthIn(max = 396.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(top = if (compact) 15.dp else 52.dp, bottom = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(gap)) {
+                Text("Messenger is locked", style = if (compact) MaterialTheme.typography.titleLarge
+                    else MaterialTheme.typography.headlineMedium,
+                    textAlign = TextAlign.Center, fontWeight = FontWeight.SemiBold, color = VxWhite)
                 PinField("Messenger PIN", pin, { pin = it; error = null }, !busy && seconds == 0L,
-                    Modifier.testTag("app_lock_pin"), onDone = submit)
+                    Modifier.testTag("app_lock_pin"), branded = true, onDone = submit)
+                VxPinMark(compact, Modifier.testTag("app_lock_logo"))
                 Button(onClick = submit, enabled = pin.length == PIN_LENGTH && !busy && seconds == 0L,
-                    modifier = Modifier.fillMaxWidth().testTag("app_lock_submit")) { Text("Unlock") }
+                    shape = RoundedCornerShape(17.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("app_lock_submit")) {
+                    Text("Unlock", fontWeight = FontWeight.SemiBold)
+                }
                 val message = if (seconds > 0) "Too many attempts. Try again in ${seconds}s." else error ?: biometricMessage
                 if (message != null) PinMessage(message)
-                if (lockNote != null) Text(lockNote, style = MaterialTheme.typography.bodySmall)
+                if (lockNote != null) Text(lockNote, style = MaterialTheme.typography.bodySmall,
+                    color = VxMuted, textAlign = TextAlign.Center)
                 if (canUseBiometrics) OutlinedButton(onClick = onBiometricUnlock, enabled = !busy,
-                    modifier = Modifier.fillMaxWidth()) { Text("Use biometrics") }
+                    shape = RoundedCornerShape(17.dp), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+                    Text("Use biometrics")
+                }
             }
         }
     }

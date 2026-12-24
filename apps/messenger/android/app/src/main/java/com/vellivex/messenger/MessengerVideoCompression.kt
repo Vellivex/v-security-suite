@@ -1,6 +1,7 @@
 package com.vellivex.messenger
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.media.Image
 import android.media.MediaCodec
@@ -40,11 +41,16 @@ private class ClipBudget(val job: Job, millis: Long) {
 
 // Read only a bounded, seekable portion of the provider's descriptor. Never
 // resolve a filesystem path or make a second copy of the original recording.
-internal class ClipInput(val fd: FileDescriptor, val offset: Long, val length: Long) {
+internal interface ClipSource {
+    val length: Long
+    fun extractor(): MediaExtractor
+}
+
+internal class ClipInput(val fd: FileDescriptor, val offset: Long, override val length: Long) : ClipSource {
     init {
         require(length in (MAX_ATTACHMENT_BYTES + 1L)..MAX_CLIP_INPUT && offset in 0..(Long.MAX_VALUE - length))
     }
-    fun extractor(): MediaExtractor {
+    override fun extractor(): MediaExtractor {
         val value = MediaExtractor()
         try {
             value.setDataSource(fd, offset, length)
@@ -53,6 +59,20 @@ internal class ClipInput(val fd: FileDescriptor, val offset: Long, val length: L
             value.release()
             throw e
         }
+    }
+}
+
+// A redaction starts from the exact reviewed bytes, including any already
+// processed soundtrack. Never reopen a URI or reread an earlier selection.
+private class ReviewedClip(private val bytes: ByteArray) : ClipSource {
+    override val length = bytes.size.toLong()
+    init { require(length in 1..MAX_ATTACHMENT_BYTES.toLong()) }
+    override fun extractor(): MediaExtractor {
+        val reader = MediaExtractor()
+        try {
+            reader.setDataSource(VoiceTrackSource(bytes))
+            return reader
+        } catch (e: Exception) { reader.release(); throw e }
     }
 }
 
@@ -105,7 +125,7 @@ catch (_: Exception) {
 
 private fun MediaFormat.intOr(key: String, fallback: Int) = if (containsKey(key)) getInteger(key) else fallback
 
-private fun MediaExtractor.track(prefix: String): Int? {
+internal fun MediaExtractor.track(prefix: String): Int? {
     require(trackCount in 1..8)
     val tracks = (0 until trackCount).filter { getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith(prefix) == true }
     // Never silently select just one of several soundtracks or camera angles.
@@ -113,7 +133,7 @@ private fun MediaExtractor.track(prefix: String): Int? {
     return tracks.singleOrNull()
 }
 
-private fun MediaExtractor.readClear(buffer: ByteBuffer): Int {
+internal fun MediaExtractor.readClear(buffer: ByteBuffer): Int {
     buffer.clear()
     require(sampleFlags and MediaExtractor.SAMPLE_FLAG_ENCRYPTED == 0)
     val size = readSampleData(buffer, 0)
@@ -121,7 +141,7 @@ private fun MediaExtractor.readClear(buffer: ByteBuffer): Int {
     return size
 }
 
-private fun audioBytes(input: ClipInput, budget: ClipBudget): Int? {
+private fun audioBytes(input: ClipSource, budget: ClipBudget): Int? {
     val reader = input.extractor()
     try {
         val index = reader.track("audio/") ?: return null
@@ -146,7 +166,7 @@ private fun audioBytes(input: ClipInput, budget: ClipBudget): Int? {
 
 internal suspend fun inspectClip(input: ClipInput): ClipInfo = inspectClip(input, ClipBudget(currentCoroutineContext().job, 20_000L))
 
-private fun inspectClip(input: ClipInput, budget: ClipBudget): ClipInfo {
+private fun inspectClip(input: ClipSource, budget: ClipBudget): ClipInfo {
     budget.check()
     val reader = input.extractor()
     try {
@@ -160,14 +180,14 @@ private fun inspectClip(input: ClipInput, budget: ClipBudget): ClipInfo {
         catch (_: ClassCastException) { video.getFloat(MediaFormat.KEY_FRAME_RATE).roundToInt() }
         return ClipInfo(input.length, video.getLong(MediaFormat.KEY_DURATION), video.getInteger(MediaFormat.KEY_WIDTH),
             video.getInteger(MediaFormat.KEY_HEIGHT), video.intOr(MediaFormat.KEY_ROTATION, 0),
-            fps, audioBytes(input, budget))
+            fps, audioBytes(input, budget), reviewed = input is ReviewedClip)
     } finally { reader.release() }
 }
 
 // All output is written through an open file descriptor. Remove the empty
 // directory entry before giving the muxer the descriptor. Closing or process
 // death releases the private inode even if the operation was interrupted.
-private inline fun <T> withPrivateOutput(context: Context, action: (RandomAccessFile) -> T): T {
+internal inline fun <T> withPrivateOutput(context: Context, action: (RandomAccessFile) -> T): T {
     val empty = File.createTempFile("clip-", ".tmp", context.cacheDir)
     try {
         return RandomAccessFile(empty, "rw").use {
@@ -178,14 +198,33 @@ private inline fun <T> withPrivateOutput(context: Context, action: (RandomAccess
 }
 
 internal suspend fun compressClip(context: Context, input: ClipInput, expected: ClipInfo, sound: Boolean,
-    progress: (Int) -> Unit = {}): MessengerMediaDraft {
+    progress: (Int) -> Unit = {}): MessengerMediaDraft =
+    prepareVideoOutput(context, input, expected, sound, emptyList(), progress)
+
+internal suspend fun inspectMaskVideo(draft: MessengerMediaDraft): ClipInfo {
+    require(draft.mime.startsWith("video/") && !draft.voice)
+    val info = inspectClip(ReviewedClip(draft.bytes), ClipBudget(currentCoroutineContext().job, 20_000L))
+    require(info.audioBytes == null || info.canKeepSound)
+    return info
+}
+
+internal suspend fun redactVideo(context: Context, source: MessengerMediaDraft, info: ClipInfo,
+    regions: List<VideoMask>, progress: (Int) -> Unit = {}): MessengerMediaDraft {
+    require(source.mime.startsWith("video/") && !source.voice && info.reviewed &&
+        regions.size in 1..MAX_VIDEO_MASKS && (info.audioBytes == null || info.canKeepSound))
+    return prepareVideoOutput(context, ReviewedClip(source.bytes), info, info.canKeepSound, regions.toList(), progress)
+}
+
+private suspend fun prepareVideoOutput(context: Context, input: ClipSource, expected: ClipInfo, sound: Boolean,
+    regions: List<VideoMask>, progress: (Int) -> Unit): MessengerMediaDraft {
+    check(expected.reviewed == regions.isNotEmpty())
     val budget = ClipBudget(currentCoroutineContext().job, 180_000L)
     if (inspectClip(input, budget) != expected) throw MessengerFailure("The video changed. Choose it again.")
     for (smaller in listOf(false, true)) {
         val plan = expected.plan(sound, smaller)
         try {
             return withPrivateOutput(context) { file ->
-                encodeClip(input, file.fd, expected, plan, budget) { percent ->
+                encodeClip(input, file.fd, expected, plan, budget, regions) { percent ->
                     progress(if (smaller) 100 + percent else percent)
                 }
                 budget.check()
@@ -198,7 +237,8 @@ internal suspend fun compressClip(context: Context, input: ClipInput, expected: 
                     // A codec which silently dropped the end must never supply a draft.
                     check(abs(duration * 1000L - expected.durationUs) <= 1_000_000L)
                     budget.check()
-                    MessengerMediaDraft("Video.mp4", "video/mp4", bytes, durationMillis = duration)
+                    MessengerMediaDraft(if (regions.isEmpty()) "Video.mp4" else "Edited video.mp4",
+                        "video/mp4", bytes, durationMillis = duration)
                 } catch (e: Exception) { bytes.fill(0); throw e }
             }
         } catch (_: ClipLimit) {
@@ -208,7 +248,7 @@ internal suspend fun compressClip(context: Context, input: ClipInput, expected: 
     throw MessengerFailure("Couldn’t prepare the video.")
 }
 
-private fun MediaFormat.audioOutput(): MediaFormat {
+internal fun MediaFormat.audioOutput(): MediaFormat {
     require(getString(MediaFormat.KEY_MIME) == AAC)
     // Copy only the AAC decoder configuration, never location, tags, names,
     // any additional timed metadata tracks or the original container.
@@ -291,8 +331,8 @@ private inline fun MediaCodec.running(format: MediaFormat, encode: Boolean, acti
     } finally { runCatching { release() } }
 }
 
-private fun encodeClip(input: ClipInput, fd: FileDescriptor, info: ClipInfo, plan: ClipPlan,
-    budget: ClipBudget, progress: (Int) -> Unit) {
+private fun encodeClip(input: ClipSource, fd: FileDescriptor, info: ClipInfo, plan: ClipPlan,
+    budget: ClipBudget, regions: List<VideoMask>, progress: (Int) -> Unit) {
     val video = input.extractor()
     var audio: MediaExtractor? = null
     try {
@@ -313,7 +353,7 @@ private fun encodeClip(input: ClipInput, fd: FileDescriptor, info: ClipInfo, pla
             val writer = ClipWriter(muxer, audio, info, budget)
             MediaCodec.createEncoderByType(AVC).running(output, true) { encoder ->
                 MediaCodec.createDecoderByType(requireNotNull(source.getString(MediaFormat.KEY_MIME))).running(source, false) { decoder ->
-                    transcode(video, decoder, encoder, writer, info, plan, budget, progress)
+                    transcode(video, decoder, encoder, writer, info, plan, budget, regions, progress)
                 }
             }
             writer.finish()
@@ -324,15 +364,46 @@ private fun encodeClip(input: ClipInput, fd: FileDescriptor, info: ClipInfo, pla
     }
 }
 
-private fun transcode(video: MediaExtractor, decoder: MediaCodec, encoder: MediaCodec, writer: ClipWriter,
-    info: ClipInfo, plan: ClipPlan, budget: ClipBudget, progress: (Int) -> Unit) {
-    val encoded = MediaCodec.BufferInfo()
+private inline fun decodedFrames(video: MediaExtractor, decoder: MediaCodec, info: ClipInfo,
+    budget: ClipBudget, consume: (Int, Long) -> Boolean) {
     val decoded = MediaCodec.BufferInfo()
-    val cadence = ClipCadence(plan.fps)
-    val scaler = ClipScaler(plan.width, plan.height)
-    var finished = false
     var eof = false
     var samples = 0
+    while (true) {
+        budget.check()
+        val input = if (eof) -1 else decoder.dequeueInputBuffer(0L)
+        if (input >= 0) {
+            if (video.sampleTrackIndex < 0) {
+                decoder.queueInputBuffer(input, 0, 0, info.durationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                eof = true
+            } else {
+                require(++samples <= MAX_CLIP_SAMPLES)
+                val pts = video.sampleTime
+                require(pts in 0..MAX_CLIP_US)
+                val size = video.readClear(requireNotNull(decoder.getInputBuffer(input)))
+                decoder.queueInputBuffer(input, 0, size, pts, 0)
+                video.advance()
+            }
+        }
+        val index = decoder.dequeueOutputBuffer(decoded, if (input >= 0) 0L else ENCODER_WAIT_US)
+        if (index < 0) continue
+        try {
+            if (decoded.size > 0 && decoded.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                val time = decoded.presentationTimeUs
+                require(time in 0..MAX_CLIP_US)
+                if (!consume(index, time)) return
+            }
+        } finally { decoder.releaseOutputBuffer(index, false) }
+        if (decoded.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+    }
+}
+
+private fun transcode(video: MediaExtractor, decoder: MediaCodec, encoder: MediaCodec, writer: ClipWriter,
+    info: ClipInfo, plan: ClipPlan, budget: ClipBudget, regions: List<VideoMask>, progress: (Int) -> Unit) {
+    val encoded = MediaCodec.BufferInfo()
+    val cadence = ClipCadence(plan.fps)
+    val scaler = ClipScaler(plan, info, regions)
+    var finished = false
     var frames = 0
     var last = -1L
     var reported = -1
@@ -361,41 +432,22 @@ private fun transcode(video: MediaExtractor, decoder: MediaCodec, encoder: Media
     }
 
     try {
-        while (true) {
+        decodedFrames(video, decoder, info, budget) { index, time ->
             drain(0L)
-            val input = if (eof) -1 else decoder.dequeueInputBuffer(0L)
-            if (input >= 0) {
-                if (video.sampleTrackIndex < 0) {
-                    decoder.queueInputBuffer(input, 0, 0, info.durationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    eof = true
-                } else {
-                    require(++samples <= MAX_CLIP_SAMPLES)
-                    val pts = video.sampleTime
-                    require(pts in 0..MAX_CLIP_US)
-                    val size = video.readClear(requireNotNull(decoder.getInputBuffer(input)))
-                    decoder.queueInputBuffer(input, 0, size, pts, 0)
-                    video.advance()
-                }
+            if (cadence.take(time)) {
+                check(++frames <= MAX_CLIP_SAMPLES && time > last)
+                val target = availableInput()
+                val image = requireNotNull(decoder.getOutputImage(index))
+                // Only the processed planes reach the encoder, never the
+                // source frames, thumbnails, tags, or a selectable mask track.
+                scaler.load(image)
+                scaler.write(requireNotNull(encoder.getInputImage(target)))
+                encoder.queueInputBuffer(target, 0, plan.width * plan.height * 3 / 2, time, 0)
+                last = time
+                val percent = minOf(99, (100 * time / info.durationUs).toInt())
+                if (percent > reported) { reported = percent; progress(percent) }
             }
-            val index = decoder.dequeueOutputBuffer(decoded, if (input >= 0) 0L else ENCODER_WAIT_US)
-            if (index < 0) continue
-            try {
-                val time = decoded.presentationTimeUs
-                if (decoded.size > 0 && decoded.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
-                    cadence.take(time)) {
-                    check(++frames <= MAX_CLIP_SAMPLES && time > last)
-                    val target = availableInput()
-                    val image = requireNotNull(decoder.getOutputImage(index))
-                    // Queueing input and releasing output invalidate the native images.
-                    // Finish all copies while both buffer indices are owned by us.
-                    scaler.copy(image, requireNotNull(encoder.getInputImage(target)))
-                    encoder.queueInputBuffer(target, 0, plan.width * plan.height * 3 / 2, time, 0)
-                    last = time
-                    val percent = minOf(99, (100 * time / info.durationUs).toInt())
-                    if (percent > reported) { reported = percent; progress(percent) }
-                }
-            } finally { decoder.releaseOutputBuffer(index, false) }
-            if (decoded.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            true
         }
         check(frames > 0)
         encoder.queueInputBuffer(availableInput(), 0, 0, info.durationUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -403,54 +455,140 @@ private fun transcode(video: MediaExtractor, decoder: MediaCodec, encoder: Media
     } finally { scaler.clear() }
 }
 
-// Flexible YUV may be planar or interleaved, with vendor-specific row padding.
-// Work one row at a time without making a full RGB bitmap or caching frames.
-private class ClipScaler(private val width: Int, private val height: Int) {
-    private val row = ByteArray(8192)
-    private val scaled = ByteArray(width)
-    private val offsets = IntArray(width)
+// The preview uses the same unrotated decoder, crop, scaling, masking
+// and orientation as the export. No system thumbnails are read or written.
+internal suspend fun maskVideoFrame(draft: MessengerMediaDraft, info: ClipInfo,
+    regions: List<VideoMask>, seekUs: Long): Bitmap {
+    require(info.reviewed && draft.bytes.size.toLong() == info.size && seekUs in 0..info.durationUs)
+    val budget = ClipBudget(currentCoroutineContext().job, 20_000L)
+    val scaler = ClipScaler(info.plan(info.canKeepSound), info, regions)
+    val reader = ReviewedClip(draft.bytes).extractor()
+    try {
+        val track = requireNotNull(reader.track("video/"))
+        val format = reader.getTrackFormat(track)
+        require(format.getInteger(MediaFormat.KEY_WIDTH) == info.width &&
+            format.getInteger(MediaFormat.KEY_HEIGHT) == info.height &&
+            format.intOr(MediaFormat.KEY_ROTATION, 0) == info.rotation)
+        reader.selectTrack(track)
+        if (seekUs > 0) reader.seekTo(minOf(seekUs, info.durationUs - 1), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        format.setInteger(MediaFormat.KEY_ROTATION, 0)
+        var loaded = false
+        MediaCodec.createDecoderByType(requireNotNull(format.getString(MediaFormat.KEY_MIME))).running(format, false) { decoder ->
+            decodedFrames(reader, decoder, info, budget) { index, time ->
+                if (time >= seekUs || seekUs - time <= 1_000_000L) {
+                    scaler.load(requireNotNull(decoder.getOutputImage(index)))
+                    loaded = true
+                }
+                time < seekUs
+            }
+        }
+        budget.check()
+        check(loaded)
+        return scaler.preview()
+    } finally {
+        scaler.clear()
+        reader.release()
+    }
+}
 
-    fun copy(source: Image, target: Image) {
-        require(source.format == ImageFormat.YUV_420_888 && target.format == ImageFormat.YUV_420_888)
+// One reusable scaled YUV frame, with at most 960 pixels per edge. Both
+// flexible planar and interleaved chroma buffers can include row padding.
+private class ClipScaler(plan: ClipPlan, private val info: ClipInfo, regions: List<VideoMask>) {
+    private val width = plan.width
+    private val height = plan.height
+    private val row = ByteArray(8192)
+    private val offsets = IntArray(width)
+    private val data = Array(3) { ByteArray(width * height / if (it == 0) 1 else 4) }
+    private val luma = if (regions.isEmpty()) null else VideoPlaneMasks(width, height, info.rotation, regions, false)
+    private val chroma = if (regions.isEmpty()) null else VideoPlaneMasks(width / 2, height / 2, info.rotation, regions, true)
+
+    fun load(source: Image) {
+        require(source.format == ImageFormat.YUV_420_888)
         val crop = source.cropRect
         require(crop.width() in 96..4096 && crop.height() in 96..4096)
         require(crop.width().toLong() * crop.height() <= 8_900_000L)
-        require(target.width == width && target.height == height)
+        if (info.reviewed) require(crop.width() == info.width && crop.height() == info.height &&
+            crop.left % 2 == 0 && crop.top % 2 == 0)
         for (plane in 0..2) {
             val step = if (plane == 0) 1 else 2
             val src = source.planes[plane]
-            val dst = target.planes[plane]
             val w = width / step
             val h = height / step
             val sw = crop.width() / step
             val sh = crop.height() / step
-            val data = src.buffer
-            val out = dst.buffer
+            val buffer = src.buffer
             val dx = src.pixelStride
-            val ox = dst.pixelStride
-            require(dx in 1..2 && ox in 1..2)
+            require(dx in 1..2)
             val count = (sw - 1) * dx + 1
-            val start = data.position() + crop.top / step * src.rowStride + crop.left / step * dx
-            val base = out.position()
+            val start = buffer.position() + crop.top / step * src.rowStride + crop.left / step * dx
+            val output = data[plane]
             for (x in 0 until w) offsets[x] = ((2 * x + 1) * sw / (2 * w)) * dx
             for (y in 0 until h) {
                 val sy = (2 * y + 1) * sh / (2 * h)
-                data.position(start + sy * src.rowStride)
-                data.get(row, 0, count)
+                buffer.position(start + sy * src.rowStride)
+                buffer.get(row, 0, count)
+                var index = y * w
+                for (x in 0 until w) output[index++] = row[offsets[x]]
+            }
+            (if (plane == 0) luma else chroma)?.apply(output)
+        }
+    }
+
+    fun write(target: Image) {
+        require(target.format == ImageFormat.YUV_420_888 && target.width == width && target.height == height)
+        for (plane in 0..2) {
+            val step = if (plane == 0) 1 else 2
+            val dst = target.planes[plane]
+            val w = width / step
+            val h = height / step
+            val out = dst.buffer
+            val ox = dst.pixelStride
+            require(ox in 1..2)
+            val base = out.position()
+            val pixels = data[plane]
+            for (y in 0 until h) {
                 val line = base + y * dst.rowStride
                 if (ox == 1) {
-                    for (x in 0 until w) scaled[x] = row[offsets[x]]
                     out.position(line)
-                    out.put(scaled, 0, w)
+                    out.put(pixels, y * w, w)
                 } else {
-                    for (x in 0 until w) out.put(line + x * ox, row[offsets[x]])
+                    for (x in 0 until w) out.put(line + x * ox, pixels[y * w + x])
                 }
             }
         }
     }
 
+    fun preview(): Bitmap {
+        val turn = info.rotation
+        val w = if (turn % 180 == 0) width else height
+        val h = if (turn % 180 == 0) height else width
+        val pixels = IntArray(w * h)
+        try {
+            for (y in 0 until height) for (x in 0 until width) {
+                val chromaIndex = y / 2 * (width / 2) + x / 2
+                val luminance = 298 * ((data[0][y * width + x].toInt() and 255) - 16) + 128
+                val u = (data[1][chromaIndex].toInt() and 255) - 128
+                val v = (data[2][chromaIndex].toInt() and 255) - 128
+                val red = ((luminance + 409 * v) shr 8).coerceIn(0, 255)
+                val green = ((luminance - 100 * u - 208 * v) shr 8).coerceIn(0, 255)
+                val blue = ((luminance + 516 * u) shr 8).coerceIn(0, 255)
+                val index = when (turn) {
+                    0 -> y * w + x
+                    90 -> x * w + (w - 1 - y)
+                    180 -> (h - 1 - y) * w + (w - 1 - x)
+                    270 -> (h - 1 - x) * w + y
+                    else -> error("Unknown video orientation")
+                }
+                pixels[index] = -0x1000000 or (red shl 16) or (green shl 8) or blue
+            }
+            return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                it.setPixels(pixels, 0, w, 0, 0, w, h)
+            }
+        } finally { pixels.fill(0) }
+    }
+
     fun clear() {
         row.fill(0)
-        scaled.fill(0)
+        data.forEach { it.fill(0) }
     }
 }

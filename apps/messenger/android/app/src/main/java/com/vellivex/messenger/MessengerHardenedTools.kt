@@ -10,16 +10,28 @@ import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -43,6 +55,13 @@ private const val TOOLS_ORIGIN = "https://www.vellivex.com"
 @Composable
 internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
     onUsePackage: (String) -> Unit, initialPackage: String? = null) {
+    // Drop picker callbacks, pending sign-in work and private tool UI with the signed-in account.
+    key(userId) { HardenedOverview(userId, onClose, onUsePackage, initialPackage) }
+}
+
+@Composable
+private fun HardenedOverview(userId: String, onClose: () -> Unit,
+    onUsePackage: (String) -> Unit, initialPackage: String?) {
     val context = LocalContext.current
     val access = remember(context, userId) { MessengerHardenedAccess(context) }
     var until by remember(userId) { mutableStateOf<Long?>(null) }
@@ -54,6 +73,9 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
     val scope = rememberCoroutineScope()
     var selected by remember(userId) { mutableStateOf<HardenedTool?>(null) }
     var showGuide by remember(userId) { mutableStateOf(false) }
+    var showOverview by remember { mutableStateOf(false) }
+    var startFresh by remember(userId) { mutableStateOf(false) }
+    var fileNotice by remember { mutableStateOf("") }
 
     fun checkAccess() {
         if (busy) return
@@ -119,19 +141,35 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
 
     val vaultPackage = remember(initialPackage) { initialPackage?.takeIf { MessengerVVault.isChatPackage(it) } }
     var offeredVaultPackage by remember(userId, vaultPackage) { mutableStateOf(false) }
-    val fileState = (androidx.activity.compose.LocalActivity.current as? MainActivity)?.toolFilePickers?.state
+    val files = (androidx.activity.compose.LocalActivity.current as? MainActivity)?.toolFilePickers
+    val fileState = files?.state
     val returnedFile = fileState?.result
     val tool = selected
-    val currentAccess = until?.let { System.currentTimeMillis() / 1000 < it } == true
+    fun canUse() = until?.let { System.currentTimeMillis() / 1000 < it } == true
+    val currentAccess = canUse()
     LaunchedEffect(currentAccess) { if (!currentAccess) selected = null }
     LaunchedEffect(returnedFile, currentAccess) {
-        if (currentAccess && returnedFile?.request?.owner == userId) selected = returnedFile.request.tool
+        val item = returnedFile ?: return@LaunchedEffect
+        if (item.request.owner != userId) return@LaunchedEffect
+        val bytes = item.request.export
+        if (item.request.tool.usesVaultFiles && bytes != null) {
+            // Saving a validated encrypted package never needs an active subscription.
+            if (fileState?.take(item) == true) saveToolExport(context, item.uri, bytes) { fileNotice = it }
+        } else if (currentAccess) selected = item.request.tool
     }
     LaunchedEffect(vaultPackage, currentAccess) {
         if (currentAccess && vaultPackage != null && !offeredVaultPackage) {
             offeredVaultPackage = true
             selected = HardenedTool.Vault
         }
+    }
+    if (startFresh) {
+        MessengerStartFresh(userId, access) { startFresh = false }
+        return
+    }
+    if (showOverview) {
+        HardenedGuide { showOverview = false }
+        return
     }
     if (showGuide) {
         AlertDialog(onDismissRequest = { showGuide = false }, title = { Text("Set up V Cipher on two phones") },
@@ -142,68 +180,169 @@ internal fun MessengerHardenedTools(userId: String, onClose: () -> Unit,
         return
     }
     if (currentAccess && tool != null) {
-        val back = { fileState?.clear(); selected = null }
+        val back = { fileState?.clear(); fileNotice = ""; selected = null }
         BackHandler(onBack = back)
         when (tool) {
             HardenedTool.Guard -> MessengerGuardPanel(userId, back)
             HardenedTool.Vault, HardenedTool.Relay ->
-                MessengerVaultRelayPanel(relay = tool == HardenedTool.Relay, onBack = back, onUsePackage = onUsePackage, initialPackage = vaultPackage)
+                key(tool) {
+                    MessengerVaultRelayPanel(userId, relay = tool == HardenedTool.Relay, onBack = back,
+                        onUsePackage = onUsePackage, initialPackage = vaultPackage, canUse = ::canUse,
+                        fileNotice = fileNotice, clearFileNotice = { fileNotice = "" })
+                }
             else -> key(userId, tool) { MessengerToolScreen(userId, tool, back) }
         }
         return
     }
 
-    AlertDialog(onDismissRequest = onClose, title = { Text("Hardened tools") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val expiry = until
-                if (expiry == null) {
-                    Text("Hardened includes the Vellivex tools inside Messenger and a V Cipher relay for a separate offline phone. Everyday Messenger stays free.")
-                    if (subscription?.state == "available") Text("£4.99 per month")
-                    if (initialPackage != null && vaultPackage == null) {
-                        Text("Show this received package to your separate V Cipher Vault to open it with the recipient’s keys.")
-                        val received = remember(initialPackage) {
-                            runCatching { MessengerCipherRelay.inspect(initialPackage) }.getOrNull()
-                        }
-                        if (received != null) RelayOutput(received, onUsePackage = null, canExport = { true })
-                    }
-                    VaultSetupLink()
-                    TextButton(onClick = { showGuide = true }) {
-                        Text("Open the two-phone guide")
-                    }
-                    if (!access.issuerConfigured) Text("Activation is unavailable in this build.")
-                    else if (subscription?.state == "available" || subscription?.checkoutOpen == true) {
-                        Button(onClick = { launchProvider(false) }, enabled = !busy) {
-                            Text(if (subscription?.checkoutOpen == true) "Resume checkout" else "Subscribe · £4.99/month")
-                        }
-                    }
-                    if (subscription?.canManage == true) {
-                        TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
-                    }
-                } else {
-                    if (subscription?.complimentary == true) Text("Hardened is included free with this account.")
-                    Text("Offline access verified through " + DateTimeFormatter.ofPattern("d MMM yyyy")
-                        .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(expiry)))
-                    if (subscription?.canManage == true) {
-                        TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
-                    }
-                    CipherRelayPanel(initialPackage?.takeIf { vaultPackage == null }, onUsePackage,
-                        canUse = { until?.let { System.currentTimeMillis() / 1000 < it } == true })
-                    HorizontalDivider()
-                    Text("Tools in Messenger", style = MaterialTheme.typography.titleMedium)
-                    Text("Online tools may ask for your Vellivex email code here. Keep V Cipher Vault keys on your separate offline phone.")
-                    VaultSetupLink()
-                    TextButton(onClick = { showGuide = true }) { Text("V Cipher · two-phone guide") }
-                    for (entry in HardenedTool.entries) TextButton(onClick = {
-                        if (until?.let { System.currentTimeMillis() / 1000 < it } == true) selected = entry
-                    }) { Text(entry.title) }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(
+        usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn
+    )) {
+        CompositionLocalProvider(LocalContentColor provides VxWhite) {
+            Column(Modifier.fillMaxSize().background(VxInk).safeDrawingPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.widthIn(max = 660.dp).fillMaxWidth().heightIn(min = 60.dp)
+                    .padding(start = 18.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Hardened tools", Modifier.weight(1f).semantics { heading() },
+                        style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    TextButton(onClick = onClose, modifier = Modifier.heightIn(min = 48.dp)) { Text("Done") }
                 }
-                if (access.issuerConfigured) OutlinedButton(onClick = ::checkAccess, enabled = !busy) {
-                    Text(if (busy) "Checking…" else "Refresh Hardened access")
+                HorizontalDivider(color = VxMuted.copy(alpha = .13f))
+                Column(Modifier.weight(1f).widthIn(max = 660.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    val expiry = until?.takeIf { currentAccess }
+                    if (fileNotice.isNotEmpty()) Text(fileNotice, color = VxBlue)
+                    HardenedSection("Your access") {
+                        if (expiry == null) {
+                            Text("Hardened adds voice effects, V Cipher, VVault, VRelay, VGuard and optional emergency deletion. Everyday Messenger and App Lock stay free.")
+                            if (subscription?.state == "available")
+                                Text("£4.99 per month", style = MaterialTheme.typography.titleMedium)
+                            if (!access.issuerConfigured) Text("Activation is unavailable in this build.")
+                            else if (subscription?.state == "available" || subscription?.checkoutOpen == true) {
+                                Button(onClick = { launchProvider(false) }, enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                    Text(if (subscription?.checkoutOpen == true) "Resume checkout" else "Subscribe · £4.99/month",
+                                        textAlign = TextAlign.Center)
+                                }
+                            }
+                        } else {
+                            if (subscription?.complimentary == true) Text("Hardened is included free with this account.")
+                            Text("Offline access expires " + DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm:ss z")
+                                .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(expiry)),
+                                fontWeight = FontWeight.SemiBold)
+                            Text("Refresh online before then. If access expires, an emergency PIN you set up becomes inactive.",
+                                style = MaterialTheme.typography.bodyMedium, color = VxMuted)
+                        }
+                        if (access.issuerConfigured) OutlinedButton(onClick = ::checkAccess,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !busy) {
+                            Text(if (busy) "Checking…" else "Refresh Hardened access", textAlign = TextAlign.Center)
+                        }
+                        if (status.isNotEmpty()) Text(status, color = VxMuted, style = MaterialTheme.typography.bodyMedium)
+                        if (subscription?.canManage == true) {
+                            TextButton(onClick = { launchProvider(true) }, enabled = !busy) { Text("Manage subscription") }
+                        }
+                        TextButton(onClick = { showOverview = true }) { Text("How Hardened works") }
+                    }
+
+                    if (expiry == null && initialPackage != null) HardenedSection("Received package") {
+                        if (vaultPackage != null) {
+                            Text("Save this encrypted VVault file and open it in VVault with the passphrase you received separately.")
+                            OutlinedButton(onClick = {
+                                try {
+                                    fileNotice = ""
+                                    checkNotNull(files).exportVault(userId, HardenedTool.Vault, vaultPackage)
+                                } catch (_: Exception) { fileNotice = "Couldn’t save the encrypted file." }
+                            }) { Text("Save encrypted VVault file") }
+                        } else {
+                            Text("Show this received package to your separate V Cipher Vault to open it with the recipient’s keys.")
+                            val received = remember(initialPackage) {
+                                runCatching { MessengerCipherRelay.inspect(initialPackage) }.getOrNull()
+                            }
+                            if (received != null) RelayOutput(received, onUsePackage = null, canExport = { true })
+                        }
+                    }
+
+                    HardenedSection("Preferences") {
+                        MessengerVoicePreferences(userId, expiry != null)
+                        HorizontalDivider(color = VxMuted.copy(alpha = .13f))
+                        MessengerKeyboardPreferences(userId, expiry != null)
+                    }
+                    if (expiry != null) {
+                        HardenedSection("On this phone") {
+                            for (entry in HardenedTool.entries.filter { it.host == null })
+                                HardenedToolButton(entry) { if (canUse()) selected = entry }
+                        }
+                        HardenedSection {
+                            CipherRelayPanel(initialPackage?.takeIf { vaultPackage == null }, onUsePackage, canUse = ::canUse)
+                            HorizontalDivider(color = VxMuted.copy(alpha = .13f))
+                            VaultSetupLink()
+                            TextButton(onClick = { showGuide = true }) { Text("V Cipher · two-phone guide") }
+                        }
+                        HardenedSection("Online tools") {
+                            Text("Some tools ask for your Vellivex email code. VNumber inboxes are public. Keep private codes out of them.",
+                                style = MaterialTheme.typography.bodyMedium, color = VxMuted)
+                            for (entry in HardenedTool.entries.filter { it.host != null })
+                                HardenedToolButton(entry) { if (canUse()) selected = entry }
+                        }
+                        HardenedSection("Account") {
+                            Text("Starting fresh permanently closes this account and ends its Hardened access.",
+                                style = MaterialTheme.typography.bodyMedium, color = VxMuted)
+                            OutlinedButton(onClick = { if (canUse()) startFresh = true }, enabled = !busy,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = VxCoral),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                                Text("Start fresh")
+                            }
+                        }
+                    } else HardenedSection("V Cipher") {
+                        VaultSetupLink()
+                        TextButton(onClick = { showGuide = true }) { Text("Open the two-phone guide") }
+                    }
                 }
-                if (status.isNotEmpty()) Text(status)
             }
-        }, confirmButton = { TextButton(onClick = onClose) { Text("Done") } })
+        }
+    }
+}
+
+@Composable
+private fun HardenedSection(title: String? = null, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(VxPanel).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (title != null) Text(title, Modifier.semantics { heading() }, color = VxBlue,
+            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        content()
+    }
+}
+
+@Composable
+private fun HardenedToolButton(entry: HardenedTool, open: () -> Unit) {
+    TextButton(onClick = open, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+        shape = RoundedCornerShape(14.dp), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        colors = ButtonDefaults.textButtonColors(containerColor = VxRaised, contentColor = VxWhite)) {
+        Text(entry.title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Spacer(Modifier.width(8.dp))
+        Text("›", Modifier.clearAndSetSemantics {}, color = VxBlue, style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+@Composable
+internal fun HardenedGuide(onClose: () -> Unit) {
+    AlertDialog(onDismissRequest = onClose, title = { Text("How Hardened works") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Hardened works inside Messenger. Your account unlocks the tools on this phone. Opening Hardened while online checks your access and refreshes the offline expiry when eligible.")
+            Text("V Cipher · two phones", style = MaterialTheme.typography.titleMedium)
+            Text("Keep private keys on a separate offline phone. Messenger carries encrypted packages and public contact cards. Compare fingerprints before sharing.")
+            Text("VVault and VRelay · one phone", style = MaterialTheme.typography.titleMedium)
+            Text("VVault encrypts text using a passphrase. Share it separately and keep it safe. VRelay checks the package format. It cannot verify the sender or recover a lost passphrase.")
+            Text("VGuard · network controls", style = MaterialTheme.typography.titleMedium)
+            Text("Choose which apps to block on this phone. VGuard uses Android’s VPN slot and can replace an existing VPN. It does not hide your IP address.")
+            Text("Optional emergency PIN", style = MaterialTheme.typography.titleMedium)
+            Text("Set up emergency deletion under Profile → App Lock. Entering the separate PIN immediately starts clearing Messenger on this phone and queues account closure. It requires current Hardened access, even offline. Keep Messenger installed until closure is confirmed. Other people’s copies and earlier backups can remain.")
+            Text("Start fresh", style = MaterialTheme.typography.titleMedium)
+            Text("Use your regular App Lock PIN and an email code to permanently close this account. You can then verify a new, unused email and set up new keys. This loses your existing Hardened access. Keeping your address and access together requires support from the service.")
+            Text("Online tools", style = MaterialTheme.typography.titleMedium)
+            Text("Hosted tools connect to their own sites and may need a separate sign-in. VNumber SMS inboxes are public. Keep verification codes and sensitive messages out of them.")
+        } }, confirmButton = { TextButton(onClick = onClose) { Text("Back") } })
 }
 
 @Composable
@@ -268,7 +407,8 @@ private fun CipherRelayPanel(initialPackage: String?, onUsePackage: (String) -> 
             finally { reading = false }
         }
     }
-    Text("V Cipher Relay", style = MaterialTheme.typography.titleMedium)
+    Text("V Cipher Relay", Modifier.semantics { heading() }, color = VxBlue,
+        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     Text("Carry encrypted messages and public contact cards between phones. Keep Vault keys, backups and conversation passphrases on the offline device.")
     OutlinedTextField(input, {
         if (it.length <= MessengerCipherRelay.LIMIT) {
@@ -276,9 +416,12 @@ private fun CipherRelayPanel(initialPackage: String?, onUsePackage: (String) -> 
         }
     }, label = { Text("Encrypted package, public card or QR frame") }, maxLines = 4,
         modifier = Modifier.fillMaxWidth())
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { readTransfer(input) }, enabled = input.isNotBlank() && !reading) { Text("Validate") }
-        OutlinedButton(onClick = { pick.launch("image/*") }, enabled = !reading) { Text("Read QR image") }
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(onClick = { readTransfer(input) }, enabled = input.isNotBlank() && !reading,
+            modifier = Modifier.heightIn(min = 48.dp)) { Text("Validate") }
+        OutlinedButton(onClick = { pick.launch("image/*") }, enabled = !reading,
+            modifier = Modifier.heightIn(min = 48.dp)) { Text("Read QR image") }
     }
     if (notice.isNotEmpty()) Text(notice)
     item?.let { RelayOutput(it, onUsePackage, canUse) }
@@ -315,7 +458,7 @@ internal fun MessengerCipherQrFrames(verified: MessengerCipherRelay.Package) {
     bitmap?.let { Image(it.asImageBitmap(), "V Cipher QR frame ${frame + 1} of ${frames.size}",
         Modifier.fillMaxWidth().height(220.dp)) }
     Text("QR frame ${frame + 1} of ${frames.size}")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         TextButton(onClick = { frame-- }, enabled = frame > 0) { Text("Previous") }
         TextButton(onClick = { frame++ }, enabled = frame < frames.lastIndex) { Text("Next") }
     }
@@ -331,14 +474,14 @@ private fun frameBitmap(frame: String): Bitmap {
 }
 
 private fun decodeFrameImage(context: Context, uri: Uri): String {
-    require(uri.scheme == "content")
+    require(isExternalToolDocument(context, uri))
     val bytes = checkNotNull(context.contentResolver.openInputStream(uri)).use { source ->
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(16384)
         while (true) {
             val n = source.read(buffer)
             if (n < 0) break
-            require(out.size() + n <= 8 * 1024 * 1024)
+            require(n > 0 && out.size() + n <= 8 * 1024 * 1024)
             out.write(buffer, 0, n)
         }
         out.toByteArray()

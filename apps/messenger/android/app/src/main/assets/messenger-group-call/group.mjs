@@ -29,6 +29,8 @@ function stop(){
 }
 function failed(){if(!stopped){stop();host.failed();}}
 function protectionFailure(){if(!stopped){stop();host.protectionFailure();}}
+function voiceFailure(){if(!stopped){stop();host.voiceFailure();}}
+function maskFailure(){if(!stopped){stop();host.maskFailure();}}
 async function frameProtection(peer) {
   try {
     if (!seat.ready || mediaKeys.size!==3 || !seat.peers.includes(peer)) throw Error();
@@ -87,7 +89,11 @@ async function handle(cmd){
     }
     case 'start': {
       if(!seat.ready||mesh)throw Error();
+      if(!['Original','Lower','Higher'].includes(cmd.voiceEffect))return voiceFailure();
+      if(typeof cmd.maskOnStart!=='boolean'||cmd.maskOnStart&&!video)return maskFailure();
       mesh=new GroupCallMesh(seat,{mediaRelay,relayOnly,frameProtection,reduceVideo:cmd.reduceVideo===true,onSpeaker:index=>host.activeSpeaker(index),
+        voiceEffect:cmd.voiceEffect,onVoiceFailure:voiceFailure,
+        maskOnStart:cmd.maskOnStart,onMaskFailure:maskFailure,
         onActivity:(index,token)=>host.callActivity(index,token),authority:{
         read:async()=>{if(stopped || performance.now()-updated>4200)throw Error();return snapshot;},
         subscribe:()=>()=>{},
@@ -117,6 +123,7 @@ window.groupCommand = raw=>{
       return;
     }
     if(cmd.op==='camera'){mesh?.setCamera(cmd.value===true);syncPreview();return;}
+    if(cmd.op==='editMask'){mesh?.editMask();return;}
     queue=queue.then(()=>handle(cmd)).catch(failed);
   } catch {failed();}
 };

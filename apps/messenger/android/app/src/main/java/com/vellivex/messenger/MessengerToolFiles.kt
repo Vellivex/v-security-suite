@@ -18,6 +18,12 @@ import androidx.lifecycle.ViewModel
  */
 internal class ToolFileRequest(val owner: String, val tool: HardenedTool, val export: ByteArray? = null) {
     val key = "vellivex.tool.file." + java.util.UUID.randomUUID()
+    init {
+        if (tool.usesVaultFiles && export != null) {
+            require(export.size in 1..MessengerVVault.MAX_INPUT)
+            MessengerVVault.validate(export.decodeToString(throwOnInvalidSequence = true))
+        }
+    }
 }
 internal class ToolFileResult(val request: ToolFileRequest, val uri: Uri?)
 
@@ -73,8 +79,11 @@ internal class MessengerToolFilePickers(private val activity: ComponentActivity,
         registration?.unregister()
         registration = null
     }
-    private fun destination(tool: HardenedTool) = ActivityResultContracts.CreateDocument(
-        if (tool == HardenedTool.Decoy) "audio/wav" else "application/json")
+    private fun destination(tool: HardenedTool) = ActivityResultContracts.CreateDocument(when {
+        tool.usesVaultFiles -> "application/octet-stream"
+        tool == HardenedTool.Decoy -> "audio/wav"
+        else -> "application/json"
+    })
     fun restorePending() {
         val request = current()?.waiting ?: return
         if (request.export == null) register(request, ActivityResultContracts.OpenDocument())
@@ -93,5 +102,13 @@ internal class MessengerToolFilePickers(private val activity: ComponentActivity,
         state.begin(request)
         try { register(request, destination(tool)).launch(filename) }
         catch (e: RuntimeException) { detach(); state.clear(); throw e }
+    }
+
+    /** Only validated ciphertext crosses App Lock. No passphrase or plaintext enters the picker state. */
+    fun exportVault(owner: String, tool: HardenedTool, text: String) {
+        require(tool.usesVaultFiles)
+        val bytes = text.encodeToByteArray()
+        try { export(owner, tool, "message.vvault", bytes) }
+        catch (failure: Exception) { bytes.fill(0); throw failure }
     }
 }

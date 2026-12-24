@@ -98,6 +98,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var gifCatalog by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
+    var approvedVideo by remember { mutableStateOf<ApprovedVideo?>(null) }
     var clipSelection by remember { mutableStateOf<ClipSelection?>(null) }
     var keptSound by remember { mutableStateOf(false) }
     var photosTarget by remember { mutableStateOf<PhotoSelection?>(null) }
@@ -126,6 +127,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         editing = false
         reviewingShare = null
         clipSelection = null
+        approvedVideo = null
         keptSound = false
         draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false; mediaChoice = null; timerUnavailable = false
     }
@@ -140,7 +142,8 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     }
     DisposableEffect(Unit) { onDispose { clearUi() } }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
-        if (opened?.attachment?.viewOnce == true || photosTarget != null || opened?.expiresAt != null || clipSelection != null) clearUi()
+        if (opened?.attachment?.viewOnce == true || photosTarget != null || opened?.expiresAt != null ||
+            clipSelection != null || editing || draft?.needsVideoReview(approvedVideo) == true) clearUi()
     }
     LaunchedEffect(photosTarget, state.userId, state.selectedRoom, state.canSend) {
         if (photosTarget?.matches(state) == false) clearUi()
@@ -456,7 +459,29 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             }, cancel = { camera = false; choosing = true })
         } }
         editing && pending != null -> { {
-            MessengerPhotoEditor(pending, save = { edited ->
+            val audience = remember(pending) { state.selectedRoom?.let { PhotoSelection(owner, it) } }
+            fun current(): Boolean {
+                val now = repo.state.value
+                return editing && draft === pending && audience != null && audience.matches(now) &&
+                    now.selectedRoom?.contactKeyRevision == audience.room.contactKeyRevision &&
+                    lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    (clip == null || clipSelection === clip && clip.valid(now, routing.shares.routed))
+            }
+            if (pending.mime.startsWith("video/")) {
+                val original = approvedVideo
+                if (original == null || original.draft !== pending) LaunchedEffect(pending) { clearUi() }
+                else MessengerVideoMaskEditor(owner, original, discard = ::clearUi) { edited ->
+                    if (!current() || approvedVideo !== original || edited.draft === pending) false
+                    else {
+                        approvedVideo = edited
+                        draft = edited.draft
+                        pending.bytes.fill(0)
+                        editing = false
+                        true
+                    }
+                }
+            } else MessengerPhotoEditor(pending, save = { edited ->
+                check(current() && edited !== pending)
                 pending.bytes.fill(0)
                 draft = edited
                 editing = false
@@ -516,8 +541,13 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             }, close = { gifCatalog = false; choosing = true })
         } }
         recording -> { {
-            key(permissionRevision) {
-                MessengerVoiceRecorder(onDraft = {
+            key(owner, room, permissionRevision) {
+                val audience = remember { state.selectedRoom?.let { PhotoSelection(owner, it) } }
+                MessengerVoiceRecorder(owner, current = {
+                    val latest = repo.state.value
+                    audience != null && audience.matches(latest) &&
+                        latest.selectedRoom?.contactKeyRevision == audience.room.contactKeyRevision
+                }, onDraft = {
                     recording = false
                     clearDraft()
                     draft = it
@@ -563,6 +593,19 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 clearDraft()
             }), close = ::clearUi)
         } }
+        pending != null && pending.needsVideoReview(approvedVideo) -> { {
+            VideoVoiceReview(owner, pending, discard = ::clearUi) { choice ->
+                if (draft !== pending || repo.state.value.userId != owner || repo.state.value.selectedRoomId != room ||
+                    lifecycle.currentState != Lifecycle.State.RESUMED ||
+                    clip != null && !clip.valid(repo.state.value, routing.shares.routed)) false
+                else {
+                    approvedVideo = choice
+                    draft = choice.draft
+                    if (choice.draft !== pending) pending.bytes.fill(0)
+                    true
+                }
+            }
+        } }
         pending != null -> { {
             val info = attachmentMetadata(pending.name, pending.mime, pending.bytes.size.toLong(), pending.voice, pending.durationMillis)
             val candidates = additionalRecipients(state, room)
@@ -576,8 +619,14 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 Text("To ${state.selectedRoom?.title.orEmpty()} · ${state.selectedRoom?.peerId ?: "group"}")
                 reviewingShare?.let { Text("Shared file ${it.index + 1} of ${it.content.streams.size}") }
                 Text(pending.name); Text(mediaDetails(info), style = MaterialTheme.typography.bodySmall)
+                val changedSound = approvedVideo?.takeIf { it.draft === pending && it.effect != MessengerVoiceEffect.Original }
+                if (changedSound != null) Text("Voice effect · " + changedSound.effect.name, color = VxBlue)
                 if (clip != null) {
-                    val sound = if (keptSound) "Original sound" else "No sound"
+                    val sound = when {
+                        !keptSound -> "No sound"
+                        changedSound != null -> "Changed sound"
+                        else -> "Original sound"
+                    }
                     Text("Compressed from ${clipSize(clip.info.size)} · $sound", color = VxBlue)
                     Text("Play the copy to check it before sending.", style = MaterialTheme.typography.bodySmall)
                 }
@@ -604,6 +653,11 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     OutlinedButton(enabled = progress == null, onClick = { editing = true }) { Text("Edit photo or blur faces") }
                     Text("Apply edits to send a new JPEG without the original metadata.", style = MaterialTheme.typography.bodySmall)
                 }
+                if (info.kind == MessengerAttachmentKind.Video) {
+                    VideoMaskButton(owner, progress == null) {
+                        if (draft === pending && approvedVideo?.draft === pending) editing = true
+                    }
+                }
                 if (info.kind != MessengerAttachmentKind.File && info.supportsMediaTimer() && !sendOnce)
                     MediaTimerPicker(mediaExpiry, progress == null, ::selectTimer, sharedDuration = sharedDuration)
                 if (info.kind == MessengerAttachmentKind.File && sharedDuration == null && (timerUnavailable || mediaExpiry != null)) {
@@ -622,8 +676,12 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     else if (sendOnce) Text("Each recipient account gets one opening across its devices. Open within 30 days while online. Recipients can still capture a copy.",
                         style = MaterialTheme.typography.bodySmall)
                 }
-                if (!sendOnce) OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
-                    modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
+                val captionKeyboard = LocalConversationKeyboard.current
+                if (!sendOnce && !protectedMessageField(captionKeyboard, "Caption (optional)", caption,
+                        { caption = it }, 1024, progress == null)) {
+                    OutlinedTextField(caption, { if (it.encodeToByteArray().size <= 1024) caption = it }, enabled = progress == null,
+                        modifier = Modifier.fillMaxWidth(), label = { Text("Caption (optional)") }, maxLines = 4)
+                }
                 progress?.let { Text(it); LinearProgressIndicator(Modifier.fillMaxWidth()) }
                 if (!sendOnce) {
                     AdditionalMediaRecipients(candidates, copies, progress == null) { copies = it }
@@ -640,6 +698,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                     val lifetime = mediaExpiry
                     val text = if (viewOnce) "" else caption.trim()
                     task("Sending attachment…") {
+                        if (editing || draft !== pending || pending.needsVideoReview(approvedVideo)) return@task
                         if (clip != null && (clipSelection !== clip || !clip.valid(repo.state.value, routing.shares.routed) ||
                             lifecycle.currentState != Lifecycle.State.RESUMED)) return@task
                         val payload = pending.bytes.copyOf()
@@ -650,6 +709,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                                 notice = "Check the chat and its shared timer before retrying. This attachment could not be confirmed."
                                 return@task
                             }
+                            if (text.isNotEmpty()) captionKeyboard?.sent()
                             // Each recipient goes through a new encryption, upload and roster check.
                             // Never retry the first chat if a separate copy fails partway through.
                             for ((index, target) in targets.withIndex()) {

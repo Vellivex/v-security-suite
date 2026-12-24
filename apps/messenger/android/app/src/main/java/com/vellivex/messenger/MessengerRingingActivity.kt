@@ -17,7 +17,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -43,6 +49,7 @@ class MessengerRingingActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.protectVellivexContent()
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         if (!bindCall(intent)) return
         if (Build.VERSION.SDK_INT >= 27) {
@@ -53,16 +60,21 @@ class MessengerRingingActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
         }
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp),
+            VxTheme {
+                Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(VxRaised, VxInk)))
+                    .verticalScroll(rememberScrollState()).padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     val mode = if (video) "video" else "voice"
+                    VxPinMark(false)
                     Text(if (group) "Incoming group $mode call" else "Incoming Vellivex $mode call",
-                        color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.headlineMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        OutlinedButton(onClick = ::decline, enabled = !answering) { Text("Decline") }
-                        Button(onClick = ::answer, enabled = !answering) { Text("Answer") }
+                        textAlign = TextAlign.Center, color = VxWhite, style = MaterialTheme.typography.headlineMedium)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick = ::decline, enabled = !answering,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = VxCoral),
+                            modifier = Modifier.weight(1f).heightIn(min = 56.dp)) { Text("Decline") }
+                        Button(onClick = ::answer, enabled = !answering,
+                            modifier = Modifier.weight(1f).heightIn(min = 56.dp)) { Text("Answer") }
                     }
                 }
             }
