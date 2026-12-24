@@ -1,0 +1,546 @@
+name: Verify and publish Messenger Alpha 51 and Keyboard Alpha 1
+on:
+  push:
+    branches:
+    - release/messenger-alpha51-release-r1
+permissions: {}
+concurrency:
+  group: messenger-public-alpha51
+  cancel-in-progress: false
+env:
+  BASE_COMMIT: cc1923efb905819747c008893b33be58c03d6c17
+  PRODUCT_COMMIT: 24b8ee2905227971a46debd7bc9e937ff49c2dd9
+  PACKAGE_RUN: '51659009775'
+  PACKAGE_ARTIFACT: '17797294670'
+  SIGNED_SIZE: '154698014'
+  APK: Vellivex-Messenger-0.1.0-alpha51-universal.apk
+  SIGNED_SHA: 0d42ea2d270fd9191585d50d1268ff736982428eb7daa35cca09d07feab9dc6a
+  SIGNER: 3aac05cadcd0cb90dff2474118586d537ce45cf177f237aa90a84a6ed3400df2
+  TAG: messenger-v0.1.0-alpha51
+  KEY_APK: Vellivex-Keyboard-0.1.0-alpha1.apk
+  KEY_SHA: eb7c2ffced67961f3e30db4baaedacf310787a53196549e8486633bfc3cce62f
+  KEY_SIZE: '693751'
+  KEY_SIGNER: 2bc0b3874fd4768f6d42adf2bff38630e860d9f1fd278b8d6e928609068f38c1
+  KEY_ARTIFACT: '17798009724'
+jobs:
+  verify:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/release/messenger-alpha51-release-r1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      asset_id: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+    - name: Fetch the release instructions
+      run: |
+        set -euo pipefail
+        test "${{ runner.environment }}" = github-hosted
+        git init --quiet .
+        git fetch --quiet --depth=3 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+        git checkout --quiet --detach FETCH_HEAD
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git show -s --format=%P HEAD)" = "$PRODUCT_COMMIT"
+        test "$(git show -s --format=%P HEAD^)" = "$BASE_COMMIT"
+        for revision in HEAD HEAD^ HEAD^^; do
+          test "$(git show -s --format='%an|%ae|%cn|%ce' "$revision")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+        done
+        test "$(git rev-parse HEAD^{tree} 2>/dev/null)" != ""
+        test "$(git rev-parse HEAD^^{tree})" = "7a2652d4bf55e1842b18f16e4427739baaa42227"
+        diff -u <(printf "%s\n" .github/workflows/messenger-alpha51-release.yml scripts/source-manifest.json .github/messenger-release/alpha51-public-delta.txt .github/messenger-release/keyboard1-public-delta.txt .github/messenger-release/verify-installed-upgrade.sh | LC_ALL=C sort) <(git diff --name-only --no-renames HEAD^ HEAD | LC_ALL=C sort)
+        echo "4fe4eb6cbaecf24012348662454698ab4de9f3f94dc5c3655df615d78532f990  .github/messenger-release/alpha51-public-delta.txt" | sha256sum -c -
+        echo "40d37a14fd0ec4bf480a7fb0e6f1d9f9b9f7fd1f0dc453627570c054f0b79575  .github/messenger-release/keyboard1-public-delta.txt" | sha256sum -c -
+        echo "20f9359dde6ff1260c82f0d10ab4d852a457602ced8cfdfd14ab932e6f83f275  .github/messenger-release/verify-installed-upgrade.sh" | sha256sum -c -
+        echo "f8dd516016e0ab05ee1d8a82e861e1162a10962bffd1644208eaf140e6000a1a  .github/messenger-release/check-launcher-upgrade.py" | sha256sum -c -
+        echo "fc4dc44947ada0b5a0e52a10403764dd9b42cca64ad84a7de2b5fd3cafb21237  .github/messenger-release/tests/test-launcher-upgrade.py" | sha256sum -c -
+        echo "95ac3c0c921418f696dc2b67cab2bc9d6f1340c42c3e4e50360c534072b4923c  scripts/source-manifest.json" | sha256sum -c -
+        echo "86611888798d24838e666b6e838560238d82e5912983bad183d33eb887271e5c  .github/workflows/messenger-alpha51-package.yml" | sha256sum -c -
+        git diff --check HEAD^ HEAD
+        cp -r .github/messenger-release "$RUNNER_TEMP/release-tools"
+        git checkout --quiet --detach "$PRODUCT_COMMIT"
+    - name: Require the exact release artifact, Android, server, call and device tests
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        api="repos/$GITHUB_REPOSITORY"
+        gh api "$api/actions/runs/$PACKAGE_RUN" > "$RUNNER_TEMP/package.json"
+        jq -e --arg sha "$PRODUCT_COMMIT" --arg repo "$GITHUB_REPOSITORY" '
+          .head_sha==$sha and .event=="push" and .head_branch=="release/messenger-alpha51-package-r2" and
+          .head_repository.full_name==$repo and .path==".github/workflows/messenger-alpha51-package.yml" and
+          .status=="completed" and .conclusion=="success"' "$RUNNER_TEMP/package.json"
+        gh api "$api/actions/runs/$PACKAGE_RUN/jobs?filter=latest&per_page=100" |
+          jq -e --argjson required '["Android 15 / attachments", "Android 15 / call-background", "Android 15 / call-lock-opt-in", "Android 15 / call-setup-sleep", "Android 15 / call-video", "Android 15 / call-voice", "Android 15 / conference-capacity", "Android 15 / everyday-groups", "Android 15 / hardened", "Android 15 / private-roster", "Android 15 / standard-accounts", "Android 15 / standard-ui", "Encrypted chat and conference capacity", "Two independent call clients and interrupted Wi-Fi negotiation", "build", "group-authority", "package"]' '(.total_count==($required|length)) and ([.jobs[].name]|sort)==($required|sort) and all(.jobs[]; .conclusion=="success")'
+        gh api "$api/actions/artifacts/$PACKAGE_ARTIFACT" |
+          jq -e --arg id "$PACKAGE_ARTIFACT" --arg run "$PACKAGE_RUN" --arg sha "$PRODUCT_COMMIT" --arg name "messenger-alpha51-unsigned-verification-only-1" '
+            (.id|tostring)==$id and (.workflow_run.id|tostring)==$run and .workflow_run.head_sha==$sha and
+            .name==$name and .expired==false and .size_in_bytes>0 and .digest=="sha256:d54d96f441d6df1e57295975c490ed21d8a2dcfeff2a1063f644ccedb7d21079"'
+        test "$(gh api "$api/commits/messenger-v0.1.0-alpha50" --jq .sha)" = "5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb"
+        test "$(gh api "$api/commits/$BASE_COMMIT" --jq '.parents[0].sha')" = "5bdf5928fc55b4f9d74104f77cb0b4fba81ccecb"
+        gh api "$api/actions/artifacts/$KEY_ARTIFACT" |
+          jq -e --arg id "$KEY_ARTIFACT" --arg run "$PACKAGE_RUN" --arg sha "$PRODUCT_COMMIT" --arg name "keyboard-alpha1-unsigned-verification-only-1" '
+            (.id|tostring)==$id and (.workflow_run.id|tostring)==$run and .workflow_run.head_sha==$sha and
+            .name==$name and .expired==false and .size_in_bytes>0 and .digest=="sha256:b3a441693444176ea0bfba64218ef8994b906b152c07a8c0d9fb236b00d8d9d9"'
+    - name: Fetch the exact unsigned package from the tested run
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: ${{ env.PACKAGE_ARTIFACT }}, ${{ env.KEY_ARTIFACT }}
+        github-token: ${{ github.token }}
+        run-id: ${{ env.PACKAGE_RUN }}
+        digest-mismatch: error
+        merge-multiple: true
+        path: ${{ runner.temp }}/tested
+    - name: Verify both offline signatures and compare every installed entry
+      run: |
+        set -euo pipefail
+        unsigned="$RUNNER_TEMP/tested/app-release-unsigned.apk"
+        echo "57c22760e4adffc490e96eb665965377d755bd641dfbdfec81919e9ea3cf7083  $unsigned" | sha256sum -c -
+        base64 --decode "$RUNNER_TEMP/release-tools/alpha51-public-delta.txt" > "$RUNNER_TEMP/public-delta.zst"
+        zstd -q -d --long=28 --patch-from="$unsigned" "$RUNNER_TEMP/public-delta.zst" -o "$APK"
+        echo "$SIGNED_SHA  $APK" | sha256sum -c -
+        test "$(stat -c %s "$APK")" = "$SIGNED_SIZE"
+        "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+        tools="$ANDROID_HOME/build-tools/36.0.0"
+        "$tools/apksigner" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/new-cert"
+        test "$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' "$RUNNER_TEMP/new-cert")" = 1
+        grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/new-cert"
+        grep -F 'v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/new-cert"
+        grep -F 'v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/new-cert"
+        python3 -I -B - "$unsigned" "$APK" <<'PYTHON'
+        import hashlib, re, sys, zipfile
+        def files(path):
+            result = {}
+            with zipfile.ZipFile(path) as apk:
+                for entry in apk.infolist():
+                    if entry.filename in result:
+                        raise SystemExit("Duplicate APK entry")
+                    with apk.open(entry) as data:
+                        result[entry.filename] = hashlib.file_digest(data, "sha256").digest()
+            return result
+        original, signed = (files(path) for path in sys.argv[1:])
+        if any(signed.get(key) != digest for key, digest in original.items()):
+            raise SystemExit("Signed APK contents differ from the reviewed package")
+        for name in signed.keys() - original.keys():
+            if not re.fullmatch(r"META-INF/(?:MANIFEST\.MF|[A-Z0-9_-]{1,8}\.(?:RSA|DSA|EC|SF))", name):
+                raise SystemExit("Unexpected additional signed APK entry")
+        print("All", len(original), "original APK entries matched")
+        PYTHON
+        "$tools/zipalign" -c -P 16 4 "$APK"
+        "$tools/aapt" dump badging "$APK" > "$RUNNER_TEMP/badging"
+        grep -F "name='com.vellivex.messenger.alpha' versionCode='51' versionName='0.1.0-alpha51'" "$RUNNER_TEMP/badging"
+
+        set -euo pipefail
+        unsigned="$RUNNER_TEMP/tested/keyboard-release-unsigned.apk"
+        echo "f159e3574e8212447ba0b4346e2a629c2cb6a8e9a7a5e22c4dd704b2aea6f684  $unsigned" | sha256sum -c -
+        base64 --decode "$RUNNER_TEMP/release-tools/keyboard1-public-delta.txt" > "$RUNNER_TEMP/key-delta.zst"
+        zstd -q -d --long=28 --patch-from="$unsigned" "$RUNNER_TEMP/key-delta.zst" -o "$KEY_APK"
+        echo "$KEY_SHA  $KEY_APK" | sha256sum -c -
+        test "$(stat -c %s "$KEY_APK")" = "$KEY_SIZE"
+        tools="$ANDROID_HOME/build-tools/36.0.0"
+        "$tools/apksigner" verify --verbose --print-certs "$KEY_APK" > "$RUNNER_TEMP/new-cert"
+        test "$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' "$RUNNER_TEMP/new-cert")" = 1
+        grep -Fx "Signer #1 certificate SHA-256 digest: $KEY_SIGNER" "$RUNNER_TEMP/new-cert"
+        grep -F 'v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/new-cert"
+        grep -F 'v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/new-cert"
+        python3 -I -B - "$unsigned" "$KEY_APK" <<'PYTHON'
+        import hashlib, re, sys, zipfile
+        def files(path):
+            result = {}
+            with zipfile.ZipFile(path) as apk:
+                for entry in apk.infolist():
+                    if entry.filename in result:
+                        raise SystemExit("Duplicate APK entry")
+                    with apk.open(entry) as data:
+                        result[entry.filename] = hashlib.file_digest(data, "sha256").digest()
+            return result
+        original, signed = (files(path) for path in sys.argv[1:])
+        if any(signed.get(key) != digest for key, digest in original.items()):
+            raise SystemExit("Signed APK contents differ from the reviewed package")
+        for name in signed.keys() - original.keys():
+            if not re.fullmatch(r"META-INF/(?:MANIFEST\.MF|[A-Z0-9_-]{1,8}\.(?:RSA|DSA|EC|SF))", name):
+                raise SystemExit("Unexpected additional signed APK entry")
+        print("All", len(original), "original APK entries matched")
+        PYTHON
+        "$tools/zipalign" -c -P 16 4 "$KEY_APK"
+        "$tools/aapt" dump badging "$KEY_APK" > "$RUNNER_TEMP/badging"
+        grep -F "name='com.vellivex.keyboard' versionCode='1' versionName='0.1.0-alpha1'" "$RUNNER_TEMP/badging"
+        if grep -Eq "uses-permission|application-debuggable" "$RUNNER_TEMP/badging"; then exit 1; fi
+    - name: Check an in-place update from the public Alpha 50 installer
+      run: |
+        set -euo pipefail
+        curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -A 'Vellivex Android update verification' \
+          https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha50/Vellivex-Messenger-0.1.0-alpha50-universal.apk -o "$RUNNER_TEMP/old.apk"
+        echo "ea873dc62dc602f5a5b2f0728c953cea3463aa695cd057b0ceae25025b818d35  $RUNNER_TEMP/old.apk" | sha256sum -c -
+        "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$RUNNER_TEMP/old.apk" > "$RUNNER_TEMP/old-cert"
+        test "$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' "$RUNNER_TEMP/old-cert")" = 1
+        grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/old-cert"
+        bash "$RUNNER_TEMP/release-tools/verify-installed-upgrade.sh" "$RUNNER_TEMP/old.apk" "$APK"
+    - name: Retain both verified installers for the launcher tests
+      id: retain
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: signed-messenger-alpha51-${{ github.run_attempt }}
+        path: |
+          ${{ env.APK }}
+          ${{ env.KEY_APK }}
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 1
+  launcher:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        api:
+        - 35
+        - 36
+    steps:
+    - name: Verify the launcher detector on the pinned source
+      run: |
+        set -euo pipefail
+        test "${{ runner.environment }}" = github-hosted
+        git init --quiet .
+        git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+        git checkout --quiet --detach FETCH_HEAD
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+        python3 -I -B .github/messenger-release/tests/test-launcher-upgrade.py
+    - name: Retrieve the same verified signed installer
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: ${{ needs.verify.outputs.asset_id }}
+        digest-mismatch: error
+        merge-multiple: true
+        path: ${{ runner.temp }}/verified
+    - name: Check both installers before starting the disposable emulator
+      run: |
+        set -euo pipefail
+        bin="$ANDROID_HOME/build-tools/36.0.0"
+        if [[ ! -x "$bin/apksigner" ]]; then
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+        fi
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 \
+          https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha50/Vellivex-Messenger-0.1.0-alpha50-universal.apk -o "$RUNNER_TEMP/old.apk"
+        echo "ea873dc62dc602f5a5b2f0728c953cea3463aa695cd057b0ceae25025b818d35  $RUNNER_TEMP/old.apk" | sha256sum -c -
+        echo "$SIGNED_SHA  $RUNNER_TEMP/verified/$APK" | sha256sum -c -
+        for version in 50 51; do
+          apk="$RUNNER_TEMP/old.apk"
+          if [[ "$version" == 51 ]]; then apk="$RUNNER_TEMP/verified/$APK"; fi
+          "$bin/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
+          test "$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' "$RUNNER_TEMP/cert")" = 1
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/cert"
+          "$bin/aapt" dump badging "$apk" > "$RUNNER_TEMP/manifest"
+          grep -F "package: name='com.vellivex.messenger.alpha' versionCode='$version' versionName='0.1.0-alpha$version'" "$RUNNER_TEMP/manifest"
+          grep -F "launchable-activity: name='com.vellivex.messenger.MainActivity'" "$RUNNER_TEMP/manifest"
+        done
+
+        echo "$KEY_SHA  $RUNNER_TEMP/verified/$KEY_APK" | sha256sum -c -
+        "$bin/apksigner" verify --print-certs "$RUNNER_TEMP/verified/$KEY_APK" | grep -Fx "Signer #1 certificate SHA-256 digest: $KEY_SIGNER"
+    - name: Verify Messenger upgrades and activate the standalone keyboard on a disposable emulator
+      env:
+        QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -euo pipefail
+        sdk="$ANDROID_HOME"
+        tools="$sdk/cmdline-tools/latest/bin"
+        export ANDROID_AVD_HOME="$RUNNER_TEMP/launcher-avd"
+        mkdir -p "$ANDROID_AVD_HOME"
+        image="system-images;android-${{ matrix.api }};google_apis;x86_64"
+        "$tools/sdkmanager" --install emulator platform-tools "$image"
+        if [[ ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+        printf 'no\n' | "$tools/avdmanager" create avd --name launcher-test --package "$image" --device pixel_7
+        "$sdk/emulator/emulator" -avd launcher-test -port 5554 -accel on -gpu swiftshader -memory 3072 -cores 2 \
+          -no-window -no-audio -no-snapshot -no-boot-anim >"$RUNNER_TEMP/launcher-emulator.log" 2>&1 &
+        pid=$!
+        trap 'kill "$pid" 2>/dev/null || true' EXIT
+        python3 -I -B .github/messenger-release/check-launcher-upgrade.py \
+          "$RUNNER_TEMP/old.apk" "$RUNNER_TEMP/verified/$APK" 50 51
+
+        adb=("$sdk/platform-tools/adb" -s emulator-5554)
+        # Use only the fresh CI emulator immediately after the signed update and reboot checks.
+        test "$("${adb[@]}" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+        cat > "$RUNNER_TEMP/CheckScreen.java" <<'JAVA'
+        import javax.imageio.ImageIO;
+        import java.awt.image.BufferedImage;
+        import java.util.HashSet;
+        class CheckScreen {
+          public static void main(String[] args) throws Exception {
+            BufferedImage frame = ImageIO.read(System.in);
+            if (frame == null || frame.getWidth() < 300 || frame.getHeight() < 300) throw new AssertionError("No display");
+            int w = frame.getWidth(), h = frame.getHeight();
+            HashSet<Integer> colors = new HashSet<>();
+            for (int y=h/6; y<h*5/6; y+=2) {
+              for (int x=w/8; x<w*7/8; x+=2) {
+                colors.add(frame.getRGB(x,y) & 0xffffff);
+                if (colors.size()>10) break;
+              }
+              if (colors.size()>10) break;
+            }
+            if (args[0].equals("control")) {
+              if (colors.size()<4) throw new AssertionError("Control screenshot was blank");
+            } else if (colors.size()!=1) {
+              throw new AssertionError("Expected a blank secure content area for "+args[0]);
+            }
+            System.out.println("PASS screenshot comparison for "+args[0]);
+          }
+        }
+        JAVA
+        javac -d "$RUNNER_TEMP" "$RUNNER_TEMP/CheckScreen.java"
+        check_screen() {
+          local package=$1 mode=$2 focus='' attempt
+          echo "Checking the foreground window for $mode"
+          for attempt in {1..20}; do
+            focus=$("${adb[@]}" shell dumpsys window displays | tr -d '\r' | grep -E '^[[:space:]]*mCurrentFocus[[:space:]]*=[[:space:]]*Window\{' || true)
+            if [[ "$focus" == *" $package/"* ]]; then break; fi
+            sleep 1
+          done
+          echo "Current emulator focus: $focus"
+          [[ "$focus" == *" $package/"* ]]
+          sleep 2
+          "${adb[@]}" exec-out screencap -p | java -Djava.awt.headless=true -cp "$RUNNER_TEMP" CheckScreen "$mode"
+          "${adb[@]}" shell dumpsys window displays | grep -E '^[[:space:]]*mCurrentFocus[[:space:]]*=[[:space:]]*Window\{' | grep -F " $package/" >/dev/null
+        }
+        # The upgrade check just opened Messenger from the launcher after reboot.
+        # Check that exact foreground window before leaving it for the Settings control.
+        check_screen com.vellivex.messenger.alpha Messenger
+        "${adb[@]}" shell am start -W -a android.settings.SETTINGS
+        check_screen com.android.settings control
+        "${adb[@]}" install "$RUNNER_TEMP/verified/$KEY_APK" | grep -F Success
+        "${adb[@]}" shell am start -W -n com.vellivex.keyboard/.KeyboardSetupActivity
+        check_screen com.vellivex.keyboard Keyboard
+        ime=
+        for attempt in {1..20}; do
+          ime=$("${adb[@]}" shell ime list -a -s | tr -d '\r' | grep -E '^com[.]vellivex[.]keyboard/(com[.]vellivex[.]keyboard)?[.]VellivexInputMethod$' || true)
+          [[ -n "$ime" ]] && break
+          sleep 1
+        done
+        test -n "$ime"
+        "${adb[@]}" shell ime enable "$ime"
+        "${adb[@]}" shell ime set "$ime"
+        for attempt in {1..20}; do
+          active=$("${adb[@]}" shell settings get secure default_input_method | tr -d '\r')
+          if [[ "$active" =~ ^com[.]vellivex[.]keyboard/(com[.]vellivex[.]keyboard)?[.]VellivexInputMethod$ ]]; then break; fi
+          sleep 1
+        done
+        [[ "$active" =~ ^com[.]vellivex[.]keyboard/(com[.]vellivex[.]keyboard)?[.]VellivexInputMethod$ ]]
+        "${adb[@]}" shell ime reset
+        "${adb[@]}" uninstall com.vellivex.keyboard | grep -F Success
+        echo "Offline keyboard installed, activated and removed on the disposable emulator."
+  identity:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/release/messenger-alpha51-release-r1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    permissions:
+      actions: read
+    steps:
+    - name: Require public identity and security checks on both new commits
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/public-identity.yml/runs"
+        for sha in "$PRODUCT_COMMIT" "$GITHUB_SHA"; do
+          branch=release/messenger-alpha51-package-r2
+          if [[ "$sha" == "$GITHUB_SHA" ]]; then branch=release/messenger-alpha51-release-r1; fi
+          for try in {1..105}; do
+            result=$(gh api "$endpoint?event=push&head_sha=$sha" | jq -er --arg sha "$sha" --arg branch "$branch" '
+              [.workflow_runs[] | select(.head_sha==$sha and .head_branch==$branch and .event=="push")] |
+              max_by(.run_number) | .conclusion // "pending"')
+            if [[ "$result" == success ]]; then break; fi
+            test "$result" = pending
+            sleep 10
+          done
+          test "$result" = success
+        done
+  publish:
+    needs:
+    - verify
+    - launcher
+    - identity
+    if: success() && needs.verify.result == 'success' && needs.launcher.result == 'success' && needs.identity.result == 'success' && github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/release/messenger-alpha51-release-r1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    steps:
+    - name: Retrieve both installers checked by the emulator jobs
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: ${{ needs.verify.outputs.asset_id }}
+        digest-mismatch: error
+        merge-multiple: true
+        path: ${{ runner.temp }}/publish
+    - name: Verify the staged Messenger download before publishing the test release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: Vellivex/v-security-suite
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP/publish"
+        test -f "$APK" && test ! -L "$APK"
+        echo "$SIGNED_SHA  $APK" | sha256sum -c -
+        test "$(stat -c %s "$APK")" = "$SIGNED_SIZE"
+        api="repos/$GH_REPO"
+        test "$(gh api "$api/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+        test "$(gh api "$api/git/ref/heads/release/messenger-alpha51-release-r1" --jq .object.sha)" = "$GITHUB_SHA"
+        require_fresh_tag() {
+          gh api "$api/git/matching-refs/tags/$TAG" |
+            jq -e --arg ref "refs/tags/$TAG" 'type=="array" and all(.[]; .ref!=$ref)'
+        }
+        require_fresh_tag
+        gh api "$api/releases?per_page=100" --paginate |
+          jq -es --arg tag "$TAG" 'length>0 and all(.[][]; .tag_name!=$tag)'
+        title='Vellivex Messenger Alpha 51 for Android'
+        cat > "$RUNNER_TEMP/notes.md" <<'VELLIVEX_NOTES'
+        Use fictional conversations. Update every participant before testing automatic sealed delivery. Older contacts can leave messages waiting. The new Hardened options include voice effects, fixed camera masks and a shuffled keyboard. The separate offline keyboard is optional and free. Start fresh closes the old account and requires a different email. Emergency deletion requires active access and cannot erase everyone's copies. The key log has no independent witness. These experimental builds have not had an independent security audit.
+        VELLIVEX_NOTES
+        cat >> "$RUNNER_TEMP/notes.md" <<EOF
+
+        [Build instructions and licence notices](https://github.com/Vellivex/v-security-suite/tree/$PRODUCT_COMMIT/apps/messenger) · [Android guide](https://github.com/Vellivex/v-security-suite/blob/$PRODUCT_COMMIT/apps/messenger/docs/alpha51-android.md) · [libsignal 0.110.0 source under AGPLv3](https://github.com/signalapp/libsignal/tree/v0.110.0)
+
+        APK SHA-256  $SIGNED_SHA
+
+        [Optional offline Keyboard Alpha 1](https://github.com/Vellivex/v-security-suite/releases/tag/keyboard-v0.1.0-alpha1)
+        EOF
+        notes=$(cat "$RUNNER_TEMP/notes.md")
+        id=$(gh api --method POST "$api/releases" -f tag_name="$TAG" -f target_commitish="$PRODUCT_COMMIT" \
+          -f name="$title" -f body="$notes" -F draft=true -F prerelease=true --jq .id)
+        [[ "$id" =~ ^[1-9][0-9]*$ ]]
+        release="$api/releases/$id"
+        check_release() {
+          gh api "$release" | jq -e --arg tag "$TAG" --arg sha "$PRODUCT_COMMIT" \
+            --arg title "$title" --arg notes "$notes" --arg name "$APK" --arg sha256 "sha256:$SIGNED_SHA" \
+            --argjson draft "$1" --argjson count "$2" --argjson size "$SIGNED_SIZE" '
+              .tag_name==$tag and .target_commitish==$sha and .name==$title and .body==$notes and
+              .draft==$draft and .prerelease==true and (.assets|length)==$count and
+              .author.login=="github-actions[bot]" and
+              all(.assets[]; .state=="uploaded" and .name==$name and .size==$size and .digest==$sha256
+                  and .uploader.login=="github-actions[bot]"
+                  and ($draft or .browser_download_url==("https://github.com/Vellivex/v-security-suite/releases/download/"+$tag+"/"+$name)))'
+        }
+        check_release true 0
+        gh release upload "$TAG" "$APK"
+        check_release true 1
+        mkdir "$RUNNER_TEMP/redownload"
+        gh release download "$TAG" --pattern "$APK" --dir "$RUNNER_TEMP/redownload"
+        echo "$SIGNED_SHA  $RUNNER_TEMP/redownload/$APK" | sha256sum -c -
+        cmp "$APK" "$RUNNER_TEMP/redownload/$APK"
+        check_release true 1
+        require_fresh_tag
+        test "$(gh api "$api/git/ref/heads/release/messenger-alpha51-release-r1" --jq .object.sha)" = "$GITHUB_SHA"
+        gh api --method PATCH "$release" -F draft=false -F prerelease=true --silent
+        check_release false 1
+        test "$(gh api "$release" --jq .html_url)" = "https://github.com/Vellivex/v-security-suite/releases/tag/$TAG"
+        test "$(gh api "$api/commits/$TAG" --jq .sha)" = "$PRODUCT_COMMIT"
+    - name: Verify the public Messenger download byte for byte
+      run: |
+        set -euo pipefail
+        url="https://github.com/Vellivex/v-security-suite/releases/download/$TAG/$APK"
+        fetched=false
+        for try in {1..10}; do
+          if curl -fsSL --retry 2 --max-time 180 --proto '=https' --proto-redir '=https' "$url" -o "$RUNNER_TEMP/public.apk"; then
+            fetched=true
+            break
+          fi
+          sleep 5
+        done
+        test "$fetched" = true
+        echo "$SIGNED_SHA  $RUNNER_TEMP/public.apk" | sha256sum -c -
+        test "$(stat -c %s "$RUNNER_TEMP/public.apk")" = "$SIGNED_SIZE"
+        cmp "$RUNNER_TEMP/publish/$APK" "$RUNNER_TEMP/public.apk"
+        echo "Public download verified $url $SIGNED_SHA"
+    - name: Publish only the separately verified keyboard on its own tag
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: Vellivex/v-security-suite
+        TAG: keyboard-v0.1.0-alpha1
+        APK: Vellivex-Keyboard-0.1.0-alpha1.apk
+        SIGNED_SHA: eb7c2ffced67961f3e30db4baaedacf310787a53196549e8486633bfc3cce62f
+        SIGNED_SIZE: '693751'
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP/publish"
+        test -f "$APK" && test ! -L "$APK"
+        echo "$SIGNED_SHA  $APK" | sha256sum -c -
+        test "$(stat -c %s "$APK")" = "$SIGNED_SIZE"
+        api="repos/$GH_REPO"
+        test "$(gh api "$api/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+        test "$(gh api "$api/git/ref/heads/release/messenger-alpha51-release-r1" --jq .object.sha)" = "$GITHUB_SHA"
+        require_fresh_tag() {
+          gh api "$api/git/matching-refs/tags/$TAG" |
+            jq -e --arg ref "refs/tags/$TAG" 'type=="array" and all(.[]; .ref!=$ref)'
+        }
+        require_fresh_tag
+        gh api "$api/releases?per_page=100" --paginate |
+          jq -es --arg tag "$TAG" 'length>0 and all(.[][]; .tag_name!=$tag)'
+        title='Vellivex Keyboard Alpha 1 for Android'
+        cat > "$RUNNER_TEMP/notes.md" <<EOF
+        Optional offline Android keyboard for test use on Android 8 or later. Enable it in the Android keyboard settings and select it as the active keyboard. You can switch back at any time. Recognised password fields reshuffle automatically.
+
+        This standalone app requests no permissions. Apps receiving your input can read it. Shuffling does not prevent someone recording your screen or watching your hands from seeing what you type. Try fictional text first.
+
+        [Source, setup and removal](https://github.com/Vellivex/v-security-suite/tree/$PRODUCT_COMMIT/apps/messenger/android/keyboard) · [Messenger Alpha 51](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha51)
+
+        APK SHA-256  $SIGNED_SHA
+
+        Signing certificate SHA-256  $KEY_SIGNER
+        EOF
+        notes=$(cat "$RUNNER_TEMP/notes.md")
+        id=$(gh api --method POST "$api/releases" -f tag_name="$TAG" -f target_commitish="$PRODUCT_COMMIT" \
+          -f name="$title" -f body="$notes" -F draft=true -F prerelease=true --jq .id)
+        [[ "$id" =~ ^[1-9][0-9]*$ ]]
+        release="$api/releases/$id"
+        check_release() {
+          gh api "$release" | jq -e --arg tag "$TAG" --arg sha "$PRODUCT_COMMIT" \
+            --arg title "$title" --arg notes "$notes" --arg name "$APK" --arg sha256 "sha256:$SIGNED_SHA" \
+            --argjson draft "$1" --argjson count "$2" --argjson size "$SIGNED_SIZE" '
+              .tag_name==$tag and .target_commitish==$sha and .name==$title and .body==$notes and
+              .draft==$draft and .prerelease==true and (.assets|length)==$count and
+              .author.login=="github-actions[bot]" and
+              all(.assets[]; .state=="uploaded" and .name==$name and .size==$size and .digest==$sha256
+                  and .uploader.login=="github-actions[bot]"
+                  and ($draft or .browser_download_url==("https://github.com/Vellivex/v-security-suite/releases/download/"+$tag+"/"+$name)))'
+        }
+        check_release true 0
+        gh release upload "$TAG" "$APK"
+        check_release true 1
+        mkdir "$RUNNER_TEMP/redownload-keyboard"
+        gh release download "$TAG" --pattern "$APK" --dir "$RUNNER_TEMP/redownload-keyboard"
+        echo "$SIGNED_SHA  $RUNNER_TEMP/redownload-keyboard/$APK" | sha256sum -c -
+        cmp "$APK" "$RUNNER_TEMP/redownload-keyboard/$APK"
+        check_release true 1
+        require_fresh_tag
+        test "$(gh api "$api/git/ref/heads/release/messenger-alpha51-release-r1" --jq .object.sha)" = "$GITHUB_SHA"
+        gh api --method PATCH "$release" -F draft=false -F prerelease=true --silent
+        check_release false 1
+        test "$(gh api "$release" --jq .html_url)" = "https://github.com/Vellivex/v-security-suite/releases/tag/$TAG"
+        test "$(gh api "$api/commits/$TAG" --jq .sha)" = "$PRODUCT_COMMIT"
+    - name: Verify the public keyboard download byte for byte
+      run: |
+        set -euo pipefail
+        url="https://github.com/Vellivex/v-security-suite/releases/download/$TAG/$APK"
+        fetched=false
+        for try in {1..10}; do
+          if curl -fsSL --retry 2 --max-time 180 --proto '=https' --proto-redir '=https' "$url" -o "$RUNNER_TEMP/public-keyboard.apk"; then
+            fetched=true
+            break
+          fi
+          sleep 5
+        done
+        test "$fetched" = true
+        echo "$SIGNED_SHA  $RUNNER_TEMP/public-keyboard.apk" | sha256sum -c -
+        test "$(stat -c %s "$RUNNER_TEMP/public-keyboard.apk")" = "$SIGNED_SIZE"
+        cmp "$RUNNER_TEMP/publish/$APK" "$RUNNER_TEMP/public-keyboard.apk"
+        echo "Public download verified $url $SIGNED_SHA"
+      env:
+        TAG: keyboard-v0.1.0-alpha1
+        APK: Vellivex-Keyboard-0.1.0-alpha1.apk
+        SIGNED_SHA: eb7c2ffced67961f3e30db4baaedacf310787a53196549e8486633bfc3cce62f
+        SIGNED_SIZE: '693751'
