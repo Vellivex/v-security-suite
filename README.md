@@ -6,47 +6,57 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 51 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha51/Vellivex-Messenger-0.1.0-alpha51-universal.apk)**
+**[Download Vellivex Messenger Alpha 52 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha52/Vellivex-Messenger-0.1.0-alpha52-universal.apk)**
 
 **[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 51. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 52. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 50. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 51. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
 
-### Find your way around
+### Lock Messenger in one tap
 
-The inbox now separates pinned conversations from recent messages. Open your profile for privacy settings, backups and notifications. On the unlock screen, look for the Vellivex mark below the PIN entry area. The optional shuffled PIN keypad also shows the mark. A logo alone cannot prove an app is genuine.
+Turn on App Lock in your profile. The Vellivex mark appears below the PIN field. Tap the padlock in Messages or a chat to hide your conversations, end active media and pause call and message alerts until you enter your regular PIN. Sync may continue. Under Hardened, open Lock & cover to set immediate relock. Some Android prompts can then interrupt a recording or file selection.
 
-### Protect the screen
+### Try a decoy PIN
 
-Messenger asks Android to block ordinary screen captures and recent app previews. On Android 12 and newer it also asks Android to hide non-system overlays on the main and incoming call windows. These measures cannot stop an external camera, a compromised operating system or every accessibility service.
+With Hardened, set a separate PIN that opens read-only sample notes. Leaving the notes relocks Messenger. The decoy cannot open or erase real chats. Someone could recognise this feature. It stays set after expiry until you remove it or disable App Lock.
 
-### Send a test message
+### Hold a message to read it
 
-Update everyone in the conversation. Start a direct chat or a new private group. Messenger exchanges mailbox details in the encrypted chat and seals outgoing messages automatically on supported routes. Each group member receives a separate delivery. Ask everyone to open Messenger for the first exchange. Check Sealed delivery in the chat menu if a send is waiting. A changed or unavailable route can hold or block a message.
+Switch on Hold to read in the privacy dashboard. Press and hold to reveal a supported message and release to hide it. Inbox and notification previews stay hidden and quick replies are disabled. Names, drafts and opened media can still be visible. This protection stays on until you turn it off.
 
-### What the service can see
+### Review phone access
 
-The sealed message request omits the sender account and room ID. The service still sees the destination, network address, size and timing. Setup, uploads, some group state and call signalling can identify accounts. Older clients can still send using their earlier method. Do not assume anonymity.
+Open Check screen and phone access for Android shortcuts. Android 15 and newer may report whether Messenger is visible in a recording. Secure windows help against ordinary screenshots and screen recordings. These checks can miss spyware, privileged services and external cameras.
+
+### Check what you share
+
+Messenger removes embedded camera and location data from supported photos. Check filenames, backgrounds and reflections. Other files can retain metadata. Messenger tries to clear its own last clipboard copy after 30 seconds. Android can delay or block this, and other apps may have saved a copy.
+
+### Change your voice
+
+Choose Original, Lower, Higher, Deep or Bright separately for voice notes, recorded videos, voice calls and video calls. Preview recordings and check the result on a second phone. Your speech can still identify you.
+
+### Follow a moving object
+
+Blur or cover part of a photo. For clips, try face detection or select an area on the first frame to follow it. For three-person calls, turn on blur before starting. Larger conferences use the saved voice effect and whole-picture blur throughout. A mask can miss a face or follow a different object. Watch the whole export or turn the camera off for sensitive scenes.
+
+### Test account controls safely
+
+Only use a spare account. Start fresh permanently closes the old account and ends its access, including any complimentary upgrade. Your access does not transfer. You need your regular PIN, confirmation and an email code. Sign in again with a different unused email. Reusing the same email is unavailable on the public service. The emergency PIN stops working when Hardened access expires. Keep Messenger installed and reconnect to finish a pending closure. Copies on other devices and in backups can remain.
 
 ### Verify a contact
 
-Compare contact codes through a trusted channel. Public key registration is optional and leaves permanent hashes. The separate verified mailbox remains available. Vellivex runs the key log. No independent organisation has agreed to witness it yet. Pause and check with the person if you see a warning.
-
-### Try Hardened on a spare account
-
-Select voice effects separately for voice notes, videos, voice calls and video calls. Review the photo or video before sending. A fixed camera mask does not follow movement. Choose a full cover when the subject could move. Larger conference rooms cannot apply the same effects. Use V Cipher with the offline Vault for encrypted QR messages.
-
-### Before you test deletion
-
-Start fresh closes the account and ends its access. Use your normal PIN and email confirmation, then sign in with a different, unused address. Reusing the same address is unavailable. An emergency PIN requires active Hardened access. Once that access expires the PIN stops working. Offline checks use the last signed access period. Leave Messenger installed and reconnect to finish a pending closure. Copies on other phones, in backups and in the public log can remain.
+Update every member for automatic sealed delivery. Older contacts can leave messages waiting. The service can see timing, addresses and destinations. Compare contact codes directly. Vellivex operates the key log without an independent witness. V Cipher can transfer encrypted QR frames to a separate offline phone.
 
 ### Try Vellivex Keyboard Alpha 1
 
-The free standalone Android keyboard requests no permissions. Open its setup screen, read the Android warning, enable it and select it as your keyboard. Choose Secure to shuffle the layout. The receiving app still sees the text, and a camera may record your hands or screen. Messenger also has its own optional Secure Keyboard.
+The free standalone Android keyboard requests no permissions. Follow the setup screen and select Secure to shuffle the layout. A receiving app can still see typed text. It cannot replace the phone lock screen.
+
+**[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
 Keyboard SHA-256 eb7c2ffced67961f3e30db4baaedacf310787a53196549e8486633bfc3cce62f
 
@@ -97,11 +107,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 51](https://github.com/Vellivex/v-security-suite/blob/24b8ee2905227971a46debd7bc9e937ff49c2dd9/apps/messenger/docs/alpha51-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/24b8ee2905227971a46debd7bc9e937ff49c2dd9/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/24b8ee2905227971a46debd7bc9e937ff49c2dd9/apps/messenger) · [Previous release, Alpha 50](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha50)
+[Android guide for Alpha 52](https://github.com/Vellivex/v-security-suite/blob/cc86b5823d1aed4e6ace4f45ad0bc0bf9ed15f01/apps/messenger/docs/alpha52-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/cc86b5823d1aed4e6ace4f45ad0bc0bf9ed15f01/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/cc86b5823d1aed4e6ace4f45ad0bc0bf9ed15f01/apps/messenger) · [Previous release, Alpha 51](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha51)
 
-**APK size** 154,698,014 bytes
+**APK size** 154,784,122 bytes
 
-**APK SHA-256** `0d42ea2d270fd9191585d50d1268ff736982428eb7daa35cca09d07feab9dc6a`
+**APK SHA-256** `a882c207347748bfd81334b71b000a74b38b489e978b980ab3761bbcd1bfa6d9`
 
 ## Other tools
 
