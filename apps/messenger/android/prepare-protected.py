@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Prepare the exact Signal client classes, production JNI libraries and notices.
-Use the existing Matrix Android TLS verifier. Do not load testing or desktop JNI."""
+Only host unit tests load a desktop resource. Never package testing JNI."""
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 import hashlib, io, os, shutil, subprocess, sys, tempfile
@@ -65,7 +65,27 @@ def prepare(client,android,out,strip):
                 subprocess.run([strip,'--strip-unneeded',path],check=True)
                 if not 5_000_000 < path.stat().st_size < 22_000_000:raise ValueError('Native packaging failed')
 
+def prepare_host_test(native, out):
+    if native not in ('libsignal_jni_amd64.so', 'libsignal_jni_aarch64.dylib',
+                      'libsignal_jni_amd64.dylib', 'signal_jni_amd64.dll'):
+        raise ValueError('No pinned libsignal production JNI for this test host')
+    if out.is_symlink() or out.name != 'host-protocol.jar' or out.parent.name != 'protectedHostTest':
+        raise ValueError('Invalid host test output')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # fetch checks the digest, including for an existing cached client. Copy
+    # just one production resource into the test runtime outside the APK tree.
+    client = fetch('libsignal-client', 'jar', CLIENT)
+    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
+        target = Path(temp)/out.name
+        with ZipFile(client) as api, ZipFile(target, 'x', compression=ZIP_DEFLATED, compresslevel=1) as jar:
+            with api.open(native) as src, jar.open(native, 'w') as dest:
+                shutil.copyfileobj(src, dest)
+        os.replace(target, out)
+
 if __name__=='__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == '--host-test':
+        prepare_host_test(sys.argv[2], Path(sys.argv[3]))
+        sys.exit(0)
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/nonexistent")
     tools=sorted(sdk.glob('ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-strip'))
     tool=tools[-1] if tools else shutil.which('llvm-strip')

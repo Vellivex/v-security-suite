@@ -2989,7 +2989,313 @@ class MatrixRepository internal constructor(
         selected.timeline.retrySend(EventOrTransactionId.TransactionId(id), SendTarget.Event)
     }
 
+    // Explicit account-wide opt-out. No room, peer, current master key or mailbox is needed.
+    internal suspend fun withdrawPublishedKey(owner: String): KeyLogWithdrawal? =
+        operation<KeyLogWithdrawal?>(null, "Could not confirm revocation. Check the key log again.") {
+            val c = safetySession(owner)
+            val session = c.client.session()
+            check(primarySession && DIRECTORY_PIN.isNotBlank() && session.userId == owner &&
+                auth.checkedBaseUrl(session.homeserverUrl) == SEALED_ORIGIN &&
+                state.value.userId == owner && state.value.connection == MessengerConnection.Synced &&
+                state.value.verification == null && c.recoveryConfirmed && !c.authRejected)
+            val before = sessionStore.keyLog(c.storeId)
+            val log = MessengerTransparency(DIRECTORY_PIN)
+            try {
+                withdrawAccountKey(owner, before?.checkpoint, c.keyLogConflict || before?.conflict == true,
+                    read = { log.read(it) },
+                    withdraw = { log.revoke(session.accessToken, owner, it) },
+                    save = { checkpoint, held ->
+                        if (held) c.keyLogConflict = true
+                        sessionStore.saveKeyLog(c.storeId, KeyLogRecord(checkpoint, held))
+                    })
+            } catch (failure: TransparencyFailure) {
+                if (failure.reason == TransparencyProblem.Fork)
+                    fail("Signed key histories disagree. Revocation is unconfirmed. Keep this phone signed in for review.")
+                throw failure
+            }
+        }
+
     // Called under gate. A damaged encrypted record is never treated as a fresh empty comparison list.
+    // All paths run under the account gate and bind to the exact direct room the user saw.
+    internal suspend fun privateAction(owner: String, selected: MessengerRoom, action: PrivateAction,
+        text: String = ""): PrivateView? = operation<PrivateView?>(null,
+        "Could not verify this sealed conversation. Check your connection. No ordinary copy was sent.") {
+        val c = safetySession(owner)
+        val peer = requireNotNull(selected.peerId)
+        val session = c.client.session()
+        check(auth.checkedBaseUrl(session.homeserverUrl) == SEALED_ORIGIN &&
+            owner == session.userId && isOtherLocalUser(c, peer) && primarySession)
+        val id = selected.id
+        fun visible() {
+            val shown = state.value.selectedRoom
+            check(automaticActive(c) && state.value.userId == owner && shown != null &&
+                shown.id == id && shown.peerId == peer && !shown.isGroup && !shown.selfNotes &&
+                shown.membership == MessengerMembership.Joined && shown.encrypted &&
+                shown.contactKeyRevision == selected.contactKeyRevision &&
+                peer !in c.safety.policy.blocked && state.value.verification == null)
+        }
+        visible()
+        val channel = channels(c, selected)
+        val token = session.accessToken
+        val now = { System.currentTimeMillis() }
+        val before = sessionStore.keyLog(c.storeId)
+        // Independent of the status of the log. Allow completion of an interrupted mailbox revocation.
+        if (action == PrivateAction.CloseBox) {
+            if (!channel.has(peer)) bindAutomatic(c,selected,setOf(peer),true)
+            val revoke = channel.sealedRevoke(peer)
+            if (revoke != null) {
+                PrivateDrop.manage("revoke",token,revoke)
+                channel.sealedRevoked(peer)
+            }
+            return@operation PrivateView(TransparencyStatus.Missing,TransparencyStatus.Missing,0,"",false,
+                false,null,result="Mailbox closed. Check the key log to refresh.")
+        }
+        if (before?.conflict == true || c.keyLogConflict)
+            fail("Two signed key histories disagree. Sealed texts are paused. Keep the phone signed in for review.")
+        suspend fun identity(user: String): String = c.client.encryption().use { encryption ->
+            check(encryption.verificationState() == VerificationState.VERIFIED)
+            checkNotNull(encryption.userIdentity(user,false)?.use { key ->
+                check(!key.hasVerificationViolation() && (user != owner || key.isVerified()))
+                key.masterKey()
+            })
+        }
+        fun fork(checkpoint: String): Nothing {
+            c.keyLogConflict = true
+            sessionStore.saveKeyLog(c.storeId,KeyLogRecord(checkpoint,true))
+            fail("Two signed key histories disagree. Sealed texts are paused. Keep this phone signed in for review.")
+        }
+        val log = MessengerTransparency(DIRECTORY_PIN)
+        val mine = identity(owner)
+        val theirs = identity(peer)
+        val current = try {
+            when (action) {
+                PrivateAction.Publish -> log.publish(token,owner,mine,before?.checkpoint)
+                PrivateAction.Withdraw -> log.revoke(token,owner,before?.checkpoint)
+                else -> log.read(before?.checkpoint)
+            }
+        } catch (problem: TransparencyFailure) {
+            if (problem.reason == TransparencyProblem.Fork && before != null) fork(before.checkpoint)
+            if (problem.reason == TransparencyProblem.Stale)
+                fail("The key log is behind or too old. Check again before sending.")
+            fail("The key log could not be verified. Check again before sending.")
+        }
+        visible()
+        check(identity(owner)==mine && identity(peer)==theirs)
+        sessionStore.saveKeyLog(c.storeId,KeyLogRecord(current.checkpoint,false))
+        val ownStatus=current.status(owner,mine)
+        val peerStatus=current.status(peer,theirs)
+        val compared = selected.contactComparison == ContactComparison.Same && !selected.automaticContactCheck &&
+            selected.peerVerified && !selected.contactKeyChanged && !selected.firstContact &&
+            comparisons(c)?.permitsDirectoryRefresh(peer)==true
+        val both = ownStatus==TransparencyStatus.Match && peerStatus==TransparencyStatus.Match
+        fun status(rows: List<PrivateText> = emptyList(), result: String? = null) =
+            PrivateView(ownStatus,peerStatus,current.size,current.root,current.witnessed,compared,
+                if (channel.ready(setOf(peer)) && channel.checked!=null) channel.sealedStatus(peer) else null,rows,result)
+        if (action in setOf(PrivateAction.Inspect,PrivateAction.Withdraw,PrivateAction.Publish))
+            return@operation status()
+        if (!compared) fail("Compare both contact codes in person and save the result first.")
+        if (ownStatus!=TransparencyStatus.Match || peerStatus==TransparencyStatus.Mismatch ||
+            peerStatus==TransparencyStatus.Revoked || (!both && action!=PrivateAction.Invite))
+            fail("Check the logged keys on both phones before exchanging sealed texts.")
+        suspend fun guard() {
+            visible()
+            checkCanSendTo(c,selected,true)
+            val code = sdkContactCode(c,peer,false)
+            val remembered = checkNotNull(comparisons(c))
+            check(code?.qr==MessengerContactCode.from(owner,mine,peer,theirs).qr &&
+                remembered.permitsDirectoryRefresh(peer) &&
+                remembered.compare(peer,code,c.comparisonHolds[peer])==ContactComparison.Same &&
+                !c.contactMonitor.interrupted(peer) && !c.keyLogConflict)
+            visible()
+        }
+        fun compareNote(note: String) {
+            try { current.requireConsistent(note) }
+            catch (problem: TransparencyFailure) {
+                if (problem.reason==TransparencyProblem.Fork) fork(current.checkpoint)
+                fail("Could not confirm the other phone’s view of the key log. Refresh both phones.")
+            }
+        }
+        guard()
+        val established = requireRoom(c,id).use { room ->
+            if (action==PrivateAction.Invite || action==PrivateAction.Check || !channel.ready(setOf(peer)))
+                requireAutomatic(c,room,selected)
+            else bindAutomatic(c,selected,setOf(peer),false)
+        }
+        check(established === channel)
+        val initial = channel.sealedStatus(peer)
+        initial.checkpoint?.let(::compareNote)
+        if (action==PrivateAction.Invite) {
+            check(!initial.revoking)
+            guard()
+            PrivateDrop.manage("provision",token,channel.sealedProvision(peer))
+            guard()
+            requireRoom(c,id).use { room ->
+                rotateVerifiedOutbound(c,selected,room,channel)
+                val packet=channel.sealedIntroduction(peer,now(),current.checkpoint)
+                try {
+                    guard()
+                    room.sendRaw("m.room.message",packet.content(),RequestConfigOverride(retryLimit=0uL,timeout=null))
+                    channel.sent(listOf(packet))
+                } catch(e: Throwable) {
+                    channel.release(listOf(packet))
+                    throw e
+                }
+            }
+            return@operation status(result="Mailbox shared in the encrypted chat. Both phones need to share once.")
+        }
+        if (!initial.ready || initial.checkpoint == null) {
+            if (action==PrivateAction.Check) return@operation status(result="Waiting for both phones to share a mailbox.")
+            fail("Share mailboxes from both phones first.")
+        }
+        val timer = outgoingTextTimer(c,selected)
+        var result: String? = null
+        when (action) {
+            PrivateAction.Send, PrivateAction.Retry -> {
+                guard()
+                val mail = if (action==PrivateAction.Retry) {
+                    val saved=channel.sealedPending(peer,now()) ?: fail("This pending text expired. Check the inbox again.")
+                    if (timer!=null && saved.expires>saved.at+timer.millis)
+                        fail("The timer is shorter now. Discard the pending text before composing another.")
+                    compareNote(saved.checkpoint)
+                    saved
+                } else {
+                    if (initial.pending) fail("Resolve the pending sealed text before sending another.")
+                    require(text.isNotBlank() && text.encodeToByteArray().size<=4096 && messengerTransferName(text)==null)
+                    val inner=timer?.let { timedTextContent(text,it) } ?: JSONObject().put("msgtype","m.text").put("body",text)
+                    channel.sealedSend(peer,inner,now(),current.checkpoint)
+                }
+                guard()
+                check(channel.sealedCanSend(peer,mail,now()) && !c.timerPending(id) && c.timerReady(id))
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                // Only encrypted envelopes use this path. Never enqueue in the normal Matrix outbox.
+                try { PrivateDrop.deposit(mail.body) }
+                catch (_:Exception) { return@operation status(result="Delivery unconfirmed. Refresh, then retry the same sealed text or discard it.") }
+                channel.sealedSent(peer,mail.id,now())
+                result="Accepted by the mailbox. The other phone must check for messages."
+            }
+            PrivateAction.Check -> {
+                guard()
+                val request=checkNotNull(channel.sealedPoll(peer))
+                val response=PrivateDrop.manage("poll",token,request)
+                guard()
+                val ack=channel.sealedReceive(peer,response,now(),request,::compareNote)
+                for (row in channel.sealedLines(peer,now())) if (!row.own) compareNote(row.checkpoint)
+                if (ack!=null) PrivateDrop.manage("ack",token,ack)
+                if (response.optBoolean("more")) result="More messages available. Check again."
+            }
+            PrivateAction.Discard -> {
+                channel.sealedPending(peer,now())?.let { channel.sealedDiscard(peer,it.id) }
+                result="Pending copy removed. Already received messages cannot be recalled."
+            }
+            else -> error("Invalid sealed action")
+        }
+        guard()
+        val at = now()
+        val rows=channel.sealedLines(peer,at)
+        for (row in rows) if (!row.own) compareNote(row.checkpoint)
+        val policy=c.safety.policy
+        val visibleRows=rows.filter { row -> policy.allows(id,if(row.own)owner else peer,"$"+row.id,row.at) }
+            .map { row -> MessengerMessage("$"+row.id,if(row.own)owner else peer,row.text,row.at,row.own,
+                MessengerDelivery.Received,expiresAt=row.expires) }
+        // A mailbox pickup can include messages outside the viewport. Leave
+        // those covered until a local visibility check starts the read timer.
+        val live=visibleRows.map { policy.messageDeadline(selected,it,at) }.filter {
+            (it.expiresAt ?: Long.MAX_VALUE)>at
+        }
+        val ids=live.mapTo(hashSetOf()) { it.id }
+        channel.sealedFilter(peer,at) { "$"+it.id in ids }
+        visible()
+        check(c.timerReady(id) && !c.timerPending(id))
+        return@operation status(live.map { row -> PrivateText.reviewed(row,current,at) },result)
+    }
+
+    // Local-only reveal. Revalidate the same signed snapshot and the current
+    // SDK identities. Opening sends no Matrix event, key lookup or mail receipt.
+    internal suspend fun openSealedText(owner: String, selected: MessengerRoom, expected: PrivateText,
+        visible: () -> Boolean): SealedReveal? = operation<SealedReveal?>(null,
+        "Could not open that sealed text. Check the inbox and both contact keys.") {
+        val c = safetySession(owner)
+        val peer = checkNotNull(selected.peerId)
+        val id = selected.id
+        val target = checkNotNull(expected.coveredId)
+        val log = checkNotNull(expected.verifiedLog)
+        val session = c.client.session()
+        check(primarySession && DIRECTORY_PIN.isNotBlank() && session.userId == owner &&
+            auth.checkedBaseUrl(session.homeserverUrl) == SEALED_ORIGIN && isOtherLocalUser(c, peer))
+        val channel = checkNotNull(c.automatic[id])
+        val slot = checkNotNull(opened)
+        fun eligible(): Boolean {
+            val screen = state.value
+            val room = screen.selectedRoom ?: return false
+            return visible() && automaticActive(c) && openingScreenActive() && !c.keyLogConflict &&
+                screen.userId == owner && screen.verification == null && !slot.closed && opened === slot &&
+                slot.activeOpening?.closed?.value != false && slot.ownUserId == owner && slot.matches(room) &&
+                slot.room.contactKeyRevision == room.contactKeyRevision &&
+                selected.sameVerifiedContact(room) && room.allowsPrivateOpening(owner, peer, selected.contactKeyRevision) &&
+                room.contactComparison == ContactComparison.Same && !room.automaticContactCheck &&
+                room.canPost && !room.firstContact && peer !in c.firstContacts &&
+                !c.contactMonitor.interrupted(peer) && c.safety.policy.visibleRoom(room) != null &&
+                !room.sharedTimerUnavailable && c.timerReady(id) && !c.timerPending(id) &&
+                c.automatic[id] === channel && channel.checked?.sameVerifiedContact(room) == true &&
+                channel.ready(setOf(peer))
+        }
+        check(eligible() && openingPair(c, id, owner, peer))
+        val record = checkNotNull(sessionStore.keyLog(c.storeId))
+        check(!record.conflict && record.checkpoint == log.checkpoint)
+        val code = c.client.encryption().use { keys ->
+            check(keys.verificationState() == VerificationState.VERIFIED)
+            suspend fun master(user: String) = checkNotNull(keys.userIdentity(user, false)?.use { identity ->
+                check(identity.isVerified() && !identity.hasVerificationViolation())
+                identity.masterKey()
+            }).also { check(log.status(user,it) == TransparencyStatus.Match) }
+            MessengerContactCode.from(owner,master(owner),peer,master(peer))
+        }
+        val compared = checkNotNull(comparisons(c))
+        check(compared.permitsDirectoryRefresh(peer) &&
+            compared.compare(peer,code,c.comparisonHolds[peer]) == ContactComparison.Same)
+        val box = channel.sealedStatus(peer)
+        check(box.ready)
+        val line = channel.sealedLines(peer,System.currentTimeMillis()).single { !it.own && "$"+it.id == target }
+        try {
+            log.requireConsistent(checkNotNull(box.checkpoint))
+            log.requireConsistent(line.checkpoint)
+        } catch (failure: TransparencyFailure) {
+            if (failure.reason == TransparencyProblem.Fork) {
+                c.keyLogConflict = true
+                sessionStore.saveKeyLog(c.storeId,KeyLogRecord(log.checkpoint,true))
+                fail("Two signed key histories disagree. Sealed texts are paused. Keep this phone signed in for review.")
+            }
+            fail("Could not confirm the other phone’s view of the key log. Check the inbox again.")
+        }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        check(eligible())
+        val policy = c.safety.policy
+        val at = System.currentTimeMillis()
+        val actual = MessengerMessage(target, peer, line.text, line.at, false,
+            MessengerDelivery.Received, expiresAt = line.expires)
+        val result = policy.consumeSealedText(owner,selected,expected,actual,at,android.os.SystemClock.elapsedRealtime(),
+            save = { next -> check(eligible()); c.safety.save(next) }) {
+            check(eligible())
+            // Save the encrypted store without this body before any plaintext
+            // reaches the UI. A write failure closes the channel and aborts.
+            var removed = false
+            channel.sealedFilter(peer,at) { row ->
+                if ("$"+row.id != target) true else {
+                    check(!removed && !row.own && row.at == line.at && row.text == line.text &&
+                        row.expires == line.expires && row.checkpoint == line.checkpoint)
+                    removed = true
+                    false
+                }
+            }
+            check(removed)
+        } ?: return@operation null
+        if (!eligible() || result.viewer?.permitted(state.value) == false) {
+            result.viewer?.close()
+            return@operation null
+        }
+        result
+    }
+
     private fun comparisons(c: Connection): ComparedContactCodes? = c.comparisons ?: try {
         sessionStore.loadComparisons(c.storeId).also { c.comparisons = it }
     } catch (_: Exception) { null }
@@ -7420,6 +7726,7 @@ class MatrixRepository internal constructor(
         val safety: MessengerSafetyStore,
         val conversationStart: Long,
     ) {
+        @Volatile var keyLogConflict = false
         @Volatile var inboxMarks: InboxMarks? = null
         var privateBook: PrivateRosterBook? = null
         val privateIncoming = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()

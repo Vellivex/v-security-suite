@@ -53,6 +53,20 @@ val prepareProtectedMessaging = tasks.register<Exec>("prepareProtectedMessaging"
     commandLine("python3", "-IB", script.absolutePath, protectedOutput.get().asFile.absolutePath)
 }
 
+// The Android JAR deliberately has no desktop binaries. Host unit tests load
+// only the production native resource for this JVM from the same pinned input.
+val protectedHostJar = layout.buildDirectory.file("generated/protectedHostTest/host-protocol.jar")
+val prepareProtectedHostTest = tasks.register<Exec>("prepareProtectedHostTest") {
+    dependsOn(prepareProtectedMessaging)
+    val script = rootProject.file("prepare-protected.py")
+    val arch = providers.systemProperty("os.arch").get().replace("x86_64", "amd64")
+    val native = System.mapLibraryName("signal_jni_" + arch)
+    inputs.file(script)
+    inputs.property("hostLibrary", native)
+    outputs.file(protectedHostJar)
+    commandLine("python3", "-IB", script.absolutePath, "--host-test", native, protectedHostJar.get().asFile.absolutePath)
+}
+
 android {
     namespace = "com.vellivex.messenger"
     compileSdk = 36
@@ -60,8 +74,8 @@ android {
         applicationId = "com.vellivex.messenger"
         minSdk = 26
         targetSdk = 36
-        versionCode = 49
-        versionName = "0.1.0-alpha49"
+        versionCode = 50
+        versionName = "0.1.0-alpha50"
         if (universalApk.get()) {
             ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         }
@@ -283,6 +297,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("com.google.zxing:core:3.5.3")
     implementation("com.google.crypto.tink:tink-android:1.24.0")
+    testRuntimeOnly(files(protectedHostJar).builtBy(prepareProtectedHostTest))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

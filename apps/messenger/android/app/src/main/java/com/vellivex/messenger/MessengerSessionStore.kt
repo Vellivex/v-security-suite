@@ -224,6 +224,15 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         writeRecord(storeId, "group-drafts45", json.toString().encodeToByteArray())
     }
 
+    fun keyLog(storeId: String): KeyLogRecord? =
+        readRecord(storeId, "transparency") { KeyLogRecord.decode(it) }
+
+    fun saveKeyLog(storeId: String, value: KeyLogRecord) {
+        writeRecord(storeId, "transparency", value.bytes())
+        val saved = checkNotNull(keyLog(storeId))
+        check(saved.checkpoint == value.checkpoint && saved.conflict == value.conflict)
+    }
+
     private fun <T> readRecord(storeId: String, kind: String, decode: (ByteArray) -> T): T? {
         val file = localRecord(storeId, kind)
         if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return null

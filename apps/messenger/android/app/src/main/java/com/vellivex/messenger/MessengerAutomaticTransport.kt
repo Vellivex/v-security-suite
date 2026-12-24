@@ -191,4 +191,42 @@ internal class AutomaticChannels(val owner: String, val room: String) {
         if (current) session.ingest(listOf(event),now)
         session.clear(event,now)
     }
+
+    // The repository refreshes SDK membership, comparison, device pins, block
+    // and timer policy immediately before each network operation. This layer
+    // rechecks the bound direct channel and persists the ratchet under its lock.
+    private fun <T> sealedPair(peer: String, action: (AutomaticConversation) -> T): T = change { all ->
+        val direct = checkNotNull(checked)
+        check(direct.id == room && !direct.isGroup && !direct.selfNotes && direct.canPost &&
+            direct.peerId == peer && direct.automaticPeers(owner) == setOf(peer) && all.keys == setOf(peer))
+        action(all.getValue(peer))
+    }
+
+    fun sealedStatus(peer: String) = sealedPair(peer) { it.sealedMailbox().status() }
+    fun sealedProvision(peer: String) = sealedPair(peer) { it.sealedMailbox().provision() }
+    fun sealedIntroduction(peer: String, now: Long, checkpoint: String) =
+        sealedPair(peer) { it.sealedIntroduction(now, checkpoint) }
+
+    fun sealedRevoke(peer: String) = sealedPair(peer) { it.sealedMailbox().revoke() }
+    fun sealedRevoked(peer: String) = sealedPair(peer) { it.sealedMailbox().revoked() }
+    fun sealedPoll(peer: String) = sealedPair(peer) { it.sealedMailbox().poll() }
+
+    fun sealedReceive(peer: String, response: JSONObject, now: Long, request: JSONObject,
+        verifyCheckpoint: (String) -> Unit = {}) =
+        sealedPair(peer) { it.sealedMailbox().receive(response, now, request, verifyCheckpoint) }
+
+    fun sealedSend(peer: String, content: JSONObject, now: Long, checkpoint: String) = sealedPair(peer) {
+        check(!it.pending)
+        it.sealedMailbox().send(content, now, checkpoint)
+    }
+    fun sealedPending(peer: String, now: Long) = sealedPair(peer) { it.sealedMailbox().pending(now) }
+    fun sealedCanSend(peer: String, mail: SealedMail, now: Long): Boolean = sealedPair(peer) {
+        !it.pending && it.sealedMailbox().pending(now)?.same(mail) == true
+    }
+    fun sealedSent(peer: String, id: String, now: Long) = sealedPair(peer) { it.sealedMailbox().sent(id, now) }
+    fun sealedDiscard(peer: String, id: String) = sealedPair(peer) { it.sealedMailbox().discard(id) }
+
+    fun sealedLines(peer: String, now: Long) = sealedPair(peer) { it.sealedMailbox().lines(now) }
+    fun sealedFilter(peer: String, now: Long, keep: (SealedLine) -> Boolean) =
+        sealedPair(peer) { it.sealedMailbox().filter(now, keep = keep) }
 }

@@ -170,8 +170,58 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
 internal fun MessengerSafetySettings(account: String, repo: MatrixRepository) {
     var open by remember(account) { mutableStateOf(false) }
     OutlinedButton(onClick = { open = true }) { Text("Blocked contacts and devices") }
+    if (DIRECTORY_PIN.isNotBlank() && BuildConfig.PRODUCTION_SERVER_URL == SEALED_ORIGIN &&
+        Regex("@vx_[0-9a-f]{32}:messenger[.]vellivex[.]com").matches(account)) {
+        AccountKeyWithdrawal(account, repo)
+    }
     OldGroupSettings(account, repo)
     if (open) SafetySettingsDialog(account, repo) { open = false }
+}
+
+@Composable
+private fun AccountKeyWithdrawal(account: String, repo: MatrixRepository) {
+    val scope = rememberCoroutineScope()
+    var open by remember(account, repo) { mutableStateOf(false) }
+    var working by remember(account, repo) { mutableStateOf(false) }
+    var result by remember(account, repo) { mutableStateOf<String?>(null) }
+    OutlinedButton(onClick = { result = null; open = true }, enabled = !working) {
+        Text("Revoke published key")
+    }
+    if (!open) return
+    AlertDialog(
+        onDismissRequest = { if (!working) open = false },
+        title = { Text(if (result == null) "Revoke your key listing?" else "Public key log") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(account)
+                Text(result ?: "If your key is listed, this adds a permanent public revocation. " +
+                    "All previous hashes stay public. Sealed texts with every contact pause until you publish again. " +
+                    "Mailboxes remain open. This does not change your encryption key.")
+            }
+        },
+        confirmButton = {
+            if (result == null) Button(enabled = !working, onClick = {
+                if (!working) {
+                    working = true
+                    scope.launch {
+                        try {
+                            result = when (repo.withdrawPublishedKey(account)) {
+                                KeyLogWithdrawal.Inactive -> "This log shows no active listing for your account."
+                                KeyLogWithdrawal.Revoked -> "The signed log confirms revocation. Previous hashes stay public."
+                                KeyLogWithdrawal.Conflict -> "This log shows no active listing. Signed histories still disagree. " +
+                                    "Sealed texts remain paused. Keep this phone signed in for review."
+                                null -> repo.state.value.error ?: "Could not confirm revocation. Check again."
+                            }
+                        } finally { working = false }
+                    }
+                }
+            }) { Text(if (working) "Checking…" else "Publish revocation") }
+        },
+        dismissButton = {
+            TextButton(enabled = !working, onClick = { open = false }) {
+                Text(if (result == null) "Cancel" else "Done")
+            }
+        })
 }
 
 @Composable

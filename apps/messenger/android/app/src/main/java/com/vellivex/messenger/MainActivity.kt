@@ -1483,6 +1483,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var shareProfile by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showPins by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
     val room = state.selectedRoom
+    val sealedAvailable = activityRepository != null &&
+        state.canOpenSealedTexts(BuildConfig.PRODUCTION_SERVER_URL, DIRECTORY_PIN.isNotBlank())
+    var showSealed by remember(activityRepository, state.userId, room?.id, room?.peerId, room?.contactKeyRevision,
+        room?.contactComparison, room?.automaticContactCheck, room?.sharedTextMillis, room?.sharedTimerUnavailable,
+        room?.canPost, sealedAvailable) { mutableStateOf(false) }
     val drafts = LocalTextDrafts.current
     val session = drafts?.generation
     val draftAudience = remember(drafts, state.userId, room, state.canSend, state.verification?.userId) {
@@ -1597,6 +1602,12 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             !room.isGroup && !room.selfNotes) ({ showProtection = false; showContactCode = true }) else null
         ChatProtectionDialog(room, state.connection == MessengerConnection.Synced, checkCode) { showProtection = false }
     }
+    if (showSealed && sealedAvailable && account != null && room != null) {
+        val persistentTimer = if (savingTimer || sharedUnavailable) null else personalTimers?.review(null, sharedTimer)?.selected
+        key(activityRepository, account, room.id, room.peerId, room.contactKeyRevision) {
+            SealedTextsDialog(account, room, activityRepository, persistentTimer, nextTimer != null) { showSealed = false }
+        }
+    }
     if (showContactCode && activityRepository != null && account != null && room?.peerId != null &&
         room.encrypted && room.membership == MessengerMembership.Joined && !room.selfNotes && !room.isGroup &&
         state.connection == MessengerConnection.Synced && state.verification == null) {
@@ -1631,7 +1642,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
         !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
-            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
+            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && !showSealed && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
@@ -1860,6 +1871,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
                             enabled = state.connection == MessengerConnection.Synced && !state.busy,
                             onClick = { options = false; showContactCode = true })
+                    if (sealedAvailable) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Sealed texts") },
+                        leadingIcon = { Icon(Icons.Outlined.Email, null, tint = Accent) },
+                        enabled = !state.busy, onClick = { options = false; showSealed = true })
                     if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat safety") },
                         leadingIcon = { Icon(Icons.Outlined.Info, null, tint = Accent) },
                         onClick = { options = false; safetyTarget = SafetyTarget() })
