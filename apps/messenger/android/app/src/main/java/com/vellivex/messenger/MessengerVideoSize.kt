@@ -11,10 +11,12 @@ internal const val MAX_CLIP_SAMPLES = 20_000
 // Null audio means no sound. A negative value requires an explicit silent copy.
 internal data class ClipInfo(
     val size: Long, val durationUs: Long, val width: Int, val height: Int,
-    val rotation: Int, val fps: Int, val audioBytes: Int?,
+    val rotation: Int, val fps: Int, val audioBytes: Int?, val reviewed: Boolean = false,
 ) {
     init {
-        require(size in (MAX_ATTACHMENT_BYTES + 1L)..MAX_CLIP_INPUT && durationUs in 1..MAX_CLIP_US)
+        if (reviewed) require(size in 1..MAX_ATTACHMENT_BYTES.toLong())
+        else require(size in (MAX_ATTACHMENT_BYTES + 1L)..MAX_CLIP_INPUT)
+        require(durationUs in 1..MAX_CLIP_US)
         require(width in 96..4096 && height in 96..4096 && width.toLong() * height <= 8_900_000L)
         require(maxOf(width, height) <= minOf(width, height) * 4)
         require(rotation in setOf(0, 90, 180, 270) && fps in 1..60)

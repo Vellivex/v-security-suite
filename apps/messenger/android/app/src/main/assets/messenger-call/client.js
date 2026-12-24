@@ -12,12 +12,65 @@
   let requestRecovery, stall, controlReady = false, audioSample, audioHint, output;
   const pendingStats = new Map();
   const statsWait = 1000;
+  let maskedCamera, maskEnabled = false, editAfterOpen = false;
+  function outgoingCamera(raw) {
+    if (!maskEnabled) return raw;
+    try {
+      maskedCamera = window.VellivexCameraMask(raw,rear,() => pauseVideo());
+      return maskedCamera.track;
+    } catch (error) {
+      raw.stop();
+      throw error;
+    }
+  }
   let cameraChange = 0, cameraWanted = true, rear = false, relayOnly = false;
   let relayBusy = false, pairedRoute = false, icePaired = false;
   let reduceVideo = false, refreshVideoRate;
   let videoConstraints = {facingMode:'user',width:{ideal:640,max:960},height:{ideal:480,max:720},frameRate:{ideal:15,max:24}};
   let chain = Promise.resolve();
   let media, frameKeys;
+  let chosenVoice = 'Original', microphone, effect, soundSender, voiceMuted = false, changingVoice = false;
+  // Capture stays local. The sender sees exactly one track and the original
+  // is disabled before creating any requested processing chain.
+  async function selectVoice(choice, switching) {
+    if (closed || !microphone || !['Original','Lower','Higher'].includes(choice)) throw Error();
+    const old = stream.getAudioTracks()[0];
+    old.enabled = false;
+    microphone.enabled = false;
+    effect?.mute(true);
+    let next;
+    const timeout = setTimeout(() => fail('voice'),8000);
+    try {
+      if (choice !== 'Original') {
+        next = await window.VellivexVoiceChain(microphone,choice,true,() => fail('voice'));
+      }
+      const sending = choice === 'Original' ? microphone : next.track;
+      if (closed || sending.readyState !== 'live') throw Error();
+      if (switching) await soundSender.replaceTrack(sending);
+      if (closed) throw Error();
+      if (old !== sending) {
+        stream.removeTrack(old);
+        stream.addTrack(sending);
+      }
+      effect?.close();
+      effect = next;
+      chosenVoice = choice;
+      if (effect) effect.mute(voiceMuted);
+      else microphone.enabled = !voiceMuted;
+    } catch (error) {
+      next?.close();
+      fail('voice');
+      throw error;
+    } finally { clearTimeout(timeout); }
+  }
+  window.callVoice = value => {
+    if (closed || changingVoice || !soundSender || !stream) return fail('voice');
+    changingVoice = true;
+    selectVoice(value,true).then(() => {
+      changingVoice = false;
+      if (!closed) bridge.voiceChanged(value);
+    }).catch(() => fail('voice'));
+  };
 
   // A native check can arrive before an overdue WebView timer after sleep.
   // Both paths share one callback, one due time and one cancellation.
@@ -45,6 +98,9 @@
     retryTimer?.cancel();
     cancelProbe();
     stopGathering?.();
+    maskedCamera?.close();
+    effect?.close();
+    microphone?.stop();
     if (stream) stream.getTracks().forEach(track => track.stop());
     if (pc) pc.close();
     media?.close();
@@ -74,6 +130,9 @@
     catch { return false; }
   }
   function releaseVideo(source) {
+    maskedCamera?.close();
+    maskedCamera = undefined;
+    editAfterOpen = false;
     for (const track of source.getVideoTracks()) {
       track.onended = null;
       track.enabled = false;
@@ -204,9 +263,24 @@
     }
     if (closed) { acquired.getTracks().forEach(track => track.stop()); throw Error(); }
     stream = acquired;
+    microphone = stream.getAudioTracks()[0];
+    if (chosenVoice !== 'Original') {
+      if (!microphone) return fail('voice');
+      microphone.onended = () => fail('voice');
+      await selectVoice(chosenVoice,false);
+    } else if (microphone) microphone.enabled = !voiceMuted;
     if (!withCamera || !cameraWanted || generation !== cameraChange || !foregroundCamera()) {
       releaseVideo(stream);
       if (cameraWanted) pauseVideo();
+    }
+    if (maskEnabled && stream.getVideoTracks().length) {
+      try {
+        const raw = stream.getVideoTracks()[0];
+        if (stream.getVideoTracks().length !== 1) throw Error();
+        const safe = outgoingCamera(raw);
+        stream.removeTrack(raw);
+        stream.addTrack(safe);
+      } catch { pauseVideo(); }
     }
     local.srcObject = acquired;
     local.hidden = !cameraWanted || !acquired.getVideoTracks().length;
@@ -282,9 +356,10 @@
     pc.onconnectionstatechange = checkConnection;
     for (const track of stream.getTracks()) {
       if (track.kind === 'video') watchCamera(track);
-      else track.onended = () => fail('media');
+      else if (!effect) track.onended = () => fail('media');
       const sender = pc.addTrack(track, stream);
       if (track.kind === 'video') videoSender = sender;
+      else if (track.kind === 'audio') soundSender = sender;
     }
     if (video && caller && !videoSender) {
       // Reserve a send slot without opening the camera. A subsequent explicit
@@ -752,9 +827,12 @@
       videoSender.setStreams?.(stream);
     }
   }
-  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false, saveData = false, keys) => {
+  window.callStart = (outgoing, withVideo, allowStun, relay, requireRelay = false, enableCamera = true, answerWithoutCamera = false, preferTcp = false, saveData = false, keys, voice = 'Original', maskAtStart = false) => {
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
+    if (!['Original','Lower','Higher'].includes(voice)) return fail('voice');
+    chosenVoice = voice;
+    maskEnabled = maskAtStart === true;
     frameKeys = keys;
     relayOnly = requireRelay === true;
     mediaRelay = useStun || relayOnly ? relay : undefined;
@@ -839,7 +917,23 @@
     else if (offer && retry) networkChanged(true);
   });
   window.callMute = value => {
-    if (stream) stream.getAudioTracks().forEach(track => { track.enabled = !value; });
+    voiceMuted = !!value;
+    if (changingVoice || !stream) return;
+    if (effect) effect.mute(voiceMuted);
+    else if (microphone) microphone.enabled = !voiceMuted;
+  };
+  window.callMask = enable => {
+    if (closed || audioOnly || !video || !foregroundCamera() || !videoSender || !cameraWanted || !stream) return;
+    if (enable === true && maskedCamera) {
+      maskedCamera.edit();
+      return;
+    }
+    // Stop the old track before a new capture. Only an explicit disable
+    // may attach an unmodified track. A failed start leaves the camera off.
+    window.callCamera(false);
+    maskEnabled = enable !== false;
+    editAfterOpen = maskEnabled;
+    window.callCamera(true);
   };
   window.callSwitchCamera = () => {
     if (audioOnly || interrupted || !videoSender || !stream || closed || !stream.getVideoTracks().length) return;
@@ -872,6 +966,7 @@
           if (!closed && change === cameraChange) pauseVideo();
           return;
         }
+        track = outgoingCamera(track);
         // Attach before awaiting replaceTrack so an intervening lock releases this track immediately.
         stream.addTrack(track);
         await videoSender.replaceTrack(track);
@@ -881,6 +976,7 @@
           local.hidden = false;
           if (local.style) local.style.transform = rear ? 'none' : 'scaleX(-1)';
           watchCamera(track);
+          if (editAfterOpen) { editAfterOpen = false; maskedCamera?.edit(); }
         }
       } catch (_) {
         if (track) { track.stop(); stream.removeTrack(track); }

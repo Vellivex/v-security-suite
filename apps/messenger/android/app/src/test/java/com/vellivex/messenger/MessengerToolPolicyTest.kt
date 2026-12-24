@@ -38,4 +38,39 @@ class MessengerToolPolicyTest {
         assertFalse(HardenedTool.PrivatePhone.isToolDocument("https://private.vellivex.com/unknown"))
         assertFalse(HardenedTool.Vault.allowsDocument("https://call.vellivex.com/access"))
     }
+
+    @Test fun sharedHostKeepsMailboxSmsAndCipherRequestsSeparate() {
+        val site = "https://www.vellivex.com"
+        val tools = listOf(HardenedTool.Mail, HardenedTool.Number, HardenedTool.CipherScanner)
+        val routes = mapOf(
+            HardenedTool.Mail to listOf("/api/mail/status", "/api/mail/inbox", "/api/mail/inbox/fixture"),
+            HardenedTool.Number to listOf("/api/public-sms", "/api/public-sms-extra?limit=5"),
+            HardenedTool.CipherScanner to listOf("/apps/cipher/protocol.js", "/apps/cipher/qr.js",
+                "/apps/cipher/vendor/qrcodegen.js", "/apps/cipher/vendor/jsqr.js", "/apps/vault/crypto.js",
+                "/offline/cipher/relay"),
+        )
+        for (tool in tools) {
+            assertTrue(tool.allowsResource("$site/style.css"))
+            assertTrue(tool.allowsResource("$site/site.js?v=1"))
+            for (owner in tools) for (path in routes.getValue(owner) + owner.path)
+                assertEquals("$tool · $path", owner == tool, tool.allowsResource(site + path))
+            for (path in listOf("/apps/cipher/vault/", "/offline/cipher/vault.html", "/apps/vault", "/apps/vault/",
+                "/offline/vault", "/apps/%63ipher/vault", "/apps/cipher/../cipher/vault", "/apps//cipher/vault"))
+                assertFalse("$tool · $path", tool.allowsResource(site + path))
+            assertTrue(tool.allowsResource("https://call.vellivex.com/api/app-access/start?flow=test"))
+            assertFalse(tool.allowsResource("https://call.vellivex.com/api/app-access/../other"))
+            assertTrue(tool.allowsDocument("$site:443${tool.path}"))
+            assertFalse(tool.allowsDocument("$site:${tool.path}"))
+        }
+    }
+
+    @Test fun nativeVaultAndRelayNeverOpenHostedTools() {
+        assertEquals(setOf(HardenedTool.Relay, HardenedTool.Vault), HardenedTool.entries.filter { it.usesVaultFiles }.toSet())
+        for (tool in HardenedTool.entries.filter { it.host == null }) {
+            for (page in HardenedTool.entries.filter { it.host != null }) {
+                assertFalse(tool.allowsDocument(page.entryUrl))
+                assertFalse(tool.allowsResource(page.entryUrl))
+            }
+        }
+    }
 }

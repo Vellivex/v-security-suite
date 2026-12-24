@@ -677,10 +677,10 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     var showMediaSettings by remember { mutableStateOf(false) }
     var showHistory by remember(state.userId) { mutableStateOf(false) }
     var showNearby by remember(state.userId, state.hasSavedSession) { mutableStateOf(false) }
-    var showTools by remember { mutableStateOf(false) }
-    var toolsInput by remember { mutableStateOf<String?>(null) }
-    var chooseRecipientFor by remember { mutableStateOf<String?>(null) }
-    var stagedPackage by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showTools by remember(state.userId) { mutableStateOf(false) }
+    var toolsInput by remember(state.userId) { mutableStateOf<String?>(null) }
+    var chooseRecipientFor by remember(state.userId) { mutableStateOf<String?>(null) }
+    var stagedPackage by remember(state.userId) { mutableStateOf<Pair<String, String>?>(null) }
     var signOut by remember { mutableStateOf(false) }
     val canUseMessages = state.recovery == MessengerRecovery.Ready
     val inboxOwner = state.userId?.takeIf { canUseMessages }
@@ -978,11 +978,13 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
                     OutlinedButton(onClick = { copied = copyRecoveryKey(context, key) }, enabled = !busy) {
                         Text(if (copied) "Recovery key copied" else "Copy recovery key")
                     }
-                    OutlinedTextField(lastFour, { lastFour = it.take(4) }, label = { Text("Last 4 characters") },
-                        supportingText = { Text("Enter the last four characters from your saved copy.") },
-                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { if (lastFour.length == 4) confirm() }))
+                    if (!secureSecretField("Last 4 characters", lastFour, { lastFour = it }, !busy, 4)) {
+                        OutlinedTextField(lastFour, { lastFour = it.take(4) }, label = { Text("Last 4 characters") },
+                            supportingText = { Text("Enter the last four characters from your saved copy.") },
+                            singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { if (lastFour.length == 4) confirm() }))
+                    }
                     Button(onClick = confirm, enabled = !busy && lastFour.length == 4) { Text("I've saved my recovery key") }
                 }
                 TextButton(onClick = profile, enabled = !busy) { Text("Your profile") }
@@ -990,11 +992,13 @@ private fun RecoveryGate(state: MessengerState, model: MessengerViewModel, profi
             MessengerRecovery.KeyRequired -> {
                 Text("Recover your account", style = MaterialTheme.typography.headlineLarge)
                 Text("To link this phone, enter your saved recovery key. Update Messenger on the other phone and keep it signed in to retain its history. $RECOVERED_HISTORY_NOTE", color = Muted)
-                OutlinedTextField(enteredKey, { enteredKey = it.take(192) }, label = { Text("Recovery key") },
-                    singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { if (enteredKey.isNotBlank()) recover() }))
+                if (!secureSecretField("Recovery key", enteredKey, { enteredKey = it }, !busy, 192)) {
+                    OutlinedTextField(enteredKey, { enteredKey = it.take(192) }, label = { Text("Recovery key") },
+                        singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { if (enteredKey.isNotBlank()) recover() }))
+                }
                 Button(onClick = recover, enabled = !busy && enteredKey.isNotBlank()) { Text("Recover account") }
                 Text("Have a chat backup? After recovery, open Chat backups in your profile. You’ll need the file and its separate 64-character code.", color = Muted)
             }
@@ -1125,14 +1129,16 @@ internal fun SignInContent(
             if (inputError == SignInInputError.Server) Text(inputError.message,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = MaterialTheme.colorScheme.error)
         } else {
-            OutlinedTextField(code, {
-                code = it.filter { digit -> digit in '0'..'9' }.take(8)
-                onCode()
-            }, label = { Text("Eight-digit email code") }, singleLine = true, enabled = !busy,
-                modifier = Modifier.fillMaxWidth(), isError = inputError == SignInInputError.Code,
-                supportingText = if (inputError == SignInInputError.Code) ({ Text(inputError.message) }) else null,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submitCode() }))
+            if (!secureSecretField("Eight-digit email code", code, { code = it; onCode() }, !busy, 8, numeric = true)) {
+                OutlinedTextField(code, {
+                    code = it.filter { digit -> digit in '0'..'9' }.take(8)
+                    onCode()
+                }, label = { Text("Eight-digit email code") }, singleLine = true, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(), isError = inputError == SignInInputError.Code,
+                    supportingText = if (inputError == SignInInputError.Code) ({ Text(inputError.message) }) else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submitCode() }))
+            }
             Button(onClick = submitCode, enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(54.dp)) { Text("Open Vellivex") }
             TextButton(onClick = {
@@ -1483,6 +1489,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var shareProfile by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showPins by remember(state.userId, state.selectedRoomId) { mutableStateOf(false) }
     val room = state.selectedRoom
+    var showSealedStatus by remember(activityRepository,state.userId,room?.id,room?.contactKeyRevision) { mutableStateOf(false) }
     val sealedAvailable = activityRepository != null &&
         state.canOpenSealedTexts(BuildConfig.PRODUCTION_SERVER_URL, DIRECTORY_PIN.isNotBlank())
     var showSealed by remember(activityRepository, state.userId, room?.id, room?.peerId, room?.contactKeyRevision,
@@ -1498,6 +1505,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         state.canSend, room?.peerId, room?.contactKeyRevision, room?.contactKeyChanged) {
         MessengerTextDraftEditor()
     }
+    val chatKeyboard = rememberChatKeyboard(state.userId, state.selectedRoomId, editor) { editor.text = "" }
     val draft = editor.text
     var showFormatting by remember(editor) { mutableStateOf(false) }
     var showSchedule by remember(editor) { mutableStateOf(false) }
@@ -1537,10 +1545,13 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val chatScope = rememberCoroutineScope()
     if (drafts != null && session != null && draftAudience != null) SideEffect {
         drafts.sync(draftAudience, editor, session, defaultTimer, reply = replyTo != null,
-            timerOverride = nextTimer != null, imported = sharedPage != null || packageDraft != null,
+            timerOverride = nextTimer != null, imported = sharedPage != null || packageDraft != null || chatKeyboard.active,
             inheritsAccountTimer = personalTimers?.roomOverride == null)
     }
-    media?.selection?.let { pane -> pane(); return }
+    media?.selection?.let { pane ->
+        CompositionLocalProvider(LocalConversationKeyboard provides chatKeyboard) { pane() }
+        return
+    }
     media?.shares?.let { shares ->
         val replacing = draft.isNotBlank() || (shares.routed != null && room != null && drafts?.has(room) == true)
         SharedTextReview(shares, state, replacing) { text, title ->
@@ -1602,6 +1613,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             !room.isGroup && !room.selfNotes) ({ showProtection = false; showContactCode = true }) else null
         ChatProtectionDialog(room, state.connection == MessengerConnection.Synced, checkCode) { showProtection = false }
     }
+    if (showSealedStatus && activityRepository != null && room != null && account != null && !room.selfNotes) {
+        SealedDeliveryDialog(activityRepository,account,room) { showSealedStatus = false }
+    }
     if (showSealed && sealedAvailable && account != null && room != null) {
         val persistentTimer = if (savingTimer || sharedUnavailable) null else personalTimers?.review(null, sharedTimer)?.selected
         key(activityRepository, account, room.id, room.peerId, room.contactKeyRevision) {
@@ -1642,7 +1656,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
         !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
-            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && !showSealed && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
+            LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && !showSealed && !showSealedStatus && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
     val unlockedHistory = archiveAccess?.unlocked
@@ -1825,7 +1839,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Scheduled messages") },
                             leadingIcon = { Icon(Icons.Outlined.DateRange, null, tint = VxSky) },
                             onClick = { options = false; showSchedule = true })
-                        if (state.canSend && messengerTransferName(draft) == null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Format text") },
+                        if (state.canSend && !chatKeyboard.active && messengerTransferName(draft) == null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Format text") },
                             leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = VxSky) },
                             onClick = { options = false; showFormatting = true })
                         if (activityRepository != null) HorizontalDivider(color = Muted.copy(alpha = 0.18f))
@@ -1871,7 +1885,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
                             enabled = state.connection == MessengerConnection.Synced && !state.busy,
                             onClick = { options = false; showContactCode = true })
-                    if (sealedAvailable) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Sealed texts") },
+                    if (activityRepository != null && !room.selfNotes && room.encrypted)
+                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Sealed delivery") },
+                            leadingIcon = { Icon(Icons.Outlined.Lock,null,tint = Accent) },
+                            enabled = !state.busy, onClick = { options = false; showSealedStatus = true })
+                    if (sealedAvailable) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Key log and separate inbox") },
                         leadingIcon = { Icon(Icons.Outlined.Email, null, tint = Accent) },
                         enabled = !state.busy, onClick = { options = false; showSealed = true })
                     if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat safety") },
@@ -2051,7 +2069,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                     msg.own -> Color(0xFFD2EBEA)
                                     else -> Color(0xFFB5C9E2)
                                 }
-                                if (msg.automaticProtected) Icon(Icons.Outlined.Lock, "Automatically encrypted",
+                                if (msg.automaticProtected) Icon(Icons.Outlined.Lock, if (msg.sealedDelivery) "Sealed delivery" else "Automatically encrypted",
                                     Modifier.padding(end = 4.dp).size(12.dp), tint = captionTint)
                                 Column(Modifier.weight(1f, fill = false), horizontalAlignment = Alignment.End) {
                                     if (msg.forwarded || msg.edited) Text(when {
@@ -2168,13 +2186,15 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     TextButton(onClick = { editor.text = ""; sharedPage = null }) { Text("Remove package") }
                 } else key(editor) {
                     CompositionLocalProvider(androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides null) {
-                        OutlinedTextField(draft, {
+                        val changeText: (String) -> Unit = {
                             if (it != editor.text && it.encodeToByteArray().size <= 4096) {
                                 editor.text = it
                                 if (it.isEmpty()) sharedPage = null
                                 lastEditAt = if (it.isBlank()) 0L else android.os.SystemClock.elapsedRealtime()
                             }
-                        }, placeholder = { Text("Write a message", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        }
+                        SecureComposer(chatKeyboard, draft, changeText, Modifier.weight(1f)) {
+                        OutlinedTextField(draft, changeText, placeholder = { Text("Write a message", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = VxWhite, unfocusedTextColor = VxWhite,
                                 focusedContainerColor = Ink, unfocusedContainerColor = Ink, cursorColor = Accent,
@@ -2182,6 +2202,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 focusedPlaceholderColor = Muted, unfocusedPlaceholderColor = Muted),
                             modifier = Modifier.weight(1f), shape = RoundedCornerShape(26.dp),
                             maxLines = if (short || fontScale > 1.3f) 2 else 5)
+                        }
                     }
                 }
                 FilledIconButton(onClick = {
@@ -2192,6 +2213,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     val target = replyTo
                     val overrideAtSend = nextTimer
                     val accepted = {
+                        if (draftPackage == null) chatKeyboard.sent()
                         if (draftPackage == null && nextTimer === overrideAtSend) nextTimer = null
                         if (editor.revision === sent && replyTo == target) {
                             sent.clear(); replyTo = null; sharedPage = null; lastEditAt = 0L
@@ -2226,7 +2248,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         showPins = false
         goToPinnedMessage(index)
     }
-    if (showFormatting && state.canSend) ChatFormattingDialog(draft, close = { showFormatting = false }) {
+    if (showFormatting && state.canSend && !chatKeyboard.active) ChatFormattingDialog(draft, close = { showFormatting = false }) {
         editor.text = it
         if (it.isEmpty()) sharedPage = null
         showFormatting = false
@@ -2244,7 +2266,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     }
     if (polls != null && showPoll && room?.isGroup == true) NewMessengerPollDialog(close = { showPoll = false }, create = polls.create)
     if (actions != null) {
-        state.messages.find { it.id == editId }?.let { ChatEditDialog(it, actions) { editId = null } }
+        state.messages.find { it.id == editId }?.let { ChatEditDialog(it, actions, chatKeyboard) { editId = null } }
         state.messages.find { it.id == forwardId }?.let { message ->
             ChatForwardDialog(message, state.rooms.filter { it.isForwardDestination(room?.id) }, actions) { forwardId = null }
         }

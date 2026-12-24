@@ -83,10 +83,12 @@ internal object MessengerVVault {
         require(text.length in 1..MAX_PLAINTEXT && passphrase.length in 14..1024)
         require(Charsets.UTF_8.newEncoder().canEncode(CharBuffer.wrap(text)))
         val bytes = text.toByteArray(Charsets.UTF_8)
-        val salt = ByteArray(16).also(random::nextBytes)
-        val iv = ByteArray(12).also(random::nextBytes)
+        val salt = ByteArray(16)
+        val iv = ByteArray(12)
         val ciphertext = try {
             require(bytes.size <= MAX_PLAINTEXT)
+            random.nextBytes(salt)
+            random.nextBytes(iv)
             crypt(Cipher.ENCRYPT_MODE, bytes, passphrase, salt, iv)
         } finally { bytes.fill(0) }
         val b64 = Base64.getEncoder()

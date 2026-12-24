@@ -14,6 +14,32 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class MessengerCreativeMediaTest {
+    @Test fun aRotatedPhotoFlattensMultipleFreehandRectanglesInTheReviewedOrientation() {
+        val original = Bitmap.createBitmap(128, 96, Bitmap.Config.ARGB_8888)
+        original.eraseColor(Color.WHITE)
+        for (x in 0 until 48) for (y in 48 until 96)
+            original.setPixel(x, y, if ((x + y) % 2 == 0) Color.BLACK else Color.WHITE)
+        val result = renderPhoto(original, listOf(
+            PhotoChange(PhotoTool.Rotate, 0, 0, 0, 0),
+            checkNotNull(changeArea(PhotoTool.Blur, 96, 128, 48f, 48f, 0f, 0f)),
+            checkNotNull(changeArea(PhotoTool.Cover, 96, 128, 32f, 70f, 84f, 114f))))
+        val edited = flattenedPhoto(result)
+        val decoded = editorBitmap(edited.bytes)
+        try {
+            assertEquals(96, decoded.width)
+            assertEquals(128, decoded.height)
+            assertTrue(kotlin.math.abs(Color.red(decoded.getPixel(21, 21)) - Color.red(decoded.getPixel(22, 21))) < 12)
+            assertTrue(Color.red(decoded.getPixel(56, 92)) < 10)
+            assertTrue(Color.red(decoded.getPixel(85, 24)) > 240)
+            assertEquals(Color.WHITE, original.getPixel(65, 66))
+        } finally {
+            edited.bytes.fill(0)
+            decoded.recycle()
+            result.recycle()
+            original.recycle()
+        }
+    }
+
     @Test fun allBuiltInGifThumbnailsAreAnimatedOnSupportedAndroidVersions() {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
         for (gif in reactionGifs) {

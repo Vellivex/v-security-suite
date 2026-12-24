@@ -16,4 +16,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "VellivexMessenger"
-include(":app")
+include(":app", ":keyboard")

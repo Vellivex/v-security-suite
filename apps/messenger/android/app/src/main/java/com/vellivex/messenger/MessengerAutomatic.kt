@@ -55,7 +55,7 @@ internal class AutomaticPacket internal constructor(
     internal val data: String,
 ) {
     init {
-        require(kind in setOf("offer","start","ack","data"))
+        require(kind in setOf("offer","start","ack","mailbox","data"))
         require(sender != recipient && sender.length in 1..256 && recipient.length in 1..256 &&
             matrixUserId(sender) == sender && matrixUserId(recipient) == recipient)
         require(tag.length == 44 && tag.binary(44).size == 32)
@@ -187,6 +187,20 @@ internal class AutomaticConversation private constructor(
         return queue(packet, now)
     }
 
+    // A distinct encrypted setup kind is a capability advertisement. Older
+    // peers cannot accidentally enable automatic delivery by sharing a manual
+    // text mailbox. Neither setup kind creates a chat receipt.
+    internal fun sealedSetup(now: Long, checkpoint: String, roster: String): AutomaticPacket {
+        require(now > 0)
+        trim(now)
+        check(!pending)
+        val mailbox = sealedMailbox()
+        check(!mailbox.status(roster).automaticLocal)
+        val packet = encrypt("mailbox", mailbox.introduction(checkpoint, roster))
+        mailbox.introducing(packet.reference, roster)
+        return queue(packet, now)
+    }
+
     private fun keys(): InMemorySignalProtocolStore {
         val localKey = local
         val remoteKey = remote
@@ -236,7 +250,7 @@ internal class AutomaticConversation private constructor(
     fun delivered(packet: AutomaticPacket) {
         if (packet.reference != pendingPacket()?.reference) return
         val sent = row.getJSONObject("pending")
-        if (packet.kind == "data" && row.optJSONObject(SEALED_STORE)?.opt("introducing") == packet.reference)
+        if (packet.kind in setOf("data","mailbox") && row.optJSONObject(SEALED_STORE)?.opt("introducing") == packet.reference)
             sealedMailbox().posted(packet.reference)
         when (packet.kind) {
             "offer" -> row.put("offered",sent.number("at"))
@@ -261,7 +275,7 @@ internal class AutomaticConversation private constructor(
     fun abandonData(now: Long) {
         require(now > 0)
         trim(now)
-        if (pendingPacket()?.kind == "data") {
+        if (pendingPacket()?.kind in setOf("data","mailbox")) {
             row.remove("pending")
             changed = true
         }
@@ -280,7 +294,7 @@ internal class AutomaticConversation private constructor(
             .put("sender",pair.owner).put("target",pair.peer).put("tag",bound.tag)
             .put("mine",protectedDigest(row.text("local"))).put("other",protectedDigest(row.text("remote")))
             .put("kind",kind).put("expires",expires).put("device",toDevice).put("content",content)
-        val clear = if (kind == "data" && !toDevice) paddedMessageBytes(message.toString())
+        val clear = if ((kind == "data" || kind == "mailbox") && !toDevice) paddedMessageBytes(message.toString())
             else message.toString().encodeToByteArray()
         val raw = try { SessionCipher(store,here,there).encrypt(clear) } finally { clear.fill(0) }
         check(raw.type == if (kind == "start") CiphertextMessage.PREKEY_TYPE else CiphertextMessage.WHISPER_TYPE)
@@ -483,6 +497,15 @@ internal class AutomaticConversation private constructor(
                 pendingPacket()?.takeIf { it.kind == "start" }?.let(::delivered)
                 row.put("active",true)
             }
+            "mailbox" -> {
+                if (!ready || e.toDevice || e.expiry != Long.MAX_VALUE) return
+                val (store,msg) = decrypt(e)
+                val body = msg.getJSONObject("content")
+                require(msg.number("expires") == Long.MAX_VALUE && body.has(SEALED_CONTROL) &&
+                    body.toString().encodeToByteArray().size <= AUTOMATIC_MAX_CONTENT)
+                commit(store)
+                sealedMailbox().offered(body, automatic = true)
+            }
             "data" -> {
                 if (!ready || cache.has(packet.reference)) return
                 val (store,msg) = decrypt(e)
@@ -501,7 +524,7 @@ internal class AutomaticConversation private constructor(
     // Device-addressed responses carry only the same setup protocol as the
     // room. Never accept a content packet here or give a control a timeline ID.
     fun acceptSetupReply(packet: AutomaticPacket, user: String, device: String, now: Long): Boolean {
-        if (now <= 0L || packet.kind !in setOf("offer","start","ack") ||
+        if (now <= 0L || packet.kind !in setOf("offer","start","ack","mailbox") ||
             user != pair.peer || device != pair.other || packet.sender != user ||
             packet.recipient != pair.owner || packet.tag != pair.tag) return false
         trim(now)
@@ -515,7 +538,8 @@ internal class AutomaticConversation private constructor(
         val accepted = events.filter { !it.toDevice && eligible(it) && it.expiry > now }.sortedBy { it.time }
         // Never replace a peer offer just because another request arrived.
         for (e in accepted.filter { it.packet.kind == "offer" }) receive(e,now)
-        for (e in accepted.filter { it.packet.kind != "offer" }.sortedBy { it.packet.kind == "data" }) {
+        for (e in accepted.filter { it.packet.kind != "offer" }
+            .sortedBy { it.packet.kind == "data" || it.packet.kind == "mailbox" }) {
             try { receive(e,now) }
             catch (_: DuplicateMessageException) { /* Already consumed and no longer cached. */ }
             catch (_: Exception) { incomplete = true }
@@ -548,17 +572,31 @@ internal class AutomaticConversation private constructor(
         }
     }
 
-    fun pendingRosterEvents(now: Long) = incomingRosterReceipts(cache,now)
+    fun pendingRosterEvents(now: Long): List<PendingRosterEvent> {
+        val regular = incomingRosterReceipts(cache,now)
+        if (!row.has(SEALED_STORE)) return regular
+        val sealed = sealedMailbox().rows(now).filter { !it.own && it.roster.isEmpty() &&
+            it.content.has(PRIVATE_ROSTER_FIELD) }.map { PendingRosterEvent(it.id, it.at, it.content) }
+        return (regular + sealed).sortedBy { it.at }.takeLast(512)
+    }
 
     // Only remove receipts. Never roll back the ratchet or create a new send.
     fun forget(id: String) {
         forgetWhere { it.opt("event") == id }
-        if (row.has(SEALED_STORE)) sealedMailbox().filter(System.currentTimeMillis(), includePending = true) { it.id != id && "$" + it.id != id }
+        if (row.has(SEALED_STORE)) sealedMailbox().apply {
+            val now = System.currentTimeMillis()
+            filter(now, includePending = true) { it.id != id && "$" + it.id != id }
+            prune(now, includePending = true) { it.id != id }
+        }
     }
 
     fun forgetThrough(through: Long) {
         forgetWhere { it.has("event") && (!it.has("at") || it.number("at") <= through) }
-        if (row.has(SEALED_STORE)) sealedMailbox().filter(System.currentTimeMillis(), includePending = true) { it.at > through }
+        if (row.has(SEALED_STORE)) sealedMailbox().apply {
+            val now = System.currentTimeMillis()
+            filter(now, includePending = true) { it.at > through }
+            prune(now, includePending = true) { it.at > through }
+        }
     }
 
     private fun forgetWhere(discard: (JSONObject) -> Boolean) {

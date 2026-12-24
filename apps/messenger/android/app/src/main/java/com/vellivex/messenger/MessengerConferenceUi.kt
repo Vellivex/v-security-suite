@@ -132,6 +132,10 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
     }
     fun review(video: Boolean) {
         if (checking || pending != null || approved != null || !unlocked()) return
+        if (!conferenceVoiceAllowed(context,owner,video)) {
+            onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+            return
+        }
         checking = true
         scope.launch {
             try {
@@ -215,6 +219,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
         if (!foreground) return@LaunchedEffect
         approved = null
         if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) onStatus(REVIEW_CHANGED)
+        else if (!conferenceVoiceAllowed(context,owner,choice.video)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
         else if (unlocked() && granted(choice.video) && calls.claimGroupCall()) active = choice
         else onStatus("Unlock Messenger and finish your current call before joining.")
     }

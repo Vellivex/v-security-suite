@@ -103,6 +103,10 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
         !sending && (existing != null || owner !in thread.readOnly)
     fun review(video: Boolean) {
         if (!ready || !unlocked()) return
+        if (!conferenceVoiceAllowed(context,owner,video)) {
+            onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+            return
+        }
         if (!runCatching { conferenceWebViewSupported() }.getOrDefault(false)) {
             onStatus(CallOption.Unsupported.description)
             return
@@ -166,6 +170,11 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
     LaunchedEffect(approved,resumed) {
         val choice = approved ?: return@LaunchedEffect
         if (!resumed) return@LaunchedEffect
+        if (!conferenceVoiceAllowed(context,owner,choice.video)) {
+            approved = null
+            onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+            return@LaunchedEffect
+        }
         if (!allowed(choice) || !unlocked() || !granted(choice.video) || !calls.claimGroupCall()) {
             approved = null
             onStatus("Check the invitation, unlock Messenger and finish your current call.")

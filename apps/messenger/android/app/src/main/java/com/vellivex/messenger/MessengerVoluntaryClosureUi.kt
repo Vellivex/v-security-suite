@@ -78,10 +78,12 @@ internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) 
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), singleLine = true)
             } else {
                 Text("Enter the fresh deletion code from your email. You can return to this screen after reading it.")
-                OutlinedTextField(code, { if (it.length <= 8 && it.all { digit -> digit in '0'..'9' }) code = it },
-                    label = { Text("Deletion code") }, enabled = !busy, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    visualTransformation = PasswordVisualTransformation())
+                if (!secureSecretField("Deletion code", code, { code = it }, !busy, 8, numeric = true)) {
+                    OutlinedTextField(code, { if (it.length <= 8 && it.all { digit -> digit in '0'..'9' }) code = it },
+                        label = { Text("Deletion code") }, enabled = !busy, singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        visualTransformation = PasswordVisualTransformation())
+                }
                 Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Checkbox(consent, onCheckedChange = { consent = it }, enabled = !busy)
                     Text(if (removeUploads) "I agree to close my account and remove my uploads from the test server."

@@ -653,6 +653,25 @@ private fun CallConnection(stage: DirectCallStage, relayOnly: Boolean) {
 }
 
 @Composable
+private fun InCallVoice(call: MessengerActiveCall) {
+    if (!call.connected || (!call.voiceAvailable && call.voice == MessengerVoiceEffect.Original)) return
+    var choosing by remember(call) { mutableStateOf(false) }
+    TextButton(onClick = { choosing = true },enabled = !call.changingVoice) {
+        Text(if (call.changingVoice) "Changing voice…" else "Voice · " + call.voice.name, color = CallColors.sky)
+    }
+    if (choosing) AlertDialog(onDismissRequest = { choosing = false },title = { Text("Voice for this call") },
+        text = { Column {
+            Text("Original shares your unaltered voice. Effects can still be recognisable.")
+            for (effect in MessengerVoiceEffect.entries) TextButton(onClick = {
+                choosing = false
+                call.changeVoice(effect)
+            }, enabled = effect == MessengerVoiceEffect.Original || call.voiceAvailable) {
+                Text(effect.name + if (effect == call.voice) " · selected" else "")
+            }
+        } },confirmButton = { TextButton(onClick = { choosing = false }) { Text("Close") } })
+}
+
+@Composable
 private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) {
     if (call.invite.video) {
         val stage = call.stage
@@ -672,6 +691,19 @@ private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) 
             },
             details = {
                 if (android.os.Build.VERSION.SDK_INT >= 31) CallAudioOutput(call.output) { call.connected }
+                if (!restricted) InCallVoice(call)
+                if (!restricted && call.connected && call.camera && call.voiceAvailable) {
+                    var confirm by remember(call) { mutableStateOf(false) }
+                    TextButton(onClick = { call.editCameraMask(true) }) {
+                        Text(if (call.cameraMasked) "Edit camera mask" else "Hide part of my video", color=CallColors.sky)
+                    }
+                    if (call.cameraMasked) TextButton(onClick={ confirm=true }) { Text("Remove camera mask") }
+                    if (confirm) AlertDialog(onDismissRequest={ confirm=false },
+                        title={ Text("Share your camera without a mask?") },
+                        text={ Text("Your whole camera view will be visible to the other person.") },
+                        confirmButton={ TextButton(onClick={ confirm=false; call.editCameraMask(false) }) { Text("Share unmasked") } },
+                        dismissButton={ TextButton(onClick={ confirm=false }) { Text("Cancel") } })
+                }
                 if (!restricted) CallReactionButtons(call.browser.events, listOf(call.peer), call.browser::gesture)
                 if (!call.withoutCamera) Text("Drag your preview to move it. Tap its minus to minimise it. Your camera stays on.")
             },
@@ -703,6 +735,7 @@ private fun MessengerCallDialog(call: MessengerActiveCall, restricted: Boolean) 
         Text(if (restricted) "Chats stay locked" else call.peer, style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         CallConnection(call.stage, call.relayOnly)
+        if (!restricted) InCallVoice(call)
         if (call.stage == DirectCallStage.PlaybackPaused) {
             Text(if (call.muted) "Your microphone is muted." else "Your microphone is still on.",
                 color = CallColors.white, style = MaterialTheme.typography.bodyMedium)

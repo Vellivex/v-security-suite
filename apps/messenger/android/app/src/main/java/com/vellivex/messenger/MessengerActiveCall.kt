@@ -255,6 +255,14 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         private set
     var connected by mutableStateOf(false)
         private set
+    var cameraMasked by mutableStateOf(false)
+        private set
+    var voice by mutableStateOf(MessengerVoiceEffect.Original)
+        private set
+    var changingVoice by mutableStateOf(false)
+        private set
+    var voiceAvailable by mutableStateOf(false)
+        private set
     var muted by mutableStateOf(false)
         private set
     var camera by mutableStateOf(invite.video && !withoutCamera)
@@ -295,6 +303,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         }
     }, { reason ->
         finish(when {
+            reason == "voice" -> "Couldn’t apply the voice effect. The call ended to protect your microphone."
             reason == "protection" -> CALL_FRAME_FAILURE
             reason == "route" || reason == "network" -> mediaFailure()
             reason == "negotiation" && progress == DirectCallStage.AwaitingReply -> mediaFailure()
@@ -313,6 +322,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         }
     }, onPlaybackPaused = { paused ->
         if (!completed) playbackPaused = paused
+    }, onVoiceChanged = {
+        if (!completed && changingVoice) {
+            voice = it
+            changingVoice = false
+        }
     }, onCameraUnavailable = {
         camera = false
         cameraMessage = "Camera unavailable. Tap Camera on to try again."
@@ -420,6 +434,19 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         if (!completed && connected && playbackPaused && callScreenUnlocked(app)) browser.resumeAudio()
     }
 
+    @MainThread fun changeVoice(effect: MessengerVoiceEffect) {
+        if (completed || changingVoice || !connected || voice == effect ||
+            !callScreenUnlocked(app) || repository.state.value.userId != self) return
+        if (effect != MessengerVoiceEffect.Original && !runCatching {
+                MessengerHardenedAccess(app).validUntil(self) != null
+            }.getOrDefault(false)) {
+            voiceAvailable = false
+            return
+        }
+        changingVoice = true
+        browser.changeVoice(effect)
+    }
+
     @MainThread fun toggleMute() {
         if (completed || !continuity.established || (muted && (!connected || !callScreenUnlocked(app)))) return
         muted = !muted
@@ -432,6 +459,17 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         cameraMessage = null
         camera = !camera
         browser.camera(camera)
+    }
+
+    fun editCameraMask(enable: Boolean) {
+        if (!connected || !camera || withoutCamera || !invite.video || completed ||
+            !callScreenUnlocked(app) || repository.state.value.userId != self) return
+        if (enable && !runCatching { MessengerHardenedAccess(app).validUntil(self) != null }.getOrDefault(false)) {
+            cameraMessage = "Check Hardened access to use a camera mask."
+            return
+        }
+        cameraMasked = enable
+        browser.mask(enable)
     }
 
     fun switchCamera() {
@@ -505,6 +543,26 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
                 repository.checkCallPeer(invite.roomId, peer, refreshSavedCode = true))
             step = CallStep.StartMedia
+            val choice = withContext(Dispatchers.IO) {
+                runCatching { MessengerVoiceSettings(app).read(self,
+                    if (invite.video) VoiceUse.VideoCall else VoiceUse.VoiceCall) }.getOrNull() to
+                    runCatching { MessengerHardenedAccess(app).validUntil(self) != null }.getOrDefault(false)
+            }
+            voiceAvailable = choice.second
+            val requested = choice.first
+            if (requested == null || requested != MessengerVoiceEffect.Original && !voiceAvailable) {
+                finish("Couldn’t use the saved voice effect. Check Hardened or choose Original in voice settings.")
+                return
+            }
+            if (invite.video && !withoutCamera) {
+                val mask = runCatching { MessengerVoiceSettings(app).maskOnStart(self) }.getOrNull()
+                if (mask == null || mask && !voiceAvailable) {
+                    finish("Couldn’t start the camera with the chosen mask. Check voice and camera settings.")
+                    return
+                }
+                cameraMasked = mask
+            }
+            voice = requested
             // The activity may have paused before Compose ever attached the renderer.
             if (!callScreenUnlocked(app)) leaveScreen()
             browser.prepare(app)
@@ -531,7 +589,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             if (!canAnswer()) return expired()
             if (relayOnly) initialRelayNetwork = app.calls.defaultNetwork()
             val preferTcp = relayOnly && app.calls.relayRoutes.preferTcp(initialRelayNetwork, SystemClock.elapsedRealtime())
-            browser.start(caller, allowStun && !relayOnly, invite, mediaRelay, relayOnly, preferTcp, reduceVideo)
+            browser.start(caller, allowStun && !relayOnly, invite, mediaRelay, relayOnly, preferTcp, reduceVideo, voice, cameraMasked)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
                 check(JSONObject(accept).getString("type") == "accept")
