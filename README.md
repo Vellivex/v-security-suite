@@ -6,13 +6,29 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 48 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha48/Vellivex-Messenger-0.1.0-alpha48-universal.apk)**
+**[Download Vellivex Messenger Alpha 49 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha49/Vellivex-Messenger-0.1.0-alpha49-universal.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 48. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 49. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 47. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 48. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Keep the private groups you created in Alpha 46 or 47. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Keep inbox choices on your phone
+
+New pins, archived chats and manual read or unread marks stay on your phone by default until sign-out. Open Inbox privacy to sync future changes. Earlier synced choices stay on the server. Each chat has separate settings for typing and read receipts.
+
+### Recognise a returning code
+
+Your phone keeps up to eight previous fingerprints of the two account keys in encrypted storage. If an older code returns, check the accounts on both phones. Ask what changed and compare the entire code in person before accepting it. Either person changing keys can change the code.
+
+### Review a group pause
+
+If group members report conflicting keys or roles for the same membership revision, this phone pauses sharing and calls in that group. Check identities and roles with the creator. A later matching message alone cannot lift the pause. A member can cause a pause deliberately.
+
+### What the server can see
+
+The service can see senders, account connections, IP addresses, timing and approximate sizes. Phone checks depend on the evidence each phone receives. They cannot detect every inconsistent response and there is no independently audited key directory.
 
 ### Try a new private group
 
@@ -39,17 +55,17 @@ Restored messages remain labelled and read-only. A backup cannot restore private
 
 ### Test voice and video
 
-The Stockholm trial has one room for up to 20 callers. Conferences share 384 MiB of media and local control traffic. The separate call relay shares 1 GiB. Both trials end by 31 January 2027 and either can finish earlier if the allowance runs out.
+Update each phone to use the Stockholm relay after January. From February through 30 April 2027 the limits are 1 GiB a month for the relay and a separate 384 MiB a month for one conference room of up to 20 callers. Everyone shares these limits. Calls can stop earlier if the allowance or hosting credit runs out.
 
 Keep Messenger open on an unlocked phone for group calls. Use a current Android System WebView and allow microphone access. Direct calls can reveal your IP address to the other caller. **Always relay private calls** requires an available relay.
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 48](https://github.com/Vellivex/v-security-suite/blob/bf9e8571cfcf9a2b9248578ad70ee0afc81c32ab/apps/messenger/docs/alpha48-android.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/bf9e8571cfcf9a2b9248578ad70ee0afc81c32ab/apps/messenger) · [Previous release, Alpha 47](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha47)
+[Android guide for Alpha 49](https://github.com/Vellivex/v-security-suite/blob/ded0df2ab68ddb8857465b954856eaeea875ec08/apps/messenger/docs/alpha49-android.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/ded0df2ab68ddb8857465b954856eaeea875ec08/apps/messenger) · [Previous release, Alpha 47](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha47)
 
-**APK size** 154,312,735 bytes
+**APK size** 154,329,119 bytes
 
-**APK SHA-256** `8874a1ab405f3c14769a86e7b0c08f47f3fdbc049f0f07f928a0f9af4627445d`
+**APK SHA-256** `918150f4ed5ec308cc2e47a0b567c992bd1956c10321a1bfe804621a40ca5101`
 
 ## Other tools
 
