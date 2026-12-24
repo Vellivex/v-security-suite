@@ -1,6 +1,7 @@
 [
   ".github/ISSUE_TEMPLATE/bug_report.md",
   ".github/messenger-release/alpha47-public-delta.txt",
+  ".github/messenger-release/alpha48-public-delta.txt",
   ".github/messenger-release/check-launcher-upgrade.py",
   ".github/messenger-release/tests/test-launcher-upgrade.py",
   ".github/messenger-release/verify-installed-upgrade.sh",
@@ -10,6 +11,7 @@
   ".github/workflows/messenger-alpha47-package.yml",
   ".github/workflows/messenger-alpha47-release.yml",
   ".github/workflows/messenger-alpha48-package.yml",
+  ".github/workflows/messenger-alpha48-release.yml",
   ".github/workflows/messenger-android.yml",
   ".github/workflows/messenger-app-to-app.yml",
   ".github/workflows/messenger-arm64-apk.yml",
