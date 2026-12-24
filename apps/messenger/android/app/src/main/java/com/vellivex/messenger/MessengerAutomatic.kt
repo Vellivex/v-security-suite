@@ -297,6 +297,21 @@ internal class AutomaticConversation private constructor(
         return queue(packet,now,expires,toDevice)
     }
 
+    // An offer or a response carried by the earlier Matrix session may no
+    // longer be eligible after comparison. Retry only setup bytes. A message
+    // that might already have reached the homeserver is never resubmitted.
+    fun afterVerification() {
+        if (pending) return
+        when {
+            ready && !pair.initiator && row.has("acknowledged") -> row.put("acknowledged",0L)
+            ready -> return
+            pair.initiator && session && row.has("start") -> row.put("started",0L)
+            !session -> row.remove("offered")
+            else -> return
+        }
+        changed = true
+    }
+
     // A stable tie-breaker prevents two first sends from creating competing
     // sessions. Restarting replays the original offer and libsignal messages.
     fun next(now: Long): AutomaticPacket? {

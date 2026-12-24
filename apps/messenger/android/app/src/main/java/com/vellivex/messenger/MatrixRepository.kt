@@ -2944,6 +2944,7 @@ class MatrixRepository internal constructor(
         val selectedRoom = visible.firstOrNull { it.id == state.value.selectedRoomId }
         if (current != null && (selectedRoom == null || !current.matches(selectedRoom) ||
                 current.room.peerVerified != selectedRoom.peerVerified ||
+                current.room.firstContact != selectedRoom.firstContact ||
                 (!current.room.automaticReady && selectedRoom.automaticReady) ||
                 current.room.contactKeyRevision != selectedRoom.contactKeyRevision)) {
             // A verification change must re-evaluate the open timeline's authenticated controls
@@ -3068,6 +3069,7 @@ class MatrixRepository internal constructor(
             if (after == null || (before != null &&
                     (!sameRoomRoster(before,after) || before.canPost != after.canPost || before.contactKeyRevision != after.contactKeyRevision))) {
                 c.automatic.remove(id)?.close()
+                c.verifiedOutbound.remove(id)
             }
         }
         for (roomId in c.backgroundSubscriptions.keys - eligible.keys) {
@@ -3477,8 +3479,28 @@ class MatrixRepository internal constructor(
         }
     }
 
+    // The SDK can retain the sender trust level with a previously shared
+    // Megolm key. When someone completes SAS, start a fresh outbound Matrix
+    // session before sending to them. Do not replace the inner pair or relax
+    // the received event's shield, even for the very next message.
+    private suspend fun rotateVerifiedOutbound(c: Connection, info: MessengerRoom, room: Room,
+        channel: AutomaticChannels) {
+        if (info.selfNotes || !info.canPost) return
+        val verified = info.automaticPeers(channel.owner) - c.firstContacts
+        if (verified.isEmpty()) return
+        val previous = c.verifiedOutbound[info.id].orEmpty()
+        val added = verified - previous
+        if (added.isEmpty()) return
+        check(automaticActive(c) && c.automatic[info.id] === channel)
+        room.discardRoomKey()
+        check(automaticActive(c) && c.automatic[info.id] === channel)
+        channel.change { sessions -> added.forEach { sessions[it]?.afterVerification() } }
+        c.verifiedOutbound[info.id] = verified
+    }
+
     private suspend fun advanceAutomatic(c: Connection, info: MessengerRoom, room: Room,
         channel: AutomaticChannels, peers: Set<String>) {
+        rotateVerifiedOutbound(c,info,room,channel)
         repeat(3) {
             val outgoing = channel.controls(peers,System.currentTimeMillis(),repliesOnly = !info.canPost)
             if (outgoing.isEmpty()) return
@@ -3541,9 +3563,41 @@ class MatrixRepository internal constructor(
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { channel.nextCheck = android.os.SystemClock.elapsedRealtime() + 30_000L }
+            catch (failure: Exception) {
+                if (BuildConfig.DEBUG) recordSetupFailure(failure)
+                channel.nextCheck = android.os.SystemClock.elapsedRealtime() + 30_000L
+            }
             finally { if (peer == null) channel.work.set(false) }
         }
+    }
+
+    // The emulator can report where setup paused without logging user IDs,
+    // event contents, keys, file paths, server replies or exception messages.
+    @Volatile private var setupFailureSite = "none"
+    private fun recordSetupFailure(failure: Exception) {
+        if (!BuildConfig.DEBUG) return
+        setupFailureSite = failure.stackTrace.asSequence().filter {
+            it.className.startsWith("com.vellivex.messenger.")
+        }.take(3).joinToString(",") { frame ->
+            frame.className.substringAfterLast('.').substringBefore('$').filter { it.isLetterOrDigit() }.take(60) +
+                "@" + frame.lineNumber
+        }
+    }
+
+    internal fun setupTestStatus(room: String): String {
+        check(BuildConfig.DEBUG)
+        val current = state.value.rooms.firstOrNull { it.id == room }
+        val channel = connection?.automatic?.get(room)
+        val summary = try {
+            channel?.change { all ->
+                val rows = all.values
+                "peers=" + rows.size + ",offers=" + rows.count { it.hasPeerOffer } +
+                    ",ready=" + rows.count { it.ready } + ",pending=" + rows.count { it.pending } +
+                    ",incomplete=" + rows.count { it.incomplete }
+            } ?: "inactive"
+        } catch (_: Exception) { "closed" }
+        return "trusted=" + current?.peerVerified + ",first=" + current?.firstContact +
+            ",checked=" + (channel?.checked != null) + "," + summary + ",site=" + setupFailureSite
     }
 
     private suspend fun requireAutomatic(c: Connection, room: Room, info: MessengerRoom): AutomaticChannels =
@@ -3575,6 +3629,7 @@ class MatrixRepository internal constructor(
         val server = c.client.userIdServerName()
         if (isProtectedMediaContent(content)) require(parseProtectedMedia(content,1L,server,1L) != null)
         val channel = requireAutomatic(c,this,info)
+        rotateVerifiedOutbound(c,info,this,channel)
         val peers = info.automaticPeers(channel.owner)
         val now = System.currentTimeMillis()
         val expires = if (content.has(CALL_INVITE_KEY) || content.has(GROUP_CALL_FIELD))
@@ -3733,12 +3788,14 @@ class MatrixRepository internal constructor(
     // and ownership flags are never the source of the identity decision.
     private fun clearAutomatic(c: Connection, info: MessengerRoom, outer: JSONObject, sender: String,
         id: String, at: Long, own: Boolean, device: String? = null, live: Boolean = false,
-        labelPointer: GroupLabelKey? = null,
+        labelPointer: GroupLabelKey? = null, cachedOnly: Boolean = false,
         receipt: ((AutomaticEvent,JSONObject,JSONObject) -> Unit)? = null): JSONObject? {
         try {
             val channel = c.automatic[info.id]
             val bound = channel?.checked
             val owner = c.client.userId()
+            if (cachedOnly && (live || own || !isNotificationRoom(info) || info.selfNotes ||
+                sender in c.firstContacts || sender !in info.automaticPeers(owner))) return null
             val history = !live && outer.has(AUTOMATIC_GROUP_FIELD) && readableAutomaticGroup(info,owner)
             if (connection !== c || closed || !c.recoveryConfirmed || !erasure.permitsSessionAccess() ||
                 (!isNotificationRoom(info) && !history) || own != (sender == owner) || !id.startsWith('$') || at <= 0 ||
@@ -3772,16 +3829,16 @@ class MatrixRepository internal constructor(
                     group.onlySenderMembershipChanged && labelPointer == GroupLabelKey(info.id,sender,id)
                 var result: JSONObject? = null
                 for (event in group.events(owner,id,at,Long.MAX_VALUE)) {
-                    val key = (if (valid) channel?.receive(event,device,!group.historical || labelUpdate) else null)
+                    val key = (if (valid && !cachedOnly) channel?.receive(event,device,!group.historical || labelUpdate) else null)
                         ?: (if (!live) receipts(c,info.id).read(event,now) else null) ?: continue
                     if (result == null) {
                         val openedBody = group.open(event,key) ?: continue
                         if (labelUpdate && labelPointer?.read(openedBody) == null) return null
-                        if (!group.historical) receipt?.invoke(event,key,openedBody)
+                        if (!group.historical && !cachedOnly) receipt?.invoke(event,key,openedBody)
                         result = openedBody
                     }
                 }
-                if (result != null && !group.historical)
+                if (result != null && !group.historical && !cachedOnly)
                     c.callHistory.record(info,owner,id,sender,at,own,result)
                 return result
             }
@@ -3789,7 +3846,7 @@ class MatrixRepository internal constructor(
             val peer = if (own) packet.recipient else sender
             if (peer !in peers || info.isGroup && packet.kind == "data") return null
             val event = AutomaticEvent(packet,id,at,Long.MAX_VALUE,own)
-            if (!valid || channel == null || !channel.has(peer)) {
+            if (cachedOnly || !valid || channel == null || !channel.has(peer)) {
                 if (live && !own && packet.kind != "data") scheduleAutomatic(c,info,peer,event,device)
                 return if (!live && packet.kind == "data" && !info.isGroup)
                     receipts(c,info.id).read(event,now) else null
@@ -3802,7 +3859,10 @@ class MatrixRepository internal constructor(
             }
             if (!own && packet.kind != "data" && live) scheduleAutomatic(c,info,peer)
             return body
-        } catch (_: Exception) { return null }
+        } catch (failure: Exception) {
+            if (BuildConfig.DEBUG) recordSetupFailure(failure)
+            return null
+        }
     }
 
     private fun clearTimeline(c: Connection, info: MessengerRoom,
@@ -5607,8 +5667,13 @@ class MatrixRepository internal constructor(
             val outer = if (event.isRemote) originalContent(event,allowEdited = true) else null
             automatic = outer?.automaticEnvelope() == true
             val active = connection ?: return null
+            // An already displayed item may still have the SDK's earlier
+            // unverified-identity shield. Resolve only the exact previously
+            // authenticated local receipt. No live keys or controls may enter.
+            val cachedOnly = automatic && event.isRemote && !event.isOwn && !automaticTimelineOrigin(active,event) &&
+                event.sender !in active.firstContacts && automaticShields(shield,event.lazyProvider.getShields(false),true)
             if (automatic) {
-                if (!automaticTimelineOrigin(active,event) || kind.content.isEdited ||
+                if ((!cachedOnly && !automaticTimelineOrigin(active,event)) || kind.content.isEdited ||
                     event.eventOrTransactionId !is EventOrTransactionId.EventId || originalContent(event) == null ||
                     replyToId != null || type !is MessageType.Text || type.content.body != AUTOMATIC_NOTICE) return null
             } else if (!canRenderStrictTimelineText(event.isRemote, shield) || !event.isRemote &&
@@ -5625,7 +5690,7 @@ class MatrixRepository internal constructor(
             }
             val original = if (!automatic) outer else {
                 val inner = clearAutomatic(active,slot.room,checkNotNull(outer),event.sender,id,
-                    event.timestamp.toLong(),event.isOwn) { proof,secret,rendered ->
+                    event.timestamp.toLong(),event.isOwn,cachedOnly = cachedOnly) { proof,secret,rendered ->
                     if (proof.authenticatedExpiry == Long.MAX_VALUE) stash = {
                         val policy = active.safety.policy
                         if (connection === active && erasure.permitsSessionAccess() && !closed &&
@@ -5904,6 +5969,14 @@ class MatrixRepository internal constructor(
         }
         override fun didFinish() = forReview { review ->
             val complete = review.approved && reviewCurrent(c, review)
+            if (complete) {
+                for ((id,channel) in c.automatic) {
+                    if (id == review.roomId || channel.has(review.peer)) {
+                        c.verifiedOutbound.remove(id)
+                        channel.nextCheck = 0L
+                    }
+                }
+            }
             finishVerification(c, if (complete) MessengerVerificationStage.Done else MessengerVerificationStage.Failed)
             refresh(c)
         }
@@ -6025,6 +6098,7 @@ class MatrixRepository internal constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (BuildConfig.DEBUG) recordSetupFailure(e)
                     val message = (e as? MessengerFailure)?.message ?: genericError
                     mutableState.update { it.withSavedSessionPresence(sessionStore.exists()).withOperationError(message) }
                     failure
@@ -6438,6 +6512,9 @@ class MatrixRepository internal constructor(
     ) {
         val automatic = java.util.concurrent.ConcurrentHashMap<String,AutomaticChannels>()
         val firstContacts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        // Written under the repository gate. On a new process, rotate on the
+        // first verified send, even if verification completed before restart.
+        val verifiedOutbound = mutableMapOf<String,Set<String>>()
         val history = java.util.concurrent.ConcurrentHashMap<String,AutomaticHistoryReceipts>()
         val pendingOwnLabel = mutableMapOf<String,OwnLabelEdit>()
         val bundles = linkedMapOf<String,ByteArray>()

@@ -90,6 +90,45 @@ class MessengerAutomaticDeviceTest {
         }
     }
 
+    @Test fun optionalComparisonReplaysMissingSetupButNeverContent() {
+        val (a,b) = newSessions()
+        val first = checkNotNull(a.next(CLOCK))
+        a.delivered(first)
+        assertNull(a.next(CLOCK + 1))
+        a.afterVerification()
+        val offer = checkNotNull(a.next(CLOCK + 2))
+        assertEquals(first.reference,offer.reference)
+        a.delivered(offer)
+        b.ingest(listOf(offer.event()),CLOCK + 2)
+        val other = checkNotNull(b.next(CLOCK + 3))
+        b.delivered(other)
+        a.ingest(listOf(other.event()),CLOCK + 3)
+        val start = checkNotNull(a.next(CLOCK + 4))
+        a.delivered(start)
+        b.ingest(listOf(start.event(time = CLOCK + 4)),CLOCK + 4)
+        val ack = checkNotNull(b.next(CLOCK + 5))
+        b.delivered(ack)
+        // The old acknowledgement never arrived through the earlier transport.
+        a.afterVerification()
+        b.afterVerification()
+        val again = checkNotNull(a.next(CLOCK + 6))
+        assertEquals(start.reference,again.reference)
+        a.delivered(again)
+        b.ingest(listOf(again.event(time = CLOCK + 6)),CLOCK + 6)
+        val reply = checkNotNull(b.next(CLOCK + 7))
+        assertEquals(ack.reference,reply.reference)
+        b.delivered(reply)
+        a.ingest(listOf(reply.event(time = CLOCK + 7)),CLOCK + 7)
+        assertTrue(a.ready && b.ready)
+        val msg = a.seal(JSONObject().put("body","one message"),CLOCK + 8,Long.MAX_VALUE)
+        a.delivered(msg)
+        a.afterVerification()
+        assertNull(a.next(CLOCK + 9))
+        val delivered = msg.event(time = CLOCK + 8)
+        b.ingest(listOf(delivered),CLOCK + 9)
+        assertEquals("one message",b.clear(delivered,CLOCK + 9)?.getString("body"))
+    }
+
     @Test fun simultaneousOffersThenAlternatingSendsSurviveStateReloads() {
         var (a,b) = pairedAutomaticSessions(BOB,ANNE,ROOM)
         for (i in 1..24) {

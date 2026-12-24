@@ -1658,7 +1658,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val density = androidx.compose.ui.platform.LocalDensity.current
     val fontScale = density.fontScale
     val compact = display.screenWidthDp < 360 || fontScale > 1.3f
-    val showAvatar = display.screenWidthDp >= 320 && fontScale <= (if (compact) 1.1f else 1.3f)
+    val showAvatar = display.screenWidthDp >= 320 && fontScale <= (if (compact) 1.1f else 1.3f) &&
+        !(compact && (room?.firstContact == true || room?.isGroup == true))
     val ime = WindowInsets.ime
     val keyboardOpen by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
     val short = display.screenHeightDp < 480 || keyboardOpen
@@ -1685,10 +1686,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(when {
                     room?.contactComparison?.requiresCheck == true -> room.contactCheckLabel()
+                    room?.contactKeyChanged == true -> "Contact key changed"
                     activity.typing > 0 -> if (room?.isGroup == true) {
                         if (activity.typing == 1) "One member is typing…" else "${activity.typing} members are typing…"
                     } else "Typing…"
-                    room?.contactKeyChanged == true -> "Contact key changed"
+                    protection != null && compact && room?.isGroup == true -> protection
                     protection != null && room?.isGroup == true -> protection + " · " + groupSummary(room)
                     protection != null && room?.firstContact == true -> protection + " · " + room.contactCheckLabel()
                     protection != null && alias != null -> protection + " · " + room?.peerId.orEmpty()
@@ -1701,7 +1703,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     checkNeeded -> VxCoral
                     activity.typing > 0 || (protection != null && room?.automaticReady == true) -> Accent
                     else -> Muted
-                }, fontSize = 12.sp, lineHeight = 16.sp, maxLines = if (checkNeeded && !short) 2 else 1,
+                }, fontSize = 12.sp, lineHeight = 16.sp, maxLines = if (checkNeeded || protection != null) 2 else 1,
                     overflow = TextOverflow.Ellipsis)
             }
             if (room?.isGroup == true) TextButton(onClick = { showMembers = true },
@@ -1878,10 +1880,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (room?.encrypted == true) Icon(Icons.Outlined.Lock, null, Modifier.size(17.dp), tint = Accent)
                         Column(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(room?.protectionExplanation(state.connection == MessengerConnection.Synced)
+                            Text(room?.chatProtectionNotice(state.connection == MessengerConnection.Synced)
                                 ?: "This conversation cannot be used for private messages.",
                                 color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
-                            room?.identityReminder()?.let { Text(it, color = VxSky, fontSize = 12.sp, lineHeight = 17.sp) }
+                            room?.chatIdentityNotice()?.let { Text(it, color = VxSky, fontSize = 12.sp, lineHeight = 17.sp) }
                         }
                     }
                 }

@@ -42,6 +42,23 @@ class MessengerProtectionStatusTest {
         for (room in blocked) {
             assertNull(room.automaticStatus(true))
             assertFalse(room.protectionExplanation(true).contains("post-quantum"))
+            assertEquals(room.protectionExplanation(true), room.chatProtectionNotice(true))
         }
+    }
+
+    @Test fun chatOffersBriefIdentityGuidanceAndReservesFirstKeyExplanationForDetails() {
+        val ready = direct.copy(automaticReady = true)
+        assertTrue(ready.chatProtectionNotice(true).contains("end-to-end encrypted"))
+        assertTrue(requireNotNull(ready.chatIdentityNotice()).contains("Compare security codes"))
+        assertFalse(requireNotNull(ready.chatIdentityNotice()).contains("first keys"))
+        assertTrue(requireNotNull(ready.identityReminder()).contains("first keys"))
+        assertNull(ready.copy(firstContact = false).chatIdentityNotice())
+        assertNull(ready.copy(contactKeyChanged = true).chatIdentityNotice())
+        assertTrue(requireNotNull(ready.copy(contactComparison = ContactComparison.Same).chatIdentityNotice())
+            .contains("saved code matches"))
+        val group = ready.copy(isGroup = true, peerId = null)
+        assertTrue(group.chatProtectionNotice(true).contains("joined members only"))
+        assertTrue(requireNotNull(group.chatIdentityNotice()).contains("direct chats"))
+        assertEquals(direct.protectionExplanation(false), direct.chatProtectionNotice(false))
     }
 }

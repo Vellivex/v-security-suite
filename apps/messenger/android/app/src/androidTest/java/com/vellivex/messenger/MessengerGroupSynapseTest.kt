@@ -67,9 +67,7 @@ class MessengerGroupSynapseTest {
             assertFalse("Decline on a joined room must fail", alice.declineInvitation(aliceBob))
             assertTrue(alice.openRoom(aliceBob))
             assertTrue(bob.openRoom(aliceBob))
-            for (client in listOf(alice, bob)) client.await("automatic encryption before optional comparison") {
-                it.canSend && it.selectedRoom?.firstContact == true && it.verification == null
-            }
+            for (client in listOf(alice, bob)) awaitAutomaticContact(client, aliceBob)
             val firstBytes = "Before comparing codes $run".encodeToByteArray()
             assertTrue(alice.sendAttachment(aliceBob, "sample.txt", "text/plain", firstBytes))
             val automatic = bob.await("automatically protected direct file") { state ->
@@ -100,7 +98,9 @@ class MessengerGroupSynapseTest {
             val invitees = listOf(bob.userId, carol.userId)
             val groupName = "Test group $run"
             assertNull("Creator cannot include the same account twice", alice.createGroup(groupName, listOf(bob.userId, bob.userId)))
-            assertTrue(alice.state.value.rooms.single { it.id == aliceCarol }.firstContact)
+            alice.await("pinned contact before optional comparison") { state ->
+                state.rooms.any { it.id == aliceCarol && it.firstContact && !it.contactKeyChanged }
+            }
             verifyPair(alice, carol, aliceCarol)
             // Private list fan-out takes place only over established direct rooms.
             alice.await("completed comparison before returning to inbox") {
@@ -151,14 +151,18 @@ class MessengerGroupSynapseTest {
                     room.id == group && room.members.any { it.userId == carol.userId && it.membership == MessengerMembership.Joined }
                 } == true
             }
-            assertEquals(PRIVATE_GROUP_NAME, bob.state.value.selectedRoom?.title)
             for (client in clients) {
                 assertTrue(client.openRoom(group))
                 client.await("joined room ready for automatic group setup") {
-                    it.selectedRoomId == group && it.canSend && it.selectedRoom?.members?.size == 3
+                    it.selectedRoomId == group && it.canSend &&
+                        it.selectedRoom?.members?.count { member -> member.membership == MessengerMembership.Joined } == 3
                 }
             }
-            assertTrue(bob.state.value.selectedRoom?.firstContact == true)
+            // Invitations showed only the generic name. A joined phone can now decrypt
+            // the profile before Bob and Carol optionally compare their contact codes.
+            bob.await("encrypted group name before optional comparison") { state ->
+                state.selectedRoom?.let { it.id == group && it.title == groupName && it.firstContact } == true
+            }
             val beforeComparison = "Group attachment before optional identity comparison $run"
             assertTrue(bob.sendAttachment(group, "private.mp4", "video/mp4", binary, caption = beforeComparison))
             val ids = clients.map { client ->

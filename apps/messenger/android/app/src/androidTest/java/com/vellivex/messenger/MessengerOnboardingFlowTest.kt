@@ -122,23 +122,32 @@ class MessengerOnboardingFlowTest {
             compose.onNodeWithText("Conversation invitation").performClick()
             compose.waitForText("Accept invitation")
             compose.onNodeWithText("Accept invitation").performClick()
-            compose.waitForText("Write a message")
-            assertTrue(device.state.value.selectedRoom?.firstContact == true)
-            assertTrue(device.state.value.canSend)
-            compose.onNodeWithText("Send pairing request").assertDoesNotExist()
-            compose.onNodeWithContentDescription("Contact verified").assertDoesNotExist()
+            // The current test APK also runs against the actual pre-46 app before
+            // an in-place upgrade. Those apps require SAS and lack automatic sessions.
+            if (seedVersion != null) {
+                compose.waitForText("Compare a short code with your contact before your first message.")
+                compose.onNodeWithContentDescription("Send message").assertDoesNotExist()
+            } else {
+                compose.waitForText("Write a message")
+                assertTrue(device.state.value.selectedRoom?.firstContact == true)
+                assertTrue(device.state.value.canSend)
+                compose.onNodeWithText("Send pairing request").assertDoesNotExist()
+                compose.onNodeWithContentDescription("Contact verified").assertDoesNotExist()
+            }
 
             awaitPeer(peer, "the UI account joining the room") { state ->
                 state.rooms.any { it.id == roomId && it.peerId == deviceId }
             }
             assertTrue("Could not open the second account's conversation", peer.openRoom(roomId))
-            compose.waitUntil(60_000L) {
-                device.state.value.selectedRoom?.automaticReady == true && peer.state.value.selectedRoom?.automaticReady == true
+            if (seedVersion == null) {
+                compose.waitUntil(60_000L) {
+                    device.state.value.selectedRoom?.automaticReady == true && peer.state.value.selectedRoom?.automaticReady == true
+                }
+                compose.waitForText("Post-quantum encryption", substring = true)
+                assertTrue(device.state.value.verification == null && peer.state.value.verification == null)
             }
-            compose.waitForText("Post-quantum encryption", substring = true)
-            assertTrue(device.state.value.verification == null && peer.state.value.verification == null)
             peer.beginVerification()
-            reportUiStage("Comparing optional verification values")
+            reportUiStage("Comparing verification values")
             compose.waitForText("Compare codes")
             compose.onNodeWithText("Compare codes").performClick()
             val sas = checkNotNull(awaitPeer(peer, "SAS comparison") {
@@ -161,8 +170,10 @@ class MessengerOnboardingFlowTest {
             val sent = awaitPeer(peer, "the message sent through the UI") { state ->
                 state.messages.any { it.text == UI_MESSAGE && it.delivery == MessengerDelivery.Received }
             }.messages.single { it.text == UI_MESSAGE }
-            assertTrue(sent.automaticProtected)
-            assertFalse(device.state.value.selectedRoom?.firstContact == true)
+            if (seedVersion == null) {
+                assertTrue(sent.automaticProtected)
+                assertFalse(device.state.value.selectedRoom?.firstContact == true)
+            }
             assertTrue("The verified peer could not reply", peer.sendMessage(PEER_REPLY))
             compose.waitForText(PEER_REPLY)
             compose.onNodeWithText(PEER_REPLY).assertIsDisplayed()

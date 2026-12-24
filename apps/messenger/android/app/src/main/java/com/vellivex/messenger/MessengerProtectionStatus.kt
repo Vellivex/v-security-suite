@@ -37,3 +37,18 @@ internal fun MessengerRoom.identityReminder(): String? = when {
     contactComparison == ContactComparison.Same -> "The security code matches the one saved on this phone."
     else -> "This phone remembered the first keys it received. To confirm who you’re talking to, compare security codes in person or through another trusted channel."
 }
+
+// The timeline gives a short action. The details dialog explains first-use trust in full.
+internal fun MessengerRoom.chatProtectionNotice(connected: Boolean): String = when {
+    automaticStatus(connected) == null || !automaticReady || (isGroup && !canPost) -> protectionExplanation(connected)
+    selfNotes -> "Keep this phone’s keys to read your encrypted notes and attachments."
+    isGroup -> "New messages and attachments are encrypted for joined members only."
+    else -> "New messages and attachments are end-to-end encrypted."
+}
+
+internal fun MessengerRoom.chatIdentityNotice(): String? = when {
+    identityReminder() == null -> null
+    isGroup -> "Check security codes in direct chats to confirm each member’s identity."
+    contactComparison == ContactComparison.Same -> "The saved code matches. You can compare it again at any time."
+    else -> "Compare security codes to confirm this contact’s identity."
+}

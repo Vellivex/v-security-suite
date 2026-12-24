@@ -87,6 +87,19 @@ class MessengerAutomaticSynapseTest {
             val resumed = "Reopened automatic reply $run"
             assertTrue(recipient.sendMessage(resumed))
             expectProtected(sender,to,resumed)
+            // A voluntary comparison must not strand a working conversation
+            // on the Matrix session created before the contact was verified.
+            verifyPair(sender,recipient,room)
+            val checked = "After comparison $run"
+            val returned = "Confirmed reply $run"
+            assertTrue(sender.sendMessage(checked))
+            expectProtected(recipient,from,checked)
+            assertTrue(recipient.sendMessage(returned))
+            expectProtected(sender,to,returned)
+            recipient.closeRoom()
+            assertTrue(recipient.openRoom(room))
+            assertEquals(received.id,expectProtected(recipient,from,first).id)
+            expectProtected(recipient,from,checked)
         } finally {
             sender.close()
             recipient.close()
@@ -162,11 +175,12 @@ class MessengerAutomaticSynapseTest {
     }
 
     private suspend fun expectProtected(client: MatrixRepository, sender: String, text: String): MessengerMessage {
-        val view = withTimeout(60_000) {
+        val view = kotlinx.coroutines.withTimeoutOrNull(60_000) {
             client.state.first { state ->
                 state.messages.any { it.text == text && it.delivery == MessengerDelivery.Received }
             }
         }
+            ?: error("Protected event absent. " + client.setupTestStatus(checkNotNull(client.state.value.selectedRoomId)))
         assertFalse(view.messages.any { it.text == AUTOMATIC_NOTICE })
         val row = view.messages.single { it.text == text }
         assertEquals(sender,row.sender)
@@ -178,7 +192,7 @@ class MessengerAutomaticSynapseTest {
 }
 
 internal suspend fun awaitAutomaticContact(client: MatrixRepository, room: String) {
-    withTimeout(90_000) {
+    val completed = kotlinx.coroutines.withTimeoutOrNull(90_000) {
         while (true) {
             val state = client.state.value
             assertNull("First contact opened a verification dialog",state.verification)
@@ -187,5 +201,7 @@ internal suspend fun awaitAutomaticContact(client: MatrixRepository, room: Strin
             delay(1_000)
             client.refreshRooms()
         }
+        true
     }
+    check(completed == true) { "Automatic contact setup timed out: " + client.setupTestStatus(room) }
 }

@@ -38,13 +38,20 @@ class MessengerHostCallSynapseTest {
             }
             val first = directRoom(host, companion)
             val second = directRoom(host, applicant)
-            val unverified = host.state.value.rooms.single { it.id == first }
-            assertNull(host.callRequestStatus(host.userId, GroupLinkAction.CreateOnce, unverified))
-            verifyPair(host, companion, first)
-            verifyPair(host, applicant, second)
-            val selected = host.await("verified first guest") { state ->
-                state.rooms.any { it.id == first && it.callRequestBinding(host.userId) != null }
-            }.rooms.single { it.id == first }
+            // Leave the host on the applicant's chat for the incoming encrypted request.
+            // Neither guest should have to compare codes to use the pinned first contact.
+            for ((guest, room) in listOf(companion to first, applicant to second)) {
+                assertTrue(host.openRoom(room))
+                assertTrue(guest.openRoom(room))
+                awaitAutomaticContact(host, room)
+                awaitAutomaticContact(guest, room)
+            }
+            val selected = host.state.value.rooms.single { it.id == first }
+            assertTrue(selected.firstContact && selected.callRequestBinding(host.userId) != null)
+            assertNull("A stale contact key could issue a call link",
+                host.callRequestStatus(host.userId, GroupLinkAction.CreateOnce,
+                    selected.copy(contactKeyRevision = ContactKeyRevision("obsolete"))))
+            assertEquals(GroupLinkStatus(), host.callRequestStatus(host.userId, GroupLinkAction.Read))
             val record = checkNotNull(MessengerSessionStore(context, names.first()).read())
             val token = record.session.accessToken
             record.storeKey.fill(0)
@@ -63,6 +70,8 @@ class MessengerHostCallSynapseTest {
                 val event = host.await("encrypted request on the host's direct chat") { state ->
                     state.messages.any { it.groupRequest?.code == link.code }
                 }.messages.single { it.groupRequest?.code == link.code }
+                assertTrue(event.automaticProtected)
+                assertTrue(clients.all { it.state.value.verification == null })
                 val raw = fixture.readEvent(token, second, event.id)
                 assertEquals("m.room.encrypted", raw.getString("type"))
                 assertFalse(raw.toString().contains(link.code))

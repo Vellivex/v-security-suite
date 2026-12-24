@@ -147,6 +147,23 @@ class MessengerChatLayoutTest {
         } finally { runBlocking { repository.close() } }
     }
 
+    @Test fun narrowChatShowsTheFullEncryptionStatusWithoutClipping() {
+        val fixture = conversation(emptyList())
+        val ready = fixture.rooms.single().copy(firstContact = false, automaticReady = true)
+        compose.setContent {
+            Box(Modifier.width(320.dp)) {
+                Chat(state = fixture.copy(rooms = listOf(ready)), back = {}, send = { _, _ -> },
+                    retry = {}, verify = {}, join = {})
+            }
+        }
+        val results = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Post-quantum encryption", useUnmergedTree = true).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
+        assertTrue("Encryption status clipped", !results.single().hasVisualOverflow)
+        compose.onNodeWithContentDescription("Conversation options").assertIsDisplayed()
+        compose.onNodeWithText("Write a message").assertIsDisplayed()
+    }
+
     @Test fun automaticProtectionDistinguishesSetupReadinessAndEarlierMessages() {
         val earlier = message(1)
         val protected = message(2).copy(automaticProtected = true)
@@ -161,10 +178,14 @@ class MessengerChatLayoutTest {
         compose.onNodeWithContentDescription("Contact verified").assertDoesNotExist()
         compose.onNodeWithContentDescription("Automatically encrypted").assertIsDisplayed()
         compose.runOnIdle { room = room.copy(automaticReady = true) }
+        val reminder = "This phone remembered the first keys"
+        compose.onNodeWithText("Compare security codes to confirm this contact’s identity.").assertIsDisplayed()
+        compose.onNodeWithText(reminder, substring = true).assertDoesNotExist()
         compose.onNodeWithText("Post-quantum encryption", substring = true).assertIsDisplayed().performClick()
         compose.onNodeWithText("Encryption details").assertIsDisplayed()
-        compose.onNodeWithText("This phone remembered the first keys", substring = true).assertIsDisplayed()
+        compose.onNodeWithText(reminder, substring = true).assertIsDisplayed()
         compose.onNodeWithText("Close").performClick()
+        compose.onNodeWithText(reminder, substring = true).assertDoesNotExist()
         compose.runOnIdle { room = room.copy(contactComparison = ContactComparison.Changed) }
         compose.onNodeWithText("Contact code changed").assertIsDisplayed()
         compose.onNodeWithText("Post-quantum encryption", substring = true).assertDoesNotExist()

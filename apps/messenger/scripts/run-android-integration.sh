@@ -448,19 +448,21 @@ case "$suite" in
     run_instrumentation MessengerOnboardingRestartTest -e messengerUiRestart true -e messengerUpgradeFromVersion "$upgrade_source" -e messengerUpgradeTargetVersion 46
     exit ;;
   everyday-groups)
-    run_instrumentation MessengerAutomaticDeviceTest
-    run_instrumentation MessengerAutomaticHistoryDeviceTest
-    run_instrumentation MessengerProtectedMediaDeviceTest
-    run_instrumentation MessengerAutomaticGroupDeviceTest
+    # Isolated homeservers allow the remaining cases to report even when an earlier case fails.
+    results=0
+    run_instrumentation MessengerAutomaticDeviceTest || results=1
+    run_instrumentation MessengerAutomaticHistoryDeviceTest || results=1
+    run_instrumentation MessengerProtectedMediaDeviceTest || results=1
+    run_instrumentation MessengerAutomaticGroupDeviceTest || results=1
     start_synapse contacts
-    run_instrumentation MessengerContactDirectorySynapseTest -e messengerMailboxKey "$mailbox_key"
+    run_instrumentation MessengerContactDirectorySynapseTest -e messengerMailboxKey "$mailbox_key" || results=1
     stop_synapse
     start_synapse host-call
-    run_instrumentation MessengerHostCallSynapseTest -e messengerMailboxKey "$mailbox_key"
+    run_instrumentation MessengerHostCallSynapseTest -e messengerMailboxKey "$mailbox_key" || results=1
     stop_synapse
     start_synapse groups --group-call-pilot
-    run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key"
-    exit ;;
+    run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || results=1
+    exit "$results" ;;
   hardened)
     run_hardened_tests
     exit ;;
