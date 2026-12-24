@@ -1,0 +1,186 @@
+name: Verify the signed Messenger Alpha46 update
+on:
+  push:
+    branches: [release/messenger-alpha46-signed-upgrade]
+permissions: {}
+concurrency:
+  group: messenger-public-alpha46
+  cancel-in-progress: false
+env:
+  PRODUCT_COMMIT: 0d7a04000f7b2c35c3162cd47f062f62f7d5d31a
+  APK: Vellivex-Messenger-0.1.0-alpha46-universal.apk
+  SIGNED_SHA: b64b9a08edad888a9f83297fab753c6def49e1b09f41cde71f0c1aad63a678b4
+  SIGNER: 3aac05cadcd0cb90dff2474118586d537ce45cf177f237aa90a84a6ed3400df2
+  TAG: messenger-v0.1.0-alpha46
+jobs:
+  verify:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/release/messenger-alpha46-signed-upgrade'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      asset_id: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - name: Fetch the release instructions
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/messenger-release/**' ':(exclude).github/workflows/messenger-alpha46-download.yml' ':(exclude)scripts/source-manifest.json'
+          for revision in HEAD HEAD^; do
+            test "$(git show -s --format='%an|%ae|%cn|%ce' "$revision")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+          done
+          cp -r .github/messenger-release "$RUNNER_TEMP/release-tools"
+          git checkout --quiet --detach "$PRODUCT_COMMIT"
+          echo "CHECK_SHA=$PRODUCT_COMMIT" >> "$GITHUB_ENV"
+      - name: Require the tested Android package and private call and roster results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA_SHA: 909e50d54b162323d0730c32ae19793e37e51df7
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/commits/$QA_SHA" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+          test "$(gh api "$api/actions/runs/51547829318" --jq .head_sha)" = "$QA_SHA"
+          gh api "$api/actions/runs/51547829318/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
+          jq -e --argjson expected '["build","package","group-authority","Android 15 / all","Android 15 / private-roster","Encrypted chat and conference capacity","Two independent call clients and interrupted Wi-Fi negotiation"]' '.total_count == 51 and (.jobs|length)==51 and ([$expected[]] - [.jobs[]|select(.conclusion=="success")|.name] | length)==0' "$RUNNER_TEMP/jobs.json"
+          # A test-only revision completes and dismisses the previous verification screen.
+          test "$(gh api "$api/commits/eeead263874928e46c2515273c6e9c36fc7ebad5" --jq '.parents[0].sha')" = "4aec998a24667e70589f691215938d126eb72cfa"
+          test "$(gh api "$api/commits/4aec998a24667e70589f691215938d126eb72cfa" --jq '.parents[0].sha')" = "$PRODUCT_COMMIT"
+          gh api "$api/commits/4aec998a24667e70589f691215938d126eb72cfa" | jq -e '.files|length>0 and all(.[]; .filename|startswith("apps/messenger/android/app/src/androidTest/") or .=="apps/messenger/scripts/android-conference-fixture.sh")'
+          test "$(gh api "$api/actions/runs/51549942553" --jq .head_sha)" = "eeead263874928e46c2515273c6e9c36fc7ebad5"
+          test "$(gh api "$api/actions/runs/51549942553" --jq .conclusion)" = success
+          gh api "$api/actions/runs/51549942553/jobs?per_page=100" | jq -e --argjson expected '["Android 15 / conference-capacity"]' '(.jobs|length) == ($expected|length) and ([$expected[]] - [.jobs[]|select(.conclusion=="success")|.name] | length)==0'
+          test "$(gh api "$api/actions/workflows/public-identity.yml/runs?head_sha=$PRODUCT_COMMIT&event=push" --jq '.workflow_runs[0].conclusion')" = success
+      - name: Fetch the exact unsigned package from the tested run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 17752717358
+          github-token: ${{ github.token }}
+          run-id: 51547829318
+          digest-mismatch: error
+          merge-multiple: true
+          path: ${{ runner.temp }}/tested
+      - name: Reassemble and verify the offline-signed installer
+        run: |
+          set -euo pipefail
+          unsigned="$RUNNER_TEMP/tested/app-release-unsigned.apk"
+          echo "ddba3c77c359dc40820ce88d0d88e07e607d4257d109342761f85e6b902efd01  $unsigned" | sha256sum -c -
+          base64 --decode "$RUNNER_TEMP/release-tools/alpha46-public-delta.txt" > "$RUNNER_TEMP/public-delta.zst"
+          zstd -q -d --long=28 --patch-from="$unsigned" "$RUNNER_TEMP/public-delta.zst" -o "$APK"
+          echo "$SIGNED_SHA  $APK" | sha256sum -c -
+          test "$(stat -c %s "$APK")" = 154214431
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/new-cert"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/new-cert"
+          grep -F 'v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/new-cert"
+          grep -F 'v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/new-cert"
+          "$tools/zipalign" -c -P 16 4 "$APK"
+          "$tools/aapt" dump badging "$APK" > "$RUNNER_TEMP/badging"
+          grep -F "name='com.vellivex.messenger.alpha' versionCode='46' versionName='0.1.0-alpha46'" "$RUNNER_TEMP/badging"
+      - name: Check an in-place update from the public Alpha45 installer
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -A 'Vellivex Android update verification' \
+            https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha45/Vellivex-Messenger-0.1.0-alpha45-universal.apk -o "$RUNNER_TEMP/old.apk"
+          echo "98cebfde1fb8277ef3e3c360c639fb9c5fbf4c3f58d70a8824262a2c09e7852a  $RUNNER_TEMP/old.apk" | sha256sum -c -
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$RUNNER_TEMP/old.apk" > "$RUNNER_TEMP/old-cert"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/old-cert"
+          bash "$RUNNER_TEMP/release-tools/verify-installed-upgrade.sh" "$RUNNER_TEMP/old.apk" "$APK"
+      - name: Confirm the release branch passed the public identity checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/Vellivex/v-security-suite/actions"
+          for try in {1..90}; do
+            check=$(gh api "$repo/workflows/public-identity.yml/runs?head_sha=$GITHUB_SHA&event=push" --jq '.workflow_runs[0].conclusion // "pending"')
+            if [[ $check == success ]]; then break; fi
+            test "$check" = pending
+            sleep 10
+          done
+          test "$check" = success
+      - name: Retain the exact signed installer for both launcher checks
+        id: retain
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-messenger-alpha46-${{ github.run_attempt }}
+          path: ${{ env.APK }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  launcher:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [35, 36]
+    steps:
+      - name: Verify the launcher detector on the pinned source
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          git init --quiet .
+          git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_COMMIT"
+          python3 -I -B .github/messenger-release/tests/test-launcher-upgrade.py
+      - name: Retrieve the same verified signed installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.verify.outputs.asset_id }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified
+      - name: Check both installers before starting the disposable emulator
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ ! -x "$bin/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
+          fi
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 \
+            https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha45/Vellivex-Messenger-0.1.0-alpha45-universal.apk -o "$RUNNER_TEMP/old.apk"
+          echo "98cebfde1fb8277ef3e3c360c639fb9c5fbf4c3f58d70a8824262a2c09e7852a  $RUNNER_TEMP/old.apk" | sha256sum -c -
+          echo "$SIGNED_SHA  $RUNNER_TEMP/verified/$APK" | sha256sum -c -
+          for version in 45 46; do
+            apk="$RUNNER_TEMP/old.apk"
+            if [[ "$version" == 46 ]]; then apk="$RUNNER_TEMP/verified/$APK"; fi
+            "$bin/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
+            grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER" "$RUNNER_TEMP/cert"
+            "$bin/aapt" dump badging "$apk" > "$RUNNER_TEMP/manifest"
+            grep -F "package: name='com.vellivex.messenger.alpha' versionCode='$version' versionName='0.1.0-alpha$version'" "$RUNNER_TEMP/manifest"
+            grep -F "launchable-activity: name='com.vellivex.messenger.MainActivity'" "$RUNNER_TEMP/manifest"
+          done
+      - name: Check package visibility, real launcher taps and restart on a fresh emulator
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          tools="$sdk/cmdline-tools/latest/bin"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/launcher-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          image="system-images;android-${{ matrix.api }};google_apis;x86_64"
+          "$tools/sdkmanager" --install emulator platform-tools "$image"
+          if [[ ! -w /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+          printf 'no\n' | "$tools/avdmanager" create avd --name launcher-test --package "$image" --device pixel_7
+          "$sdk/emulator/emulator" -avd launcher-test -port 5554 -accel on -gpu swiftshader -memory 3072 -cores 2 \
+            -no-window -no-audio -no-snapshot -no-boot-anim >"$RUNNER_TEMP/launcher-emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 -I -B .github/messenger-release/check-launcher-upgrade.py \
+            "$RUNNER_TEMP/old.apk" "$RUNNER_TEMP/verified/$APK" 45 46
