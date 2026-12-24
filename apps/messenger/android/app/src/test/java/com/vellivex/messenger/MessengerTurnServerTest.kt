@@ -40,7 +40,9 @@ class MessengerTurnServerTest {
     @Test fun theTrialIsOneSharedAllowanceAndDoesNotDisableOtherValidatedRoutes() {
         for (conference in listOf(false, true)) {
             val notice = callTrialNotice(conference, CALL_TRIAL_END_SECONDS - 1)
-            assertTrue(notice.contains("512 MiB"))
+            assertTrue(notice.contains("384 MiB"))
+            assertFalse(notice.contains("512 MiB"))
+            assertEquals(!conference, notice.contains("1 GiB"))
             assertTrue(notice.contains("31 January 2027"))
             assertTrue(callTrialNotice(conference, CALL_TRIAL_END_SECONDS).contains("ended"))
         }

@@ -15,10 +15,10 @@ internal fun callTrialNotice(conference: Boolean, nowSeconds: Long = System.curr
         nowSeconds >= CALL_TRIAL_END_SECONDS ->
             "The Stockholm trial ended on 31 January 2027. Check call services for current availability."
         conference ->
-            "When available, the single conference room shares 512 MiB across all callers. The trial can run until 31 January 2027. " +
+            "When available, the single conference room shares 384 MiB across all callers. The trial can run until 31 January 2027. " +
                 "A full room can use this in minutes. Choose voice to save data."
         else ->
-            "The Stockholm relay shares 1 GiB across accounts. When available, one conference of up to 20 people shares a separate 512 MiB. " +
+            "The Stockholm relay shares 1 GiB across accounts. When available, one conference of up to 20 people shares a separate 384 MiB. " +
                 "Trials end by 31 January 2027 and can close earlier. Check availability before calling."
     }
 
