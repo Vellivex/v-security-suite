@@ -101,6 +101,9 @@ final class StudioOnceDisplay: UIView {
     private var observers: [NSObjectProtocol] = []
     private var deadline: StudioAttachmentLifetime?
     private var previous = CMTime.zero
+    private var duration = CMTime.invalid
+    private(set) var reachedSeconds = 0.0
+    private(set) var stopReason = "none"
     private(set) var submittedFrames = 0
 
     var residentBytes: Int { resource?.residentBytes ?? 0 }
@@ -144,6 +147,7 @@ final class StudioOnceDisplay: UIView {
         guard playable, videos.count == 1, let track = videos.first,
               duration.seconds.isFinite, duration.seconds > 0, duration.seconds <= 86_400
         else { throw StudioError.input }
+        self.duration = duration
         let transform = try await track.load(.preferredTransform)
         try lifetime.check()
         let item = AVPlayerItem(asset: asset)
@@ -183,7 +187,17 @@ final class StudioOnceDisplay: UIView {
                     guard let self, self.player != nil else { return }
                     // Initial synchronisation can advance the clock from invalid to zero.
                     if name == AVPlayerItem.timeJumpedNotification && self.previous == .zero { return }
-                    finish(name != ended)
+                    // A final clock notification can race didPlayToEndTime.
+                    // Stop immediately in either order. Only a genuine end or
+                    // forward arrival at the known endpoint is a completion.
+                    let now = self.player?.currentTime() ?? .invalid
+                    let endpoint = name != failed && self.healthy && active() &&
+                        now.isNumeric && now >= self.previous && now >= self.duration
+                    let complete = self.submittedFrames > 0 && (name == ended || endpoint)
+                    if now.isNumeric { self.reachedSeconds = max(self.reachedSeconds, now.seconds) }
+                    self.stopReason = complete ? "end" : (name == failed ? "player" :
+                        (name == AVPlayerItem.playbackStalledNotification ? "stall" : "jump"))
+                    finish(!complete)
                 }
             })
         }
@@ -195,11 +209,25 @@ final class StudioOnceDisplay: UIView {
                 guard let self, self.player != nil else { return }
                 if !time.isNumeric, self.player?.currentItem?.status == .unknown { return }
                 guard deadline.remaining() > .zero, self.healthy, active(), time.isNumeric, time >= self.previous
-                else { finish(true); return }
+                else {
+                    self.stopReason = !self.healthy ? "surface" : (!time.isNumeric ? "clock" :
+                        (time < self.previous ? "backward" : "interrupted"))
+                    finish(true)
+                    return
+                }
                 self.previous = time
+                self.reachedSeconds = time.seconds
+                if time >= self.duration && self.submittedFrames > 0 {
+                    self.stopReason = "end"
+                    finish(false)
+                    return
+                }
                 guard output.hasNewPixelBuffer(forItemTime: time),
                       let frame = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
-                do { try self.enqueue(frame) } catch { finish(true) }
+                do { try self.enqueue(frame) } catch {
+                    self.stopReason = "frame"
+                    finish(true)
+                }
             }
         }
         player.play()

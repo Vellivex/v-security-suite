@@ -154,6 +154,19 @@ final class StudioOnceTests: XCTestCase {
         XCTAssertThrowsError(try reopened.contains(room:room,event:id))
     }
 
+    func testReceiptDirectoryCannotBeReplacedByASymlink() throws {
+        let store = try receipts()
+        let other = try receipts()
+        let event = "$receipt"
+        XCTAssertFalse(try store.contains(room:room,event:event))
+        try FileManager.default.removeItem(at:store.directory)
+        XCTAssertThrowsError(try store.consume(room:room,event:event))
+        try FileManager.default.createSymbolicLink(at:store.directory,withDestinationURL:other.directory)
+        XCTAssertThrowsError(try store.contains(room:room,event:event))
+        XCTAssertThrowsError(try store.consume(room:room,event:event))
+        XCTAssertFalse(try other.contains(room:room,event:event))
+    }
+
     @MainActor func testAndroidRecipientClaimAndNoSecondOpen() async throws {
         let store = try receipts()
         let item = row()

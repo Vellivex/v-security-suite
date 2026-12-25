@@ -175,6 +175,7 @@ required=(
     testAndroidViewOnceInteroperability
     testViewOnceRowsDropKeysOnSubmissionAndOpening
     testMarkersSurviveReopenAndAreExclusiveAndRoomScoped
+    testReceiptDirectoryCannotBeReplacedByASymlink
     testVideoPlaysOnceAndRevokesMemoryOnCompletion
     testOnlyVerifiedPhotoCanReachProtectedLayer
     testDirectEncryptedExchange

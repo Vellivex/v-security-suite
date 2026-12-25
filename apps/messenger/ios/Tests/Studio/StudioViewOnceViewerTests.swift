@@ -148,6 +148,8 @@ final class StudioViewOnceViewerTests: XCTestCase {
         XCTAssertEqual(session.display.residentBytes, bytes.count)
         for _ in 0..<100 where session.state == .showing { try await Task.sleep(for: .milliseconds(100)) }
         XCTAssertGreaterThan(session.display.submittedFrames, 0)
+        XCTAssertEqual(session.display.stopReason, "end")
+        XCTAssertGreaterThanOrEqual(session.display.reachedSeconds, 0.9)
         XCTAssertEqual(session.state, .closed)
         XCTAssertEqual(session.display.residentBytes, 0)
         XCTAssertTrue(session.display.isHidden)
