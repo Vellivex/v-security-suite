@@ -107,16 +107,26 @@ if [[ "$phase" == build ]]; then
     python3 Scripts/verify_product.py "$product" iPhoneSimulator
     exit 0
 fi
-xcrun simctl bootstatus "$id" -b
 python3 Scripts/interop.py serve >build/loopback.log 2>&1 &
 pids+=("$!")
 node Scripts/call_media_peer.mjs >build/media-peer.log 2>&1 &
 pids+=("$!")
 build/fixture-venv/bin/python -IB Scripts/matrix_fixture.py >build/fixture.log 2>&1 &
 pids+=("$!")
-for log in build/loopback.log build/media-peer.log build/fixture.log; do
-    for i in {1..60}; do if grep -q '^READY' "$log"; then break; fi; sleep 1; done
+# Bring the isolated services up before a cold simulator takes the host's resources.
+logs=(build/loopback.log build/media-peer.log build/fixture.log)
+for index in 0 1 2; do
+    log=${logs[$index]}
+    for i in {1..160}; do
+        if grep -q '^READY' "$log"; then break; fi
+        if ! kill -0 "${pids[$index]}" 2>/dev/null; then break; fi
+        sleep 1
+    done
     grep -q '^READY' "$log" || { tail -10 "$log" | cut -c1-360; result=1; }
+done
+xcrun simctl bootstatus "$id" -b
+for pid in "${pids[@]}"; do
+    kill -0 "$pid" 2>/dev/null || { echo 'A test peer stopped during boot'; result=1; }
 done
 xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '

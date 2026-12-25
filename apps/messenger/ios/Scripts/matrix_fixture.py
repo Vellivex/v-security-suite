@@ -96,7 +96,7 @@ def run(root, check):
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=root, env=env,
         )
         try:
-            deadline = time.monotonic() + 50
+            deadline = time.monotonic() + 135
             while not stopping and child.poll() is None and time.monotonic() < deadline:
                 try:
                     status, data = request("versions")
