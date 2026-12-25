@@ -6,6 +6,12 @@ Use an always-on host with free disk space, Docker Engine and Compose v2, Python
 
 The optional [monthly call budgets](CALL-MONTHS.md) cover the existing Stockholm relay and conference namespaces after the trials. They require a separate finite approval and remain disabled by default.
 
+## Metadata defaults
+
+New instances and the isolated test homeserver disable presence tracking, require signed-in requests for profiles, disable federated profile lookups and omit an invitee’s profile details from invitations. The generated proxy passes a common Messenger user agent to Synapse and removes the referrer and client hints. The edge can still see original request headers. The service still processes routing information, source addresses, event timing and abuse limits.
+
+These defaults do not modify a running host or historical records. Review existing settings against the generated config in an isolated environment. Preserve extra routes, account controls and caller limits. Test sign-in, invitations and calls with disposable accounts and verify an encrypted backup before any production change.
+
 ## Install the private instance
 
 Work from a permanent checkout of the reviewed release. Run the commands as an unprivileged host account with Docker access. Keep state outside the checkout. Put the SMTP password in a separate private file owned by that account, with mode 0600.

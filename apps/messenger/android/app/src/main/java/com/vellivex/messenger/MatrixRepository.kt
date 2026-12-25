@@ -366,6 +366,17 @@ class MatrixRepository internal constructor(
         refresh(requireConnection())
     }
 
+    // Linearise the setting with scheduled sends, private group fan-out and
+    // user actions. Always re-evaluate the rooms, even after a failed commit.
+    internal suspend fun setVerifiedOnly(owner: String, value: Boolean): Boolean =
+        operation(false, "Could not refresh verified contacts. Check this setting again.") {
+            val c = safetySession(owner)
+            check(state.value.canReviewContacts(owner))
+            val saved = chatPrivacy.setVerifiedOnly(value)
+            refresh(c)
+            saved && chatPrivacy.verifiedOnly == value
+        }
+
     suspend fun createDirectMessage(userId: String): String? =
         operation(null, "Could not create the encrypted invitation.") {
             val c = requireConnection()
@@ -2332,7 +2343,7 @@ class MatrixRepository internal constructor(
             for (id in recipients) {
                 val key = encryption.userIdentity(id, false)?.use { identity ->
                     if (if (id == me) identity.isVerified() && !identity.hasVerificationViolation()
-                        else automaticIdentityAccepted(identity)) identity.masterKey() else null
+                        else automaticIdentityAccepted(identity, verifiedOnly = chatPrivacy.verifiedOnly)) identity.masterKey() else null
                 } ?: return null
                 keys.put(id).put(key)
                 if (room.isGroup) keys.put(room.members.single { it.userId == id }.membershipEvent ?: return null)
@@ -4953,7 +4964,8 @@ class MatrixRepository internal constructor(
             check(enc.verificationState() == VerificationState.VERIFIED)
             for (id in peers + channel.owner) {
                 val master = checkNotNull(enc.userIdentity(id,false)?.use { key ->
-                    check(!key.hasVerificationViolation() && (id != channel.owner || key.isVerified()))
+                    check(!key.hasVerificationViolation() &&
+                        ((id != channel.owner && !chatPrivacy.verifiedOnly) || key.isVerified()))
                     key.masterKey()
                 })
                 val lookup = sealedFixtureFor(c)?.syntheticLogId(id) ?: id
@@ -5633,7 +5645,7 @@ class MatrixRepository internal constructor(
                         (it != null && !it.isVerified() && it.wasPreviouslyVerified())
                     if (changed && state.value.lostVerifiedContact(c.client.userId(), info.id, peer, c.safety.policy.blocked))
                         flagContact(c, peer, ContactComparison.Changed)
-                    val acceptable = automaticIdentityAccepted(it,changed)
+                    val acceptable = automaticIdentityAccepted(it, changed, chatPrivacy.verifiedOnly)
                     if (acceptable && it?.isVerified() != true) c.firstContacts.add(peer) else c.firstContacts.remove(peer)
                     val trusted = acceptable &&
                         info.encryptionState == EncryptionState.ENCRYPTED && info.joinedMembersCount == 2uL &&
@@ -5665,7 +5677,7 @@ class MatrixRepository internal constructor(
             encryption.userIdentity(id, false)?.use {
                 val key = it.masterKey()
                 val comparison = contactComparison(c, encryption, id, key)
-                val acceptable = automaticIdentityAccepted(it)
+                val acceptable = automaticIdentityAccepted(it, verifiedOnly = chatPrivacy.verifiedOnly)
                 if (acceptable && !it.isVerified()) c.firstContacts.add(id) else c.firstContacts.remove(id)
                 if (!key.isNullOrBlank() && acceptable && !comparison.requiresCheck)
                     ContactKeyRevision(key) else null

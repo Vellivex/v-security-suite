@@ -55,7 +55,9 @@ internal object VGuardScanner {
         val permissions = VGuardPermissions()
         val ids = read { packages(app, permissions) }
         if (ids == null) permissions.incomplete()
-        val additional = indicatorChecks(ids, indicators) + permissions.findings()
+        val session = read { MessengerSessionStore(app, "default").keyProtection() }
+        val additional = indicatorChecks(ids, indicators) + permissions.findings() +
+            VGuardReview.sessionProtection(session ?: SessionKeyProtection.Unknown)
         return VGuardReview.evaluate(facts, LocalDate.now(), previous, additional)
     }
 

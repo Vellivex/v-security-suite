@@ -11,6 +11,9 @@ private const val MAX_METADATA = 512 * 1024
 private val alphaTag = Regex("messenger-v0[.]1[.]0-alpha([1-9][0-9]{0,5})")
 private val sha256 = Regex("sha256:[0-9a-f]{64}")
 
+internal fun allowAlphaUpdates(appId: String, debug: Boolean): Boolean =
+    !debug && appId == "com.vellivex.messenger.alpha"
+
 internal class MessengerUpdate(val number: Int, val bytes: Long, val digest: String) {
     val tag get() = "messenger-v0.1.0-alpha$number"
     val file get() = "Vellivex-Messenger-0.1.0-alpha$number-universal.apk"
@@ -31,6 +34,9 @@ internal fun latestMessengerUpdate(body: String): MessengerUpdate {
     }
     val (version, release) = matching.maxBy { it.first }
     require(matching.count { it.first == version } == 1)
+    // Older alpha metadata can appear in the release list. Never offer a
+    // future binary if GitHub cannot confirm its tag and assets are locked.
+    if (version > 56) require(release.opt("immutable") == true)
     require(release.getJSONObject("author").getString("login") == "github-actions[bot]")
     val assets = release.getJSONArray("assets")
     require(assets.length() == 1)

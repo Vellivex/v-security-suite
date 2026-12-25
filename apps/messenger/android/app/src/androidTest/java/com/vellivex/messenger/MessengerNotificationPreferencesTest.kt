@@ -30,6 +30,19 @@ class MessengerNotificationPreferencesTest {
     private val room = "!fictional:example.test"
     private fun reopenPrefs() = MessengerAlertPreferences(context, namespace)
 
+    @Test fun strictVerificationSurvivesRestartFailsClosedAndEndsOnSignOut() {
+        assertFalse(reopenPrefs().verifiedOnly)
+        assertTrue(reopenPrefs().setVerifiedOnly(true))
+        assertTrue(reopenPrefs().verifiedOnly)
+        assertTrue(raw.edit().putString("require_verified_contacts", "invalid").commit())
+        assertTrue(reopenPrefs().verifiedOnly)
+        assertTrue(reopenPrefs().setVerifiedOnly(false))
+        assertFalse(reopenPrefs().verifiedOnly)
+        assertTrue(reopenPrefs().setVerifiedOnly(true))
+        assertTrue(reopenPrefs().clearForSignOut())
+        assertFalse(reopenPrefs().verifiedOnly)
+    }
+
     @Test fun timedMuteSurvivesRestartAndStaysLocalUntilItsDeadline() {
         var now = 1_800_000_000_000L
         fun fresh() = MessengerAlertPreferences(context, namespace) { now }

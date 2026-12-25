@@ -27,6 +27,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -38,6 +40,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 @Composable
 internal fun ContactChecksDialog(state: MessengerState, owner: String, open: (MessengerRoom) -> Unit, close: () -> Unit) {
     if (!state.canReviewContacts(owner)) return
+    val app = LocalContext.current.applicationContext as? MessengerApplication
     val contacts = remember(state.rooms, owner) { state.contactChecks(owner) }
     val pending = remember(contacts) { contacts.filter { it.contactReviewStatus().needsReview } }
     var reviewOnly by remember(owner) { mutableStateOf(false) }
@@ -69,6 +72,9 @@ internal fun ContactChecksDialog(state: MessengerState, owner: String, open: (Me
                         }
                     }
                 }
+                if (app != null && app.repository.state.value.userId == owner) item {
+                    VerifiedOnlySetting(app, owner, state.busy)
+                }
                 if (contacts.isEmpty()) item { Text("No direct chats to review.", color = VxWhite) }
                 items(visible, key = { it.id }) { room ->
                     val status = room.contactReviewStatus()
@@ -93,6 +99,34 @@ internal fun ContactChecksDialog(state: MessengerState, owner: String, open: (Me
             }
         },
         confirmButton = { TextButton(onClick = close) { Text("Close", color = VxBlue) } })
+}
+
+@Composable
+private fun VerifiedOnlySetting(app: MessengerApplication, owner: String, busy: Boolean) {
+    val scope = rememberCoroutineScope()
+    val revision by app.alertPreferences.revision.collectAsState()
+    val strict = remember(owner, revision) { app.alertPreferences.verifiedOnly }
+    var confirmOff by remember(owner, strict) { mutableStateOf(false) }
+    var failed by remember(owner) { mutableStateOf(false) }
+    fun save(value: Boolean) {
+        confirmOff = false
+        failed = false
+        scope.launch { failed = !app.repository.setVerifiedOnly(owner, value) }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FilterChip(selected = strict, enabled = !busy, onClick = {
+            if (strict) confirmOff = true else save(true)
+        }, label = { Text("Require verified contacts") })
+        Text(if (strict) "On for this sign-in. Open each chat and complete Verify contact together. Until then, chat and call invitations may wait. Saving a matching code alone does not unlock sending."
+            else "Off. This phone can accept first keys automatically. Switch on to pause unverified chats, including existing ones, until you complete Verify contact.",
+            color = VxMuted, style = MaterialTheme.typography.bodySmall)
+        if (confirmOff) {
+            Text("Allow automatic first keys again? Queued messages may resume.", color = VxCoral)
+            TextButton(enabled = !busy, onClick = { save(false) }) { Text("Allow first keys") }
+            TextButton(onClick = { confirmOff = false }) { Text("Keep verification required") }
+        }
+        if (failed) Text("Could not confirm this change. Check the setting before sending.", color = VxCoral)
+    }
 }
 
 // Selection, text and progress are deliberately ephemeral, including when App Lock takes over.

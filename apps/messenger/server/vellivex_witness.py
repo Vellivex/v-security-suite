@@ -23,9 +23,12 @@ def unique(fields):
     return dict(fields)
 
 
-def init_monitor(root, operator, name):
+def init_monitor(root, operator, name, *, peer=None):
     service, log_key = parse_key(operator, 1)
     require(name != service)
+    if peer is not None:
+        peer_name, peer_raw = parse_key(peer, 4)
+        require(peer_name not in (service, name) and peer_raw != log_key)
     folder = private_path(root, True)
     require(not (folder / "transparency").exists())
     monitor = folder / "monitor"
@@ -36,35 +39,71 @@ def init_monitor(root, operator, name):
     path = monitor / "monitor.db"
     create(path, b"")
     with transaction(path, True) as db:
-        db.execute("CREATE TABLE view (operator TEXT, witness TEXT, note TEXT, stamp INTEGER)")
-        db.execute("INSERT INTO view VALUES (?, ?, NULL, 0)", (operator, pin))
+        if peer is None:
+            db.execute("CREATE TABLE view (operator TEXT, witness TEXT, note TEXT, stamp INTEGER)")
+            db.execute("INSERT INTO view VALUES (?, ?, NULL, 0)", (operator, pin))
+        else:
+            # A legacy monitor must fail closed on this state, never issue an unpaired signature.
+            require(peer_raw != public(private))
+            db.execute("CREATE TABLE paired_view (operator TEXT, witness TEXT, note TEXT, stamp INTEGER, peer TEXT)")
+            db.execute("INSERT INTO paired_view VALUES (?, ?, NULL, 0, ?)", (operator, pin, peer))
     return pin
 
 
-def observe(root, response, now=None):
+def peer_note(response, operator, peer, receipt, now=None):
+    """Match a separate monitor's public receipt to our own nonempty, fully verified snapshot."""
+    leaves = unpack(response, operator)
+    require(leaves and recognized(receipt, peer, 4) == receipt)
+    text = body(parse_key(operator, 1)[0], leaves)
+    log_line = recognized(response["checkpoint"][len(text) + 1:], operator, 1)
+    # Only the supplied, separately pinned receipt counts. Ignore signatures bundled by the host.
+    stamp = verify_note(text + "\n" + log_line + receipt, operator, leaves, peer, now)
+    return leaves, stamp
+
+
+def observe(root, response, now=None, *, peer_receipt=None):
     """Separate operator. Recompute the entire log, verify the saved prefix, commit before release."""
     folder = private_path(private_path(root, True) / "monitor", True)
     private = load_key(folder / "witness.key")
     with transaction(folder / "monitor.db", True) as db:
-        row, = db.execute("SELECT operator, witness, note, stamp FROM view").fetchall()
-        operator, witness, prior, stamp = row
+        (table,), = db.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                               "AND name IN ('view','paired_view')").fetchall()
+        if table == "paired_view":
+            row, = db.execute("SELECT operator, witness, note, stamp, peer FROM paired_view").fetchall()
+            operator, witness, prior, stamp, peer = row
+            require(peer is not None and peer_receipt is not None)
+        else:
+            require(peer_receipt is None)
+            row, = db.execute("SELECT operator, witness, note, stamp FROM view").fetchall()
+            operator, witness, prior, stamp = row
+            peer = None
         service, log_key = parse_key(operator, 1)
         name, raw = parse_key(witness, 4)
         require(public(private) == raw and raw != log_key and name != service)
-        leaves = unpack(response, operator)
         now = int(time.time()) if now is None else now
+        if peer is None:
+            leaves = unpack(response, operator)
+        else:
+            peer_name, peer_raw = parse_key(peer, 4)
+            require(peer_name != name and peer_raw != raw)
+            leaves, peer_time = peer_note(response, operator, peer, peer_receipt, now)
         require(0 < now < (1 << 63) and now >= stamp)
         if prior is None:
             require(stamp == 0)
         else:
             require(verify_note(prior, operator, leaves, witness, historical=True) == stamp)
+            if peer is not None:
+                require(verify_note(prior, operator, leaves, peer, historical=True) <= peer_time)
         # Remove any previous witness lines. Retain only the verified log signature.
         text = body(service, leaves)
         log_line = recognized(response["checkpoint"][len(text) + 1:], operator, 1)
         endorsement = sign_witness(name, private, text, now)
         note = text + "\n" + log_line + endorsement
         require(verify_note(note, operator, leaves, witness, now) == now)
-        db.execute("UPDATE view SET note=?, stamp=?", (note, now))
+        if peer is None:
+            db.execute("UPDATE view SET note=?, stamp=?", (note, now))
+        else:
+            db.execute("UPDATE paired_view SET note=?, stamp=?", (note + peer_receipt, now))
     return endorsement
 
 
@@ -171,24 +210,44 @@ def read_stdin():
     return data.decode("utf-8")
 
 
+def read_receipt(path):
+    with path.open("rb") as src:
+        receipt = src.read(MAX_NOTE + 1)
+    require(0 < len(receipt) <= MAX_NOTE)
+    return receipt.decode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    check = sub.add_parser("verify-peer", help="Read-only comparison, no local private key or stored history")
+    check.add_argument("--operator", required=True)
+    check.add_argument("--peer-key", required=True)
+    check.add_argument("--peer-receipt", type=Path, required=True)
     for command in ("init-monitor", "observe", "attach", "submit"):
         task = sub.add_parser(command)
         task.add_argument("state_dir", type=Path)
         if command == "init-monitor":
             task.add_argument("--operator", required=True, help="Pinned C2SP type 0x01 log vkey")
             task.add_argument("--name", required=True, help="Distinct witness name")
+            task.add_argument("--peer-key", help="Require this distinct monitor's fresh public receipt on every check")
+        if command == "observe":
+            task.add_argument("--peer-receipt", type=Path, help="Signed line from the separately pinned monitor")
         if command in ("attach", "submit"):
             task.add_argument("--server-name", default=SERVER)
         if command == "submit":
             task.add_argument("--endpoint", required=True, help="Approved HTTPS add-checkpoint URL")
     args = parser.parse_args()
-    if args.action == "init-monitor":
-        print(init_monitor(args.state_dir, args.operator, args.name))
+    if args.action == "verify-peer":
+        snapshot = json.loads(read_stdin(), object_pairs_hook=unique)
+        leaves, stamp = peer_note(snapshot, args.operator, args.peer_key, read_receipt(args.peer_receipt))
+        print(json.dumps({"entries": len(leaves), "receipt_unix_seconds": stamp}, sort_keys=True))
+    elif args.action == "init-monitor":
+        print(init_monitor(args.state_dir, args.operator, args.name, peer=args.peer_key))
     elif args.action == "observe":
-        print(observe(args.state_dir, json.loads(read_stdin(), object_pairs_hook=unique)), end="")
+        receipt = read_receipt(args.peer_receipt) if args.peer_receipt is not None else None
+        print(observe(args.state_dir, json.loads(read_stdin(), object_pairs_hook=unique),
+                      peer_receipt=receipt), end="")
     else:
         directory = Directory(args.state_dir, args.server_name)
         if args.action == "submit":

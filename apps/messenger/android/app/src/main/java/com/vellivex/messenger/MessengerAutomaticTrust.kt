@@ -26,13 +26,14 @@ private fun validMatrixKey(value: String?): Boolean = try {
 
 // Automatic first use is distinct from SAS verification. Neither a prior
 // verification violation nor an earlier contact change can become first use.
-internal fun automaticIdentityAccepted(identity: UserIdentity?, changed: Boolean = false): Boolean =
+internal fun automaticIdentityAccepted(identity: UserIdentity?, changed: Boolean = false,
+    verifiedOnly: Boolean = false): Boolean =
     identity != null && automaticMasterAccepted(identity.masterKey(),identity.isVerified(),
-        identity.wasPreviouslyVerified(),identity.hasVerificationViolation(),changed)
+        identity.wasPreviouslyVerified(),identity.hasVerificationViolation(),changed,verifiedOnly)
 
 internal fun automaticMasterAccepted(master: String?, verified: Boolean, previouslyVerified: Boolean,
-    violation: Boolean, changed: Boolean): Boolean =
-    !violation && !changed && (verified || !previouslyVerified) && validMatrixKey(master)
+    violation: Boolean, changed: Boolean, verifiedOnly: Boolean = false): Boolean =
+    !violation && !changed && (verified || (!verifiedOnly && !previouslyVerified)) && validMatrixKey(master)
 
 // Matrix strict mode folds several problems into UNVERIFIED_IDENTITY. Normal
 // mode distinguishes an unsigned device and a verification violation, so both

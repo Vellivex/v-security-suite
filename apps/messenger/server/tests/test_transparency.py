@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
+import time
 import sys
 import tempfile
 import threading
@@ -197,6 +199,78 @@ class DirectoryTest(unittest.TestCase):
         other = output([b"\x01" + kt.tag_for(user(i), SERVER) + fresh() for i in (2, 3)], self.log.private)
         self.assertRaises(ValueError, w.observe, self.independent, other, NOW + 4)
         self.assertTrue(w.observe(self.independent, changed, NOW + 5).startswith("— witness.test/key "))
+
+    def paired(self):
+        self.configure()
+        root = self.folder / "second-reader"
+        root.mkdir(mode=0o700)
+        second = w.init_monitor(root, self.op, "second.test/key", peer=self.witness)
+        return root, second
+
+    def test_paired_monitor_requires_fresh_separate_receipt_on_a_nonempty_tree(self):
+        root, second = self.paired()
+        empty = self.log.snapshot()
+        empty_sig = w.observe(self.independent, empty, NOW)
+        self.assertRaises(ValueError, w.observe, root, empty, NOW, peer_receipt=empty_sig)
+        data = self.add(1, fresh())
+        sig = w.observe(self.independent, data, NOW)
+        w.attach(self.log, sig, NOW)
+        snapshot = self.log.snapshot()
+        # A signature served inside the log is not the separate monitor's input.
+        self.assertRaises(ValueError, w.observe, root, snapshot, NOW)
+        self.assertRaises(ValueError, w.observe, self.independent, snapshot, NOW, peer_receipt=sig)
+        for candidate, clock in ((empty_sig, NOW), (sig + sig, NOW), (sig, NOW - 301),
+                                 (sig, NOW + 86401), ("", NOW)):
+            self.assertRaises(ValueError, w.observe, root, snapshot, clock, peer_receipt=candidate)
+        receipt = w.observe(root, snapshot, NOW + 1, peer_receipt=sig)
+        kt.verify_note(data["checkpoint"] + receipt, self.op, self.inspect_root(data), second, NOW + 1)
+        self.assertEqual(w.peer_note(data, self.op, second, receipt, NOW + 1)[1], NOW + 1)
+        self.assertRaises(ValueError, w.observe, root, data, NOW + 2, peer_receipt=receipt)
+
+    def test_paired_monitor_preserves_prefix_and_receipt_time_after_failure(self):
+        root, _ = self.paired()
+        data = self.add(1, fresh())
+        old = w.observe(self.independent, data, NOW)
+        recent = w.observe(self.independent, data, NOW + 10)
+        w.observe(root, data, NOW + 10, peer_receipt=recent)
+        self.assertRaises(ValueError, w.observe, root, data, NOW + 11, peer_receipt=old)
+        # Even a valid external signature on another history cannot replace our previous prefix.
+        alternate = [b"\x01" + kt.tag_for(user(2), SERVER) + fresh()]
+        other = output(alternate, self.log.private)
+        sig = kt.sign_witness("witness.test/key", self.key, kt.body(NAME, alternate), NOW + 12)
+        self.assertRaises(ValueError, w.observe, root, data, NOW + 12, peer_receipt=sig)
+        self.assertRaises(ValueError, w.observe, root, other, NOW + 12, peer_receipt=sig)
+        grown = self.add(2, fresh())
+        valid = w.observe(self.independent, grown, NOW + 13)
+        w.observe(root, grown, NOW + 13, peer_receipt=valid)
+        self.assertRaises(ValueError, w.observe, root, data, NOW + 14, peer_receipt=recent)
+
+    def test_paired_monitor_rejects_reused_identities(self):
+        for peer in (kt.vkey("peer.test", 4, kt.public(self.log.private)),
+                     kt.vkey(NAME, 4, fresh()), kt.vkey("second.test", 4, fresh()), self.op):
+            self.assertRaises(ValueError, w.init_monitor, self.independent, self.op, "second.test", peer=peer)
+        self.assertFalse((self.independent / "monitor").exists())
+
+    def test_verify_peer_cli_needs_no_private_material_and_prints_no_leaves(self):
+        self.configure()
+        data = self.add(1, fresh())
+        now = int(time.time())
+        path = self.folder / "receipt"
+        path.write_text(w.observe(self.independent, data, now), encoding="utf-8")
+        command = [sys.executable, "-B", w.__file__, "verify-peer", "--operator", self.op,
+                   "--peer-key", self.witness, "--peer-receipt", str(path)]
+        def verify(text):
+            return subprocess.run(command, input=text, cwd=self.folder, capture_output=True, text=True,
+                                  timeout=10)
+        result = verify(json.dumps(data))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"entries": 1, "receipt_unix_seconds": now})
+        self.assertNotEqual(verify('{"leaves":"", ' + json.dumps(data)[1:]).returncode, 0)
+        path.write_bytes(b"X" * (kt.MAX_NOTE + 1))
+        failed = verify(json.dumps(data))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, "")
+        self.assertNotIn(data["leaves"], failed.stderr)
 
     def test_multiple_signatures_and_corrupt_cosignature(self):
         self.configure()

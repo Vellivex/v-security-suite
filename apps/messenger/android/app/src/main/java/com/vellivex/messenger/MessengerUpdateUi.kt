@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private val alphaUpdateChannel: Boolean
+    get() = allowAlphaUpdates(BuildConfig.APPLICATION_ID, BuildConfig.DEBUG)
+
 internal class UpdateCheck {
     var latest by mutableStateOf<MessengerUpdate?>(null)
         private set
@@ -27,7 +30,7 @@ internal class UpdateCheck {
         private set
 
     suspend fun check(): MessengerUpdate? {
-        if (checking || BuildConfig.DEBUG) return null
+        if (checking || !alphaUpdateChannel) return null
         checking = true
         failed = false
         latest = null
@@ -50,7 +53,7 @@ internal fun rememberUpdateCheck(owner: String?, visible: Boolean, prefs: Messen
     val revision by prefs.revision.collectAsStateWithLifecycle()
     val auto = remember(revision) { prefs.checkUpdates }
     LaunchedEffect(check, visible, auto) {
-        if (BuildConfig.DEBUG || !auto || owner == null || !visible || check.checking) return@LaunchedEffect
+        if (!alphaUpdateChannel || !auto || owner == null || !visible || check.checking) return@LaunchedEffect
         val allowed = withContext(Dispatchers.IO) { prefs.reserveUpdateCheck(System.currentTimeMillis()) }
         if (!allowed || !prefs.checkUpdates) return@LaunchedEffect
         val offer = check.check() ?: return@LaunchedEffect
@@ -67,7 +70,7 @@ private fun Context.browseUpdate(url: String) = try {
 
 @Composable
 internal fun MessengerUpdateCard(check: UpdateCheck) {
-    if (BuildConfig.DEBUG) return
+    if (!alphaUpdateChannel) return
     val context = LocalContext.current
     val prefs = (context.applicationContext as MessengerApplication).alertPreferences
     val scope = rememberCoroutineScope()
@@ -89,7 +92,7 @@ internal fun MessengerUpdateCard(check: UpdateCheck) {
             OutlinedButton(onClick = { scope.launch { error = null; check.check() } }, enabled = !check.checking) {
                 Text(if (check.checking) "Checking…" else "Check for updates")
             }
-            if (check.failed) Text("Couldn’t confirm the latest version. Try again later.", color = VxCoral)
+            if (check.failed) Text("Couldn’t verify the release. New updates require an immutable GitHub release. Check again later.", color = VxCoral)
             check.latest?.let { offer ->
                 if (offer.number <= BuildConfig.VERSION_CODE) Text("No newer test update found.")
                 else {

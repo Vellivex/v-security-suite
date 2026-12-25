@@ -33,6 +33,11 @@ def configure(state: Path, port: int, group_calls=False, conference=None, ultra_
         "server_name": "vellivex-dev.local",
         "public_baseurl": f"http://127.0.0.1:{port}/",
         "report_stats": False,
+        # Online activity and pre-join profile disclosure are unnecessary for Messenger.
+        "presence": {"enabled": False},
+        "require_auth_for_profile_requests": True,
+        "allow_profile_lookup_over_federation": False,
+        "include_profile_data_on_invite": False,
         "signing_key_path": str(state / "homeserver.signing.key"),
         "macaroon_secret_key": private_file(state / "synapse-macaroon-secret"),
         "media_store_path": str(state / "media"),

@@ -52,3 +52,36 @@ Compare the entry count and root with another independent reader or a phone's **
 On failure, keep the last good state and the failed sample. Check connectivity, the local clock and the pinned operator key. Never reset or roll back the monitor to clear an alert. Protect `monitor/witness.key` and `monitor/monitor.db` together. Successful `check.*` samples can be archived or removed according to your retention policy. The samples contain public, linkable account commitments.
 
 A single monitor only checks the history it receives. It cannot establish account ownership, identify a frozen first view or guarantee that every other reader received that history. Local receipts do not enable independent witness enforcement in the app.
+
+## Compare a separate operator’s receipt
+
+A monitor can cross-check its view against a second operator who controls their own computer, network and key. Confirm the second operator’s public key over a trusted channel separate from Vellivex. A different key by itself cannot establish that the operator is independent.
+
+Request only the single signed line in that monitor’s `receipt` file. Never request their private key, database or a list of account commitments. Save the line in `$sample/peer-receipt`. After fetching your own sample as above, check it without creating a monitor or needing either private key.
+
+```bash
+read -r -p 'Trusted external monitor public key: ' peer_pin
+python3 -B apps/messenger/server/vellivex_witness.py verify-peer \
+  --operator "$pin" --peer-key "$peer_pin" --peer-receipt "$sample/peer-receipt" \
+  < "$sample/log.json"
+```
+
+This command makes no network calls. It prints the entry count and receipt time in Unix seconds only on success. It checks a single snapshot. It fails on an empty log, an invalid signature, a receipt for a different snapshot, a receipt more than 24 hours old or a clock more than five minutes ahead. A mismatch may reflect an ordinary append between two checks. Recheck both views at the same size and keep the original evidence.
+
+### Require agreement on every observation
+
+For a new, separate monitor, pin the external key during initialisation. Keep your previous monitor running and compare the current sample against that history before relying on any new monitor. Use a distinct name for this monitor. The existing peer should continue signing its own observations independently.
+
+```bash
+paired="$HOME/.vellivex-paired-monitor"
+mkdir -m 700 "$paired"
+read -r -p 'New monitor name: ' paired_name
+python3 -B apps/messenger/server/vellivex_witness.py init-monitor "$paired" \
+  --operator "$pin" --name "$paired_name" --peer-key "$peer_pin"
+python3 -B apps/messenger/server/vellivex_witness.py observe "$paired" \
+  --peer-receipt "$sample/peer-receipt" < "$sample/log.json" > "$sample/paired-receipt"
+```
+
+Subsequent observations require a separate receipt matching the pinned peer. The monitor checks both the previous history and the peer receipt time before committing. A failure leaves the last accepted view in place. Do not switch to an unpaired monitor after a failure.
+
+The second signature confirms only that the two monitors observed the same log snapshot within the accepted time window. The log covers participating accounts. Neither monitor authenticates the person behind an account or activates witness enforcement on any phone.

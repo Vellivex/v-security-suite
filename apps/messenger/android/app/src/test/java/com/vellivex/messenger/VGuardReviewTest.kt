@@ -12,6 +12,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VGuardReviewTest {
+    @Test fun keystoreCheckDistinguishesHardwareSoftwareAndUnknown() {
+        for (level in SessionKeyProtection.entries) {
+            val row = VGuardReview.sessionProtection(level)
+            val expected = when (level) {
+                SessionKeyProtection.StrongBox, SessionKeyProtection.TrustedEnvironment, SessionKeyProtection.Hardware -> VGuardStatus.OK
+                SessionKeyProtection.Software -> VGuardStatus.REVIEW
+                SessionKeyProtection.Unknown -> VGuardStatus.UNKNOWN
+            }
+            assertEquals(expected, row.status)
+            assertEquals("sessionKey", row.id)
+            assertEquals(level == SessionKeyProtection.StrongBox, "StrongBox" in row.detail)
+            assertTrue("only" in row.detail)
+        }
+    }
+
     private val today = LocalDate.of(2026, 12, 25)
     private val wifi = VGuardConnection(false, false, true, VGuardLink.WIFI, VGuardWifi.SAE, VGuardDns.NAMED, false)
     private val grant = PackageInfo.REQUESTED_PERMISSION_GRANTED

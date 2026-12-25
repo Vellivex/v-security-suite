@@ -27,6 +27,8 @@ internal data class StoredMessengerSession(
     val conversationStart: Long = minOf(System.currentTimeMillis() - 86_400_000L, 1_798_047_480_000L),
 )
 
+internal enum class SessionKeyProtection { StrongBox, TrustedEnvironment, Hardware, Software, Unknown }
+
 internal class MessengerSessionStore(context: Context, private val namespace: String) {
     private val app = context.applicationContext
     private val directory = File(context.noBackupFilesDir, "messenger/$namespace")
@@ -39,6 +41,31 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
     }
 
     fun exists(): Boolean = record.baseFile.exists() || File(record.baseFile.path + ".bak").exists()
+
+    // Inspect the existing wrapping key only. A capability flag alone cannot
+    // tell us how a previously created key is actually protected.
+    @Suppress("DEPRECATION")
+    fun keyProtection(): SessionKeyProtection {
+        if (!exists()) return SessionKeyProtection.Unknown
+        return try {
+            val key = keyStore.getKey(keyAlias, null) as? SecretKey ?: return SessionKeyProtection.Unknown
+            val factory = javax.crypto.SecretKeyFactory.getInstance(key.algorithm, "AndroidKeyStore")
+            val info = factory.getKeySpec(key, android.security.keystore.KeyInfo::class.java)
+                as android.security.keystore.KeyInfo
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                when (info.securityLevel) {
+                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> SessionKeyProtection.StrongBox
+                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> SessionKeyProtection.TrustedEnvironment
+                    KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> SessionKeyProtection.Hardware
+                    KeyProperties.SECURITY_LEVEL_SOFTWARE -> SessionKeyProtection.Software
+                    else -> SessionKeyProtection.Unknown
+                }
+            } else if (info.isInsideSecureHardware) SessionKeyProtection.Hardware
+            else SessionKeyProtection.Software
+        } catch (_: Exception) {
+            SessionKeyProtection.Unknown
+        }
+    }
 
     fun newSession(session: Session): StoredMessengerSession = StoredMessengerSession(
         session = session,
@@ -377,7 +404,11 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
     }
 
     private fun existingOrNewKey(): SecretKey {
-        (keyStore.getKey(keyAlias, null) as? SecretKey)?.let { return it }
+        val keys = keyStore
+        (keys.getKey(keyAlias, null) as? SecretKey)?.let { return it }
+        // An unreadable alias must never cause replacement of an existing
+        // session key, even if a provider transiently returns null.
+        check(!exists() && !keys.containsAlias(keyAlias))
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(
                 KeyGenParameterSpec.Builder(

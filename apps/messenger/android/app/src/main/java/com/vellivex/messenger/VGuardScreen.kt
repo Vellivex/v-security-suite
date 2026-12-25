@@ -67,8 +67,7 @@ internal fun VGuardScreen(
             }
         }
         LaunchedEffect(foreground, generation) {
-            if (!foreground) return@LaunchedEffect
-            while (true) {
+            while (foreground) {
                 val expiry = expires()
                 allowed = expiry != null
                 if (expiry == null) {
@@ -80,9 +79,7 @@ internal fun VGuardScreen(
         }
         if (foreground && allowed == true && firewall) {
             MessengerGuardPanel(userId) { firewall = false }
-            return@key
-        }
-        Dialog(onDismissRequest = onBack, properties = DialogProperties(
+        } else Dialog(onDismissRequest = onBack, properties = DialogProperties(
             usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn
         )) {
             CompositionLocalProvider(LocalContentColor provides VxWhite) {
@@ -131,24 +128,27 @@ private fun VGuardReviewPane(
     val reviews = rows.count { it.status == VGuardStatus.REVIEW }
     val missing = rows.count { it.status == VGuardStatus.UNKNOWN }
     fun scan() {
-        if (busy) return
-        busy = true
-        failed = false
-        val previous = report
-        report = null
-        priorityOnly = false
-        scope.launch {
-            try {
-                if (!hasAccess()) return@launch revoke()
-                val result = withContext(Dispatchers.IO) { collect(previous) }
-                if (!hasAccess()) return@launch revoke()
-                check(result.findings.isNotEmpty())
-                report = result
-                scannedAt = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
-                scroll.scrollTo(0)
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { failed = true }
-            finally { busy = false }
+        if (!busy) {
+            busy = true
+            failed = false
+            val previous = report
+            report = null
+            priorityOnly = false
+            scope.launch {
+                try {
+                    if (!hasAccess()) revoke() else {
+                        val result = withContext(Dispatchers.IO) { collect(previous) }
+                        if (!hasAccess()) revoke() else {
+                            check(result.findings.isNotEmpty())
+                            report = result
+                            scannedAt = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+                            scroll.scrollTo(0)
+                        }
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { failed = true }
+                finally { busy = false }
+            }
         }
     }
     Column(Modifier.widthIn(max = 660.dp).fillMaxWidth().verticalScroll(scroll).padding(16.dp),
@@ -217,6 +217,33 @@ private fun VGuardRow(row: VGuardFinding) {
         Text(label, style = MaterialTheme.typography.labelLarge, color = tint)
         Text(row.title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
         Text(row.detail, style = MaterialTheme.typography.bodyMedium, color = VxMuted)
+        if (row.id == "integrity") {
+            var instructions by remember { mutableStateOf(false) }
+            TextButton(onClick = { instructions = !instructions }) {
+                Text(if (instructions) "Hide steps" else "Check verified boot with Auditor")
+            }
+            if (instructions) {
+                Text("1. On another trusted Android device, open Auditor and choose Auditor.")
+                Text("2. On this supported phone, choose Auditee. Scan the challenge shown by the other device.")
+                Text("3. Tap the challenge on the other device, scan this phone’s reply and read the result there. Repeat with the same trusted device to check continuity.")
+                Text("Messenger receives no results. The first pairing alone cannot establish a clean phone. Opening Auditor clears this scan.", color = VxMuted)
+                if (noShortcut) Text("The built-in Auditor shortcut is unavailable. Open the trusted Auditor app manually.", color = VxSky)
+                else OutlinedButton(onClick = {
+                    try {
+                        // Only offer the preinstalled GrapheneOS app. Pass no
+                        // extras, account details or scan evidence to another app.
+                        val manager = context.packageManager
+                        val packageName = "app.attestation.auditor"
+                        val launch = requireNotNull(manager.getLaunchIntentForPackage(packageName))
+                        val target = requireNotNull(manager.resolveActivity(launch,
+                            PackageManager.MATCH_SYSTEM_ONLY)?.activityInfo)
+                        check(target.packageName == packageName && target.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM != 0)
+                        context.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setClassName(packageName, target.name))
+                    } catch (_: Exception) { noShortcut = true }
+                }) { Text("Open built-in Auditor") }
+            }
+        }
         row.settingsAction?.let { action ->
             if (noShortcut) {
                 Text("Open Android settings and search for ${row.title}.", color = VxSky)

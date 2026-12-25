@@ -509,6 +509,7 @@ case "$suite" in
     run_conference_device
     exit ;;
   standard-ui)
+    run_instrumentation MessengerSavedSessionTest
     run_instrumentation MessengerConferenceTest
     run_instrumentation MessengerGroupUiTest
     run_instrumentation MessengerContactCodeReviewTest

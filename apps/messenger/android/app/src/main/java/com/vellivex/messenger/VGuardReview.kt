@@ -90,6 +90,24 @@ internal object VGuardReview {
         return VGuardReport(findings, facts.connection)
     }
 
+    internal fun sessionProtection(level: SessionKeyProtection): VGuardFinding {
+        val title = "Messenger session key"
+        val status = when (level) {
+            SessionKeyProtection.Software -> VGuardStatus.REVIEW
+            SessionKeyProtection.Unknown -> VGuardStatus.UNKNOWN
+            else -> VGuardStatus.OK
+        }
+        val detail = when (level) {
+            SessionKeyProtection.StrongBox -> "Android reports StrongBox hardware protection."
+            SessionKeyProtection.TrustedEnvironment -> "Android reports protection by the trusted execution environment."
+            SessionKeyProtection.Hardware -> "Android reports hardware protection without an exact level."
+            SessionKeyProtection.Software -> "Android reports software protection. Use an updated device with hardware key storage for sensitive work."
+            SessionKeyProtection.Unknown -> "Android could not confirm the storage level of an existing session key."
+        }
+        return VGuardFinding("sessionKey", title, status,
+            "$detail This checks the local session key only. It cannot rule out misuse while the app is running.")
+    }
+
     private fun lock(secure: Boolean?): VGuardFinding {
         fun result(status: VGuardStatus, text: String) =
             VGuardFinding("lock", "Device lock", status, text, Settings.ACTION_SECURITY_SETTINGS)

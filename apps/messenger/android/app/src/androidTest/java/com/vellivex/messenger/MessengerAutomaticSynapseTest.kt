@@ -87,6 +87,16 @@ class MessengerAutomaticSynapseTest {
             val resumed = "Reopened automatic reply $run"
             assertTrue(recipient.sendMessage(resumed))
             expectProtected(sender,to,resumed)
+            // Enabling strict mode applies to an existing trusted-on-first-use
+            // relationship, including a direct repository call outside the UI.
+            sender.closeRoom()
+            assertTrue(sender.setVerifiedOnly(from, true))
+            assertTrue(MessengerAlertPreferences(context, senderKey).verifiedOnly)
+            assertTrue(sender.openRoom(room))
+            assertFalse(sender.state.value.canSend)
+            val rejected = "Unconfirmed message $run"
+            assertFalse(sender.sendMessage(rejected))
+            assertFalse(sender.state.value.messages.any { it.text == rejected })
             // A voluntary comparison must not strand a working conversation
             // on the Matrix session created before the contact was verified.
             verifyPair(sender,recipient,room)
@@ -94,6 +104,7 @@ class MessengerAutomaticSynapseTest {
             val returned = "Confirmed reply $run"
             assertTrue(sender.sendMessage(checked))
             expectProtected(recipient,from,checked)
+            assertFalse(recipient.state.value.messages.any { it.text == rejected })
             assertTrue(recipient.sendMessage(returned))
             expectProtected(sender,to,returned)
             recipient.closeRoom()

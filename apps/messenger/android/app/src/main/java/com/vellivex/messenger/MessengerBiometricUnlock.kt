@@ -68,10 +68,27 @@ internal class MessengerBiometricUnlock(private val activity: FragmentActivity, 
                 spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
             }
             // On API 26–29 the default is per-use biometric authentication.
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
-            generator.init(spec.build())
-            generator.generateKey()
+            // Prefer stronger isolation for this infrequent, per-use key.
+            // Do not change any existing data key or use StrongBox for bulk files.
+            if (Build.VERSION.SDK_INT >= 28 && activity.packageManager.hasSystemFeature(
+                    android.content.pm.PackageManager.FEATURE_STRONGBOX_KEYSTORE)) {
+                generateWithStrongBox(spec)
+            } else generate(spec)
         } != null
+    }
+
+    private fun generate(spec: KeyGenParameterSpec.Builder): SecretKey {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
+        generator.init(spec.build())
+        return generator.generateKey()
+    }
+
+    @androidx.annotation.RequiresApi(28)
+    private fun generateWithStrongBox(spec: KeyGenParameterSpec.Builder): SecretKey = try {
+        generate(spec.setIsStrongBoxBacked(true))
+    } catch (_: android.security.keystore.StrongBoxUnavailableException) {
+        // Only availability can trigger fallback. Retain every biometric constraint.
+        generate(spec.setIsStrongBoxBacked(false))
     }
 
     fun unlock(onSuccess: () -> Unit, onError: (String) -> Unit) {

@@ -108,6 +108,11 @@ def config_for(domain: str, postgres_password: str, smtp_host: str, smtp_sender:
         "server_name": domain,
         "public_baseurl": f"https://{domain}/",
         "report_stats": False,
+        # Online activity and pre-join profile disclosure are unnecessary for Messenger.
+        "presence": {"enabled": False},
+        "require_auth_for_profile_requests": True,
+        "allow_profile_lookup_over_federation": False,
+        "include_profile_data_on_invite": False,
         "signing_key_path": "/data/synapse-signing.key",
         "macaroon_secret_key": macaroon_secret,
         "media_store_path": "/data/media",
@@ -180,6 +185,11 @@ def proxy_config(domain: str, mode: str) -> str:
         "            header_up X-Forwarded-For " + client_ip,
         "            header_up X-Forwarded-Proto https",
         "            header_up -Forwarded",
+        # The homeserver does not need browser referrers, client hints or device model strings.
+        # Preserve source address controls, authentication, the normal request body and route.
+        "            header_up -Referer",
+        "            header_up -Sec-CH-*",
+        "            header_up User-Agent Vellivex-Messenger",
         "        }", "    }",
         '    respond "Not found" 404', "}", "",
     ])

@@ -65,6 +65,32 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty state"):
             initialize(state, options)
 
+    def test_new_stack_minimises_activity_and_profile_data_without_changing_abuse_controls(self):
+        import dev_server
+        state, _ = self.initialize_state()
+        production = json.loads(private_read(state / "synapse" / "homeserver.yaml"))
+        simulation = self.root / "loopback"
+        simulation.mkdir(mode=0o700)
+        previous = os.umask(0o077)
+        try:
+            development = json.loads(dev_server.configure(simulation, 8009).read_text())
+        finally:
+            os.umask(previous)
+        for cfg in (production, development):
+            self.assertIs(cfg["presence"]["enabled"], False)
+            self.assertIs(cfg["require_auth_for_profile_requests"], True)
+            self.assertIs(cfg["allow_profile_lookup_over_federation"], False)
+            self.assertIs(cfg["include_profile_data_on_invite"], False)
+        self.assertIs(production["listeners"][0]["x_forwarded"], True)
+        self.assertIs(development["listeners"][0]["x_forwarded"], False)
+        self.assertEqual(private_read(state / "Caddyfile"), proxy_config("chat.example.test", "tunnel").strip())
+        for mode in ("direct", "tunnel"):
+            proxy = proxy_config("chat.example.test", mode)
+            for rule in ("-Referer", "-Sec-CH-*", "User-Agent Vellivex-Messenger"):
+                self.assertEqual(proxy.count("header_up " + rule + "\n"), 1)
+            self.assertNotIn("-Authorization", proxy)
+            self.assertEqual(proxy.count("header_up X-Forwarded-For "), 1)
+
     def test_signup_mode_changes_only_email_settings_and_preserves_existing_state(self):
         state, _ = self.initialize_state()
         config_path = state / "synapse" / "homeserver.yaml"

@@ -63,6 +63,21 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     private val changes = MutableStateFlow(0L)
     val enabled = requested.asStateFlow()
     val revision = changes.asStateFlow()
+    // This device preference is cleared on sign-out. A failed commit can still
+    // mutate the process copy. Keep requiring verification until explicitly saved.
+    @Volatile private var verificationWriteFailed = false
+    val verifiedOnly: Boolean get() = verificationWriteFailed || try {
+        store.getBoolean("require_verified_contacts", false)
+    } catch (_: Exception) { true }
+
+    @Synchronized fun setVerifiedOnly(value: Boolean): Boolean {
+        verificationWriteFailed = try {
+            !store.edit().putBoolean("require_verified_contacts", value).commit()
+        } catch (_: Exception) { true }
+        changes.value++
+        return !verificationWriteFailed
+    }
+
     // A daily check is a separate opt-in, reset with all other preferences on sign-out.
     val checkUpdates: Boolean get() = try { store.getBoolean("daily_updates", false) } catch (_: Exception) { false }
     @Synchronized fun setCheckUpdates(value: Boolean): Boolean {
@@ -489,6 +504,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         timerWriteFailed = true
         hiddenWriteFailed = true
         if (!store.edit().clear().commit()) return false
+        verificationWriteFailed = false
         scheduleFailed = false
         previewFailed = false
         replyFailed = false

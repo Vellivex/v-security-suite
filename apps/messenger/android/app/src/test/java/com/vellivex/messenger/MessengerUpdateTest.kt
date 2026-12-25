@@ -37,6 +37,25 @@ class MessengerUpdateTest {
         }
     }
 
+    @Test fun productionAndDebugNeverUseTheAlphaChannel() {
+        assertEquals(true, allowAlphaUpdates("com.vellivex.messenger.alpha", false))
+        assertFalse(allowAlphaUpdates("com.vellivex.messenger", false))
+        assertFalse(allowAlphaUpdates("com.vellivex.messenger.alpha", true))
+        assertFalse(allowAlphaUpdates("com.vellivex.messenger.alpha.other", false))
+    }
+
+    @Test fun futureUpdatesRequireImmutableAssetsWithoutFallingBack() {
+        val list = JSONArray().put(item(56)).put(item(57))
+        val last = list.getJSONObject(1)
+        assertTrue(runCatching { latestMessengerUpdate(list.toString()) }.isFailure)
+        for (invalid in listOf<Any>(false, "true", 1, JSONObject.NULL)) {
+            last.put("immutable", invalid)
+            assertTrue(runCatching { latestMessengerUpdate(list.toString()) }.isFailure)
+        }
+        last.put("immutable", true)
+        assertEquals(57, latestMessengerUpdate(list.toString()).number)
+    }
+
     @Test fun optionalChecksAreThrottledAndHandleAClockChange() {
         assertFalse(updateCheckDue(0L, 0L))
         assertTrue(updateCheckDue(1L, 0L))

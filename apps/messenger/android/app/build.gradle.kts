@@ -67,6 +67,10 @@ val prepareProtectedHostTest = tasks.register<Exec>("prepareProtectedHostTest") 
     commandLine("python3", "-IB", script.absolutePath, "--host-test", native, protectedHostJar.get().asFile.absolutePath)
 }
 
+// A separate app ID lets alpha testers retain their installed data and signer.
+// The unsigned production candidate cannot inherit the alpha update channel.
+val productionCandidate = providers.gradleProperty("messengerProductionCandidate")
+    .map { it.toBooleanStrict() }.orElse(false).get()
 android {
     namespace = "com.vellivex.messenger"
     compileSdk = 36
@@ -75,7 +79,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 56
-        versionName = "0.1.0-alpha56"
+        versionName = if (productionCandidate) "0.1.0-rc56" else "0.1.0-alpha56"
         if (universalApk.get()) {
             ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         }
@@ -88,7 +92,7 @@ android {
             buildConfigField("String", "PRODUCTION_SERVER_URL", "\"https://messenger.vellivex.com\"")
         }
         release {
-            applicationIdSuffix = ".alpha"
+            if (!productionCandidate) applicationIdSuffix = ".alpha"
             isDebuggable = false
             isMinifyEnabled = false
         }
@@ -132,7 +136,11 @@ val releaseServerUrl = providers.gradleProperty("messengerProductionServerUrl").
             uri.rawPath in listOf("", "/") && uri.rawQuery == null && uri.rawFragment == null &&
             (uri.port == -1 || uri.port in 1..65_535),
     ) { message }
-    URI("https", null, host, uri.port, null, null, null).toASCIIString()
+    val origin = URI("https", null, host, uri.port, null, null, null).toASCIIString()
+    require(!productionCandidate || origin == "https://messenger.vellivex.com") {
+        "Production candidates require the approved service origin."
+    }
+    origin
 }
 
 androidComponents {

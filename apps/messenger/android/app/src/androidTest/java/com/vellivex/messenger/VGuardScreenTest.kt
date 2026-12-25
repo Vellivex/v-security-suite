@@ -229,6 +229,23 @@ class VGuardScreenTest {
         assertTrue(runCatching { VGuardIndicators.load(data) }.isFailure)
     }
 
+    @Test fun verifiedBootOffersManualStepsWithoutClaimingASuccessfulAttestation() {
+        compose.setContent { VxTheme {
+            VGuardScreen(owner, {}, accessUntil = { future }, collect = {
+                VGuardReport(listOf(VGuardFinding("integrity", "System integrity", VGuardStatus.UNKNOWN,
+                    "Use an independent phone.")))
+            })
+        } }
+        scan()
+        val action = "Check verified boot with Auditor"
+        awaitText(action)
+        compose.onNodeWithText(action).performScrollTo().performClick()
+        compose.onNodeWithText("Open built-in Auditor").assertExists()
+        compose.onNodeWithText("Not checked").assertExists()
+        compose.onNodeWithText("Hide steps").performScrollTo().performClick()
+        compose.onNodeWithText("Open built-in Auditor").assertDoesNotExist()
+    }
+
     @Test fun deviceChecksReportTheirLimitsWithAndWithoutPreviousReadings() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val first = VGuardScanner.scan(context, null)
@@ -241,7 +258,7 @@ class VGuardScreenTest {
             val rows = report.findings.associateBy { it.id }
             assertEquals(report.findings.size, rows.size)
             for (id in listOf("permissions", "lock", "patch", "accessibility", "notifications", "keyboard", "admins",
-                "overlays", "integrity", "network", "wifi", "vpn", "proxy", "dns")) {
+                "overlays", "integrity", "sessionKey", "network", "wifi", "vpn", "proxy", "dns")) {
                 val row = requireNotNull(rows[id]) { "Missing check: $id" }
                 assertTrue(id, row.title.isNotBlank() && row.detail.isNotBlank())
             }

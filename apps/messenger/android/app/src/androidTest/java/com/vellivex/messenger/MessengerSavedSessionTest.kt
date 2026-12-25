@@ -48,6 +48,8 @@ class MessengerSavedSessionTest {
         val record = File(directory, "session.gcm")
         val fixture = byteArrayOf(0, 1, 2)
         record.writeBytes(fixture)
+        assertEquals(SessionKeyProtection.Unknown, MessengerSessionStore(context, namespace).keyProtection())
+        assertArrayEquals(fixture, record.readBytes())
         val repository = MatrixRepository(context, namespace)
         try {
             assertTrue(repository.state.value.needsSessionRestore)
@@ -93,6 +95,9 @@ class MessengerSavedSessionTest {
                 val record = File(directory, "session.gcm")
                 assertTrue(record.isFile)
                 val savedDigest = MessageDigest.getInstance("SHA-256").digest(record.readBytes())
+                val storage = MessengerSessionStore(context, namespace)
+                assertTrue(storage.keyProtection() != SessionKeyProtection.Unknown)
+                assertArrayEquals(savedDigest, MessageDigest.getInstance("SHA-256").digest(record.readBytes()))
                 repository.clearError()
                 assertNull(repository.requestCode(probe.baseUrl, "another@example.test"))
                 assertFalse(repository.verifyCode("87654321"))

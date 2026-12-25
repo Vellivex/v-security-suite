@@ -28,6 +28,18 @@ class MessengerAutomaticTrustTest {
         assertFalse(automaticIdentityAccepted(null))
     }
 
+    @Test fun verifiedOnlyRequiresSdkTrustEvenForAStableFirstKey() {
+        for (prior in listOf(true, false)) {
+            assertFalse(automaticMasterAccepted(key, false, prior, false, false, verifiedOnly = true))
+            assertTrue(automaticMasterAccepted(key, true, prior, false, false, verifiedOnly = true))
+            assertFalse(automaticMasterAccepted(key, true, prior, false, true, verifiedOnly = true))
+            assertFalse(automaticMasterAccepted(key, true, prior, true, false, verifiedOnly = true))
+        }
+        assertFalse(automaticMasterAccepted(null, true, true, false, false, verifiedOnly = true))
+        assertFalse(automaticIdentityAccepted(null, verifiedOnly = true))
+        assertTrue(automaticMasterAccepted(key, false, false, false, false))
+    }
+
     @Test fun normalAndStrictShieldsMustBothPermitOrigin() {
         val clean = ShieldState.None
         val first = ShieldState.Red(TimelineEventShieldStateCode.UNVERIFIED_IDENTITY)
