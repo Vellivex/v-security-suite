@@ -320,7 +320,8 @@ import Combine
         let account = try current()
         guard !account.conflict else { throw VxLog.Issue.conflict }
         let log: VxLog
-        if let cache = cachedLog, (0..<60_000).contains(vxNow()-cache.time) {
+        if let cache = cachedLog, (0..<60_000).contains(vxNow()-cache.time),
+           cache.value.current(at:vxNow()/1000) {
             log = cache.value
         } else {
             let response = try await VxHTTP.fetch("POST",VxHTTP.log+"log")
@@ -398,6 +399,7 @@ import Combine
             try checkEpoch(epoch,account)
             guard link == reviewed, chat?.pair == currentPair, paused == nil,
                   !blocked.contains(reviewed.peer) else { throw VxFailure.changed }
+            guard log.current(at:vxNow()/1000) else { throw VxLog.Issue.stale }
             try state.recordComparison(for:currentPair)
             try save(state,account:account)
             lastPoll = 0
@@ -534,6 +536,7 @@ extension VxMessenger {
         // Allow setup to proceed so the other client can display its code.
         // Hold personal mail and acknowledgements until comparison succeeds.
         guard state.verified, state.box.ready() else { return }
+        guard log.current(at:vxNow()/1000) else { throw VxLog.Issue.stale }
         if let ack = state.pendingAck {
             _ = try await request("POST",VxHTTP.sealed+"ack",ack,true)
             try checkEpoch(epoch,account)
@@ -712,6 +715,7 @@ extension VxMessenger {
             try checkEpoch(epoch,account)
             try state.checkPendingAccess(entitlementCurrent)
             guard vxNow() < message.validUntil else { throw VxFailure.expired }
+            guard log.current(at:vxNow()/1000) else { throw VxLog.Issue.stale }
             try await VxHTTP.deposit(message.body)
             try checkEpoch(epoch,account)
             try state.submitted(message,at:vxNow())

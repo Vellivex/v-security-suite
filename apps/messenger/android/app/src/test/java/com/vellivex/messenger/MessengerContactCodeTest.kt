@@ -19,6 +19,24 @@ class MessengerContactCodeTest {
     private val a = MessengerContactCode.from(alice, key(0), bob, key(1))
     private val b = MessengerContactCode.from(bob, key(1), alice, key(0))
 
+    @Test fun strictComparisonRequiresBothCurrentKeysAndAnExplicitChoice() {
+        val expected = "C635102239C9F07C468EB661D0A0AD02046425855326F369C86A46DA7F8C66A9"
+        assertEquals("VELLIVEX:CONTACT:1/0/$expected", a.qr)
+        assertEquals("VELLIVEX:CONTACT:1/1/$expected", b.qr)
+        val auto = ComparedContactCodes().observeVerified(bob, a, true, null)
+        assertFalse(auto.explicitlyCompared(bob, auto.compare(bob, a), null, false))
+        val manual = ComparedContactCodes.decode(auto.remember(bob, a, a).encode())
+        assertTrue(manual.explicitlyCompared(bob, manual.compare(bob, a), null, false))
+        for (changed in listOf(MessengerContactCode.from(alice, key(3), bob, key(1)),
+            MessengerContactCode.from(alice, key(0), bob, key(3)), null)) {
+            assertFalse(manual.explicitlyCompared(bob, manual.compare(bob, changed), null, false))
+        }
+        assertFalse(manual.explicitlyCompared(bob, ContactComparison.Same, ContactComparison.Unavailable, false))
+        assertFalse(manual.explicitlyCompared(bob, ContactComparison.Same, null, true))
+        assertFalse(manual.flag(bob, ContactComparison.Changed)
+            .explicitlyCompared(bob, ContactComparison.Same, null, false))
+    }
+
     @Test fun anEarlierPairRequiresSeparateAcknowledgementAfterRestart() {
         val changed = MessengerContactCode.from(alice, key(0), bob, key(2))
         val seen = ComparedContactCodes().observeVerified(bob, a, true, null)

@@ -52,7 +52,7 @@ internal object VGuardScanner {
             },
             connection = read { connection(app) },
         )
-        val permissions = VGuardPermissions()
+        val permissions = VGuardPermissions(legacyLocation = Build.VERSION.SDK_INT < 29)
         val ids = read { packages(app, permissions) }
         if (ids == null) permissions.incomplete()
         val session = read { MessengerSessionStore(app, "default").keyProtection() }

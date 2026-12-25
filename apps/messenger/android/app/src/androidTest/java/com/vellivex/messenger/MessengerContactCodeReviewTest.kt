@@ -71,7 +71,7 @@ class MessengerContactCodeReviewTest {
         var current by mutableStateOf(room.copy(automaticContactCheck = true))
         val local = "This phone checks verified keys locally. You haven’t saved a comparison."
         val manual = "Matches the comparison saved on this phone."
-        val approval = "Use Verify contact before sending. Comparing these codes alone cannot approve a contact."
+        val approval = "Use Verify contact, or compare and save this exact pair of codes through a trusted channel. A saved match can satisfy Require verified contacts. Device and key warnings still pause sending."
         compose.setContent { VxTheme {
             Column(Modifier.width(240.dp).verticalScroll(rememberScrollState())) {
                 ContactCodeReview(current, code, null, false, scan = {}, retry = {}, confirm = {}, save = {})

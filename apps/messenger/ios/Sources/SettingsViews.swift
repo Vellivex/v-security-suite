@@ -125,7 +125,10 @@ import SwiftUI
             Section("Public key log") {
                 Text(model.lockedOut ? "Conflict detected. Delivery is blocked." :
                        model.logSize.map { "Last signed log checked on this phone · \($0) entries" } ?? "No signed checkpoint checked this session.")
-                Text("The client compares the log with saved checkpoints and signed checkpoints from contacts. Some accounts may have no published entry. Independent witnessing is unavailable.")
+                Text("The app compares the log with saved checkpoints and signed checkpoints from contacts.")
+                Text(VxLog.requiresWitness
+                     ? "This build requires a current witness signature and matching public entries for both accounts."
+                     : "Some accounts may have no published entry. This build has no independent witness.")
             }
             Section("Screen privacy") {
                 Text("Messenger hides its content in the app switcher and when iOS reports active capture. An individual screenshot can still be taken. A compromised phone or an external camera can defeat these protections.")

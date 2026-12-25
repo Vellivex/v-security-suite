@@ -13,6 +13,17 @@ import org.json.JSONObject
 
 internal enum class TransparencyProblem { Invalid, Fork, Stale, Unavailable, Busy, Unsupported, Unconfirmed }
 internal enum class TransparencyStatus { Missing, Revoked, Mismatch, Match }
+// Pin an independently operated, verified public witness key at release time.
+// This cannot be changed by a service response or a remote setting.
+internal val RELEASE_WITNESS_PIN: String? = null
+
+internal fun acceptableLogEntry(status: TransparencyStatus, witnessed: Boolean, requireWitness: Boolean): Boolean =
+    when (status) {
+        TransparencyStatus.Match -> !requireWitness || witnessed
+        TransparencyStatus.Missing -> !requireWitness
+        TransparencyStatus.Mismatch, TransparencyStatus.Revoked -> false
+    }
+
 internal class TransparencyFailure(val reason: TransparencyProblem) : Exception()
 
 private const val ORIGIN = "messenger.vellivex.com/keys/v1"

@@ -167,6 +167,7 @@ required=(
     testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
     testContactCheckAndReconfirmationAreSeparate
     testContactComparisonRequiredForSealedDeliveryAndRetry
+    testPinnedWitnessFreshnessIdentityAndCoverage
     testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
     testSwiftInitiatesAndroidReplies
     testAndroidInitiatesSwiftReplies

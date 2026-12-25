@@ -164,6 +164,28 @@ class VGuardReviewTest {
         listOf("network", "wifi", "vpn", "proxy", "dns").forEach { assertEquals(VGuardStatus.UNKNOWN, lost.status(it)) }
     }
 
+    @Test fun legacyLocationCountsFineAndCoarseOnlyOnce() {
+        val grants = VGuardPermissions(legacyLocation = true)
+        grants.inspect("test.one", arrayOf(permission.CAMERA, permission.ACCESS_COARSE_LOCATION, permission.ACCESS_FINE_LOCATION),
+            intArrayOf(grant, grant, grant), false)
+        val rows = grants.findings()
+        assertTrue("location (no separate background grant) 1" in rows.first().detail)
+        assertEquals(VGuardStatus.REVIEW, rows.last().status)
+    }
+
+    @Test fun modernLocationDoesNotEquateForegroundAccessWithBackgroundAccess() {
+        val grants = VGuardPermissions(legacyLocation = false)
+        grants.inspect("test.foreground", arrayOf(permission.CAMERA, permission.ACCESS_FINE_LOCATION),
+            intArrayOf(grant, grant), false)
+        assertTrue("background location 0" in grants.findings().single().detail)
+        grants.inspect("test.background", arrayOf(permission.RECORD_AUDIO, "android.permission.ACCESS_BACKGROUND_LOCATION"),
+            intArrayOf(grant, grant), false)
+        val rows = grants.findings()
+        assertTrue("background location 1" in rows.first().detail)
+        assertTrue("test.background" in rows.last().detail)
+        assertFalse("test.foreground" in rows.last().detail)
+    }
+
     @Test fun declaredPermissionsAreNotCountedAsGrants() {
         val grants = VGuardPermissions()
         grants.inspect("test.one", arrayOf(permission.CAMERA, permission.READ_SMS), intArrayOf(0, grant), false)

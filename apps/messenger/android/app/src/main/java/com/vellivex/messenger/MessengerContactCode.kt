@@ -147,6 +147,12 @@ internal class ComparedContactCodes private constructor(private val records: Map
     // Neither enrolment nor a warning constitutes consent to make a directory request.
     fun permitsDirectoryRefresh(peer: String) = records[peer]?.let { !it.automatic && it.warning == null } == true
 
+    // 'current' must be the result of checking this pair against both current
+    // SDK identities. Never use a cached room label or a server response here.
+    fun explicitlyCompared(peer: String, current: ContactComparison, hold: ContactComparison?,
+        interrupted: Boolean): Boolean =
+        !interrupted && hold == null && current == ContactComparison.Same && permitsDirectoryRefresh(peer)
+
     // A null result means both public keys still need checking. A trusted peer
     // cannot stand in for a verified local session, even with an existing record.
     fun beforeLocalCheck(peer: String, sessionVerified: Boolean, verifiedDirect: Boolean,

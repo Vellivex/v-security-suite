@@ -28,7 +28,7 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def initialize_state(self):
+    def initialize_state(self, delivery=None):
         password = self.root / "smtp"
         password.write_text("synthetic-deploy-token\n")
         password.chmod(0o600)
@@ -36,12 +36,16 @@ class DeploymentTests(unittest.TestCase):
         options = argparse.Namespace(
             domain="chat.example.test", mode="tunnel", smtp_host="smtp.example.test",
             smtp_port=465, smtp_sender=OWNER_EMAIL, smtp_username="synthetic", smtp_password_file=password,
+            delivery_socket=delivery,
         )
         initialize(state, options)
         return state, options
 
     def test_initialization_stays_private_and_invites_the_owner_only(self):
         state, options = self.initialize_state()
+        self.assertNotIn("delivery_socket", Stack(state).meta)
+        self.assertFalse((state / "delivery-run").exists())
+        self.assertFalse((state / "delivery-routes.yaml").exists())
         self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
         private_names = ("smtp-password", "identity-secret", "otp-secret", "invited-emails", "homeserver.yaml")
         for name in private_names:
@@ -78,6 +82,7 @@ class DeploymentTests(unittest.TestCase):
             os.umask(previous)
         for cfg in (production, development):
             self.assertIs(cfg["presence"]["enabled"], False)
+            self.assertEqual(cfg["user_ips_max_age"], "1d")
             self.assertIs(cfg["require_auth_for_profile_requests"], True)
             self.assertIs(cfg["allow_profile_lookup_over_federation"], False)
             self.assertIs(cfg["include_profile_data_on_invite"], False)
@@ -90,6 +95,61 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(proxy.count("header_up " + rule + "\n"), 1)
             self.assertNotIn("-Authorization", proxy)
             self.assertEqual(proxy.count("header_up X-Forwarded-For "), 1)
+
+    def test_optional_sidecar_paths_match_the_real_api_and_keep_contact_routes(self):
+        from vellivex_sealed import Application, SEALED, TRANSPARENCY
+        for mode in ("tunnel", "direct"):
+            plain = proxy_config("chat.example.test", mode)
+            for path in (SEALED, TRANSPARENCY, "sidecar.sock"):
+                self.assertNotIn(path, plain)
+            for selected in ("sealed", "sealed-and-log"):
+                cfg = proxy_config("chat.example.test", mode, delivery=selected)
+                self.assertEqual(cfg[cfg.index("    @matrix path"):], plain[plain.index("    @matrix path"):])
+                self.assertIn("/_synapse/client/vellivex/contacts/resolve ", cfg)
+                self.assertNotIn("header_up -Authorization", cfg)
+                self.assertEqual(cfg.count("reverse_proxy unix//run/vellivex-delivery/sidecar.sock"), 2)
+                self.assertEqual(cfg.count("MissingEdge not header CF-Connecting-IP *"), 2 if mode == "tunnel" else 0)
+                paths = Application(None, None, object() if selected == "sealed-and-log" else None).paths
+                expected = {"Post": ("POST", set(paths)), "Health": ("GET", {SEALED + "health"})}
+                for name, (method, routes) in expected.items():
+                    match = cfg.split(f"@delivery{name} {{\n", 1)[1].split("    }", 1)[0].splitlines()
+                    self.assertEqual(match[0].strip(), "method " + method)
+                    self.assertEqual(match[1].split()[0], "path")
+                    self.assertEqual(set(match[1].split()[1:]), routes)
+                self.assertEqual(cfg.count("header_up -X-Forwarded-For"), 2)
+                self.assertEqual(cfg.count('respond "Not found" 404'), 1)
+        with self.assertRaises(ValueError):
+            proxy_config("chat.example.test", "direct", delivery="http://example.test")
+        with self.assertRaises(ValueError):
+            proxy_config("other.example.org", "direct", delivery="sealed-and-log")
+
+    def test_socket_override_mounts_only_a_private_run_directory_read_only(self):
+        state, _ = self.initialize_state("sealed-and-log")
+        stack = Stack(state)
+        override = state / "delivery-routes.yaml"
+        self.assertEqual(stack.cmd[-2:], ["--file", str(override)])
+        self.assertEqual(stack.meta["delivery_socket"], "sealed-and-log")
+        self.assertIn("transparency/v1/log", private_read(state / "Caddyfile"))
+        self.assertEqual(json.loads(private_read(override)), {"services": {"proxy": {"volumes": [{
+            "type": "bind", "source": "${MESSENGER_STATE:?Run manage.py init}/delivery-run",
+            "target": "/run/vellivex-delivery", "read_only": True, "bind": {"create_host_path": False},
+        }]}}})
+        run = state / "delivery-run"
+        self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(list(run.iterdir()))
+        for name in ("sidecar.sock", "unexpected"):
+            fake = run / name
+            fake.write_text("synthetic")
+            with self.assertRaisesRegex(ValueError, "owner-private"):
+                Stack(state)
+            fake.unlink()
+        (run / "sidecar.sock").symlink_to(state / "Caddyfile")
+        with self.assertRaisesRegex(ValueError, "owner-private"):
+            Stack(state)
+        (run / "sidecar.sock").unlink()
+        override.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "mount configuration"):
+            Stack(state)
 
     def test_signup_mode_changes_only_email_settings_and_preserves_existing_state(self):
         state, _ = self.initialize_state()

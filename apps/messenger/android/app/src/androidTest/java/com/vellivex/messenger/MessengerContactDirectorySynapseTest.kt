@@ -17,6 +17,58 @@ class MessengerContactDirectorySynapseTest {
         is DirectoryResult.Failed -> error("Synthetic contact request failed · $reason")
     }
 
+    @Test fun strictFirstContactCanUseTheManuallyComparedPairWithoutSas() = runBlocking<Unit> {
+        val fixture = localFixture()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val suffix = UUID.randomUUID().toString().take(10)
+        val senderKey = "strict-a-$suffix"
+        val recipientKey = "strict-b-$suffix"
+        val sender = MatrixRepository(context, senderKey)
+        val recipient = MatrixRepository(context, recipientKey)
+        try {
+            for ((client, name) in listOf(sender to senderKey, recipient to recipientKey)) {
+                fixture.signIn(client, "$name@example.test")
+                fixture.createRecoveryFor(client).fill('\u0000')
+                withTimeout(60_000) {
+                    client.state.first { it.recovery == MessengerRecovery.Ready &&
+                        it.connection == MessengerConnection.Synced }
+                }
+                assertTrue(client.setVerifiedOnly(requireNotNull(client.state.value.userId), true))
+            }
+            val room = directRoom(sender, recipient)
+            val from = requireNotNull(sender.state.value.userId)
+            val to = requireNotNull(recipient.state.value.userId)
+            assertTrue(sender.openRoom(room))
+            assertTrue(recipient.openRoom(room))
+            assertFalse(sender.state.value.canSend)
+            assertFalse(sender.sendMessage("Must stay paused $suffix"))
+            val left = checkNotNull(sender.contactCode(from, room, to))
+            val right = checkNotNull(recipient.contactCode(to, room, from))
+            assertEquals(left.display, right.display)
+            assertEquals(ContactCodeResult.Match, left.check(right.qr, left))
+            assertFalse(sender.rememberContactComparison(from, room, to, right))
+            assertFalse(sender.state.value.canSend)
+            assertTrue(sender.rememberContactComparison(from, room, to, left))
+            assertFalse(recipient.state.value.canSend)
+            assertTrue(recipient.rememberContactComparison(to, room, from, right))
+            awaitAutomaticContact(sender, room)
+            awaitAutomaticContact(recipient, room)
+            val text = "Strict first contact $suffix"
+            assertTrue(sender.sendMessage(text))
+            withTimeout(60_000) {
+                recipient.state.first { it.messages.any { row -> row.text == text && row.automaticProtected } }
+            }
+            assertNull(sender.state.value.verification)
+        } finally {
+            sender.close()
+            recipient.close()
+            for (name in listOf(senderKey, recipientKey)) {
+                MessengerSessionStore(context, name).clear()
+                MessengerAlertPreferences(context, name).clearForSignOut()
+            }
+        }
+    }
+
     @Test fun revocationAndRenameInvalidatePendingReviewsAndTheRecipientStillControlsAcceptance() = runBlocking<Unit> {
         val fixture = localFixture()
         val context = InstrumentationRegistry.getInstrumentation().targetContext

@@ -38,6 +38,17 @@ class MessengerTransparencyTest {
         assertEquals(reason, failure.reason)
     }
 
+    @Test fun requiredWitnessCoversEveryParticipant() {
+        for (entry in TransparencyStatus.values()) {
+            for (witnessed in listOf(true, false)) {
+                assertEquals(entry == TransparencyStatus.Match && witnessed,
+                    acceptableLogEntry(entry, witnessed, true))
+                assertEquals(entry == TransparencyStatus.Match || entry == TransparencyStatus.Missing,
+                    acceptableLogEntry(entry, witnessed, false))
+            }
+        }
+    }
+
     @Test fun localReadAndKeyBinding() {
         val blank = local.verify(empty)
         assertEquals(0, blank.size)

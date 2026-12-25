@@ -10,11 +10,14 @@ import android.provider.Settings
  * read. App ops, GrapheneOS scopes and enterprise policy can impose further restrictions.
  * Retain counts and bounded examples only. No installed-app inventory leaves this scan.
  */
-internal class VGuardPermissions {
+internal class VGuardPermissions(private val legacyLocation: Boolean = false) {
+    // Before Android 10, location access had no separate background permission.
+    // Newer permission names are compared as data only on platforms that declare them.
+    private val location = if (legacyLocation) permission.ACCESS_COARSE_LOCATION else "android.permission.ACCESS_BACKGROUND_LOCATION"
     private val grants = linkedMapOf(
         permission.CAMERA to "camera",
         permission.RECORD_AUDIO to "microphone",
-        permission.ACCESS_BACKGROUND_LOCATION to "background location",
+        location to if (legacyLocation) "location (no separate background grant)" else "background location",
         permission.READ_SMS to "SMS",
         permission.READ_CALL_LOG to "call history",
         permission.READ_CONTACTS to "contacts",
@@ -38,8 +41,9 @@ internal class VGuardPermissions {
         if (requested.isNullOrEmpty() || flags == null) return
         val granted = mutableSetOf<String>()
         requested.forEachIndexed { index, name ->
-            if (name in counts && flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED != 0) {
-                granted.add(name)
+            val capability = if (legacyLocation && name == permission.ACCESS_FINE_LOCATION) location else name
+            if (capability in counts && flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED != 0) {
+                granted.add(capability)
             }
         }
         for (name in granted) counts[name] = counts.getValue(name) + 1
@@ -48,7 +52,7 @@ internal class VGuardPermissions {
         // services as suspicious simply because they handle calls and messages.
         if (preinstalled) return
         val canRecord = permission.RECORD_AUDIO in granted || permission.CAMERA in granted
-        val backgroundLocation = permission.ACCESS_BACKGROUND_LOCATION in granted
+        val backgroundLocation = location in granted
         val phoneHistory = permission.READ_CALL_LOG in granted
         val messages = permission.READ_SMS in granted
         if (!(canRecord && (backgroundLocation || phoneHistory || messages) || phoneHistory && messages)) return

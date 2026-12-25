@@ -117,8 +117,8 @@ private fun VerifiedOnlySetting(app: MessengerApplication, owner: String, busy: 
         FilterChip(selected = strict, enabled = !busy, onClick = {
             if (strict) confirmOff = true else save(true)
         }, label = { Text("Require verified contacts") })
-        Text(if (strict) "On for this sign-in. Open each chat and complete Verify contact together. Until then, chat and call invitations may wait. Saving a matching code alone does not unlock sending."
-            else "Off. This phone can accept first keys automatically. Switch on to pause unverified chats, including existing ones, until you complete Verify contact.",
+        Text(if (strict) "On for this sign-in. Use Verify contact, or open Contact security code in the chat menu. Compare all four lines through a trusted channel or scan the other phone in person. Save the match on each phone."
+            else "Off. This phone can accept first keys automatically. Switch on to pause unverified chats, including existing ones, until you verify together or save a matching pair of codes.",
             color = VxMuted, style = MaterialTheme.typography.bodySmall)
         if (confirmOff) {
             Text("Allow automatic first keys again? Queued messages may resume.", color = VxCoral)

@@ -35,6 +35,7 @@ def configure(state: Path, port: int, group_calls=False, conference=None, ultra_
         "report_stats": False,
         # Online activity and pre-join profile disclosure are unnecessary for Messenger.
         "presence": {"enabled": False},
+        "user_ips_max_age": "1d",
         "require_auth_for_profile_requests": True,
         "allow_profile_lookup_over_federation": False,
         "include_profile_data_on_invite": False,

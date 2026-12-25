@@ -2343,7 +2343,8 @@ class MatrixRepository internal constructor(
             for (id in recipients) {
                 val key = encryption.userIdentity(id, false)?.use { identity ->
                     if (if (id == me) identity.isVerified() && !identity.hasVerificationViolation()
-                        else automaticIdentityAccepted(identity, verifiedOnly = chatPrivacy.verifiedOnly)) identity.masterKey() else null
+                        else automaticIdentityAccepted(identity, verifiedOnly =
+                            requireSas(c, encryption, id, identity.masterKey()))) identity.masterKey() else null
                 } ?: return null
                 keys.put(id).put(key)
                 if (room.isGroup) keys.put(room.members.single { it.userId == id }.membershipEvent ?: return null)
@@ -3111,7 +3112,7 @@ class MatrixRepository internal constructor(
                 state.value.userId == owner && state.value.connection == MessengerConnection.Synced &&
                 state.value.verification == null && c.recoveryConfirmed && !c.authRejected)
             val before = sessionStore.keyLog(c.storeId)
-            val log = MessengerTransparency(DIRECTORY_PIN)
+            val log = MessengerTransparency(DIRECTORY_PIN, RELEASE_WITNESS_PIN)
             try {
                 withdrawAccountKey(owner, before?.checkpoint, c.keyLogConflict || before?.conflict == true,
                     read = { log.read(it) },
@@ -3176,7 +3177,7 @@ class MatrixRepository internal constructor(
             sessionStore.saveKeyLog(c.storeId,KeyLogRecord(checkpoint,true))
             fail("Two signed key histories disagree. Sealed texts are paused. Keep this phone signed in for review.")
         }
-        val log = MessengerTransparency(DIRECTORY_PIN)
+        val log = MessengerTransparency(DIRECTORY_PIN, RELEASE_WITNESS_PIN)
         val mine = identity(owner)
         val theirs = identity(peer)
         val current = try {
@@ -3206,6 +3207,8 @@ class MatrixRepository internal constructor(
         if (action in setOf(PrivateAction.Inspect,PrivateAction.Withdraw,PrivateAction.Publish))
             return@operation status()
         if (!compared) fail("Compare both contact codes in person and save the result first.")
+        if (RELEASE_WITNESS_PIN != null && (!both || !current.witnessed))
+            fail("An independent check of both logged keys is required.")
         if (ownStatus!=TransparencyStatus.Match || peerStatus==TransparencyStatus.Mismatch ||
             peerStatus==TransparencyStatus.Revoked || (!both && action!=PrivateAction.Invite))
             fail("Check the logged keys on both phones before exchanging sealed texts.")
@@ -3434,6 +3437,16 @@ class MatrixRepository internal constructor(
             c.comparisonWriteRetryAt = now + 10_000L
         }
     }
+
+    // This only determines whether the extra first-use restriction applies.
+    // Never substitute a code match for the SDK's signature or continuity checks.
+    private fun requireSas(c: Connection, peer: String, comparison: ContactComparison): Boolean =
+        chatPrivacy.verifiedOnly && c.comparisons?.explicitlyCompared(peer, comparison,
+            c.comparisonHolds[peer], c.contactMonitor.interrupted(peer)) != true
+
+    private suspend fun requireSas(c: Connection, encryption: Encryption, peer: String,
+        master: String?): Boolean = chatPrivacy.verifiedOnly &&
+            requireSas(c, peer, contactComparison(c, encryption, peer, master))
 
     private suspend fun contactComparison(c: Connection, encryption: Encryption, peer: String,
         peerKey: String?, verifiedDirect: Boolean = false): ContactComparison {
@@ -4939,10 +4952,10 @@ class MatrixRepository internal constructor(
         val before = sessionStore.keyLog(c.storeId)
         check(before?.conflict != true)
         val now = android.os.SystemClock.elapsedRealtime()
-        c.keyView?.let { if (now < c.keyViewUntil && before?.checkpoint == it.checkpoint) return it }
+        c.keyView?.let { if (RELEASE_WITNESS_PIN == null && now < c.keyViewUntil && before?.checkpoint == it.checkpoint) return it }
         val view = try {
             val fixture = sealedFixtureFor(c)
-            if (fixture == null) MessengerTransparency(DIRECTORY_PIN).read(before?.checkpoint)
+            if (fixture == null) MessengerTransparency(DIRECTORY_PIN, RELEASE_WITNESS_PIN).read(before?.checkpoint)
             else fixture.snapshot(before?.checkpoint)
         }
         catch (problem: TransparencyFailure) {
@@ -4965,14 +4978,16 @@ class MatrixRepository internal constructor(
             for (id in peers + channel.owner) {
                 val master = checkNotNull(enc.userIdentity(id,false)?.use { key ->
                     check(!key.hasVerificationViolation() &&
-                        ((id != channel.owner && !chatPrivacy.verifiedOnly) || key.isVerified()))
+                        (key.isVerified() || (id != channel.owner && automaticIdentityAccepted(key,
+                            verifiedOnly = requireSas(c, enc, id, key.masterKey())))))
                     key.masterKey()
                 })
                 val lookup = sealedFixtureFor(c)?.syntheticLogId(id) ?: id
-                when (view.status(lookup,master)) {
-                    TransparencyStatus.Missing, TransparencyStatus.Match -> Unit
-                    TransparencyStatus.Mismatch, TransparencyStatus.Revoked ->
+                val status = view.status(lookup, master)
+                if (!acceptableLogEntry(status, view.witnessed, RELEASE_WITNESS_PIN != null)) {
+                    if (status == TransparencyStatus.Mismatch || status == TransparencyStatus.Revoked)
                         fail("A logged key changed or was withdrawn. Check the contact codes and key log.")
+                    fail("An independent check of every logged key is required. Sealed delivery is paused.")
                 }
             }
         }
@@ -5645,13 +5660,15 @@ class MatrixRepository internal constructor(
                         (it != null && !it.isVerified() && it.wasPreviouslyVerified())
                     if (changed && state.value.lostVerifiedContact(c.client.userId(), info.id, peer, c.safety.policy.blocked))
                         flagContact(c, peer, ContactComparison.Changed)
-                    val acceptable = automaticIdentityAccepted(it, changed, chatPrivacy.verifiedOnly)
-                    if (acceptable && it?.isVerified() != true) c.firstContacts.add(peer) else c.firstContacts.remove(peer)
-                    val trusted = acceptable &&
-                        info.encryptionState == EncryptionState.ENCRYPTED && info.joinedMembersCount == 2uL &&
+                    val paired = info.encryptionState == EncryptionState.ENCRYPTED && info.joinedMembersCount == 2uL &&
                         info.invitedMembersCount == 0uL && info.activeServiceMembersCount == 0uL
-                    comparison = contactComparison(c, encryption, peer, key, trusted)
-                    Triple(trusted && !comparison.requiresCheck, changed, key?.let(::ContactKeyRevision))
+                    val eligible = automaticIdentityAccepted(it, changed)
+                    comparison = contactComparison(c, encryption, peer, key,
+                        paired && eligible && (!chatPrivacy.verifiedOnly || it?.isVerified() == true))
+                    val acceptable = eligible && (it?.isVerified() == true || !requireSas(c, peer, comparison))
+                    // Keep the native SDK's trust level intact for event shields.
+                    if (acceptable && it?.isVerified() != true) c.firstContacts.add(peer) else c.firstContacts.remove(peer)
+                    Triple(paired && acceptable && !comparison.requiresCheck, changed, key?.let(::ContactKeyRevision))
                 }
             }
         } else null
@@ -5677,7 +5694,7 @@ class MatrixRepository internal constructor(
             encryption.userIdentity(id, false)?.use {
                 val key = it.masterKey()
                 val comparison = contactComparison(c, encryption, id, key)
-                val acceptable = automaticIdentityAccepted(it, verifiedOnly = chatPrivacy.verifiedOnly)
+                val acceptable = automaticIdentityAccepted(it, verifiedOnly = requireSas(c, id, comparison))
                 if (acceptable && !it.isVerified()) c.firstContacts.add(id) else c.firstContacts.remove(id)
                 if (!key.isNullOrBlank() && acceptable && !comparison.requiresCheck)
                     ContactKeyRevision(key) else null

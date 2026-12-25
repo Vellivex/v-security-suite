@@ -83,6 +83,67 @@ final class TrustTests: XCTestCase {
         XCTAssertThrowsError(try VxLog(response:fork,previous:before.checkpoint,signingKey:key))
         XCTAssertThrowsError(try VxLog(response:a,previous:nil))
     }
+    func testPinnedWitnessFreshnessIdentityAndCoverage() throws {
+        let service = "messenger.vellivex.com/keys/v1"
+        let name = "independent.example.test/log-reader"
+        let signer = Curve25519.Signing.PrivateKey()
+        let witness = Curve25519.Signing.PrivateKey()
+        let attacker = Curve25519.Signing.PrivateKey()
+        let now: Int64 = 1_900_000_000
+        let operatorKey = Data([1]) + signer.publicKey.rawRepresentation
+        func label(_ value: String, _ key: Data) -> Data {
+            Data(hash(Data((value+"\n").utf8)+key).prefix(4))
+        }
+        func pin(_ identity: String, _ publicKey: Data) -> String {
+            let key = Data([4])+publicKey
+            let digest = label(identity,key).map { String(format:"%02x",$0) }.joined()
+            return identity+"+"+digest+"+"+key.base64EncodedString()
+        }
+        let expected = pin(name,witness.publicKey.rawRepresentation)
+        let owner = "@vx_"+String(repeating:"b",count:32)+":messenger.vellivex.com"
+        let master = Data(repeating:55,count:32)
+        let id = hash(Data("Vellivex/Account/v1\0".utf8)+Data(owner.utf8))
+        let leaf = Data([1])+id+hash(Data("Vellivex/Master/v1\0".utf8)+id+master)
+        let root = hash(Data([0])+leaf).base64EncodedString()
+        let body = service+"\n1\n"+root+"\n"
+        let operatorSignature = try signer.signature(for:Data(body.utf8))
+        let operatorNote = body+"\n— "+service+" "+(label(service,operatorKey)+operatorSignature).base64EncodedString()+"\n"
+        func receipt(_ seconds: Int64, key: Curve25519.Signing.PrivateKey? = nil) throws -> String {
+            let signed = Data(("cosignature/v1\ntime "+String(seconds)+"\n"+body).utf8)
+            var bytes = label(name,Data([4])+witness.publicKey.rawRepresentation)
+            bytes += withUnsafeBytes(of:seconds.bigEndian) { Data($0) }
+            let signature = try (key ?? witness).signature(for:signed)
+            bytes.append(signature)
+            return "— "+name+" "+bytes.base64EncodedString()+"\n"
+        }
+        func read(_ extra: String, trust: String?) throws -> VxLog {
+            let response = try vxData(["checkpoint":operatorNote+extra,"leaves":leaf.base64EncodedString()])
+            return try VxLog(response:response,previous:operatorNote,signingKey:operatorKey,witnessPin:trust,now:now)
+        }
+        let approved = try receipt(now)
+        let live = try read(approved,trust:expected)
+        XCTAssertTrue(live.witnessed)
+        XCTAssertTrue(live.current(at:now+86_400))
+        XCTAssertFalse(live.current(at:now+86_401))
+        XCTAssertNoThrow(try live.requireCurrent(owner,master:master.base64EncodedString()))
+        let missing = "@vx_"+String(repeating:"d",count:32)+":messenger.vellivex.com"
+        XCTAssertThrowsError(try live.requireCurrent(missing,master:master.base64EncodedString()))
+        let alpha = try read(approved,trust:nil)
+        XCTAssertFalse(alpha.witnessed)
+        XCTAssertNoThrow(try alpha.requireCurrent(missing,master:master.base64EncodedString()))
+        XCTAssertNoThrow(try read(receipt(now-86_400),trust:expected))
+        XCTAssertNoThrow(try read(receipt(now+300),trust:expected))
+        XCTAssertThrowsError(try read(receipt(now-86_401),trust:expected))
+        XCTAssertThrowsError(try read(receipt(now+301),trust:expected))
+        XCTAssertThrowsError(try read(receipt(0),trust:expected))
+        XCTAssertThrowsError(try read("",trust:expected))
+        XCTAssertThrowsError(try read(approved+approved,trust:expected))
+        XCTAssertThrowsError(try read(receipt(now,key:attacker),trust:expected))
+        XCTAssertThrowsError(try read(approved,trust:pin(name,attacker.publicKey.rawRepresentation)))
+        XCTAssertThrowsError(try read(approved,trust:pin(name,signer.publicKey.rawRepresentation)))
+        XCTAssertThrowsError(try read(approved,trust:pin(service,witness.publicKey.rawRepresentation)))
+        XCTAssertThrowsError(try read(approved,trust:""))
+    }
     func testHardenedPassCannotMoveAccountsOrOutliveExpiry() throws {
         let issuer = P256.Signing.PrivateKey(), user = "@user:fixture.test"
         let claims = Data("vellivex-messenger-hardened\n\(user)\n100\n200".utf8)

@@ -110,6 +110,7 @@ def config_for(domain: str, postgres_password: str, smtp_host: str, smtp_sender:
         "report_stats": False,
         # Online activity and pre-join profile disclosure are unnecessary for Messenger.
         "presence": {"enabled": False},
+        "user_ips_max_age": "1d",
         "require_auth_for_profile_requests": True,
         "allow_profile_lookup_over_federation": False,
         "include_profile_data_on_invite": False,
@@ -158,7 +159,52 @@ def config_for(domain: str, postgres_password: str, smtp_host: str, smtp_sender:
     }
 
 
-def proxy_config(domain: str, mode: str) -> str:
+DELIVERY_MODES = ("sealed", "sealed-and-log")
+DELIVERY_MOUNT = "/run/vellivex-delivery"
+
+
+def delivery_mount() -> dict:
+    # Mount only the socket directory. A bind mount of the socket itself would
+    # lose the listener on a sidecar restart. No port or second network needed.
+    return {"services": {"proxy": {"volumes": [{
+        "type": "bind", "source": "${MESSENGER_STATE:?Run manage.py init}/delivery-run",
+        "target": DELIVERY_MOUNT, "read_only": True, "bind": {"create_host_path": False},
+    }]}}}
+
+
+def delivery_routes(domain: str, mode: str, delivery: str | None) -> list[str]:
+    if delivery is None:
+        return []
+    if delivery not in DELIVERY_MODES or mode not in ("direct", "tunnel"):
+        raise ValueError("Invalid private delivery routing policy")
+    prefix = "/_synapse/client/vellivex/"
+    post = [prefix + "sealed/v1/" + op for op in ("provision", "send", "poll", "ack", "revoke")]
+    if delivery == "sealed-and-log":
+        # Keep this in step with vellivex_transparency.origin. A custom Matrix
+        # server cannot claim the Vellivex public log identity.
+        if domain != "messenger.vellivex.com" and not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,70}\.test", domain):
+            raise ValueError("No key directory identity for this server")
+        post.extend(prefix + "transparency/v1/" + op for op in ("log", "publish", "revoke"))
+    routes = []
+    for name, method, paths in (("deliveryPost", "POST", post),
+                                ("deliveryHealth", "GET", [prefix + "sealed/v1/health"])):
+        routes.extend([f"    @{name} {{", f"        method {method}",
+                       "        path " + " ".join(paths), "    }", f"    handle @{name} {{"])
+        if mode == "tunnel":
+            routes.extend([f"        @{name}MissingEdge not header CF-Connecting-IP *",
+                           f'        respond @{name}MissingEdge "Forbidden" 403'])
+        # Keep Authorization intact. The sidecar requires it on recipient and
+        # publication operations and rejects it for anonymous send/log requests.
+        routes.extend([f"        reverse_proxy unix/{DELIVERY_MOUNT}/sidecar.sock {{",
+                       "            header_up User-Agent Vellivex-Messenger"])
+        for header in ("Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP",
+                       "True-Client-IP", "CF-IPCountry", "Referer", "Sec-CH-*"):
+            routes.append("            header_up -" + header)
+        routes.extend(["        }", "    }"])
+    return routes
+
+
+def proxy_config(domain: str, mode: str, *, delivery: str | None = None) -> str:
     if mode == "tunnel":
         address = "http://" + domain
         guard = ["        @unknownEdge not header CF-Connecting-IP *",
@@ -172,6 +218,7 @@ def proxy_config(domain: str, mode: str) -> str:
         "{", "    admin off", "    email " + OWNER_EMAIL, "}", "",
         address + " {",
         '    header Strict-Transport-Security "max-age=31536000"',
+        *delivery_routes(domain, mode, delivery),
         "    @matrix path /_matrix/client/* /_matrix/media/* /_synapse/client/vellivex/email/request /_synapse/client/vellivex/email/verify "
         "/_synapse/client/vellivex/devices/request /_synapse/client/vellivex/devices/confirm "
         "/_synapse/client/vellivex/contacts/self /_synapse/client/vellivex/contacts/username "
@@ -212,6 +259,8 @@ def initialize(state: Path, options) -> None:
     domain = options.domain.lower()
     if not HOSTNAME.fullmatch(domain):
         raise ValueError("Provide a dedicated fully qualified domain")
+    delivery = getattr(options, "delivery_socket", None)
+    proxy = proxy_config(domain, options.mode, delivery=delivery)
     if not HOSTNAME.fullmatch(options.smtp_host.lower()) or not 1 <= options.smtp_port <= 65535:
         raise ValueError("Provide a valid SMTPS hostname and port")
     smtp_password = private_read(options.smtp_password_file)
@@ -241,10 +290,14 @@ def initialize(state: Path, options) -> None:
         options.smtp_port, macaroon_secret,
     ))
     write_config(data / "logging.yaml", logging_config())
-    atomic_write(state / "Caddyfile", proxy_config(domain, options.mode))
-    write_config(state / "deployment.json", {"format": FORMAT, "domain": domain, "mode": options.mode,
-                                             "uid": os.getuid(), "gid": os.getgid(),
-                                             "project": project_name(state)})
+    atomic_write(state / "Caddyfile", proxy)
+    metadata = {"format": FORMAT, "domain": domain, "mode": options.mode,
+                "uid": os.getuid(), "gid": os.getgid(), "project": project_name(state)}
+    if delivery is not None:
+        metadata["delivery_socket"] = delivery
+        private_directory(state / "delivery-run")
+        write_config(state / "delivery-routes.yaml", delivery_mount())
+    write_config(state / "deployment.json", metadata)
     print(f"Initialized private beta configuration for {domain} in {state}")
 
 
@@ -265,6 +318,22 @@ class Stack:
             "--file", str(BUNDLE / "compose.yaml"),
             "--file", str(BUNDLE / f"compose.{self.meta['mode']}.yaml"),
         ]
+        if "delivery_socket" in self.meta:
+            if self.meta["delivery_socket"] not in DELIVERY_MODES:
+                raise ValueError("Invalid sidecar mode")
+            run = state / "delivery-run"
+            check_private(run.lstat(), stat.S_ISDIR, run)
+            if run.resolve() != run:
+                raise ValueError("Unsafe sidecar directory")
+            for item in run.iterdir():
+                info = item.lstat()
+                if (item.name != "sidecar.sock" or not stat.S_ISSOCK(info.st_mode) or
+                        stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid() or info.st_nlink != 1):
+                    raise ValueError("Only the owner-private sidecar socket may be mounted")
+            override = state / "delivery-routes.yaml"
+            if private_read(override, strip=False) != json.dumps(delivery_mount(), indent=2) + "\n":
+                raise ValueError("Unexpected sidecar mount configuration")
+            self.cmd.extend(["--file", str(override)])
         self.env = dict(os.environ, MESSENGER_STATE=str(state),
                         MESSENGER_UID=str(self.meta["uid"]), MESSENGER_GID=str(self.meta["gid"]))
 
@@ -730,6 +799,8 @@ def main() -> int:
     initial = commands.add_parser("init")
     initial.add_argument("--domain", default="messenger.vellivex.com")
     initial.add_argument("--mode", choices=["tunnel", "direct"], default="tunnel")
+    initial.add_argument("--delivery-socket", choices=DELIVERY_MODES,
+                         help="Route explicitly selected API paths to a separately managed local Unix socket")
     initial.add_argument("--smtp-host", required=True)
     initial.add_argument("--smtp-port", default=465, type=int)
     initial.add_argument("--smtp-username", required=True)

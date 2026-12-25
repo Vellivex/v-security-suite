@@ -275,7 +275,7 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
             Text("To confirm this person’s identity, choose Verify contact in the chat menu.",
                 style = MaterialTheme.typography.bodyMedium)
         if (!room.peerVerified)
-            Text("Use Verify contact before sending. Comparing these codes alone cannot approve a contact.",
+            Text("Use Verify contact, or compare and save this exact pair of codes through a trusted channel. A saved match can satisfy Require verified contacts. Device and key warnings still pause sending.",
                 color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
     }
     val message = when (status) {
@@ -338,7 +338,7 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
         Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
         Button(onClick = scan, modifier = Modifier.fillMaxWidth()) { Text("Scan their code") }
     }
-    Text("This compares the two account keys. It never changes who you trust.",
+    Text("Only save a match you checked outside this chat. It can allow sending but does not mark the account as verified by the Matrix SDK.",
         style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = retry) { Text("Check again") }
 }

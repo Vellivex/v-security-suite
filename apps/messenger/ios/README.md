@@ -21,7 +21,9 @@ Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs J
 
 ## Contact and device protections
 
-This iPhone build requires an explicit comparison before personal messages, files, mail collection, delivery retries and calls. Invitation and encrypted setup traffic still reaches the service. Tap **Compare contact codes** and check every character with the other person, in person or over a separate trusted channel. Never confirm a mismatch. The app checks the signed device directory and refreshes the operator's log when saving. The log can lack an entry and still has no independent witness.
+This iPhone build requires an explicit comparison before personal messages, files, mail collection, delivery retries and calls. Invitation and encrypted setup traffic still reaches the service. Tap **Compare contact codes** and check every character with the other person, in person or over a separate trusted channel. Never confirm a mismatch. The app checks the signed device directory and refreshes the operator's log when saving. This default alpha accepts an absent entry with manual comparison. It has no independent witness.
+
+A separate reviewed build can enforce C2SP checkpoint cosignatures. The operator key stays pinned. Provision the separately authenticated witness's public vkey in `VxLog.releaseWitnessPin` at build time after confirming its identity and independence. A configured build requires both accounts to have matching entries and a checkpoint signed by the operator and the witness. It rejects receipts older than 24 hours or more than 5 minutes in the future. Historical checkpoints can predate witness enrolment. The log service cannot supply or change this trust setting. The built-in tests use temporary synthetic signers only. No live witness has been provisioned.
 
 The account record uses the iPhone Keychain with device-only access while unlocked. Messenger checks the access class when it reads the record. A phone passcode is important. This setting cannot protect content on a compromised or unlocked device. The release build disables Xcode testability.
 

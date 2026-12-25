@@ -8,9 +8,24 @@ The optional [monthly call budgets](CALL-MONTHS.md) cover the existing Stockholm
 
 ## Metadata defaults
 
-New instances and the isolated test homeserver disable presence tracking, require signed-in requests for profiles, disable federated profile lookups and omit an invitee’s profile details from invitations. The generated proxy passes a common Messenger user agent to Synapse and removes the referrer and client hints. The edge can still see original request headers. The service still processes routing information, source addresses, event timing and abuse limits.
+New instances and the isolated test homeserver disable presence tracking, require signed-in requests for profiles, disable federated profile lookups and omit an invitee’s profile details from invitations. Synapse is configured to prune IP history after one day. This policy applies to the user IP history table. Last-seen device records, backups, the network edge and abuse controls have separate lifetimes. Existing servers retain their configuration. The generated proxy passes a common Messenger user agent to Synapse and removes the referrer and client hints. The edge can still see original request headers. The service still processes routing information, source addresses, event timing and abuse limits.
 
 These defaults do not modify a running host or historical records. Review existing settings against the generated config in an isolated environment. Preserve extra routes, account controls and caller limits. Test sign-in, invitations and calls with disposable accounts and verify an encrypted backup before any production change.
+
+## Optional delivery socket and public log
+
+The default proxy has no private delivery or key directory routes. For a new, isolated deployment with a separately managed [delivery sidecar](../SEALED-DELIVERY.md), add one of these options to `init`.
+
+- `--delivery-socket sealed` routes the health check and five mailbox operations.
+- `--delivery-socket sealed-and-log` also routes the public log read and authenticated publish and revoke operations. The directory supports the configured Messenger name and reserved test domains only.
+
+The generated Compose override mounts only the private `delivery-run` directory into Caddy, read-only. The proxy has no sidecar TCP endpoint. Caddy exposes the selected API paths through its usual HTTPS ingress. The tunnel still checks its trusted edge header. Contact lookups and Matrix authentication continue through Synapse.
+
+Run the sidecar as the deployment owner, with read-only code and a separate private data directory outside the socket mount. Its process must share the Synapse network namespace to reach the homeserver at loopback port 8008. A host process and an ordinary sibling container have different loopbacks. Mount the same `delivery-run` directory read-write for the sidecar alone and pass `--unix-socket /run/vellivex-delivery/sidecar.sock` inside that container. Use the corresponding server name and pass `--directory` only for the log mode. The directory must have mode 0700 and contain only the owner’s mode 0600 socket while running.
+
+This option does not start a sidecar, create signing keys, replace existing state or enrol an external witness. Existing services need their previously verified keys, history and a separately tested sidecar backup. The standard Matrix backup omits the sidecar. Never put a database, key or backup in the socket directory. Coordinate sidecar restarts with Synapse namespace changes.
+
+Validate Caddy and Compose against a staging copy before exposing the proxy. Check a disposable account pair, session revocation, a lost socket, anonymous log reads and the pinned public key. With no listener, the selected API requests fail without falling back to a Matrix room. Leave these options off until the local service and backup procedure have been independently checked.
 
 ## Install the private instance
 

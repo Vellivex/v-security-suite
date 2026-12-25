@@ -67,7 +67,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     // mutate the process copy. Keep requiring verification until explicitly saved.
     @Volatile private var verificationWriteFailed = false
     val verifiedOnly: Boolean get() = verificationWriteFailed || try {
-        store.getBoolean("require_verified_contacts", false)
+        store.getBoolean("require_verified_contacts", BuildConfig.APPLICATION_ID == "com.vellivex.messenger")
     } catch (_: Exception) { true }
 
     @Synchronized fun setVerifiedOnly(value: Boolean): Boolean {
