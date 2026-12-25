@@ -137,6 +137,53 @@ enum CallPage {
         typeof RTCRtpScriptTransform === 'function' && typeof RTCPeerConnection === 'function' &&
         'transform' in RTCRtpSender.prototype && 'transform' in RTCRtpReceiver.prototype &&
         typeof RTCRtpTransceiver.prototype.setCodecPreferences === 'function' && !!crypto.subtle;
+      // Confirm that the WebKit worker can receive a non-extractable
+      // CryptoKey before signalling or handing off actual media keys.
+      // Use a disposable key, without deriving data or requesting media.
+      let cancelProbe;
+      window.vxProbeWorker = async budget => {
+        if (closed || document.hidden || cancelProbe || !window.vxSupported() ||
+            !Number.isFinite(budget) || budget <= 0 || budget > 45000) return false;
+        const until = performance.now() + budget;
+        const code = `self.onmessage = ({data}) => {
+          self.postMessage(data instanceof CryptoKey && data.type === 'secret' &&
+            data.extractable === false && data.algorithm.name === 'HKDF' &&
+            data.usages.length === 2 && data.usages.includes('deriveBits') &&
+            data.usages.includes('deriveKey'));
+        };`;
+        const valid = () => !closed && !document.hidden && performance.now() < until;
+        return new Promise(resolve => {
+          let url, worker, expired, settled = false;
+          const finish = ok => {
+            if (settled) return;
+            settled = true;
+            cancelProbe = undefined;
+            clearTimeout(expired);
+            try { worker?.terminate(); }
+            finally {
+              if (url) URL.revokeObjectURL(url);
+              resolve(ok === true && valid());
+            }
+          };
+          cancelProbe = () => finish(false);
+          expired = setTimeout(cancelProbe, budget);
+          try {
+            url = URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
+            worker = new Worker(url, {type:'module',name:'call-readiness'});
+            worker.onerror = worker.onmessageerror = cancelProbe;
+            worker.onmessage = event => finish(event.data);
+            const bytes = crypto.getRandomValues(new Uint8Array(32));
+            let imported;
+            try {
+              imported = crypto.subtle.importKey('raw',bytes,'HKDF',false,['deriveBits','deriveKey']);
+            } finally { bytes.fill(0); }
+            imported.then(key => {
+              if (settled || !valid()) return finish(false);
+              worker.postMessage(key);
+            }).catch(() => finish(false));
+          } catch { finish(false); }
+        });
+      };
       window.MessengerCall = Object.freeze({
         ready:()=>post('ready'), status:v=>post('status',v), send:v=>post('send',v),
         failure:v=>post('failure',v), voiceChanged:v=>post('voice',v),
@@ -158,6 +205,7 @@ enum CallPage {
       window.vxClose = () => {
         if (closed) return;
         closed=true;
+        cancelProbe?.();
         window.callStop?.();
         if (recorder?.state === 'recording') recorder.stop();
         audio?.pause();

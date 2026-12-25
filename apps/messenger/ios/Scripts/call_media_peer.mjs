@@ -218,6 +218,59 @@ async function render() {
 async function checkWorkerDeadlines(document) {
   const {runInNewContext} = await import('node:vm');
   const {webcrypto} = await import('node:crypto');
+  const bridge = [...document.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)]
+    .map(x => x[1]).find(x=>x.includes('window.vxProbeWorker ='));
+  assert.ok(bridge);
+  for (const mode of ['ok','hidden','overBudget','timeout','late','workerError','messageError','clone','closed','wrong','malformed','reentry']) {
+    let now=0, alarm, worker, ended=0, revoked=0, posted=0;
+    const window={};
+    const runtime = {
+      window, crypto:webcrypto, Blob, performance:{now:()=>now},
+      document:{hidden:mode==='hidden', addEventListener(){}, getElementById:()=>({})},
+      URL:{createObjectURL:()=>'blob:test',revokeObjectURL:()=>revoked++},
+      setTimeout(fn,delay) { alarm={fn,due:now+delay}; return alarm; },
+      clearTimeout(handle) { if (handle===alarm) alarm=null; },
+      Worker:class {
+        constructor() { worker=this; }
+        postMessage(key) {
+          assert.equal(key.type,'secret');
+          assert.equal(key.extractable,false);
+          assert.equal(key.algorithm.name,'HKDF');
+          posted++;
+          if (mode==='clone') throw Error();
+        }
+        terminate() { ended++; }
+      }
+    };
+    runInNewContext(bridge,runtime);
+    window.vxSupported=()=>true;
+    const result=window.vxProbeWorker(mode==='overBudget'?45001:100);
+    if (mode==='overBudget'||mode==='hidden') {
+      assert.equal(await result,false);
+      assert.equal(worker,undefined);
+      continue;
+    }
+    if (mode==='reentry') assert.equal(await window.vxProbeWorker(100),false);
+    if (mode==='closed') window.vxClose();
+    else {
+      for (let n=0;n<100 && !posted;n++) await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(posted,1);
+      if (mode==='timeout') alarm.fn();
+      else if (mode==='workerError') worker.onerror();
+      else if (mode==='messageError') worker.onmessageerror();
+      else if (mode!=='clone') {
+        if (mode==='late') now=alarm.due;
+        worker.onmessage({data:mode==='wrong'?false:mode==='malformed'?'yes':true});
+      }
+    }
+    assert.equal(await result,mode==='ok'||mode==='reentry');
+    assert.equal(ended,1);
+    assert.equal(revoked,1);
+    assert.equal(alarm,null);
+    worker.onmessage({data:true});
+    assert.equal(ended,1);
+  }
+  console.log('PASS twelve worker readiness, closure and rejection checks');
   const scripts = [...document.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)]
     .map(x => x[1]).filter(x => x.includes('window.VellivexMedia = async'));
   assert.equal(scripts.length,1);
@@ -343,6 +396,10 @@ async function checkMedia() {
       }
       const swift=codec(false);
       try {
+        assert.ok(await call.evaluate(async () => {
+          const ok = await window.vxProbeWorker(12000);
+          return ok && window.vxLocalOnly() && !window.info.signals.length;
+        }));
         const outbound = caller ? await swift.start({caller,video}) : null;
         const response = await invoke({op:'start',caller:!caller,video,invite:outbound?.invite});
         const {keys} = outbound ?? await swift.start({caller,video,invite:response.invite});

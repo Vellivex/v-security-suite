@@ -8,6 +8,7 @@ import WebKit
     let view: WKWebView
     private var live = true
     private var loaded = false
+    private var workerReady = false
     private var navigated = false
     private var pendingHTML: String?
     private var navigation = "waitingForWindow"
@@ -134,10 +135,19 @@ import WebKit
             }
             if loaded && view.window != nil {
                 if !preview {
-                    let supported = try await view.evaluateJavaScript("window.vxSupported()")
-                    guard supported as? Bool == true else { throw CallFailure.unsupported }
+                    // The cold worker check shares the page startup deadline.
+                    // It receives no call key, request for capture or network data.
+                    let remaining = ContinuousClock.now.duration(to: deadline).components
+                    let ms = Double(remaining.seconds) * 1000 + Double(remaining.attoseconds) / 1e15
+                    guard ms > 0 else { throw CallFailure.unsupported }
+                    let ready = try await view.callAsyncJavaScript(
+                        "return await window.vxProbeWorker(budget)",
+                        arguments: ["budget": ms], in: nil, contentWorld: .page)
                     try Task.checkCancellation()
-                    guard live, authorized(), view.window != nil else { throw CallFailure.denied }
+                    guard live, authorized(), view.window != nil, UIApplication.shared.applicationState == .active,
+                          !UIScreen.main.isCaptured else { throw CallFailure.denied }
+                    guard ready as? Bool == true, ContinuousClock.now < deadline else { throw CallFailure.unsupported }
+                    workerReady = true
                 }
                 return
             }
@@ -159,6 +169,7 @@ import WebKit
               !UIScreen.main.isCaptured else { throw CallFailure.denied }
         // One data argument preserves booleans and nulls across the WebKit
         // bridge. In particular, relay-only must never become a numeric flag.
+        if command == .start && !workerReady { throw CallFailure.unsupported }
         let payload = try Self.argumentData(arguments)
         let body = """
         const values = JSON.parse(payload)
@@ -183,6 +194,7 @@ import WebKit
     func stop() {
         guard live else { return }
         live = false
+        workerReady = false
         pendingHTML = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "vxCall")
         view.setMicrophoneCaptureState(.none, completionHandler: nil)

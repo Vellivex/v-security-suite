@@ -94,11 +94,22 @@ final class CallMediaPeerTests: XCTestCase {
         seen.has('audio'), seen.has('video'), seen.has('sendTransform'),
         seen.has('receiveTransform'), seen.has('local'), seen.has('remote'),
         seen.has('candidate'), seen.has('pair'), seen.has('track'), fixtureReady(),
-        seen.has('sendKey'), seen.has('receiveKey')
+        seen.has('sendKey'), seen.has('receiveKey'), seen.has('sentKeys'), seen.has('cloneError')
       ];
       window.Worker = new Proxy(window.Worker, {construct(target,args) {
         const worker = Reflect.construct(target,args);
         seen.add('worker');
+        const deliver = worker.postMessage.bind(worker);
+        worker.postMessage = (packet,...args) => {
+          try {
+            const result = deliver(packet,...args);
+            if (packet?.kind === 'setKey') seen.add('sentKeys');
+            return result;
+          } catch (error) {
+            seen.add('cloneError');
+            throw error;
+          }
+        };
         worker.addEventListener('error', () => seen.add('workerError'));
         worker.addEventListener('messageerror', () => seen.add('workerMessageError'));
         worker.addEventListener('message', event => {
@@ -268,7 +279,7 @@ final class CallMediaPeerTests: XCTestCase {
 
     @MainActor private func progress(_ browser: CallBrowser) async -> String {
         let labels = ["wk","in","en","wkErr","msgErr","keyErr","cap","src",
-                      "new","pc","a","v","tx","rx","loc","rem","ice","pair","track","fixture","keyTx","keyRx"]
+                      "new","pc","a","v","tx","rx","loc","rem","ice","pair","track","fixture","keyTx","keyRx","sentKeys","cloneError"]
         guard let output = try? await browser.view.evaluateJavaScript("window.vxProgress()"),
               let flags = output as? [Bool], flags.count == labels.count else { return browser.startupState }
         return "seen=" + labels.indices.filter { flags[$0] }.map { labels[$0] }.joined(separator: ",")
