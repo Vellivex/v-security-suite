@@ -1,0 +1,51 @@
+name: VGuard signed list freshness
+on:
+  schedule:
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+  push:
+    branches:
+      - docs/messenger-alpha57-download
+permissions: {}
+jobs:
+  review:
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - name: Verify public reference and check for a new Echap source
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        curl --fail --silent --show-error --retry 2 --max-time 30 --max-filesize 262144 --proto '=https'           'https://raw.githubusercontent.com/Vellivex/v-security-suite/data/vguard-indicators/apps/messenger/docs/vguard-indicators-v1.txt' -o list.txt
+        curl --fail --silent --show-error --retry 2 --max-time 30 --max-filesize 65536 --proto '=https'           'https://api.github.com/repos/AssoEchap/stalkerware-indicators/commits?path=ioc.yaml&per_page=1' -o source.json
+        python3 -I -B - <<'PYTHON'
+        import base64, datetime, hashlib, json, pathlib, re, subprocess
+        def require(valid, message):
+            if not valid:
+                raise SystemExit(message)
+        data = pathlib.Path('list.txt').read_bytes()
+        head, body = data.split(b'\n', 1)
+        require(head.startswith(b'VGUARD1 ') and len(head) <= 108, 'Unrecognised VGuard header')
+        key = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+5ImlJFOhOLJo7ATzfx3zNlABF4IqzrIKo/KYxnPeBOtFC90gMQxry8gsAhxedoHF7TGITcr+YYebSREMwtcZA=='
+        pathlib.Path('public.der').write_bytes(base64.b64decode(key, validate=True))
+        pathlib.Path('signature.der').write_bytes(base64.b64decode(head[8:], validate=True))
+        subprocess.run(['openssl', 'dgst', '-sha256', '-keyform', 'DER', '-verify', 'public.der',
+                        '-signature', 'signature.der'], input=body, check=True)
+        fields = body.split(b'\n', 1)[0].decode('ascii').split(' ')
+        require(len(fields) == 6 and fields[0] == 'VELLIVEX-VGUARD-1', 'Invalid signed header')
+        serial = int(fields[1])
+        require(2026122501 <= serial <= 9999999999, 'Unexpected list revision')
+        if serial == 2026122501:
+            require(hashlib.sha256(body).hexdigest() == '41fb11ab2c71a273d8fa6a385b79d9cfc6f39a87e2382a8fc75734d92046a210',
+                    'Initial public list does not match the packaged list')
+        issued, expires, observed = map(datetime.date.fromisoformat, fields[2:5])
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        require(observed <= issued <= today < expires <= issued + datetime.timedelta(days=90), 'Check list validity')
+        source = json.loads(pathlib.Path('source.json').read_bytes())[0]['sha']
+        require(re.fullmatch('[a-f0-9]{40}', source), 'Unexpected upstream revision')
+        print('Verified list', serial, 'valid until', expires, 'UTC')
+        require(source == fields[5], 'Review the changed Echap metadata before signing the next list offline')
+        require((expires-today).days > 21, 'Review source and sign a new version within the next three weeks')
+        PYTHON
