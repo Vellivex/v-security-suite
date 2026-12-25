@@ -19,5 +19,22 @@ jobs:
           git fetch -q --no-tags origin "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Build Messenger and the offline keyboard, run XCTest and launch
-        run: bash apps/messenger/ios/Scripts/ci.sh
+
+      - name: Verify pinned inputs and generate the project
+        timeout-minutes: 7
+        run: bash apps/messenger/ios/Scripts/ci.sh prepare
+      - name: Compile Messenger, keyboard and iPhone tests
+        id: simulator
+        timeout-minutes: 10
+        run: bash apps/messenger/ios/Scripts/ci.sh build
+      - name: Check Android, Chromium and disposable server peers
+        timeout-minutes: 12
+        run: bash apps/messenger/ios/Scripts/ci.sh peers
+      - name: Run XCTest cross-platform exchanges and verify first launch
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        timeout-minutes: 14
+        run: bash apps/messenger/ios/Scripts/ci.sh test
+      - name: Verify the unsigned arm64 iPhone application
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        timeout-minutes: 10
+        run: bash apps/messenger/ios/Scripts/device.sh
