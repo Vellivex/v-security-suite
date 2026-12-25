@@ -280,6 +280,7 @@ private fun VGuardReviewPane(
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
+        VGuardMaximumControl(userId, !busy && !checkingList && !watching)
         if (watchStart != null || history.events.isNotEmpty()) {
             Column(Modifier.fillMaxWidth().background(VxPanel, RoundedCornerShape(18.dp)).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {

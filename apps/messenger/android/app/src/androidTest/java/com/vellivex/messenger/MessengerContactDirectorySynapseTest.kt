@@ -53,6 +53,19 @@ class MessengerContactDirectorySynapseTest {
             assertTrue(recipient.rememberContactComparison(to, room, from, right))
             awaitAutomaticContact(sender, room)
             awaitAutomaticContact(recipient, room)
+            // Both snapshots must preserve SDK first-use status even when the exact
+            // pair satisfies ordinary strict mode. Maximum Protection still blocks it.
+            for ((client, owner) in listOf(sender to from, recipient to to)) {
+                val current = checkNotNull(client.state.value.selectedRoom)
+                assertEquals(room, current.id)
+                assertEquals(ContactComparison.Same, current.contactComparison)
+                assertFalse(current.automaticContactCheck)
+                assertTrue(current.firstContact)
+                assertTrue(client.state.value.canSend)
+                assertNull(MaximumDelivery.Regular.block(owner, current))
+                assertEquals(MAXIMUM_CONTACT_BLOCK, MaximumDelivery.VerifiedOnly.block(owner, current))
+                assertEquals(MAXIMUM_PAUSE, MaximumDelivery.Suspended.block(owner, current))
+            }
             val text = "Strict first contact $suffix"
             assertTrue(sender.sendMessage(text))
             withTimeout(60_000) {

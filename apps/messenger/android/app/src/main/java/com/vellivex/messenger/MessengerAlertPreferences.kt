@@ -66,11 +66,12 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     // This device preference is cleared on sign-out. A failed commit can still
     // mutate the process copy. Keep requiring verification until explicitly saved.
     @Volatile private var verificationWriteFailed = false
-    val verifiedOnly: Boolean get() = verificationWriteFailed || try {
+    val verifiedOnly: Boolean get() = maximum || verificationWriteFailed || try {
         store.getBoolean("require_verified_contacts", BuildConfig.APPLICATION_ID == "com.vellivex.messenger")
     } catch (_: Exception) { true }
 
     @Synchronized fun setVerifiedOnly(value: Boolean): Boolean {
+        if (!value && maximum) return false
         verificationWriteFailed = try {
             !store.edit().putBoolean("require_verified_contacts", value).commit()
         } catch (_: Exception) { true }
@@ -108,11 +109,18 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     }
 
     @Volatile private var relaySaveFailed = false
-    val relayOnly: Boolean get() = relaySaveFailed || try {
+    private val maximum get() = primary && VGuardMaximum.selected(app)
+    fun protectionChanged() {
+        if (maximum) runCatching { clearPosted() }
+        changes.value++
+    }
+
+    val relayOnly: Boolean get() = maximum || relaySaveFailed || try {
         store.getBoolean("calls_relay_only", false)
     } catch (_: Exception) { true }
 
     @Synchronized fun setRelayOnly(value: Boolean): Boolean {
+        if (!value && maximum) return false
         relaySaveFailed = try { !store.edit().putBoolean("calls_relay_only", value).apply {
             if (value) remove("calls_network_help")
         }.commit() } catch (_: Exception) { true }
@@ -139,7 +147,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     @Volatile private var previewFailed = false
     @Volatile private var replyFailed = false
     @Volatile private var scheduleFailed = false
-    val previews: Boolean get() = !previewFailed && try {
+    val previews: Boolean get() = !maximum && !previewFailed && try {
         !store.getBoolean(HOLD_TO_READ, false) && store.getBoolean("preview_unlocked", false)
     } catch (_: Exception) { false }
 
@@ -206,6 +214,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
     }
 
     @Synchronized fun setPreviews(value: Boolean): Boolean {
+        if (value && maximum) return false
         previewFailed = true
         previewFailed = try {
             !store.edit().putBoolean("preview_unlocked", value).apply {

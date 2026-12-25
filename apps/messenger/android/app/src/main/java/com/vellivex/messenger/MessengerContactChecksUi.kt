@@ -106,6 +106,7 @@ private fun VerifiedOnlySetting(app: MessengerApplication, owner: String, busy: 
     val scope = rememberCoroutineScope()
     val revision by app.alertPreferences.revision.collectAsState()
     val strict = remember(owner, revision) { app.alertPreferences.verifiedOnly }
+    val maximum = remember(owner, revision) { VGuardMaximum.selected(app) }
     var confirmOff by remember(owner, strict) { mutableStateOf(false) }
     var failed by remember(owner) { mutableStateOf(false) }
     fun save(value: Boolean) {
@@ -114,13 +115,14 @@ private fun VerifiedOnlySetting(app: MessengerApplication, owner: String, busy: 
         scope.launch { failed = !app.repository.setVerifiedOnly(owner, value) }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        FilterChip(selected = strict, enabled = !busy, onClick = {
+        FilterChip(selected = maximum || strict, enabled = !busy && !maximum, onClick = {
             if (strict) confirmOff = true else save(true)
         }, label = { Text("Require verified contacts") })
-        Text(if (strict) "On for this sign-in. Use Verify contact, or open Contact security code in the chat menu. Compare all four lines through a trusted channel or scan the other phone in person. Save the match on each phone."
+        Text(if (maximum) "Maximum Protection requires Verify contact in the chat menu. Saving a comparison alone cannot allow messages or calls. Your usual setting applies again when you leave Maximum Protection."
+            else if (strict) "On for this sign-in. Use Verify contact, or open Contact security code in the chat menu. Compare all four lines through a trusted channel or scan the other phone in person. Save the match on each phone."
             else "Off. This phone can accept first keys automatically. Switch on to pause unverified chats, including existing ones, until you verify together or save a matching pair of codes.",
             color = VxMuted, style = MaterialTheme.typography.bodySmall)
-        if (confirmOff) {
+        if (confirmOff && !maximum) {
             Text("Allow automatic first keys again? Queued messages may resume.", color = VxCoral)
             TextButton(enabled = !busy, onClick = { save(false) }) { Text("Allow first keys") }
             TextButton(onClick = { confirmOff = false }) { Text("Keep verification required") }

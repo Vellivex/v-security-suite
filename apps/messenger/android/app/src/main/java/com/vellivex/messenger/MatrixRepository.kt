@@ -191,13 +191,38 @@ class MatrixRepository internal constructor(
             }
         }
 
+    // Never cache an entitlement or a contact decision in a draft, notification or outbox.
+    internal fun maximumRestricted(owner: String) = VGuardMaximum.restricted(appContext, owner)
+
+    private fun maximumDelivery(owner: String): MaximumDelivery = when {
+        !maximumRestricted(owner) -> MaximumDelivery.Regular
+        VGuardMaximum.suspended(appContext, owner) -> MaximumDelivery.Suspended
+        else -> MaximumDelivery.VerifiedOnly
+    }
+
+    private fun requireStandardAction(c: Connection, reason: String) {
+        if (maximumRestricted(c.client.userId())) fail(reason)
+    }
+
+    private fun requireMaximumDelivery(c: Connection, room: MessengerRoom, content: JSONObject? = null) {
+        val owner = c.client.userId()
+        val mode = maximumDelivery(owner)
+        mode.block(owner, room, content)?.let { fail(it) }
+        // checkCanSendTo refreshes this set, including changes during the sealed handshake.
+        if (mode != MaximumDelivery.Regular && room.peerId?.let { it in c.firstContacts } == true)
+            fail(MAXIMUM_CONTACT_BLOCK)
+    }
+
     private val incomingCalls = MessengerIncomingCalls(scope, { invite ->
         MessengerCallRelay(appContext, invite.callee, sessionNamespace).isRinging(invite.callId)
     })
     internal val incomingCall: StateFlow<MessengerCallInvite?> = incomingCalls.incoming
     internal fun consumeIncomingCall(callId: String): Boolean {
         val invite = incomingCalls.take(callId) ?: return false
-        return state.value.permitsIncomingAnswer(invite)
+        val current = state.value
+        if (!current.permitsIncomingAnswer(invite)) return false
+        val room = current.rooms.singleOrNull { it.id == invite.roomId } ?: return false
+        return maximumDelivery(invite.callee).block(invite.callee, room) == null
     }
 
     internal suspend fun declineIncomingCall(callId: String): Boolean {
@@ -801,11 +826,13 @@ class MatrixRepository internal constructor(
     }
 
     private fun drainPrivate(c: Connection) {
+        if (maximumRestricted(c.client.userId())) return
         if (!c.privateSending.compareAndSet(false,true)) return
         scope.launch {
             var retry = 2_000L
             try {
                 while (automaticActive(c)) {
+                    if (maximumRestricted(c.client.userId())) break
                     val snapshot = gate.withLock { privateBook(c).nextOutgoing() }
                     if (snapshot.isEmpty()) break
                     val paused = mutableSetOf<String>()
@@ -871,7 +898,7 @@ class MatrixRepository internal constructor(
             catch (e: Exception) { if (BuildConfig.DEBUG) recordSetupFailure(e) }
             finally {
                 c.privateSending.set(false)
-                if (automaticActive(c) && rosterQueue.value > 0) {
+                if (automaticActive(c) && rosterQueue.value > 0 && !maximumRestricted(c.client.userId())) {
                     delay(5_000L)
                     if (automaticActive(c) && rosterQueue.value > 0) drainPrivate(c)
                 }
@@ -1057,6 +1084,7 @@ class MatrixRepository internal constructor(
     // roster to discovery, admission or key lookup. Only active callers' devices
     // are checked against the signed directory on the existing service.
     internal suspend fun privateConferenceService(owner: String): ConferenceService? = withContext(Dispatchers.IO) {
+        if (maximumRestricted(owner)) return@withContext null
         val c = gate.withLock {
             connection?.takeIf { automaticActive(it) && it.client.userId() == owner }
         } ?: return@withContext null
@@ -1069,6 +1097,7 @@ class MatrixRepository internal constructor(
         require(service.permitsPrivateCalls() && service == privateConferenceService(owner))
         gate.withLock {
             val c = safetySession(owner)
+            requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val group = checkNotNull(currentPrivateRoster(id))
             requireConsistentRoster(c,privateBook(c),group)
             check(invite.fits(group,owner))
@@ -1081,6 +1110,7 @@ class MatrixRepository internal constructor(
                 val activeMessage = group.messages.single { it.confirmed &&
                     PrivateCallInvite.parse(it.content)?.proofId == invite.proofId }
                 fun current(): Boolean {
+                    if (maximumRestricted(owner)) return false
                     if (!automaticActive(c) || !invite.current() || state.value.userId != owner) return false
                     val latest = currentPrivateRoster(id) ?: return false
                     if (latest.keyConflict || latest.revision != group.revision || latest.creator != group.creator ||
@@ -1148,6 +1178,7 @@ class MatrixRepository internal constructor(
         operation(null,"Could not create this group. Recheck the selected direct chats.") {
             val c = requireConnection()
             val owner = c.client.userId()
+            requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val title = normalizedGroupName(name)?.takeIf(::validPrivateGroupName) ?: fail("Check the group name.")
             val peers = contacts.map { it.id }
             require(validGroupInvitees(owner,peers) && automaticActive(c))
@@ -1171,6 +1202,7 @@ class MatrixRepository internal constructor(
         }
 
     internal suspend fun acceptPrivateGroup(id: String) = changePrivate(id) { c,b,g ->
+        requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
         check(privateDirect(c,g.creator) != null)
         b.accept(id)
     }
@@ -1194,6 +1226,7 @@ class MatrixRepository internal constructor(
         }
     internal suspend fun invitePrivateMember(id: String, contact: GroupInviteContact, revision: Long? = null) =
         changePrivate(id) { c,b,g ->
+            requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             check(!g.paused && (revision == null || g.revision == revision))
             requireVerifiedContact(c,contact.id,contact)
             check(contact.matches(c.client.userId(),checkNotNull(privateDirect(c,contact.id))))
@@ -1265,6 +1298,7 @@ class MatrixRepository internal constructor(
 
     internal suspend fun postPrivateGroup(id: String, content: JSONObject, expires: Long = Long.MAX_VALUE,
         expectedRevision: Long? = null): Boolean = changePrivate(id) { c,book,g ->
+        requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
         val now = System.currentTimeMillis()
         require(g.members.none(c.safety.policy.blocked::contains) &&
             (expectedRevision == null || expectedRevision == g.revision) && g.members.size >= 2)
@@ -1287,6 +1321,7 @@ class MatrixRepository internal constructor(
                 check(group.revision == revision && group.canPost(c.client.userId()))
                 requireConsistentRoster(c,privateBook(c),group)
             }
+            requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
             checkNotNull(withTimeoutOrNull(120_000L) { c.client.uploadMedia("application/octet-stream",upload.bytes,null) })
         } finally { upload.bytes.fill(0) }
         check(connection === c)
@@ -1303,8 +1338,10 @@ class MatrixRepository internal constructor(
             val item = checkNotNull(current())
             val media = checkNotNull(privateMedia(item,c.client.userIdServerName()))
             val session = c.client.session()
+            requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
             val bytes = downloadMedia(session,auth.checkedBaseUrl(session.homeserverUrl),media.file,media.meta.size,item.expires)
             try {
+                requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
                 val again = checkNotNull(current())
                 check(connection === c && again.at == item.at && again.sender == item.sender &&
                     privateMedia(again,c.client.userIdServerName())?.file?.sameAs(media.file) == true)
@@ -1325,6 +1362,7 @@ class MatrixRepository internal constructor(
 
     private suspend fun createVerifiedGroup(c: Connection, name: String, invitees: List<String>,
         reviewed: List<GroupInviteContact>? = null, beforeCreate: suspend () -> Unit = {}): String {
+        requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
         val title = normalizedGroupName(name)?.takeIf(::validPrivateGroupName) ?: fail("Enter a group name of up to $GROUP_MAX_NAME_LENGTH characters.")
         if (!validGroupInvitees(c.client.userId(), invitees)) {
             fail("Choose between 2 and ${GROUP_MAX_MEMBERS - 1} different verified contacts.")
@@ -1423,6 +1461,7 @@ class MatrixRepository internal constructor(
 
     private suspend fun inviteVerified(c: Connection, roomId: String, userId: String,
         reviewed: GroupInviteContact? = null, beforeInvite: suspend (Room) -> Unit = {}) {
+        requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
         if (!legacyServerGroupFixture(c))
             fail("This older group has a server membership list. Start a new private group.")
         requireRoom(c, roomId).use { room ->
@@ -1474,6 +1513,8 @@ class MatrixRepository internal constructor(
     internal suspend fun editGroup(expected: GroupDetails, change: GroupChange): Boolean =
         operation(false, "Could not update group settings. Reopen the group and try again.") {
             val c = requireConnection()
+            if (change.action != GroupEdit.Remove && change.action != GroupEdit.Demote && change.action != GroupEdit.HideOldName)
+                requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val (current, power) = currentGroupDetails(c, expected.roomId)
             if (current.members.any { it.userId in c.safety.policy.blocked } &&
                 change.action != GroupEdit.Remove && change.action != GroupEdit.Demote) {
@@ -1564,6 +1605,8 @@ class MatrixRepository internal constructor(
     internal suspend fun rosterLinkStatus(actor: String, id: String, revision: Long, action: GroupLinkAction,
         duration: GroupLinkDuration): GroupLinkStatus? = operation(null, "Check the group and its invitation link.") {
             val c = safetySession(actor)
+            if (action == GroupLinkAction.Create || action == GroupLinkAction.CreateOnce)
+                requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val group = privateBook(c).groups().single { it.id == id }
             val links = sessionStore.groupLinks(c.storeId)
             val scope = group.linkScope()
@@ -1594,6 +1637,8 @@ class MatrixRepository internal constructor(
         duration: GroupLinkDuration = GroupLinkDuration.Week): GroupLinkStatus? =
         operation(null, "Could not update this invitation link.") {
             val c = requireConnection()
+            if (action == GroupLinkAction.Create || action == GroupLinkAction.CreateOnce)
+                requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val store = sessionStore.groupLinks(c.storeId)
             if (action == GroupLinkAction.Revoke) {
                 store.revoke(roomId)
@@ -1638,6 +1683,8 @@ class MatrixRepository internal constructor(
         selected: MessengerRoom? = null): GroupLinkStatus? =
         operation(null, "Could not update this call request link.") {
             val c = safetySession(host)
+            if (action == GroupLinkAction.Create || action == GroupLinkAction.CreateOnce)
+                requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val links = sessionStore.groupLinks(c.storeId)
             when (action) {
                 GroupLinkAction.Revoke -> {
@@ -1664,6 +1711,7 @@ class MatrixRepository internal constructor(
     internal suspend fun requestGroupInvite(link: GroupLink, directId: String, requester: String? = null): Boolean =
         operation(false, "Open a verified conversation with the group admin and try again.") {
             val c = requireConnection()
+            requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             if (requester != null && requester != c.client.userId()) fail("The signed-in account changed.")
             requireVerifiedContact(c, link.owner)
             if (state.value.connection != MessengerConnection.Synced) fail("Reconnect before requesting an invitation.")
@@ -1730,6 +1778,7 @@ class MatrixRepository internal constructor(
     internal suspend fun decideGroupRequest(expected: GroupReview, approve: Boolean): Boolean =
         operation(false, "Could not finish this request. Check the membership list.") {
             val c = requireConnection()
+            if (approve) requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val links = sessionStore.groupLinks(c.storeId)
             if (approve && expected.callCompanion != null) {
                 createVerifiedGroup(c, CALL_GROUP_TITLE, listOf(expected.applicant, expected.callCompanion)) {
@@ -1878,6 +1927,7 @@ class MatrixRepository internal constructor(
             fail("An encrypted invitation from this service is required.")
         }
         if (invite.isGroup) {
+            requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             if (!legacyServerGroupFixture(c))
                 fail("This is an older server group. Ask the sender for a new private invitation.")
             if (invite.members.none { it.membership == MessengerMembership.Joined && it.verified }) {
@@ -2029,9 +2079,11 @@ class MatrixRepository internal constructor(
         return sendWithCopyLimit(current = { connection === original && !closed && stillOpen() }) { refused ->
             operation(false, "Could not send this copy. Check the chat and contact before trying again.") {
                 val c = safetySession(owner)
+                requireStandardAction(c, "Maximum Protection blocks sending copies to multiple chats.")
                 if (c !== original) return@operation false
                 val peer = checkNotNull(reviewed.peerId)
                 fun allowed(): Boolean = connection === c && !closed && erasure.permitsSessionAccess() &&
+                    !maximumRestricted(owner) &&
                     stillOpen() && state.value.matchesPrivateCopy(owner, reviewed) &&
                     c.safety.policy.visibleRoom(reviewed) == reviewed
                 if (!allowed() || !privateCopyTextAllowed(body) || !isOtherLocalUser(c, peer)) return@operation false
@@ -2084,6 +2136,7 @@ class MatrixRepository internal constructor(
                 val meta = attachmentMetadata("profile.jpg", "image/jpeg", bytes.size.toLong(), false, null)
                 val upload = try { MatrixMediaUpload.seal(bytes) } finally { bytes.fill(0) }
                 val url = try {
+                    requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
                     withTimeoutOrNull(60_000) { c.client.uploadMedia("application/octet-stream", upload.bytes, null) }
                         ?: fail("Profile photo upload timed out.")
                 } finally { upload.bytes.fill(0) }
@@ -2114,6 +2167,7 @@ class MatrixRepository internal constructor(
                 val c = connection ?: return@withLock false
                 val app = appContext as MessengerApplication
                 fun allowed(): Boolean = primarySession && !closed && connection === c && erasure.permitsSessionAccess() &&
+                    !maximumRestricted(target.account) &&
                     !app.emergency.phase().blocksMessenger && !app.emergency.lock.enabled &&
                     c.client.userId() == target.account && target.event in c.notifiedEvents &&
                     target.matches(state.value) && target.fresh(System.currentTimeMillis()) &&
@@ -2174,6 +2228,13 @@ class MatrixRepository internal constructor(
         operation(false, "Could not queue that message. Check the conversation and connection.") {
             val c = requireConnection()
             val selected = opened ?: fail("Open a conversation first.")
+            // Verification can complete while this timeline stays open. Check the current
+            // selection here and the SDK snapshot again before handing off the message.
+            val reviewed = if (maximumRestricted(c.client.userId())) {
+                val latest = state.value.selectedRoom?.takeIf(selected::matches) ?: fail(MAXIMUM_CONTACT_BLOCK)
+                requireMaximumDelivery(c, latest)
+                latest
+            } else selected.room
             if (text.isBlank() || !fitsTextOrCipherPackage(text)) {
                 fail("Enter a message of at most 4,096 UTF-8 bytes.")
             }
@@ -2205,7 +2266,7 @@ class MatrixRepository internal constructor(
             val content = JSONObject().put("msgtype", "m.text").put("body", text).addGroupMentions(selected.room, text)
             if (preview != null) content.put(SITE_PREVIEW_FIELD, preview.encode(text))
             requireRoom(c, selected.room.id).use { room ->
-                val target = selected.room
+                val target = reviewed
                 if (primarySession && !target.selfNotes && preview == null && text.encodeToByteArray().size <= MAX_TEXT_BYTES &&
                     messengerTransferName(text) == null && !legacyServerGroupFixture(c) &&
                     !sealedReadyForText(c,room,target,3_500L)) {
@@ -2307,6 +2368,7 @@ class MatrixRepository internal constructor(
         operation(false, "Could not save this scheduled message.") {
             val c = requireConnection()
             check(primarySession && c.client.userId() == owner && opened?.matches(room) == true)
+            requireMaximumDelivery(c, room)
             if (text.isBlank() || text.encodeToByteArray().size > MAX_TEXT_BYTES || messengerTransferName(text) != null)
                 fail("Write a text message of up to 4,096 bytes.")
             if (whenMillis <= System.currentTimeMillis()) fail("Choose a future date and time.")
@@ -2331,6 +2393,7 @@ class MatrixRepository internal constructor(
     private suspend fun scheduledAudience(c: Connection, room: MessengerRoom): String? {
         if (room.membership != MessengerMembership.Joined || !room.encrypted || !room.peerVerified) return null
         val me = c.client.userId()
+        if (maximumDelivery(me).block(me, room) != null) return null
         val recipients = if (room.isGroup) {
             if (!room.canReadHistory || room.members.any { !it.verified || it.membership != MessengerMembership.Joined })
                 return null
@@ -2562,6 +2625,7 @@ class MatrixRepository internal constructor(
                 val content = if (data != null && attachment != null) {
                     val upload = MatrixMediaUpload.seal(photo?.bytes ?: data)
                     val url = try {
+                        requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
                         withTimeoutOrNull(120_000) { c.client.uploadMedia("application/octet-stream", upload.bytes, null) }
                             ?: fail("Attachment upload timed out.")
                     } finally { upload.bytes.fill(0) }
@@ -2691,6 +2755,7 @@ class MatrixRepository internal constructor(
             val info = roomSnapshot(c, room)
             if (info == null || !info.permitsVerifiedDirectCall(roomId, peerId) || !hasJoinedPair(room) ||
                 room.latestEncryptionState() != EncryptionState.ENCRYPTED) fail("Check the contact’s keys before calling.")
+            requireMaximumDelivery(c, info)
             // Starting and answering from Calls can bypass opening the conversation.
             // Recheck an opted-in comparison once at setup, never on every relay poll.
             if (refreshSavedCode && info.contactComparison == ContactComparison.Same) {
@@ -2701,6 +2766,7 @@ class MatrixRepository internal constructor(
                     state.value.connection != MessengerConnection.Synced || !hasJoinedPair(room) ||
                     room.latestEncryptionState() != EncryptionState.ENCRYPTED || !erasure.permitsSessionAccess())
                     fail("Open the conversation and check the saved contact code before calling.")
+                requireMaximumDelivery(c, fresh)
             }
         }
     }
@@ -2735,6 +2801,7 @@ class MatrixRepository internal constructor(
     internal suspend fun conferenceAvailability(roomId: String): ConferenceAvailability? = withContext(Dispatchers.IO) {
         val current = gate.withLock {
             val c = connection ?: return@withLock null
+            if (maximumRestricted(c.client.userId())) return@withLock null
             if (closed || !erasure.permitsSessionAccess() || !state.value.permitsConference(roomId)) return@withLock null
             c to auth.checkedBaseUrl(c.client.session().homeserverUrl)
         } ?: return@withContext null
@@ -2776,13 +2843,14 @@ class MatrixRepository internal constructor(
 
     internal fun conferenceReviewCurrent(review: ConferenceReview): Boolean {
         val c = connection ?: return false
-        return !c.authRejected && review.current(c.conferenceSession, state.value)
+        return !maximumRestricted(review.owner) && !c.authRejected && review.current(c.conferenceSession, state.value)
     }
 
     internal suspend fun reviewConference(owner: String, displayed: MessengerRoom): ConferenceReview =
         withContext(Dispatchers.IO) {
             gate.withLock {
                 val c = safetySession(owner)
+                requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
                 check(!closed && c.blocksReady && c.recoveryConfirmed && !c.authRejected &&
                     erasure.permitsSessionAccess() && state.value.permitsConference(displayed.id))
                 requireRoom(c, displayed.id).use { room ->
@@ -2824,7 +2892,7 @@ class MatrixRepository internal constructor(
                     MessengerConferenceSession.open(c.client, room, service, video, !service.volatileMembership && snapshot.hasConferenceCall,
                         lease = { withContext(Dispatchers.IO) { http.conferenceDevices(roomId) } },
                         protection = conferenceProtection(c,snapshot,keyChannel),
-                        current = { connection === c && !c.authRejected && state.value.userId == self && state.value.permitsConference(roomId) })
+                        current = { !maximumRestricted(self) && connection === c && !c.authRejected && state.value.userId == self && state.value.permitsConference(roomId) })
                 } catch (failure: Throwable) {
                     room.close()
                     throw failure
@@ -2848,6 +2916,7 @@ class MatrixRepository internal constructor(
     }
 
     private suspend fun currentGroupCallRoom(c: Connection, room: Room): MessengerRoom? {
+        if (maximumRestricted(c.client.userId())) return null
         if (state.value.connection != MessengerConnection.Synced || !c.client.encryption().use { it.recoveryIsUsable() } ||
             room.latestEncryptionState() != EncryptionState.ENCRYPTED) return null
         return roomSnapshot(c, room)?.takeIf { snapshot ->
@@ -2860,6 +2929,7 @@ class MatrixRepository internal constructor(
     suspend fun sendGroupCallEvent(event: MessengerGroupCallEvent): Boolean =
         operation(false, "Could not send the group call update. Check the room and try again.") {
             val c = requireConnection()
+            requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
             val self = c.client.userId()
             if (event.sender != self || (!event.isInvitation && event.deviceId != c.client.deviceId())) return@operation false
             requireRoom(c, event.call.roomId).use { room ->
@@ -2934,6 +3004,7 @@ class MatrixRepository internal constructor(
         } else null
         val upload = MatrixMediaUpload.seal(bytes)
         val url = try {
+            requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
             withTimeoutOrNull(120_000) { c.client.uploadMedia("application/octet-stream", upload.bytes, null) }
                 ?: fail("The attachment upload timed out. Try again.")
         } finally {
@@ -3006,8 +3077,10 @@ class MatrixRepository internal constructor(
                 } ?: return@mediaTransfer false
                 val meta = request.target.attachment
                 val deadline = request.target.expiresAt
+                requireStandardAction(request.connection, MAXIMUM_MEDIA_BLOCK)
                 val bytes = downloadMedia(request.session, request.origin, request.file, meta.size, deadline)
                 hold(bytes, deadline)
+                requireStandardAction(request.connection, MAXIMUM_MEDIA_BLOCK)
                 if (deadline != null && meta.kind == MessengerAttachmentKind.File &&
                     !privateDocumentReady(meta, bytes, deadline)) return@mediaTransfer false
                 if (openingOnce) {
@@ -3044,6 +3117,7 @@ class MatrixRepository internal constructor(
     }
 
     private suspend fun checkedMediaMessage(c: Connection, slot: OpenTimeline, messageId: String): TimelineEntry {
+        requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
         requireRoom(c, slot.room.id).use { room ->
             val current = roomSnapshot(c, room)
             if (current == null || !slot.matches(current) || room.latestEncryptionState() != EncryptionState.ENCRYPTED ||
@@ -3071,6 +3145,7 @@ class MatrixRepository internal constructor(
                 return@withContext failure
             }
             try {
+                requireStandardAction(requireConnection(), MAXIMUM_MEDIA_BLOCK)
                 action()
             } catch (e: CancellationException) {
                 throw e
@@ -3099,6 +3174,7 @@ class MatrixRepository internal constructor(
         }
         if (!failed) fail("This message is no longer waiting to retry.")
         checkCanSend(c, selected)
+        requireStandardAction(c, "Maximum Protection cannot check this old retry. Write a new message instead.")
         selected.timeline.retrySend(EventOrTransactionId.TransactionId(id), SendTarget.Event)
     }
 
@@ -3134,6 +3210,8 @@ class MatrixRepository internal constructor(
         text: String = ""): PrivateView? = operation<PrivateView?>(null,
         "Could not verify this sealed conversation. Check your connection. No ordinary copy was sent.") {
         val c = safetySession(owner)
+        if (action == PrivateAction.Send || action == PrivateAction.Retry || action == PrivateAction.Invite)
+            requireMaximumDelivery(c, selected)
         val peer = requireNotNull(selected.peerId)
         val session = c.client.session()
         check(auth.checkedBaseUrl(session.homeserverUrl) == SEALED_ORIGIN &&
@@ -3249,6 +3327,7 @@ class MatrixRepository internal constructor(
                 val packet=channel.sealedIntroduction(peer,now(),current.checkpoint)
                 try {
                     guard()
+                    requireMaximumDelivery(c, selected)
                     room.sendRaw("m.room.message",packet.content(),RequestConfigOverride(retryLimit=0uL,timeout=null))
                     channel.sent(listOf(packet))
                 } catch(e: Throwable) {
@@ -3281,6 +3360,9 @@ class MatrixRepository internal constructor(
                 }
                 guard()
                 check(channel.sealedCanSend(peer,mail,now()) && !c.timerPending(id) && c.timerReady(id))
+                // This independent manual outbox accepts only text. Rich retries are
+                // checked against their original content in sendSealedContent.
+                requireMaximumDelivery(c, selected)
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 // Only encrypted envelopes use this path. Never enqueue in the normal Matrix outbox.
                 try { PrivateDrop.deposit(mail.body) }
@@ -3438,15 +3520,16 @@ class MatrixRepository internal constructor(
         }
     }
 
-    // This only determines whether the extra first-use restriction applies.
-    // Never substitute a code match for the SDK's signature or continuity checks.
+    // Maximum Protection always requires SDK verification, including while suspended.
+    // A current, explicitly compared pair can satisfy the ordinary setting only.
     private fun requireSas(c: Connection, peer: String, comparison: ContactComparison): Boolean =
-        chatPrivacy.verifiedOnly && c.comparisons?.explicitlyCompared(peer, comparison,
-            c.comparisonHolds[peer], c.contactMonitor.interrupted(peer)) != true
+        maximumRestricted(c.client.userId()) ||
+            (chatPrivacy.verifiedOnly && c.comparisons?.explicitlyCompared(peer, comparison,
+                c.comparisonHolds[peer], c.contactMonitor.interrupted(peer)) != true)
 
     private suspend fun requireSas(c: Connection, encryption: Encryption, peer: String,
-        master: String?): Boolean = chatPrivacy.verifiedOnly &&
-            requireSas(c, peer, contactComparison(c, encryption, peer, master))
+        master: String?): Boolean = maximumRestricted(c.client.userId()) ||
+            (chatPrivacy.verifiedOnly && requireSas(c, peer, contactComparison(c, encryption, peer, master)))
 
     private suspend fun contactComparison(c: Connection, encryption: Encryption, peer: String,
         peerKey: String?, verifiedDirect: Boolean = false): ContactComparison {
@@ -4495,6 +4578,8 @@ class MatrixRepository internal constructor(
                 }
                 if (!c.safety.policy.allows(roomId, sender, eventId, timestamp)) return@withLock
                 if (room == null || !isNotificationRoom(room) || sender == c.client.userId() || !room.acceptsSender(sender)) return@withLock
+                if ((groupControl || content.has(CALL_INVITE_KEY)) &&
+                    maximumDelivery(c.client.userId()).block(c.client.userId(), room, content) != null) return@withLock
                 if (groupControl) {
                     if (!attested) return@withLock
                     parseMessengerGroupCallEvent(content, room, sender)?.let(groupInvitations::offer)
@@ -4582,6 +4667,7 @@ class MatrixRepository internal constructor(
 
     private suspend fun sendDeliveries(c: Connection, batch: List<DeliveryCandidate>) {
         val self = c.client.userId()
+        if (maximumRestricted(self)) return
         val first = batch.first()
         val current = state.value
         if (current.userId != self || current.recovery != MessengerRecovery.Ready ||
@@ -5074,7 +5160,10 @@ class MatrixRepository internal constructor(
             // Private group deliveries must go through the current roster
             // and its own queue. Never turn them into direct chat retries.
             if (draft.has(PRIVATE_ROSTER_FIELD)) {
-                if (retry) drainPrivate(c)
+                if (retry) {
+                    requireStandardAction(c, MAXIMUM_GROUP_BLOCK)
+                    drainPrivate(c)
+                }
                 return@operation retry
             }
             if (retry) {
@@ -5096,6 +5185,7 @@ class MatrixRepository internal constructor(
     private suspend fun sendSealedContent(c: Connection, info: MessengerRoom, room: Room, channel: AutomaticChannels,
         peers: Set<String>, content: JSONObject, reference: String?, beforeSend: ((MessengerRoom) -> Unit)?,
         retryOnly: String? = null): String {
+        if (retryOnly != null) requireMaximumDelivery(c, info, content)
         sealedGuard(c,info,channel,peers)
         val view = sealedSnapshot(c)
         sealedTrust(c,channel,peers,view)
@@ -5138,6 +5228,7 @@ class MatrixRepository internal constructor(
                 check(!c.timerPending(info.id) && c.timerReady(info.id))
 
             }
+            requireMaximumDelivery(c, info, content)
             beforeSend?.invoke(info)
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             try {
@@ -5287,6 +5378,7 @@ class MatrixRepository internal constructor(
         val info = roomSnapshot(c,this) ?: fail("Reopen this chat to check who can receive messages.")
         check(isNotificationRoom(info) && info.canPost && automaticActive(c))
         val content = JSONObject(raw)
+        requireMaximumDelivery(c, info, content)
         require(!content.automaticEnvelope() && !content.has(PROTECTED_FIELD))
         if (content.has(PRIVATE_ROSTER_FIELD)) require(!info.isGroup && !info.selfNotes && info.peerId != null)
         val server = c.client.userIdServerName()
@@ -5315,6 +5407,7 @@ class MatrixRepository internal constructor(
                     group.inlineContent() ?: run {
                         val upload = group.upload()
                         val url = try {
+                            requireStandardAction(c, MAXIMUM_MEDIA_BLOCK)
                             withTimeoutOrNull(45_000L) { c.client.uploadMedia("application/octet-stream",upload.bytes,null) }
                                 ?: fail("The encrypted group message could not be uploaded.")
                         } finally { upload.bytes.fill(0) }
@@ -5329,6 +5422,7 @@ class MatrixRepository internal constructor(
             }
             checkCanSendTo(c,info,!info.selfNotes)
             check(automaticActive(c) && channel === c.automatic[info.id] && System.currentTimeMillis() < expires)
+            requireMaximumDelivery(c, info, content)
             beforeSend?.invoke(info)
             val id = sendRaw("m.room.message",json,config)
             channel.sent(packets)
@@ -5406,10 +5500,11 @@ class MatrixRepository internal constructor(
         c.bundleGate.withLock {
             if (synchronized(c.bundles) { key in c.bundles }) return@withLock
             if (!automaticActive(c) || !readableAutomaticGroup(info,c.client.userId())) return@withLock
+            if (maximumRestricted(c.client.userId())) return@withLock
             val session = c.client.session()
             val bytes = downloadMedia(session,auth.checkedBaseUrl(session.homeserverUrl),reference.file,reference.meta.size)
             synchronized(c.bundles) {
-                if (!automaticActive(c)) { bytes.fill(0); return@withLock }
+                if (!automaticActive(c) || maximumRestricted(c.client.userId())) { bytes.fill(0); return@withLock }
                 while (c.bundles.isNotEmpty() && c.bundles.values.sumOf { it.size } + bytes.size > 8 * 1024 * 1024)
                     c.bundles.remove(c.bundles.keys.first())?.fill(0)
                 c.bundles[key] = bytes
@@ -5422,7 +5517,7 @@ class MatrixRepository internal constructor(
         scope.launch {
             try {
                 fetchGroupBody(c,info,id,outer)
-                if (!automaticActive(c)) return@launch
+                if (!automaticActive(c) || maximumRestricted(c.client.userId())) return@launch
                 mutableInboxChanges.tryEmit(info.id)
                 gate.withLock {
                     val slot = opened ?: return@withLock
@@ -5632,7 +5727,7 @@ class MatrixRepository internal constructor(
                     channel.checked?.let { sameRoomRoster(it,visible) && it.contactKeyRevision == visible.contactKeyRevision } == true &&
                         channel.ready(visible.automaticPeers(c.client.userId()))
                 } catch (_: Exception) { false }
-                visible.copy(automaticReady = ready, firstContact = visible.peerId?.let { it in c.firstContacts } == true ||
+                visible.copy(automaticReady = ready, firstContact = visible.firstContact || visible.peerId?.let { it in c.firstContacts } == true ||
                     visible.members.any { it.userId in c.firstContacts })
             }
         } finally {
@@ -5651,6 +5746,7 @@ class MatrixRepository internal constructor(
         }?.takeIf { isOtherLocalUser(c, it) }
         if (peer == null) return null
         var comparison = ContactComparison.None
+        var firstContact = false
         val trust = if (membership == MessengerMembership.Joined) {
             c.client.encryption().use { encryption ->
                 val identity = encryption.userIdentity(peer, false)
@@ -5666,8 +5762,10 @@ class MatrixRepository internal constructor(
                     comparison = contactComparison(c, encryption, peer, key,
                         paired && eligible && (!chatPrivacy.verifiedOnly || it?.isVerified() == true))
                     val acceptable = eligible && (it?.isVerified() == true || !requireSas(c, peer, comparison))
-                    // Keep the native SDK's trust level intact for event shields.
-                    if (acceptable && it?.isVerified() != true) c.firstContacts.add(peer) else c.firstContacts.remove(peer)
+                    // A saved comparison never upgrades the SDK verification status.
+                    // Bind it to this snapshot even if another room refresh changes the set.
+                    firstContact = eligible && it?.isVerified() != true
+                    if (firstContact && acceptable) c.firstContacts.add(peer) else c.firstContacts.remove(peer)
                     Triple(paired && acceptable && !comparison.requiresCheck, changed, key?.let(::ContactKeyRevision))
                 }
             }
@@ -5685,6 +5783,7 @@ class MatrixRepository internal constructor(
             contactKeyChanged = trust?.second == true,
             contactKeyRevision = trust?.third,
             contactComparison = comparison,
+            firstContact = firstContact,
             automaticContactCheck = trust?.first == true && c.comparisons?.automatic(peer) == true,
         )
     }
@@ -6451,6 +6550,7 @@ class MatrixRepository internal constructor(
     internal suspend fun updateChatActivity(visit: ChatVisit, visible: String?, typing: Boolean,
         sharing: ChatSharing): ChatActivityStatus = withContext(Dispatchers.IO) {
         gate.withLock {
+            if (maximumRestricted(visit.account)) return@withLock ChatActivityStatus()
             val slot = currentVisit(visit) ?: return@withLock ChatActivityStatus()
             val c = connection ?: return@withLock ChatActivityStatus()
             val peers = slot.room.activityPeers(visit.account)
@@ -6521,6 +6621,7 @@ class MatrixRepository internal constructor(
             typingVisit = null
             visit.typingStopped()
             val c = connection ?: return@withLock
+            if (maximumRestricted(visit.account)) return@withLock
             // Let the server expire the notice if this conversation was closed, blocked or reopened.
             val slot = currentVisit(visit, ending = true)?.takeIf { it.room === previous.room } ?: return@withLock
             checkCanSend(c, slot, requireJoinedPeer = true)
@@ -6871,6 +6972,7 @@ class MatrixRepository internal constructor(
         withContext(Dispatchers.IO) {
             // A one-off transfer needs the same complete chat list and key checks as a daily copy.
             val session = gate.withLock { safetySession(owner) }
+            requireStandardAction(session, "Maximum Protection blocks history exports.")
             progress("Checking the synced chat list…")
             withTimeoutOrNull(60_000L) { session.historyRoomsReady.first { it } }
                 ?: throw HistoryExportStopped(HistoryProblem.Rooms)
@@ -6884,6 +6986,7 @@ class MatrixRepository internal constructor(
                 current
             }
             fun active() {
+                requireStandardAction(c, "Maximum Protection blocks history exports.")
                 check(!closed && connection === c && erasure.permitsSessionAccess() && c.recoveryConfirmed &&
                     state.value.userId == owner && state.value.recovery == MessengerRecovery.Ready &&
                     state.value.connection == MessengerConnection.Synced)

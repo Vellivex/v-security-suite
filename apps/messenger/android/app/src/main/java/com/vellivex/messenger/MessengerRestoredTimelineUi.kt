@@ -259,7 +259,7 @@ internal fun RestoredChatBubble(
             Text("Local backup · Read only · " + date, style = MaterialTheme.typography.labelMedium)
             Text("Sender in backup · " + line.sender, style = MaterialTheme.typography.labelSmall)
             if (line.body.isNotBlank()) StyledChatText(line.body)
-            line.attachment?.let { attachment ->
+            if (!maximumChosen()) line.attachment?.let { attachment ->
                 var open by remember(archive, line) { mutableStateOf(false) }
                 TextButton(onClick = { open = true }) { Text(if (LocalHoldToRead.current) "Preview attachment" else "Preview " + safeMediaName(attachment.name)) }
                 if (open) Dialog(onDismissRequest = { open = false },

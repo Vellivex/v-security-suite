@@ -47,7 +47,7 @@ internal fun MessengerPrivacyProvider(content: @Composable () -> Unit) {
         active = read()
         onPauseOrDispose {}
     }
-    CompositionLocalProvider(LocalHoldToRead provides active) {
+    CompositionLocalProvider(LocalHoldToRead provides (maximumChosen() || active)) {
         PrivateClipboardProvider(content)
     }
 }

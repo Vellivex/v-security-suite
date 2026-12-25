@@ -25,6 +25,10 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @Composable
 internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess, close: () -> Unit) {
+    if (maximumChosen()) {
+        MaximumUnavailable("Start fresh", close)
+        return
+    }
     val app = LocalContext.current.applicationContext as MessengerApplication
     val emergency = app.emergency
     val journal = emergency.ticket

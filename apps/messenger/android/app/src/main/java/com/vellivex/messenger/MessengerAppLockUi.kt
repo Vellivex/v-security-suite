@@ -315,7 +315,8 @@ internal fun MessengerAppLockSettings(
                                 }
                             }
                             val canDisable = !settings.emergency && (emergency == null || emergency.phase == ErasurePhase.Off)
-                            if (canDisable) TextButton(onClick = { select(LockAction.Disable) }) { Text(LockAction.Disable.label) }
+                            if (maximumChosen()) Text("Maximum Protection requires App Lock, immediate locking and unlocking before answering.")
+                            else if (canDisable) TextButton(onClick = { select(LockAction.Disable) }) { Text(LockAction.Disable.label) }
                             else Text("Finish or turn off emergency deletion before turning off App Lock.", style = MaterialTheme.typography.bodySmall)
                         }
                     }

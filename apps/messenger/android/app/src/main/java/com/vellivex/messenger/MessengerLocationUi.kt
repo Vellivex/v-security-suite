@@ -176,6 +176,10 @@ private fun LocationCoordinates(point: MessengerLocation) {
 @Composable
 internal fun MessengerLocationCard(point: MessengerLocation, timed: Boolean = false) {
     val context = LocalContext.current
+    if (maximumChosen()) {
+        Text("Location hidden by Maximum Protection")
+        return
+    }
     var confirm by remember(point, timed) { mutableStateOf(false) }
     var unavailable by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

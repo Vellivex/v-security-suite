@@ -338,7 +338,7 @@ internal fun ContactCodeReview(room: MessengerRoom, code: MessengerContactCode, 
         Image(bitmap, "Show this contact code in person", Modifier.size(216.dp))
         Button(onClick = scan, modifier = Modifier.fillMaxWidth()) { Text("Scan their code") }
     }
-    Text("Only save a match you checked outside this chat. It can allow sending but does not mark the account as verified by the Matrix SDK.",
+    Text("Only save a match you checked outside this chat. Maximum Protection still requires Verify contact before you can send or call.",
         style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = retry) { Text("Check again") }
 }

@@ -2,6 +2,9 @@ package com.vellivex.messenger
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
@@ -116,6 +119,7 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
         private set
 
     @MainThread fun claimGroupCall(): Boolean {
+        if (VGuardMaximum.selected(app)) return false
         if (current != null || groupCallActive || app.screenGuard.blocked || app.emergency.phase().blocksMessenger) return false
         groupCallActive = true
         return true
@@ -399,9 +403,32 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         }
     }
 
+    private var headsetMonitor: AudioDeviceCallback? = null
+
+    // A removal can be reported after Android has already changed the route.
+    // End conservatively even when the removed headset might have been idle.
+    private fun watchHeadsets(): Boolean = runCatching {
+        val manager = checkNotNull(app.getSystemService(AudioManager::class.java))
+        val monitor = object : AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any { it.isSink && it.type in setOf(
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET,
+                        AudioDeviceInfo.TYPE_HEARING_AID) }) {
+                    finish("Headset disconnected. Maximum Protection ended the call.")
+                }
+            }
+        }
+        manager.registerAudioDeviceCallback(monitor, Handler(Looper.getMainLooper()))
+        headsetMonitor = monitor
+    }.isSuccess
+
     @MainThread fun serviceStarted(microphoneStatus: (Boolean) -> Unit) {
         if (completed || begun) return
         begun = true
+        if (VGuardMaximum.selected(app) && !watchHeadsets())
+            return finish("Maximum Protection could not watch for headset changes.")
         onMuted = microphoneStatus
         scope.launch {
             val accountReady = repository.state.map { state ->
@@ -494,6 +521,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         completed = true
         connected = false
         onMuted = null
+        headsetMonitor?.let { callback ->
+            headsetMonitor = null
+            runCatching { app.getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(callback) }
+        }
         networkMonitor?.let { callback ->
             networkMonitor = null
             runCatching { app.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
@@ -565,6 +596,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             retryingService = false
         }
         fun startupBlocked(): String? = when {
+            VGuardMaximum.suspended(app, self) -> "Maximum Protection paused this call. Review phone and access checks."
             app.screenGuard.blocked -> "Calling stopped while your screen was shared."
             !relayOnly && (app.alertPreferences.relayOnly || app.calls.privacy.requiresRelay(invite)) ->
                 "Call privacy changed. Start again to use relay only."

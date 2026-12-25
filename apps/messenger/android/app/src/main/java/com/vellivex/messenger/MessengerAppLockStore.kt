@@ -38,13 +38,13 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
     }
     val relayAllowed: Boolean get() = guarded(false) { read()?.pending == false }
     val biometricEnabled: Boolean get() = guarded(false) { read()?.let { it.biometric && !it.pending && !it.quiet } == true }
-    val allowCallAnswer: Boolean get() = guarded(false) { read()?.let { it.allowCallAnswer && !it.pending && !it.quiet } == true }
+    val allowCallAnswer: Boolean get() = (!primaryLock || !VGuardMaximum.selected(context)) && guarded(false) { read()?.let { it.allowCallAnswer && !it.pending && !it.quiet } == true }
     val emergencyEnabled: Boolean get() = guarded(false) { read()?.emergency != null }
     // Only an authenticated, committed record can start the emergency operation.
     val emergencyPending: Boolean get() = guarded(false) { read()?.pending == true }
 
     val decoyEnabled: Boolean get() = guarded(false) { read()?.decoy != null }
-    val lockOnPause: Boolean get() = guarded(true) { read()?.immediate == true }
+    val lockOnPause: Boolean get() = (primaryLock && VGuardMaximum.selected(context)) || guarded(true) { read()?.immediate == true }
     internal val silenceEvents: kotlinx.coroutines.flow.StateFlow<Long> get() = events
     val quietUntilPin: Boolean get() = guarded(true) { read()?.quiet == true }
 
@@ -88,7 +88,7 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         checkPin(pin, acceptEmergency = acceptEmergency, fromLockScreen = true) { state, _ -> state.copy(quiet = false) }
 
     fun disable(currentPin: String): Boolean = authenticate(currentPin) { state, _ ->
-        require(state.emergency == null)
+        require(state.emergency == null && (!primaryLock || !VGuardMaximum.selected(context)))
         if (primaryLock) check(MessengerRelayStore(context).clear())
         null
     }
@@ -127,7 +127,10 @@ internal class MessengerAppLockStore(context: Context, namespace: String = "prim
         authenticate(currentPin) { state, _ -> state.copy(biometric = enabled) }
 
     fun setAllowCallAnswer(currentPin: String, enabled: Boolean): Boolean =
-        authenticate(currentPin) { state, _ -> state.copy(allowCallAnswer = enabled) }
+        authenticate(currentPin) { state, _ ->
+            require(!enabled || !primaryLock || !VGuardMaximum.selected(context))
+            state.copy(allowCallAnswer = enabled)
+        }
 
     fun retryAfterMillis(): Long = guarded(0L) { read()?.let(::remainingDelay) ?: 0L }
 

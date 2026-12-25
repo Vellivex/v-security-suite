@@ -22,7 +22,45 @@
      private static long ownerSequence;
      private static long currentOwner;
      private static long tokenSequence;
-@@ -130,16 +124,19 @@
+@@ -59,4 +53,6 @@
+     private static int blockedCount;
+     private static long droppedPackets;
+     private static long droppedBytes;
++    private static long droppedIPv4;
++    private static long droppedIPv6;
+     private static long startedAt;
+@@ -82,6 +78,12 @@
+             if (!"ACTIVE".equals(currentPhase) && !"STARTING".equals(currentPhase)) return;
+             if (Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction())
+                     && intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return;
++            // New apps are never silently blocked. Warn even if a just-installed package
++            // shares no identity with our rules. Never pass the identifier to a notification.
++            if (Intent.ACTION_PACKAGE_ADDED.equals(intent.getAction())
++                    && !intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
++                com.vellivex.messenger.MessengerGuardGate.newApp(GuardService.this);
++            }
+             String changedPackage = intent.getData().getSchemeSpecificPart();
+             // Use the active mode's saved selection: an app absent at activation
+             // may have just been installed again with a different Android UID.
+@@ -107,6 +109,8 @@
+         public final int blockedCount;
+         public final long droppedPackets;
+         public final long droppedBytes;
++        public final long droppedIPv4;
++        public final long droppedIPv6;
+         public final long startedAt;
+         public final String error;
+         public final String mode;
+@@ -117,6 +121,8 @@
+             this.blockedCount = blockedCount;
+             this.droppedPackets = droppedPackets;
+             this.droppedBytes = droppedBytes;
++            this.droppedIPv4 = GuardService.droppedIPv4;
++            this.droppedIPv6 = GuardService.droppedIPv6;
+             this.startedAt = startedAt;
+             this.error = error;
+             this.mode = mode;
+@@ -130,16 +136,20 @@
          }
      }
  
@@ -46,12 +84,21 @@
 +            blockedCount = 0;
 +            droppedPackets = 0L;
 +            droppedBytes = 0L;
++            droppedIPv4 = droppedIPv6 = 0;
 +            startedAt = 0L;
 +        }
      }
  
      @Override public void onCreate() {
-@@ -195,7 +192,24 @@
+@@ -176,6 +186,7 @@
+     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+         String action = intent == null ? null : intent.getAction();
+         if (ACTION_STOP.equals(action)) {
++            // Stopping here retains the interruption marker pending unlocked review.
+             shutdown("OFF", "");
+         } else if (ACTION_START.equals(action)) {
+             configure(requestedMode(intent));
+@@ -195,7 +206,24 @@
          return RuleStore.normalizeMode(requested == null ? RuleStore.getMode(this) : requested);
      }
  
@@ -76,7 +123,15 @@
          final long configurationEpoch;
          final long configurationPackages;
          synchronized (LOCK) {
-@@ -416,15 +430,10 @@
+@@ -306,6 +334,7 @@
+                 blockedCount = installed.size();
+                 droppedPackets = 0;
+                 droppedBytes = 0;
++                droppedIPv4 = droppedIPv6 = 0;
+                 startedAt = 0;
+                 previous = activeSession;
+                 activeSession = replacement;
+@@ -416,15 +445,14 @@
                          throw unavailable;
                      }
                      if (count <= 0) throw new IOException("VPN reader ended");
@@ -89,10 +144,14 @@
 -                            HISTORY.addFirst(metadata);
 -                            while (HISTORY.size() > EVENT_LIMIT) HISTORY.removeLast();
 -                        }
++                        // A four-bit family counter only. Do not parse or retain destinations.
++                        int family = (packet[0] & 0xf0) >>> 4;
++                        if (family == 4) droppedIPv4++;
++                        if (family == 6) droppedIPv6++;
                      }
                      // No write, forwarding socket, payload log, or allow event.
                  }
-@@ -462,6 +471,7 @@
+@@ -462,6 +490,7 @@
      }
  
      private void shutdown(String nextPhase, String explanation) {
@@ -100,7 +159,7 @@
          final Session previous;
          synchronized (LOCK) {
              lifecycleEpoch++;
-@@ -504,6 +514,7 @@
+@@ -504,6 +533,7 @@
      }
  
      @Override public void onDestroy() {
@@ -108,7 +167,12 @@
          if (packageReceiverRegistered) {
              packageReceiverRegistered = false;
              unregisterReceiver(packageChanges);
-@@ -528,7 +539,7 @@
+@@ -524,11 +554,12 @@
+         activeSession = null;
+         if (previous != null) previous.cancel();
+         removeForeground();
++        com.vellivex.messenger.MessengerGuardGate.serviceEnded(this);
+         super.onDestroy();
      }
  
      private PendingIntent openAppIntent() {
@@ -117,7 +181,7 @@
                  .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
          return PendingIntent.getActivity(this, 0, open,
                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-@@ -539,7 +550,7 @@
+@@ -539,7 +570,7 @@
          PendingIntent stopAction = PendingIntent.getService(this, 1, stop,
                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
          Notification notification = new Notification.Builder(this, CHANNEL_ID)

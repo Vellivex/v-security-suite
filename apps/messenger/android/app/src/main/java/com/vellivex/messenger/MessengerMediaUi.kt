@@ -85,6 +85,13 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     val scope = rememberCoroutineScope()
     val owner = requireNotNull(state.userId)
     val room = requireNotNull(state.selectedRoomId)
+    // Skip picker registration, routed shares and previews entirely in this mode.
+    // Leaving the normal branch also cancels jobs and wipes any preview or draft.
+    if (maximumChosen()) {
+        var blocked by remember(owner, room) { mutableStateOf(false) }
+        if (blocked) MaximumUnavailable("Attachment access") { blocked = false }
+        return ChatMediaActions(attach = { blocked = true }, preview = { blocked = true }, save = { blocked = true })
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
     var permissionRevision by remember { mutableIntStateOf(0) }
@@ -227,6 +234,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 ?: throw MessengerFailure("Couldn’t download this attachment. Check your connection and try again.")
             var retained = false
             try {
+                if (VGuardMaximum.restricted(context, owner)) return@task
                 if (bytes.size !in 1..MAX_ATTACHMENT_BYTES) throw MessengerFailure("This attachment exceeds the download limit.")
                 val current = repo.state.value
                 if (current.userId != owner || current.selectedRoomId != room || !current.selectedRoom.allowsMediaRead() ||
@@ -240,6 +248,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 } else {
                     if (!latest.canExportAttachment()) return@task
                     withContext(Dispatchers.IO) {
+                        if (VGuardMaximum.restricted(context, owner)) return@withContext
                         context.contentResolver.openOutputStream(destination, "wt")?.use { it.write(bytes) }
                             ?: throw MessengerFailure("Android could not save this copy. Check the selected destination.")
                     }
