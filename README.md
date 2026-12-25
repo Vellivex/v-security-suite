@@ -6,15 +6,21 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 58 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha58/Vellivex-Messenger-0.1.0-alpha58-universal.apk)**
+**[Download Vellivex Messenger Alpha 59 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha59/Vellivex-Messenger-0.1.0-alpha59-universal.apk)**
 
 **[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 58. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 59. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 57. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 58. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Review Android settings without repeated PIN prompts
+
+Open **Your profile → Hardened tools → Device protection → VGuard** and scan. Choose **Review in Android**. After checking a setting, press **Back** for the next shortcut. Several suggestions may share one page. Messenger remains locked when App Lock is set. The checklist shows general setting names and progress only.
+
+Choose **Unlock & return to VGuard** when finished. Unlock once and tap **Scan this phone** to check current settings. Private results clear on leaving, and the list closes after ten minutes, on phone lock or on loss of access. Opening a page alone does not fix an issue.
 
 ### Maximum Protection for Hardened
 
@@ -171,11 +177,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 58](https://github.com/Vellivex/v-security-suite/blob/9eae2842f5aee06411700c6b2f06050d12173dde/apps/messenger/docs/alpha58-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/9eae2842f5aee06411700c6b2f06050d12173dde/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/9eae2842f5aee06411700c6b2f06050d12173dde/apps/messenger) · [Previous release, Alpha 57](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha57)
+[Android guide for Alpha 59](https://github.com/Vellivex/v-security-suite/blob/eb7afa62b77c8f154f93496a1613c93d12f6edb0/apps/messenger/docs/alpha59-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/eb7afa62b77c8f154f93496a1613c93d12f6edb0/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/eb7afa62b77c8f154f93496a1613c93d12f6edb0/apps/messenger) · [Previous release, Alpha 58](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha58)
 
-**APK size** 155,566,665 bytes
+**APK size** 155,583,049 bytes
 
-**APK SHA-256** `3b1fd67b3d854ff36869cea5c146452fdd1ad8c334f930cf7c0c159212dbc998`
+**APK SHA-256** `6859411c0202a45e9916089db1e01c8f8714e971100af401cfa927cf80934cfd`
 
 ## Other tools
 
