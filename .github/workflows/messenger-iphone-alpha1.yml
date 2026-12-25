@@ -7,9 +7,7 @@ permissions: {}
 jobs:
   iphone:
     if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
-    runs-on: macos-15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    runs-on: macos-26-intel
     timeout-minutes: 75
     steps:
       - name: Fetch the public source without credentials
