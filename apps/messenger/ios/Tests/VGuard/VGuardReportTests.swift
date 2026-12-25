@@ -60,7 +60,8 @@ final class VGuardReportTests: XCTestCase {
         let report = try scan(phone(auth: .unknown, media: .unknown, history: .unknown))
         XCTAssertEqual(flags(report, .notChecked),
                        ["auth", "keys", "mic", "camera", "photos", "route", "alerts",
-                        "updates", "spyware", "management", "wifi"])
+                        "updates", "spyware", "management", "wifi", "enclave",
+                        "integrity", "threats", "forensics", "privacy"])
         XCTAssertEqual(flags(report, .checked), ["pin", "capture"])
         XCTAssertTrue(VGuardReport.limit.contains("miss spyware"))
         XCTAssertTrue(report.findings.contains { $0.id == "updates" && $0.detail.contains("17.1") })

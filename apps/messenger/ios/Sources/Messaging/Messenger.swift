@@ -31,6 +31,8 @@ import Combine
         return chat?.canSend == true && paused == nil && !lockedOut && active
     }
     var entitlementCurrent: Bool { hardened && live?.expiry() != nil }
+    // Explicit opt-in belongs only to this signed-in session and grant.
+    @Published var vguardUpdatesFor: VGuardScope?
     private var live: VxSession?
     private var active = false
     private var scope = UUID()
@@ -132,7 +134,7 @@ import Combine
     }
     private func accessChanged() {
         let end = live?.expiry()
-        if expiry != end { expiry = end }
+        if expiry != end { vguardUpdatesFor = nil; expiry = end }
         if hardened != (end != nil) { hardened = end != nil }
     }
     func begin(_ email: String) async throws {
@@ -235,6 +237,7 @@ import Combine
         scope = UUID()
         calls.reset()
         leave()
+        vguardUpdatesFor = nil
         live = nil
         challenge = nil
         userID = nil

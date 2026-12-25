@@ -6,6 +6,22 @@ import re
 import sys
 
 EXPECTED = {
+    "VGuardCatalogueTests": {
+        "testVGuardSignedBundleAndExactDomains",
+        "testVGuardRejectsURLsAddressesWildcardsAndOversizedHostnames",
+        "testVGuardTamperingTruncationAndExpiredDownloads",
+        "testVGuardAntiRollbackAndSerialConflicts",
+        "testVGuardStrictSyntaxDatesOrderAndUniqueRows",
+        "testVGuardUpdateRequiresConsentAndMatchingGrant",
+        "testVGuardUpdateRejectsRedirectsWrongTargetsAndOversize",
+    },
+    "VGuardWatchTests": {
+        "testVGuardHardwareResultNeverCertifiesSystemIntegrity",
+        "testVGuardPermissionChangesRefreshRowsWithoutStaleOrRepeatedAlerts",
+        "testVGuardProxyReplacementsAndLostRoutesClearHostnameResult",
+        "testVGuardPreviewAndNetworkChangesBoundedToForegroundReport",
+        "testVGuardProxySnapshotHidesEndpointsAndDoesNotFetchScripts",
+    },
     "VGuardPhoneTests": {
         "testUnstartedMessengerCannotOpenVGuardOrReadDeviceState",
     },

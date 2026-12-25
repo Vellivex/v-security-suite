@@ -7,8 +7,8 @@ permissions: {}
 jobs:
   iphone:
     if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
-    runs-on: macos-26
-    timeout-minutes: 95
+    runs-on: macos-26-intel
+    timeout-minutes: 105
     steps:
       - name: Fetch the public source without credentials
         shell: bash
@@ -27,8 +27,8 @@ jobs:
         id: simulator
         timeout-minutes: 18
         run: bash apps/messenger/ios/Scripts/ci.sh build
-      - name: Run eight VGuard checks without service fixtures
-        timeout-minutes: 16
+      - name: Run twenty VGuard checks without service fixtures
+        timeout-minutes: 24
         run: bash apps/messenger/ios/Scripts/ci.sh vguard
       - name: Check Android, Chromium and disposable server peers
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}

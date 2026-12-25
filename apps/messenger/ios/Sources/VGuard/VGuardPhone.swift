@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AVFoundation
 import CFNetwork
+import Security
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import Network
@@ -25,9 +27,34 @@ enum VGuardPhone {
         VGuardReport.start(scope: scope(model, protection)) {
             VGuardDevice(system: UIDevice.current.systemVersion, authentication: authentication(),
                          pin: protection.isEnabled, microphone: permission(.audio), camera: permission(.video),
-                         photos: photoAccess(), history: model.lockedOut ? .conflict :
-                            ((model.logSize ?? 0) > 0 ? .observed : .unknown))
+                         photos: photoAccess(), history: history(model), hardware: hardware())
         }
+    }
+
+    private static func history(_ model: VxMessenger) -> VGuardHistory {
+        model.lockedOut ? .conflict : ((model.logSize ?? 0) > 0 ? .observed : .unknown)
+    }
+
+    // No persistent key, device identifier, authentication prompt or remote
+    // attestation. This checks a hardware operation only, never the OS.
+    private static func hardware() -> VGuardHardware {
+        #if targetEnvironment(simulator)
+        return .unavailable
+        #else
+        guard SecureEnclave.isAvailable else { return .unavailable }
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        defer { context.invalidate() }
+        guard let policy = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                           .privateKeyUsage, nil) else { return .inconclusive }
+        do {
+            let key = try SecureEnclave.P256.Signing.PrivateKey(compactRepresentable: false,
+                                                              accessControl: policy, authenticationContext: context)
+            let challenge = Data(UUID().uuidString.utf8)
+            let signature = try key.signature(for: challenge)
+            return key.publicKey.isValidSignature(signature, for: challenge) ? .verifiedOperation : .inconclusive
+        } catch { return .inconclusive }
+        #endif
     }
 
     private static func authentication() -> VGuardAuth {
@@ -85,47 +112,104 @@ enum VGuardPhone {
         }
     }
 
-    // Inspect only the recommended proxy types. Never fetch or evaluate a PAC
-    // script, resolve a host, or pass a proxy address back to the report.
-    private static func proxy(_ path: VGuardRoute) -> VGuardProxy {
+    struct ProxySnapshot {
+        let setting: VGuardProxy
+        var result: VGuardCatalogue.Finding = .unavailable
+        // A scan-specific comparison token lives only in the foreground task.
+        var token: String?
+    }
+
+    /// Consult local rules only. No PAC execution, DNS lookup, address logging
+    /// or hostname exposure to the view, report, disk or update service.
+    static func inspect(_ rules: [[String: Any]], nonce: String, list: VGuardCatalogue?) -> ProxySnapshot {
+        guard !rules.isEmpty else { return ProxySnapshot(setting: .unknown) }
+        var observations = [String]()
+        var match = false, incomplete = false
+        for rule in rules {
+            guard let type = rule[kCFProxyTypeKey as String] as? String else { return ProxySnapshot(setting: .unknown) }
+            if type == (kCFProxyTypeNone as String) { continue }
+            let host = rule[kCFProxyHostNameKey as String] as? String
+            let port = (rule[kCFProxyPortNumberKey as String] as? NSNumber)?.stringValue ?? ""
+            observations.append([type, host?.lowercased() ?? "", port].joined(separator: "|"))
+            guard let host, let list else { incomplete = true; continue }
+            switch list.lookup(host) {
+            case .match: match = true
+            case .absent: break
+            case .unavailable, .invalid: incomplete = true
+            }
+        }
+        guard !observations.isEmpty else { return ProxySnapshot(setting: .direct) }
+        let token = VGuardCatalogue.hash(Data(([nonce] + observations).joined(separator: "\n").utf8))
+        return ProxySnapshot(setting: .configured, result: match ? .match : (incomplete ? .unavailable : .absent),
+                             token: token)
+    }
+
+    private static func proxy(_ path: VGuardRoute, nonce: String, list: VGuardCatalogue?) -> ProxySnapshot {
         guard case .connected = path, let url = URL(string: VxMatrixRules.home),
               let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
               let rules = CFNetworkCopyProxiesForURL(url as CFURL, settings)
-                .takeRetainedValue() as? [[String: Any]], !rules.isEmpty else { return .unknown }
-        let kinds = rules.compactMap { $0[kCFProxyTypeKey as String] as? String }
-        guard kinds.count == rules.count else { return .unknown }
-        return kinds.contains { $0 != (kCFProxyTypeNone as String) } ? .configured : .direct
+                .takeRetainedValue() as? [[String: Any]] else { return ProxySnapshot(setting: .unknown) }
+        return inspect(rules, nonce: nonce, list: list)
     }
 
     private enum Signal: Sendable {
         case path(VGuardRoute)
         case notices(VGuardPreview)
+        case resample
     }
 
-    /// The view owns this task. A fresh scan, departure or invalid grant
-    /// cancels it. A slow system callback leaves the item marked Not checked.
+    /// Every read requires a current signed grant. A new scan or departure
+    /// cancels both observation and periodic sampling, including on lock.
     static func observe(scope expected: VGuardScope, model: VxMessenger, protection: DeviceProtection,
+                        catalogue: @MainActor () -> VGuardCatalogue? = { nil },
                         receive: @MainActor (VGuardEvent) -> Bool) async {
         guard !Task.isCancelled, scope(model, protection) == expected else { return }
         let (events, sink) = AsyncStream<Signal>.makeStream(bufferingPolicy: .bufferingNewest(8))
         let monitor = NWPathMonitor()
+        let timer = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                sink.yield(.resample)
+            }
+        }
         defer {
+            timer.cancel()
             monitor.cancel()
             sink.finish()
         }
         monitor.pathUpdateHandler = { path in sink.yield(.path(route(path))) }
         monitor.start(queue: DispatchQueue(label: "com.vellivex.vguard.path"))
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
-            sink.yield(.notices(previews(settings)))
+        func notices() {
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                sink.yield(.notices(previews(settings)))
+            }
         }
+        notices()
+        let nonce = UUID().uuidString
+        var last: String?
         for await event in events {
             guard !Task.isCancelled, scope(model, protection) == expected else { return }
-            let update: VGuardEvent
+            let path: VGuardRoute
             switch event {
-            case .path(let path): update = .route(path, proxy(path))
-            case .notices(let preview): update = .previews(preview)
+            case .path(let new): path = new
+            case .notices(let preview):
+                guard receive(.previews(preview)) else { return }
+                continue
+            case .resample:
+                let values = VGuardAccess(microphone: permission(.audio), camera: permission(.video),
+                                          photos: photoAccess(), history: history(model))
+                guard receive(.access(values)) else { return }
+                notices()
+                path = route(monitor.currentPath)
             }
-            guard receive(update) else { return }
+            guard !Task.isCancelled, scope(model, protection) == expected else { return }
+            let next = proxy(path, nonce: nonce, list: catalogue())
+            guard receive(.route(path, next.setting)) else { return }
+            if next.setting == .configured {
+                let replaced = last != nil && last != next.token
+                guard receive(.proxyHost(next.result, replaced: replaced)) else { return }
+            }
+            last = next.token
         }
     }
 }

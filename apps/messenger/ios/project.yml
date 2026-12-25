@@ -43,6 +43,8 @@ targets:
         buildPhase: resources
       - path: Resources/messenger-hardened-issuer.spki.b64
         buildPhase: resources
+      - path: Resources/vguard-indicators-v1.txt
+        buildPhase: resources
       - path: Resources/libsignal-AGPL-3.0.txt
         buildPhase: resources
     dependencies:
