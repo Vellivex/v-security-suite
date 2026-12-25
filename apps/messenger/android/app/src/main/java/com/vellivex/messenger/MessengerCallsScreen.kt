@@ -180,7 +180,9 @@ private fun MessengerCallsScreen(owner: String, state: MessengerState, open: (St
                         warning = if (saved) null else "Could not save this preference. Relay only is active for this session. Check it again after restarting."
                     }, modifier = Modifier.semantics { contentDescription = "Always relay private calls" })
                 }
-                Text("Hide your IP address from the other phones on future direct and three-person calls. The relay sees it. Calls stop if the relay is unavailable. Larger conferences already use a conference server.",
+                Text("Hide your IP address from other phones on direct and three-person calls, including notification answers. The relay sees your IP and has limited capacity. If unavailable, calls stop. Larger conferences use a conference server.",
+                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
+                if (!relayOnly) Text("For a single direct call, choose Use relay for this call before calling or answering.",
                     style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
                 HorizontalDivider(color = CallColors.raised)
                 if (!relayOnly) {

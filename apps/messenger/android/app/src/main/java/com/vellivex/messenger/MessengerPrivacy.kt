@@ -47,16 +47,9 @@ internal fun MessengerPrivacyProvider(content: @Composable () -> Unit) {
         active = read()
         onPauseOrDispose {}
     }
-    ClipboardExpiryEffect(app)
     CompositionLocalProvider(LocalHoldToRead provides active) {
         PrivateClipboardProvider(content)
     }
-}
-
-@Composable
-private fun ClipboardExpiryEffect(app: Context) {
-    val focused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(app, focused) { if (focused) MessengerPrivateClipboard.clearIfDue(app) }
 }
 
 /**

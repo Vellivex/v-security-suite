@@ -264,7 +264,8 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         quickReplies && alertDetails(account, room) == ChatAlertDetails.Inherit
 
     fun previewForVerifiedText(account: String, room: String, text: String, appLocked: Boolean): String? {
-        if (!alertDetails(account, room).allowPreview(previews, appLocked)) return null
+        if ((app as? MessengerApplication)?.screenGuard?.blocked == true ||
+            !alertDetails(account, room).allowPreview(previews, appLocked)) return null
         val clean = StringBuilder()
         for (character in text) {
             if (clean.length >= 140) break
@@ -464,7 +465,9 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         MessengerQuickReply.invalidate()
         val manager = app.getSystemService(NotificationManager::class.java) ?: return
         val id = MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID
-        if (manager.activeNotifications.any { it.id == id && it.notification.visibility == android.app.Notification.VISIBILITY_SECRET }) {
+        // notify() may be accepted before Android includes the card in activeNotifications.
+        if (MessengerBackgroundSyncService.previewRoom != null || manager.activeNotifications.any {
+                it.id == id && it.notification.visibility == android.app.Notification.VISIBILITY_SECRET }) {
             manager.cancel(id)
         }
     }

@@ -69,7 +69,7 @@ internal fun showDayNotification(context: Context, id: UUID): Boolean {
         .setSmallIcon(R.drawable.ic_messenger_notification)
         .setContentTitle("Vellivex reminder")
         .setContentText("Open My Day to see what’s due.")
-        .setVisibility(Notification.VISIBILITY_SECRET)
+        .privateLifeAlert()
         .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
         .setTimeoutAfter(TimeUnit.DAYS.toMillis(1)).build()
     if (Build.VERSION.SDK_INT >= 33 &&

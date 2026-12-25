@@ -461,6 +461,9 @@ run_profile_test() {
 
 run_life_tests() {
   local failed=0 class
+  for class in MessengerScreenGuardUiTest MessengerCallPrivacyUiTest MessengerIdentityReviewUiTest; do
+    run_instrumentation "$class" || failed=1
+  done
   run_instrumentation MessengerFixtureReadinessTest || failed=1
   run_instrumentation MessengerPreCallUiTest || failed=1
   run_profile_test || failed=1

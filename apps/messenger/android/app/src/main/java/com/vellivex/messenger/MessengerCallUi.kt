@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -243,14 +244,19 @@ internal suspend fun awaitAnswerScreen(current: () -> Boolean, unlocked: () -> B
 // Bind the capture decision to this exact invitation, including while Android
 // owns the permission prompt. A video invitation remains a video invitation on
 // the wire even when this phone chooses only to receive the caller's picture.
-internal class AcceptedCall(val invite: MessengerCallInvite, val allowStun: Boolean,
-    val withoutCamera: Boolean = false, val media: CallMediaChoice? = null, val mediaBaseline: CallMediaChoice? = null) {
+internal class AcceptedCall(val invite: MessengerCallInvite, allowStun: Boolean,
+    val withoutCamera: Boolean = false, val media: CallMediaChoice? = null, val mediaBaseline: CallMediaChoice? = null,
+    requireRelay: Boolean = false) {
     init {
         require(!withoutCamera || invite.video)
         require((media == null) == (mediaBaseline == null))
         require(media?.blur != true || invite.video && !withoutCamera)
     }
 
+    // Permission results must retain the privacy policy the user accepted,
+    // even if a later preference read would permit a direct connection.
+    val route = DirectCallRoute.choose(allowStun, requireRelay)
+    val allowStun get() = route.allowStun
     val wantsCamera get() = invite.video && !withoutCamera
     fun permissions() = if (wantsCamera) {
         arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
@@ -280,10 +286,10 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     } else null
     val settings = (context.applicationContext as MessengerApplication).alertPreferences
     val preferencesRevision by settings.alertRevision.collectAsStateWithLifecycle(initialValue = -1L)
-    val relayOnly = remember(preferencesRevision) { settings.relayOnly }
+    val alwaysRelay = remember(preferencesRevision) { settings.relayOnly }
     // A preview permission prompt may temporarily hide the consent dialog.
-    var incomingDiscovery by remember(self, incoming?.callId, relayOnly) { mutableStateOf(settings.discoverNetworks) }
-    var outgoingDiscovery by remember(self, outgoing?.callId, relayOnly) { mutableStateOf(settings.discoverNetworks) }
+    var incomingDiscovery by remember(self, incoming?.callId, alwaysRelay) { mutableStateOf(settings.discoverNetworks) }
+    var outgoingDiscovery by remember(self, outgoing?.callId, alwaysRelay) { mutableStateOf(settings.discoverNetworks) }
     var waitingPermission by remember { mutableStateOf<AcceptedCall?>(null) }
     var accepted by remember { mutableStateOf<AcceptedCall?>(null) }
     var permissionMessage by remember(incoming?.callId) { mutableStateOf<String?>(null) }
@@ -294,7 +300,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         context.getSystemService(PowerManager::class.java)?.isInteractive == true
     fun permitted(invite: MessengerCallInvite): Boolean {
         val app = context.applicationContext as MessengerApplication
-        if (app.emergency.phase().blocksMessenger || !deviceUnlocked()) return false
+        if (app.screenGuard.blocked || app.emergency.phase().blocksMessenger || !deviceUnlocked()) return false
         if (!restricted) return true
         return invite.callee == self && repository.incomingCall.value == invite &&
             settings.enabled.value && settings.callsAllowedNow() && !settings.isMuted(self, invite.roomId) &&
@@ -339,7 +345,7 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
         }
     }
     fun begin(invite: MessengerCallInvite, allowStun: Boolean, withoutCamera: Boolean = false,
-        review: PreCallReview? = null) {
+        review: PreCallReview? = null, requireRelay: Boolean = false) {
         if (!foreground || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || !permitted(invite) ||
             calls.groupCallActive || calls.current != null || accepted != null || waitingPermission != null) return
         val camera = invite.video && !withoutCamera
@@ -347,7 +353,8 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
             onStatus("Check your voice and camera settings before calling.")
             return
         }
-        val request = AcceptedCall(invite, allowStun, withoutCamera, review?.media?.forCamera(camera), review?.baseline)
+        val request = AcceptedCall(invite, allowStun, withoutCamera, review?.media?.forCamera(camera), review?.baseline,
+            requireRelay = requireRelay || alwaysRelay || settings.relayOnly || calls.privacy.requiresRelay(invite))
         if (hasPermission(request)) claim(request) else {
             waitingPermission = request
             permission.launch(request.permissions())
@@ -410,16 +417,22 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
     MessengerIncomingRingtone(ring?.callId?.takeIf { foreground && !muted && !restricted && incomingReview?.editing != true })
     if (ring != null && foreground) {
         val callerName = rooms.firstOrNull { it.id == ring.roomId && it.peerId == ring.caller }?.title
-        MessengerIncomingCallDialog(ring, callerName, incomingDiscovery, relayOnly, restricted, incomingReview,
+        val privacy = calls.privacy.forInvite(ring, alwaysRelay)
+        MessengerIncomingCallDialog(ring, callerName, incomingDiscovery, privacy,
+            alwaysRelay, restricted, incomingReview,
             onDiscovery = { incomingDiscovery = it }, message = permissionMessage,
-            answer = { begin(ring, incomingDiscovery, review = incomingReview) },
-            answerWithoutCamera = { begin(ring, incomingDiscovery, withoutCamera = true, review = incomingReview) }, decline = {
+            answer = { begin(ring, incomingDiscovery, review = incomingReview, requireRelay = privacy.selected) },
+            answerWithoutCamera = {
+                begin(ring, incomingDiscovery, withoutCamera = true, review = incomingReview, requireRelay = privacy.selected)
+            }, decline = {
                 scope.launch { repository.declineIncomingCall(ring.callId) }
             })
     } else if (!restricted && outgoing != null && outgoingReview != null && foreground && !calls.groupCallActive &&
         active == null && accepted == null && waitingPermission == null) {
         var retry by remember(outgoing.callId) { mutableStateOf(0) }
-        val relay = checkCallRelay(self, relayOnly, retry)
+        val privacy = calls.privacy.forInvite(outgoing, alwaysRelay)
+        val route = privacy.route(outgoingDiscovery, alwaysRelay)
+        val relay = checkCallRelay(self, route.relayOnly, retry)
         AlertDialog(onDismissRequest = clearOutgoing,
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(if (outgoing.video) "Start video call?" else "Start voice call?") },
@@ -429,20 +442,18 @@ internal fun MessengerCallHost(self: String, rooms: List<MessengerRoom>, reposit
                     VxAvatar(outgoing.callee, outgoing.roomId, 44.dp)
                     Text("Call ${outgoing.callee}?", fontWeight = FontWeight.SemiBold)
                 }
+                CallPrivacyControl(privacy, alwaysRelay)
+                if (route.relayOnly) CallRelayAvailability(relay) { retry++ }
                 Text(if (outgoing.video) "Calling turns on your microphone and camera." else "Calling turns on your microphone.")
                 CallMediaSetup(outgoingReview, outgoing.video)
-                if (relayOnly) CallRelayNotice(relay) { retry++ }
-                else {
-                    Text("Each phone may see the other’s network address.")
-                    CallNetworkDiscovery(outgoingDiscovery) { outgoingDiscovery = it }
-                }
+                if (!route.relayOnly) CallNetworkDiscovery(outgoingDiscovery) { outgoingDiscovery = it }
             } },
-            confirmButton = { Button(enabled = (!relayOnly || relay == true) &&
+            confirmButton = { Button(enabled = route.canStart(relay) &&
                 outgoingReview.ready(outgoing.video) && !outgoingReview.editing, onClick = {
                 clearOutgoing()
                 // The local preview does not consume the remote ringing interval.
                 begin(newMessengerCallInvite(outgoing.roomId,self,outgoing.callee,outgoing.video),
-                    outgoingDiscovery, review = outgoingReview)
+                    outgoingDiscovery, review = outgoingReview, requireRelay = route.relayOnly || privacy.selected)
             }) { Text("Call") } },
             dismissButton = { TextButton(onClick = clearOutgoing) { Text("Cancel") } })
     }
@@ -515,6 +526,11 @@ internal fun relayCheckText(offered: Boolean?) = when (offered) {
 internal fun CallRelayNotice(offered: Boolean?, retry: () -> Unit) {
     Text("Relay only. The relay sees your network address. There is no fallback to a direct connection.",
         style = MaterialTheme.typography.bodySmall)
+    CallRelayAvailability(offered, retry)
+}
+
+@Composable
+internal fun CallRelayAvailability(offered: Boolean?, retry: () -> Unit) {
     Text(relayCheckText(offered), style = MaterialTheme.typography.bodySmall)
     if (offered == false) TextButton(onClick = retry) { Text("Check relay again") }
 }
@@ -538,6 +554,39 @@ internal fun CallTimer(start: Long) {
 }
 
 @Composable
+internal fun CallPrivacyControl(privacy: DirectCallPrivacy, alwaysRelay: Boolean, locked: Boolean = false) {
+    // Never downgrade a previously displayed relay requirement when the
+    // protected preference changes while this call is waiting for an answer.
+    SideEffect {
+        if (alwaysRelay) privacy.select(true, alwaysRelay = true, locked = locked)
+    }
+    val required = alwaysRelay || privacy.selected
+    val canChange = !alwaysRelay && !(locked && required)
+    val shape = RoundedCornerShape(16.dp)
+    val accent = if (required) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
+        .background(accent.copy(alpha = .06f), shape)
+        .border(1.dp, accent.copy(alpha = .18f), shape)
+        .clip(shape)
+        .testTag("direct_call_privacy")
+        .toggleable(required, enabled = canChange, role = Role.Checkbox,
+            onValueChange = { privacy.select(it, alwaysRelay, locked) })
+        .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (canChange) Checkbox(checked = required, onCheckedChange = null)
+        else Icon(Icons.Outlined.Lock, contentDescription = null, tint = accent)
+        Column(Modifier.weight(1f)) {
+            Text(if (alwaysRelay && !locked) "Relay only · Set in Calls" else "Use relay for this call",
+                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = accent)
+            Text(if (required) "The relay sees your IP instead of your contact. No direct fallback."
+                else "A direct call can show your IP address to this contact.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+        }
+    }
+}
+
+@Composable
 private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(enabled, role = Role.Checkbox, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically) {
@@ -551,12 +600,14 @@ private fun CallNetworkDiscovery(enabled: Boolean, onChange: (Boolean) -> Unit) 
 }
 
 @Composable
-private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean, relayOnly: Boolean,
+private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName: String?, discover: Boolean,
+    privacy: DirectCallPrivacy, alwaysRelay: Boolean,
     restricted: Boolean, review: PreCallReview?, onDiscovery: (Boolean) -> Unit,
     message: String?, answer: () -> Unit, answerWithoutCamera: () -> Unit, decline: () -> Unit) {
     var retry by remember(invite.callId) { mutableStateOf(0) }
-    val relay = checkCallRelay(invite.callee, relayOnly, retry)
-    val canAnswer = (!relayOnly || relay == true) && review?.editing != true
+    val route = privacy.route(discover, alwaysRelay)
+    val relay = checkCallRelay(invite.callee, route.relayOnly, retry)
+    val canAnswer = route.canStart(relay) && review?.editing != true
     CallStage(
         title = if (invite.video) "Incoming video call" else "Incoming voice call",
         video = invite.video, onDismiss = decline, modifier = Modifier.testTag("incoming_call"),
@@ -573,6 +624,8 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
             }
         },
     ) {
+        CallPrivacyControl(privacy, alwaysRelay, locked = restricted)
+        if (route.relayOnly) CallRelayAvailability(relay) { retry++ }
         if (restricted) {
             CallPortrait(null, null)
             Text("Encrypted call · Chats stay locked", fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
@@ -590,12 +643,7 @@ private fun MessengerIncomingCallDialog(invite: MessengerCallInvite, callerName:
             if (!restricted && review != null) CallMediaSetup(review, invite.video)
             Text(if (invite.video) "Answer turns on your microphone and camera. You can also see the caller while keeping your camera off for this call."
                 else "Answering turns on your microphone.", style = MaterialTheme.typography.bodyMedium)
-            if (relayOnly) CallRelayNotice(relay) { retry++ }
-            else {
-                Text("Direct calls can reveal your network address to this contact.",
-                    style = MaterialTheme.typography.bodySmall, color = CallColors.muted)
-                CallNetworkDiscovery(discover, onDiscovery)
-            }
+            if (!route.relayOnly) CallNetworkDiscovery(discover, onDiscovery)
             message?.let { Text(it, color = CallColors.coral) }
         }
     }

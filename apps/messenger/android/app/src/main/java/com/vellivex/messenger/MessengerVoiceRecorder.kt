@@ -101,6 +101,7 @@ private class VoiceCapture(private val context: Context, val effect: MessengerVo
             @Suppress("DEPRECATION") val active = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
             recorder = active
             active.setAudioSource(MediaRecorder.AudioSource.MIC)
+            if (Build.VERSION.SDK_INT >= 30) active.setPrivacySensitive(true)
             active.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             active.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             active.setAudioChannels(1)

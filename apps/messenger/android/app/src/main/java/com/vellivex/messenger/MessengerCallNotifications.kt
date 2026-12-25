@@ -103,11 +103,12 @@ internal object MessengerCallNotifications {
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra(EXTRA_TICKET, ticket.nonce)
         val card = PendingIntent.getActivity(context, ID, ring, flags)
-        return incomingCard(context, "Vellivex caller", invite.video, invite.expiresAt, card, decline, answer)
+        return incomingCard(context, "Vellivex caller", invite.video, invite.expiresAt, card, decline, answer,
+            direct = true)
     }
 
     fun incomingCard(context: Context, publicTitle: String, video: Boolean, expiresAt: Long,
-        card: PendingIntent, decline: PendingIntent, answer: PendingIntent): Notification {
+        card: PendingIntent, decline: PendingIntent, answer: PendingIntent, direct: Boolean = false): Notification {
         val caller = Person.Builder().setName(publicTitle).build()
         val builder = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_messenger_notification)
@@ -120,6 +121,9 @@ internal object MessengerCallNotifications {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setTimeoutAfter((expiresAt - System.currentTimeMillis()).coerceIn(1L, CALL_INVITE_LIFETIME + 10_000))
+        // Keep quick Answer and the OS-managed CallStyle. Never disclose the user's
+        // choice, peer, account or network in public notification metadata.
+        if (direct) builder.setSubText("Direct calls may share your IP. Open for relay options.")
         // Android checks full-screen access when the notification is posted. If access is
         // denied it strips this intent and can show a heads-up call with actionable content.
         // Omitting it here can make Android reject this standalone CallStyle entirely.

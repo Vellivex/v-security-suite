@@ -142,23 +142,31 @@ internal object MessengerQuickReply {
                 MessengerBackgroundSyncService.INCOMING_MESSAGES_CHANNEL)) return false
         return manager.activeNotifications.any {
             it.id == ID && it.tag == null && it.notification.visibility == Notification.VISIBILITY_SECRET &&
+                it.notification.flags and Notification.FLAG_LOCAL_ONLY != 0 &&
+                it.notification.timeoutAfter in 1L..QUICK_REPLY_LIFETIME &&
                 it.notification.actions?.singleOrNull()?.remoteInputs?.singleOrNull()?.resultKey == ticket.resultKey
         }
     }
 
+    // Check before reading RemoteInput, again before sending, and before posting
+    // a result. A recording cover stays in force until the user returns explicitly.
+    private fun permitsReply(app: MessengerApplication, ticket: QuickReplyTicket): Boolean =
+        MessengerBackgroundSyncService.running.value && !app.screenGuard.blocked &&
+            !app.emergency.phase().blocksMessenger && !app.emergency.lock.enabled &&
+            !app.emergency.lock.quietUntilPin && unlocked(app) && app.repository.state.value.userId == ticket.target.account &&
+            app.alertPreferences.enabled.value && app.alertPreferences.messagesAllowedNow() &&
+            !app.alertPreferences.isMuted(ticket.target.account, ticket.target.room) &&
+            app.alertPreferences.quickRepliesAllowed(ticket.target.account, ticket.target.room)
+
     fun available(app: MessengerApplication, ticket: QuickReplyTicket): Boolean =
-        MessengerBackgroundSyncService.running.value && unlocked(app) &&
-            app.alertPreferences.quickRepliesAllowed(ticket.target.account, ticket.target.room) && stillPosted(app, ticket) &&
-            tickets.current(ticket) && ticket.current(System.currentTimeMillis(), SystemClock.elapsedRealtime())
+        permitsReply(app, ticket) && stillPosted(app, ticket) && tickets.current(ticket) &&
+            ticket.current(System.currentTimeMillis(), SystemClock.elapsedRealtime())
 
     @SuppressLint("MissingPermission") // Recheck the posted action and notification permission immediately below.
     fun finish(app: MessengerApplication, ticket: QuickReplyTicket, confirmed: Boolean) {
         if (!tickets.finish(ticket) || !stillPosted(app, ticket)) return
         val manager = app.getSystemService(NotificationManager::class.java) ?: return
-        if (!MessengerBackgroundSyncService.running.value || app.emergency.phase().blocksMessenger ||
-            !app.alertPreferences.quickRepliesAllowed(ticket.target.account, ticket.target.room) ||
-            !app.alertPreferences.messagesAllowedNow() ||
-            app.emergency.lock.enabled || !unlocked(app) || app.repository.state.value.userId != ticket.target.account) {
+        if (!permitsReply(app, ticket)) {
             manager.cancel(ID)
             return
         }

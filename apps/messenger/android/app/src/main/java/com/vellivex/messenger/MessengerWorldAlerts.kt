@@ -91,7 +91,7 @@ private fun worldNotification(context: Context) {
     val action = PendingIntent.getActivity(context, WORLD_ID, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     val item = Notification.Builder(context, WORLD_NAME).setSmallIcon(R.drawable.ic_messenger_notification)
         .setContentTitle("Vellivex").setContentText("Open Life → Alerts to review a source update.")
-        .setContentIntent(action).setOnlyAlertOnce(true).setAutoCancel(true).setVisibility(Notification.VISIBILITY_SECRET)
+        .setContentIntent(action).setOnlyAlertOnce(true).setAutoCancel(true).privateLifeAlert()
         .setTimeoutAfter(TimeUnit.HOURS.toMillis(6)).build()
     if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
         PackageManager.PERMISSION_GRANTED) return

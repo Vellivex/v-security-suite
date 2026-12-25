@@ -504,6 +504,7 @@ class MessengerNotificationPreferencesTest {
             val preview = card()
             assertEquals(Notification.VISIBILITY_SECRET, preview.visibility)
             assertTrue(preview.flags and Notification.FLAG_LOCAL_ONLY != 0)
+            assertTrue(preview.timeoutAfter in 1L..QUICK_REPLY_LIFETIME)
             assertEquals("Bob", preview.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
             val action = requireNotNull(preview.actions.single())
             val result = action.remoteInputs.single()
@@ -549,16 +550,36 @@ class MessengerNotificationPreferencesTest {
         val snippet = "Fictional preview"
         val optedIn = MessengerBackgroundSyncService.incomingNotification(context, snippet)
         assertEquals(Notification.VISIBILITY_SECRET, optedIn.visibility)
+        assertEquals(QUICK_REPLY_LIFETIME, optedIn.timeoutAfter)
         assertTrue(optedIn.flags and Notification.FLAG_LOCAL_ONLY != 0)
         assertEquals(snippet, optedIn.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
         val generic = MessengerBackgroundSyncService.incomingNotification(context, null, quietUpdate = true)
         assertEquals(Notification.VISIBILITY_PRIVATE, generic.visibility)
         assertTrue(generic.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
         for (notification in listOf(optedIn.publicVersion, generic, generic.publicVersion)) {
+            assertTrue(notification.flags and Notification.FLAG_LOCAL_ONLY != 0)
             assertEquals("New Vellivex message", notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
             assertEquals("Open Vellivex to view it.", notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
             assertFalse(notification.extras.containsKey(Notification.EXTRA_MESSAGES))
         }
+    }
+
+    @Test fun anOlderEventCannotGetAFreshPreviewOrReplyWindow() {
+        val stale = MessengerBackgroundSyncService.incomingNotification(context, "Stale synthetic text",
+            sentAt = System.currentTimeMillis() - QUICK_REPLY_LIFETIME)
+        assertEquals(Notification.VISIBILITY_PRIVATE, stale.visibility)
+        assertTrue(stale.actions.isNullOrEmpty())
+        assertEquals("Open Vellivex to view it.", stale.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
+        assertEquals(0L, stale.timeoutAfter)
+    }
+
+    @Test @SdkSuppress(minSdkVersion = 29)
+    fun lifeRemindersDoNotInviteAndroidActionsOrDeviceBridging() {
+        val notice = Notification.Builder(context, "test").privateLifeAlert().build()
+        assertEquals(Notification.VISIBILITY_SECRET, notice.visibility)
+        assertTrue(notice.flags and Notification.FLAG_LOCAL_ONLY != 0)
+        assertFalse(notice.allowSystemGeneratedContextualActions)
+        assertTrue(notice.actions.isNullOrEmpty())
     }
 
     @Test fun olderTextConsentNeverOptsInAttachmentsAndSignOutClearsBoth() {
