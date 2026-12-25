@@ -7,8 +7,9 @@ case "$phase" in
     all)
         bash Scripts/ci.sh prepare
         bash Scripts/ci.sh build
-        bash Scripts/ci.sh peers
         result=0
+        bash Scripts/ci.sh vguard || result=1
+        bash Scripts/ci.sh peers || result=1
         bash Scripts/ci.sh test || result=1
         bash Scripts/device.sh || result=1
         exit "$result" ;;
@@ -17,7 +18,7 @@ case "$phase" in
         swift --version
         python3 Scripts/prepare.py
         exit 0 ;;
-    build|peers|test) ;;
+    build|vguard|peers|test) ;;
     *) echo "Unknown validation phase" >&2; exit 2 ;;
 esac
 export CHROME_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -90,7 +91,7 @@ for r in sorted([v for v in runtimes if ".iOS-" in v], key=version, reverse=True
 sys.exit("No available iPhone Simulator")
 ')
 options=(-project build/Vellivex.xcodeproj -scheme Vellivex -derivedDataPath build/Derived
-    -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -skipPackageUpdates -jobs 3)
+    -destination-timeout 120 -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -skipPackageUpdates -jobs 3)
 result=0
 product=build/Derived/Build/Products/Debug-iphonesimulator/Vellivex.app
 if [[ "$phase" == build ]]; then
@@ -106,6 +107,26 @@ if [[ "$phase" == build ]]; then
     grep -Eq 'BUILD SUCCEEDED|TEST BUILD SUCCEEDED' build/compile.log
     python3 Scripts/verify_product.py "$product" iPhoneSimulator
     exit 0
+fi
+if [[ "$phase" == vguard ]]; then
+    # This phase runs directly after the test build. No peer, sign-in,
+    # live account, external service or production test switch is needed.
+    xcrun simctl bootstatus "$id" -b >build/vguard-boot.log 2>&1 || {
+        tail -10 build/vguard-boot.log
+        exit 1
+    }
+    xcodebuild "${options[@]}" -test-timeouts-enabled YES \
+        -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 120 \
+        -only-testing:VellivexTests/VGuardPhoneTests -only-testing:VellivexTests/VGuardReportTests \
+        test-without-building 2>&1 | tee build/vguard.log | awk '
+            /^Test Suite .* started|^Test Case .* (started|failed)|: error: |^[[:space:]]*Executed [0-9]+ tests/ {
+                print substr($0,1,360); fflush()
+            }' || result=1
+    # Leave the hosted runner free for the separate disposable peer setup.
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then xcrun simctl shutdown "$id" || result=1; fi
+    python3 -IB Scripts/verify_vguard.py build/vguard.log isolated || result=1
+    if ((result)); then tail -12 build/vguard.log | cut -c1-380; fi
+    exit "$result"
 fi
 python3 Scripts/interop.py serve >build/loopback.log 2>&1 &
 pids+=("$!")
@@ -135,6 +156,7 @@ xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-ti
         }' || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
+python3 -IB Scripts/verify_vguard.py build/test.log full || result=1
 required=(
     testPersonalTimerPersistsAndOnlyTheShorterLimitApplies
     testTimedVoiceUsesRevocableMemoryWithoutAFileURL
