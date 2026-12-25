@@ -51,8 +51,10 @@ struct StudioOnceReceipts {
         let file = try marker(room:room,event:event)
         let parent = try openParent()
         defer { _ = close(parent) }
-        let fd = file.path.withCString {
-            open($0,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,mode_t(0o600))
+        // Resolve only the marker name relative to the directory we opened.
+        // A renamed or replaced session path cannot redirect the write.
+        let fd = file.lastPathComponent.withCString {
+            openat(parent,$0,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,mode_t(0o600))
         }
         guard fd >= 0 else {
             if errno == EEXIST { throw VxFailure.expired }
