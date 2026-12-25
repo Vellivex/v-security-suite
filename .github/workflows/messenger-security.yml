@@ -2,19 +2,19 @@ name: Messenger security, interoperability and repeatable Android builds
 on:
   push:
     branches:
-    - test/messenger-iphone-alpha1-r-security-57
+    - test/messenger-iphone-alpha1-r-security-call-readiness
 permissions:
   actions: read
   contents: read
 env:
-  BASE: 63dbae650035a718aa341ca3c31db97ef1168a88
+  BASE: aee1494db9e1d95c3ee0bd3cbc4916aa97cefd73
   SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
   CHECK_SHA: ${{ github.sha }}
 jobs:
   build:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -26,7 +26,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -146,7 +146,7 @@ jobs:
   package:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -158,7 +158,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -377,7 +377,7 @@ jobs:
         "${verify[@]}" --cert-sha "$cert"
         if "${verify[@]}" --cert-sha "$(printf '%064d' 0)" >/dev/null 2>&1; then exit 1; fi
   media:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     name: Two independent call clients and interrupted Wi-Fi negotiation
@@ -390,7 +390,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -422,7 +422,7 @@ jobs:
         node scripts/test-messenger-call-webrtc.mjs
         node apps/messenger/scripts/test-video-preview.mjs
   capacity:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     name: Encrypted chat and conference capacity
@@ -435,7 +435,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -497,7 +497,7 @@ jobs:
         OPENBLAS_NUM_THREADS=1 timeout 165s "$1" apps/messenger/pilots/conference/test_media.py
         ISOLATED
   group-authority:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 23
     steps:
@@ -509,7 +509,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -684,7 +684,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -890,7 +890,7 @@ jobs:
         for report in "${reports[@]}"; do
           grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$report.log"
         done
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
 
   compare:
     name: Verify production reproducibility
@@ -911,7 +911,7 @@ jobs:
 
   vguard-api:
     name: Android API ${{ matrix.api }} / VGuard and contact checks
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -928,7 +928,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -1117,7 +1117,7 @@ jobs:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
     name: Separate installation, signer and upgrade policy on Android 15
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-57'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -1129,7 +1129,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 6f9a63572fb9dac696eb2e8fa25b93a96ee0dc84
+        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
