@@ -2,19 +2,19 @@ name: Messenger security, interoperability and repeatable Android builds
 on:
   push:
     branches:
-    - test/messenger-iphone-alpha1-r-security-call-readiness
+    - test/messenger-iphone-alpha1-r-security-58
 permissions:
   actions: read
   contents: read
 env:
-  BASE: aee1494db9e1d95c3ee0bd3cbc4916aa97cefd73
+  BASE: 16eec0acbbcbd35e60bdd491c159007f20dac719
   SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
   CHECK_SHA: ${{ github.sha }}
 jobs:
   build:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -26,7 +26,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -108,6 +108,9 @@ jobs:
         test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
         echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
         echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+    - name: Verify local firewall routing and revocation with Android test doubles
+      shell: bash
+      run: python3 -B apps/messenger/android/vguard/test/run.py
     - name: Verify Debug JVM regressions and Android lint
       shell: bash
       working-directory: apps/messenger/android
@@ -120,7 +123,7 @@ jobs:
         expected = {p.stem for p in Path("app/src/test/java").rglob("*Test.kt")}
         reports = [ET.parse(p).getroot() for p in Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
         executed = {r.attrib["name"].rsplit(".", 1)[-1] for r in reports if int(r.attrib["tests"]) > 0}
-        if not {"MessengerRosterInteractionsTest","MessengerPrivateRosterPolicyTest","MessengerRosterKeysTest","MessengerHistoryResumeTest","MessengerTurnServerTest","MessengerSealedMailboxTest","MessengerTransparencyTest","MessengerSealedUiTest","MessengerSealedRouteTest","MessengerSealedTimersTest","MessengerSealedArchiveTest","MessengerStartFreshTest","MessengerVideoMaskTest","MessengerSealedActionsTest","MessengerSealedPayloadTest","MessengerSealedGroupTest","MessengerVoicePitchTest","MessengerPreCallTest","MessengerContactReviewStatusTest","MessengerCallPrivacyTest","MessengerNotificationPrivacyTest","MessengerScreenGuardTest","VGuardReviewTest","VGuardIndicatorsTest","VGuardFeedTest","VGuardIntegrityTest","VGuardWatchTest"}.issubset(executed) or expected - executed:
+        if not {"MessengerRosterInteractionsTest","MessengerPrivateRosterPolicyTest","MessengerRosterKeysTest","MessengerHistoryResumeTest","MessengerTurnServerTest","MessengerSealedMailboxTest","MessengerTransparencyTest","MessengerSealedUiTest","MessengerSealedRouteTest","MessengerSealedTimersTest","MessengerSealedArchiveTest","MessengerStartFreshTest","MessengerVideoMaskTest","MessengerSealedActionsTest","MessengerSealedPayloadTest","MessengerSealedGroupTest","MessengerVoicePitchTest","MessengerPreCallTest","MessengerContactReviewStatusTest","MessengerCallPrivacyTest","MessengerNotificationPrivacyTest","MessengerScreenGuardTest","VGuardReviewTest","VGuardIndicatorsTest","VGuardFeedTest","VGuardIntegrityTest","VGuardWatchTest","MessengerMaximumPolicyTest","VGuardMaximumTest","VGuardFirewallTest"}.issubset(executed) or expected - executed:
             raise SystemExit(f"Missing JVM test classes {sorted(expected - executed)}")
         if any(int(r.attrib[key]) for r in reports for key in ("skipped", "errors", "failures")):
             raise SystemExit("A JVM test did not pass")
@@ -136,17 +139,21 @@ jobs:
         tools="$ANDROID_HOME/build-tools/36.0.0"
         apk=app/build/outputs/apk/release/app-release-unsigned.apk
         "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/candidate.txt"
-        grep -Fq "package: name='com.vellivex.messenger' versionCode='57' versionName='0.1.0-rc57'" "$RUNNER_TEMP/candidate.txt"
+        grep -Fq "package: name='com.vellivex.messenger' versionCode='58' versionName='0.1.0-rc58'" "$RUNNER_TEMP/candidate.txt"
         if grep -Eq 'application-debuggable|REQUEST_INSTALL_PACKAGES|android.permission.INSTALL_PACKAGES' "$RUNNER_TEMP/candidate.txt"; then exit 1; fi
         if "$tools/apksigner" verify "$apk" >/dev/null 2>&1; then exit 1; fi
         git diff --exit-code HEAD -- .
+        unzip -Z1 "$apk" > "$RUNNER_TEMP/unsigned-contents.txt"
+        unzip -p "$apk" assets/messenger-hardened-issuer.spki.b64 | cmp - app/src/main/assets/messenger-hardened-issuer.spki.b64
+        if grep -Fxq 'assets/maximum-fixture.txt'  "$RUNNER_TEMP/unsigned-contents.txt"; then exit 1; fi
+        unzip -p "$apk" assets/vguard-indicators-v1.txt | cmp - app/src/main/assets/vguard-indicators-v1.txt
         sha=$(sha256sum "$apk" | cut -d' ' -f1)
         echo "Production candidate SHA-256 $sha"
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
   package:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -158,7 +165,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -252,7 +259,7 @@ jobs:
         expected = {p.stem for p in Path("app/src/test/java").rglob("*Test.kt")}
         reports = [ET.parse(p).getroot() for p in Path("app/build/test-results/testReleaseUnitTest").glob("TEST-*.xml")]
         executed = {r.attrib["name"].rsplit(".", 1)[-1] for r in reports if int(r.attrib["tests"]) > 0}
-        if not {"MessengerRosterInteractionsTest","MessengerPrivateRosterPolicyTest","MessengerRosterKeysTest","MessengerHistoryResumeTest","MessengerTurnServerTest","MessengerSealedMailboxTest","MessengerTransparencyTest","MessengerSealedUiTest","MessengerSealedRouteTest","MessengerSealedTimersTest","MessengerSealedArchiveTest","MessengerStartFreshTest","MessengerVideoMaskTest","MessengerSealedActionsTest","MessengerSealedPayloadTest","MessengerSealedGroupTest","MessengerVoicePitchTest","MessengerPreCallTest","MessengerContactReviewStatusTest","MessengerCallPrivacyTest","MessengerNotificationPrivacyTest","MessengerScreenGuardTest","VGuardReviewTest","VGuardIndicatorsTest","VGuardFeedTest","VGuardIntegrityTest","VGuardWatchTest"}.issubset(executed) or expected - executed:
+        if not {"MessengerRosterInteractionsTest","MessengerPrivateRosterPolicyTest","MessengerRosterKeysTest","MessengerHistoryResumeTest","MessengerTurnServerTest","MessengerSealedMailboxTest","MessengerTransparencyTest","MessengerSealedUiTest","MessengerSealedRouteTest","MessengerSealedTimersTest","MessengerSealedArchiveTest","MessengerStartFreshTest","MessengerVideoMaskTest","MessengerSealedActionsTest","MessengerSealedPayloadTest","MessengerSealedGroupTest","MessengerVoicePitchTest","MessengerPreCallTest","MessengerContactReviewStatusTest","MessengerCallPrivacyTest","MessengerNotificationPrivacyTest","MessengerScreenGuardTest","VGuardReviewTest","VGuardIndicatorsTest","VGuardFeedTest","VGuardIntegrityTest","VGuardWatchTest","MessengerMaximumPolicyTest","VGuardMaximumTest","VGuardFirewallTest"}.issubset(executed) or expected - executed:
             raise SystemExit(f"Missing JVM test classes {sorted(expected - executed)}")
         if any(int(r.attrib[key]) for r in reports for key in ("skipped", "errors", "failures")):
             raise SystemExit("A JVM test did not pass")
@@ -270,7 +277,7 @@ jobs:
         test -s "$unsigned"
         tools="$ANDROID_HOME/build-tools/36.0.0"
         "$tools/aapt" dump badging "$unsigned" > "$RUNNER_TEMP/release-badging.txt"
-        grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='57' versionName='0.1.0-alpha57'" "$RUNNER_TEMP/release-badging.txt"
+        grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='58' versionName='0.1.0-alpha58'" "$RUNNER_TEMP/release-badging.txt"
         grep -Fxq "sdkVersion:'26'" "$RUNNER_TEMP/release-badging.txt"
         grep -Fxq "targetSdkVersion:'36'" "$RUNNER_TEMP/release-badging.txt"
         grep -Fxq "native-code: 'arm64-v8a' 'x86_64'" "$RUNNER_TEMP/release-badging.txt"
@@ -294,7 +301,9 @@ jobs:
             names = {item.filename for item in items}
             if len(names) != len(items) or any(re.fullmatch(r"META-INF/[^/]+[.](RSA|DSA|EC|SF)",name,re.I) for name in names):
                 raise SystemExit("Unexpected duplicate or signer entry")
-            required = {"AndroidManifest.xml", "classes.dex", "assets/libsignal-AGPL-3.0.txt", "assets/libsignal-notices.md", "assets/messenger-call/voice-chain.js", "assets/messenger-call/camera-mask.js", "assets/messenger-call/voice-worklet-source.js"}
+            if "assets/maximum-fixture.txt" in names or archive.read("assets/messenger-hardened-issuer.spki.b64") != Path("app/src/main/assets/messenger-hardened-issuer.spki.b64").read_bytes():
+                raise SystemExit("Unexpected test grant in release APK")
+            required = {"AndroidManifest.xml", "classes.dex", "assets/vguard-indicators-v1.txt", "assets/libsignal-AGPL-3.0.txt", "assets/libsignal-notices.md", "assets/messenger-call/voice-chain.js", "assets/messenger-call/camera-mask.js", "assets/messenger-call/voice-worklet-source.js"}
             for abi in ("arm64-v8a","x86_64"):
                 required.update(f"lib/{abi}/{lib}.so" for lib in ("libsignal_jni","libmatrix_sdk_ffi"))
             if required - names:
@@ -348,10 +357,14 @@ jobs:
         tools="$ANDROID_HOME/build-tools/36.0.0"
         apk=app/build/outputs/apk/release/app-release-unsigned.apk
         "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/candidate.txt"
-        grep -Fq "package: name='com.vellivex.messenger' versionCode='57' versionName='0.1.0-rc57'" "$RUNNER_TEMP/candidate.txt"
+        grep -Fq "package: name='com.vellivex.messenger' versionCode='58' versionName='0.1.0-rc58'" "$RUNNER_TEMP/candidate.txt"
         if grep -Eq 'application-debuggable|REQUEST_INSTALL_PACKAGES|android.permission.INSTALL_PACKAGES' "$RUNNER_TEMP/candidate.txt"; then exit 1; fi
         if "$tools/apksigner" verify "$apk" >/dev/null 2>&1; then exit 1; fi
         git diff --exit-code HEAD -- .
+        unzip -Z1 "$apk" > "$RUNNER_TEMP/unsigned-contents.txt"
+        unzip -p "$apk" assets/messenger-hardened-issuer.spki.b64 | cmp - app/src/main/assets/messenger-hardened-issuer.spki.b64
+        if grep -Fxq 'assets/maximum-fixture.txt'  "$RUNNER_TEMP/unsigned-contents.txt"; then exit 1; fi
+        unzip -p "$apk" assets/vguard-indicators-v1.txt | cmp - app/src/main/assets/vguard-indicators-v1.txt
         sha=$(sha256sum "$apk" | cut -d' ' -f1)
         echo "Production candidate SHA-256 $sha"
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -377,7 +390,7 @@ jobs:
         "${verify[@]}" --cert-sha "$cert"
         if "${verify[@]}" --cert-sha "$(printf '%064d' 0)" >/dev/null 2>&1; then exit 1; fi
   media:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     name: Two independent call clients and interrupted Wi-Fi negotiation
@@ -390,7 +403,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -422,7 +435,7 @@ jobs:
         node scripts/test-messenger-call-webrtc.mjs
         node apps/messenger/scripts/test-video-preview.mjs
   capacity:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     name: Encrypted chat and conference capacity
@@ -435,7 +448,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -497,7 +510,7 @@ jobs:
         OPENBLAS_NUM_THREADS=1 timeout 165s "$1" apps/messenger/pilots/conference/test_media.py
         ISOLATED
   group-authority:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 23
     steps:
@@ -509,7 +522,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -684,7 +697,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -890,7 +903,7 @@ jobs:
         for report in "${reports[@]}"; do
           grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$report.log"
         done
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
 
   compare:
     name: Verify production reproducibility
@@ -911,7 +924,7 @@ jobs:
 
   vguard-api:
     name: Android API ${{ matrix.api }} / VGuard and contact checks
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -928,7 +941,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -1049,7 +1062,29 @@ jobs:
       working-directory: apps/messenger/android
       run: |
         set -euo pipefail
+        fixture="$RUNNER_TEMP/maximum-public"
+        mkdir -m700 "$fixture"
+        umask 077
+        trap 'rm -f "$RUNNER_TEMP/local-test-key"' EXIT
+        openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$RUNNER_TEMP/local-test-key" 2>/dev/null
+        openssl pkey -in "$RUNNER_TEMP/local-test-key" -pubout -outform DER | openssl base64 -A > "$fixture/messenger-hardened-issuer.spki.b64"
+        now=$(date +%s)
+        claims=$(printf 'vellivex-messenger-hardened\n@maximum:example.test\n%s\n%s' "$((now-120))" "$((now+7200))" | openssl base64 -A | tr -- '+/' '-_' | tr -d '=')
+        prefix="VXH1.$claims"
+        sig=$(printf '%s' "$prefix" | openssl dgst -sha256 -sign "$RUNNER_TEMP/local-test-key" | openssl base64 -A | tr -- '+/' '-_' | tr -d '=')
+        printf '%s.%s' "$prefix" "$sig" > "$fixture/maximum-fixture.txt"
+        rm -f "$RUNNER_TEMP/local-test-key"
+        export ORG_GRADLE_PROJECT_messengerEmergencyFixturePublic="$fixture"
         ./gradlew --no-daemon --console=plain -PmatrixSdkAar="$RUNNER_TEMP/messenger-sdk/vellivex-matrix-sdk.aar" -PmessengerProductionServerUrl=https://messenger.vellivex.com :app:assembleDebug :app:assembleDebugAndroidTest
+        app=app/build/outputs/apk/debug/app-x86_64-debug.apk
+        suite=app/build/outputs/apk/androidTest/debug/app-x86_64-debug-androidTest.apk
+        if [[ ! -f "$suite" ]]; then suite=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk; fi
+        test -s "$app" && test -s "$suite"
+        for item in maximum-fixture.txt messenger-hardened-issuer.spki.b64; do
+          unzip -p "$app" "assets/$item" | cmp - "$fixture/$item"
+        done
+        unzip -p "$app" assets/vguard-indicators.txt | cmp - app/src/main/assets/vguard-indicators.txt
+        unzip -p "$app" assets/vguard-indicators-v1.txt | cmp - app/src/main/assets/vguard-indicators-v1.txt
         git diff --exit-code HEAD -- .
     - name: Exercise VGuard, session keys and explicit contact checks with disposable local data
       shell: bash
@@ -1102,7 +1137,8 @@ jobs:
           fi
           echo "API $API passed $count tests in $selector" | tee -a "$GITHUB_STEP_SUMMARY"
         }
-        run_checked_class VGuardScreenTest 14
+        run_checked_class VGuardMaximumFixtureTest 1 -e maximumFixture isolated
+        run_checked_class VGuardScreenTest 15
         run_checked_class VGuardIntegrityDeviceTest 1
         run_checked_class VGuardFeedDeviceTest 3
         run_checked_class VGuardDomainUiTest 2
@@ -1117,7 +1153,7 @@ jobs:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
     name: Separate installation, signer and upgrade policy on Android 15
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-call-readiness'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-58'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -1129,7 +1165,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = 1fd225b02c6b453f88d6e5ec0e08856f2bf0911a
+        test "$(git rev-parse "$BASE^{tree}")" = b7b3773b618b8571d1e3ca75dc32251cf3a7ad18
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -1255,10 +1291,14 @@ jobs:
         tools="$ANDROID_HOME/build-tools/36.0.0"
         apk=app/build/outputs/apk/release/app-release-unsigned.apk
         "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/candidate.txt"
-        grep -Fq "package: name='com.vellivex.messenger' versionCode='57' versionName='0.1.0-rc57'" "$RUNNER_TEMP/candidate.txt"
+        grep -Fq "package: name='com.vellivex.messenger' versionCode='58' versionName='0.1.0-rc58'" "$RUNNER_TEMP/candidate.txt"
         if grep -Eq 'application-debuggable|REQUEST_INSTALL_PACKAGES|android.permission.INSTALL_PACKAGES' "$RUNNER_TEMP/candidate.txt"; then exit 1; fi
         if "$tools/apksigner" verify "$apk" >/dev/null 2>&1; then exit 1; fi
         git diff --exit-code HEAD -- .
+        unzip -Z1 "$apk" > "$RUNNER_TEMP/unsigned-contents.txt"
+        unzip -p "$apk" assets/messenger-hardened-issuer.spki.b64 | cmp - app/src/main/assets/messenger-hardened-issuer.spki.b64
+        if grep -Fxq 'assets/maximum-fixture.txt'  "$RUNNER_TEMP/unsigned-contents.txt"; then exit 1; fi
+        unzip -p "$apk" assets/vguard-indicators-v1.txt | cmp - app/src/main/assets/vguard-indicators-v1.txt
         sha=$(sha256sum "$apk" | cut -d' ' -f1)
         echo "Production candidate SHA-256 $sha"
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -1278,13 +1318,13 @@ jobs:
         apk=app/build/outputs/apk/release/app-release-unsigned.apk
         [[ "$UNSIGNED_SHA" =~ ^[a-f0-9]{64}$ ]]
         echo "$UNSIGNED_SHA  $apk" | sha256sum -c -
-        curl --proto '=https' --proto-redir '=https' --fail --retry 3 --silent --show-error --location --max-time 210 -o "$tmp/alpha.apk" https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha57/Vellivex-Messenger-0.1.0-alpha57-universal.apk
-        echo "2c51a8ad066bfa380c5d26d6e9ef1203be0b4ac27ff1345cc9acb0e56135ae9a  $tmp/alpha.apk" | sha256sum -c -
+        curl --proto '=https' --proto-redir '=https' --fail --retry 3 --silent --show-error --location --max-time 210 -o "$tmp/alpha.apk" https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha58/Vellivex-Messenger-0.1.0-alpha58-universal.apk
+        echo "3b1fd67b3d854ff36869cea5c146452fdd1ad8c334f930cf7c0c159212dbc998  $tmp/alpha.apk" | sha256sum -c -
         "$tools/apksigner" verify --print-certs "$tmp/alpha.apk" > "$tmp/alpha.signers"
         test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' "$tmp/alpha.signers")" = 1
         grep -Fxq 'Signer #1 certificate SHA-256 digest: 3aac05cadcd0cb90dff2474118586d537ce45cf177f237aa90a84a6ed3400df2' "$tmp/alpha.signers"
         "$tools/aapt" dump badging "$tmp/alpha.apk" > "$tmp/alpha.txt"
-        grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='57' versionName='0.1.0-alpha57'" "$tmp/alpha.txt"
+        grep -Fq "package: name='com.vellivex.messenger.alpha' versionCode='58' versionName='0.1.0-alpha58'" "$tmp/alpha.txt"
         for key in first alternate; do
           export TEST_PASS="$(openssl rand -hex 24)"
           keytool -genkeypair -storetype PKCS12 -keystore "$tmp/$key.p12" -alias test -keyalg RSA -keysize 3072 -validity 2 -dname "CN=Vellivex Temporary QA $key" -storepass:env TEST_PASS
