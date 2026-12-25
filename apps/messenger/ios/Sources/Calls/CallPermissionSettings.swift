@@ -8,9 +8,12 @@ import SwiftUI
     let camera: Bool
     private let embedded: Bool
 
-    init(camera: Bool = true, embedded: Bool = false) {
+    private let refreshed: () -> Void
+
+    init(camera: Bool = true, embedded: Bool = false, refreshed: @escaping () -> Void = {}) {
         self.camera = camera
         self.embedded = embedded
+        self.refreshed = refreshed
     }
     @Environment(\.scenePhase) private var phase
     @Environment(\.openURL) private var openURL
@@ -79,5 +82,6 @@ import SwiftUI
     private func refresh() {
         micAccess = AVCaptureDevice.authorizationStatus(for: .audio)
         videoAccess = AVCaptureDevice.authorizationStatus(for: .video)
+        refreshed()
     }
 }

@@ -30,6 +30,9 @@ private class AndroidPeer {
         val data = Base64.getDecoder().decode(input.getString("bytes"))
         require(data.size in 1..65536)
         val encoder = Base64.getEncoder()
+        val timer = if (input.has("duration")) {
+            requireNotNull(ChatExpiry.fromMillis(input.getString("duration").toLong()))
+        } else null
         if (input.getString("op") == "mediaSeal") {
             val size = data.size.toLong()
             val meta = when (input.getString("kind")) {
@@ -39,12 +42,19 @@ private class AndroidPeer {
                 else -> error("Expected synthetic media")
             }
             val upload = MatrixMediaUpload.seal(data)
-            val content = mediaContent(meta,"",upload.fileAt("mxc://fixture.test/sample"))
+            val file = upload.fileAt("mxc://fixture.test/sample")
+            val content = if (timer == null) mediaContent(meta,"",file)
+                else timedMediaContent(meta,"",file,timer,"fixture.test")
             return result.put("packet",content.toString()).put("bytes",encoder.encodeToString(upload.bytes))
         }
         val content = JSONObject(input.getString("packet"))
         val parsed = checkNotNull(parseProtectedMedia(content,now,"fixture.test",now))
-        check(parsed.expiresAt == null && !parsed.forwarded && !parsed.profile && parsed.media.ticket == null)
+        check(parsed.expiresAt == timer?.let { now + it.millis })
+        check(!parsed.forwarded && !parsed.profile && parsed.media.ticket == null)
+        if (timer != null) {
+            check(parseProtectedMedia(content,now,"fixture.test",now+timer.millis) == null)
+            result.put("duration",timer.millis.toString())
+        }
         check(parsed.media.meta.size == data.size.toLong())
         return result.put("bytes",encoder.encodeToString(parsed.media.file.decrypt(data)))
     }

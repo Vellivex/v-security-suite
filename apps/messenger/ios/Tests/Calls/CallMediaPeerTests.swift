@@ -9,7 +9,10 @@ import XCTest
 
 // Xcode test target only. The app never requests permission for a synthetic
 // stream. The dedicated peer accepts generated tracks on loopback only.
-private final class CallFixtureSocket {
+private final class CallFixtureSocket: @unchecked Sendable {
+    // The descriptor is immutable and only the serial queue reads and writes.
+    // A slow JVM startup must not stall UIKit or WebKit's message handlers.
+    private let queue = DispatchQueue(label: "com.vellivex.tests.call.media")
     private let fd: Int32
     init() throws {
         let socketID = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
@@ -37,8 +40,21 @@ private final class CallFixtureSocket {
     }
     deinit { Darwin.close(fd) }
 
-    func request(_ body: [String: Any]) throws -> [String: Any] {
+    @MainActor func request(_ body: [String: Any]) async throws -> [String: Any] {
+        try Task.checkCancellation()
         let data = try JSONSerialization.data(withJSONObject: body) + Data([10])
+        let bytes: Data = try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(with: Result { try exchange(data) })
+            }
+        }
+        try Task.checkCancellation()
+        guard let reply = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              reply["ok"] as? Bool == true else { throw CallFailure.media }
+        return reply
+    }
+
+    private func exchange(_ data: Data) throws -> Data {
         try data.withUnsafeBytes { pointer in
             guard let start = pointer.baseAddress else { throw CallFailure.signal }
             var offset = 0
@@ -54,9 +70,8 @@ private final class CallFixtureSocket {
             guard size > 0 else { throw CallFailure.signal }
             bytes.append(contentsOf: buffer.prefix(size))
         }
-        guard let reply = try JSONSerialization.jsonObject(with:bytes) as? [String: Any],
-              reply["ok"] as? Bool == true else { throw CallFailure.media }
-        return reply
+        guard bytes.count <= 260_000, bytes.last == 10 else { throw CallFailure.signal }
+        return bytes
     }
 }
 
@@ -162,10 +177,19 @@ final class CallMediaPeerTests: XCTestCase {
         try await exchange(video: true, iPhoneCaller: false, receiveOnly: true)
     }
 
+    @MainActor private func hostWindow() async throws -> UIWindow {
+        for _ in 0..<100 {
+            if UIApplication.shared.applicationState == .active,
+               let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .flatMap(\.windows).first(where: { $0.isKeyWindow }) { return window }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw CallFailure.denied
+    }
+
     @MainActor private func exchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool = false) async throws {
+        let window = try await hostWindow()
         let peer = try CallFixtureSocket()
-        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows).first(where: { $0.isKeyWindow }))
         var pending = [String](), failed = false, status = "waiting"
         let browser = try CallBrowser(microphone: false, camera: false, authorized: { true }) { kind, value in
             switch kind {
@@ -192,9 +216,9 @@ final class CallMediaPeerTests: XCTestCase {
         if iPhoneCaller {
             invite = try CallInvitation.make(roomID: room, caller: ios, callee: android, video: video)
             let content = String(decoding: try invite.content(), as: UTF8.self)
-            _ = try peer.request(["op":"start", "caller":false, "video":video, "invite":content])
+            _ = try await peer.request(["op":"start", "caller":false, "video":video, "invite":content])
         } else {
-            let response = try peer.request(["op":"start", "caller":true, "video":video])
+            let response = try await peer.request(["op":"start", "caller":true, "video":video])
             let content = try XCTUnwrap(response["invite"] as? String)
             invite = try CallInvitation.parse(content: Data(content.utf8), roomID: room, sender: android, userID: ios)
         }
@@ -212,7 +236,7 @@ final class CallMediaPeerTests: XCTestCase {
             if failed { XCTFail("Protected iPhone media stopped"); return }
             let outgoing = try pending.map { try cipher.seal($0) }
             pending.removeAll()
-            let result = try peer.request(["op":"exchange","signals":outgoing])
+            let result = try await peer.request(["op":"exchange","signals":outgoing])
             guard let incoming = result["signals"] as? [String] else { throw CallFailure.signal }
             for encrypted in incoming {
                 sequence += 1
@@ -253,7 +277,7 @@ final class CallMediaPeerTests: XCTestCase {
                 }
                 if stable == 3 {
                     if receiveOnly { XCTAssertTrue(challenged) }
-                    _ = try peer.request(["op":"finish"])
+                    _ = try await peer.request(["op":"finish"])
                     return
                 }
             } else { stable = 0 }

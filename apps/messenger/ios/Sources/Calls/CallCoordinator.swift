@@ -22,6 +22,20 @@ struct CallChoices: Equatable {
     }
 }
 
+struct CallAccess: Equatable {
+    let microphone: Bool
+    let camera: Bool
+
+    static var current: Self {
+        Self(microphone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+             camera: AVCaptureDevice.authorizationStatus(for: .video) == .authorized)
+    }
+
+    func permits(mic: Bool, video: Bool) -> Bool {
+        (!mic || microphone) && (!video || camera)
+    }
+}
+
 @MainActor final class CallCoordinator: ObservableObject {
     enum Stage { case idle, review, authorizing, preview, ringing, connecting, connected, failed }
     @Published private(set) var stage = Stage.idle
@@ -218,16 +232,20 @@ struct CallChoices: Equatable {
         let id = generation
         let sample = page
         let settings = choices
-        reviewed = settings
         let mic = !preview || !previewCamera
         let camera = preview ? previewCamera : video && !settings.withoutCamera
+        // Permission dialogs can deactivate and lock the app. Only the labelled
+        // setup controls may request access. Never auto-answer after a prompt.
+        guard CallAccess.current.permits(mic: mic, video: camera) else {
+            status = "Check call permissions before continuing."
+            return
+        }
+        reviewed = settings
         stage = .authorizing
         status = "Checking permissions…"
         setup = Task { [weak self] in
             guard let self else { return }
             do {
-                if mic { try await self.permission(.audio, id: id) }
-                if camera { try await self.permission(.video, id: id) }
                 try self.check(id)
                 let browser = try CallBrowser(microphone: mic, camera: camera, authorized: { [weak self] in
                     self?.active(id) == true && self?.page == sample
@@ -284,19 +302,6 @@ struct CallChoices: Equatable {
         }
     }
 
-    private func permission(_ kind: AVMediaType, id: UUID) async throws {
-        try check(id)
-        if AVCaptureDevice.authorizationStatus(for: kind) == .notDetermined {
-            guard await AVCaptureDevice.requestAccess(for: kind) else { throw CallFailure.denied }
-            // The system permission prompt can complete just before the active transition.
-            for _ in 0..<30 where UIApplication.shared.applicationState == .inactive {
-                try await Task.sleep(for: .milliseconds(50))
-            }
-        }
-        try check(id)
-        guard AVCaptureDevice.authorizationStatus(for: kind) == .authorized else { throw CallFailure.denied }
-    }
-
     private func writer(_ channel: CallRelay) {
         let id = generation
         let (stream, writer) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingOldest(4))
@@ -330,8 +335,7 @@ struct CallChoices: Equatable {
         case "failure":
             if stage == .preview { endPreview(error: CallFailure.media) }
             else {
-                let error: CallFailure = text == "route" ? .relay : (text == "protection" ? .unsupported : .media)
-                finish(notify: true, error: error)
+                finish(notify: true, error: Self.mediaFailure(text, route: reviewed.route))
             }
         case "send":
             guard answered, let text, let sending, text.utf8.count <= 70_000,
@@ -439,6 +443,12 @@ struct CallChoices: Equatable {
         video = false
         status = error.map { Self.reason($0) } ?? ""
         stage = error == nil ? .idle : .failed
+    }
+
+    static func mediaFailure(_ reason: String?, route: CallRoute?) -> CallFailure {
+        if reason == "protection" { return .unsupported }
+        if reason == "route", route == .relay { return .relay }
+        return .media
     }
 
     private static func reason(_ error: Error) -> String {

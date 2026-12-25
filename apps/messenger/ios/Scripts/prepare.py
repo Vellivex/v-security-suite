@@ -86,6 +86,7 @@ let package = Package(name: "LibSignalClient", platforms: [.iOS(.v15)],
             cwd=ROOT,env=dict(os.environ,MESSENGER_ELEMENT_BUNDLE=str(aar)),stdout=output)
     if digest(worker) != '55ca72c59dd25aac10091e5ff9a916a52d16e43c23828d903cdd75ead9968515':
         raise ValueError('Media dependency mismatch')
+    run('node',IOS/'Scripts/package_icon.mjs')
     run('unzip','-oq',generator,'-d',tree('tools'))
     shutil.copy2(IOS/'project.yml',BUILD/'project.yml')
     if sys.platform == 'darwin':

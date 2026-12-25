@@ -1,10 +1,10 @@
 # Vellivex Messenger for iPhone
 
-This is a source build for interoperability testing. Use two disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+This source build tests one-to-one messaging, foreground calls and Hardened tools. Group conversations, conference calling and view-once media are outside this iPhone build. Use two disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
 
 ## Build on a Mac
 
-Use Xcode 26 with an installed iPhone Simulator runtime, command-line tools, Python 3, Node.js and Git. From the repository root run the following commands.
+Use Xcode 26 with an installed iPhone Simulator runtime, command-line tools, Python 3, Node.js 22.2 or newer and Git. From the repository root run the following commands.
 
 ```sh
 python3 apps/messenger/ios/Scripts/prepare.py
@@ -23,7 +23,7 @@ Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs J
 
 1. Open the test build on an iPhone and the current compatible Android test build on another phone. Sign in with distinct test accounts. Keep recovery keys off the other phone. Never place codes, tokens, keys or message bodies in a bug report.
 2. Start with an exact username or fresh contact link. Check the displayed ID before confirming. Accept the invitation on the second phone. Open the chat on both, compare contact codes in person and confirm on each. Check that a revoked link no longer finds the contact.
-3. Send different messages both ways. Repeat after closing and reopening each app. Test an expiring message, a pending send while offline and reconnection. Check that there are no duplicate messages or silent changes of delivery method.
+3. Send different messages both ways. Repeat after closing and reopening each app. Test an expiring message, a pending send while offline and reconnection. Send ordinary and disappearing photos, voice notes and clips both ways. Check expiry during download and paused playback. A shorter shared timer takes priority. Check that there are no duplicate messages or silent changes of delivery method.
 4. Call from each phone in turn. Check the earpiece, speaker, mute, hang-up and call timer. Repeat with video, front and rear cameras, full screen and a camera-free answer. Check the received picture and voice on the other phone. A route choice or preview by itself must never start a call.
 5. On a test account already entitled to Hardened, preview a voice effect and masked media. Check the received version, change effects mid-call, lock the phone and test capture protection. Check the offline keyboard and Vault with synthetic content. Never test emergency deletion on a real account.
 6. Check a declined permission, a rejected invitation, an offline contact and a lost connection. Record only the build IDs, OS versions, direction, route, pass or failure, and a short description without account details.

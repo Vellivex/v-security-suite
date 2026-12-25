@@ -29,6 +29,8 @@ def inspect(product, platform):
     require(not app.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads"), "Transport policy changed")
     for name in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSPhotoLibraryUsageDescription"):
         require(app.get(name, "").strip(), "Missing permission disclosure")
+    require((product / "Assets.car").is_file(), "Missing app asset catalogue")
+    require(app.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconName") == "AppIcon", "Missing launcher icon")
     extensions = list((product / "PlugIns").glob("*.appex"))
     require(len(extensions) == 1, "Unexpected extensions")
     keyboard = plist(extensions[0])

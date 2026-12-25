@@ -47,9 +47,7 @@ import org.json.JSONObject
 internal class MessengerRoom(val peerId: String?)
 private class ExcludedFeature(val expiresAt: Long?)
 internal class ViewOnceTicket
-internal class TimedMedia(val media: IncomingMedia, val expiresAt: Long, val forwarded: Boolean)
 internal fun parseViewOnce(content: JSONObject, server: String): IncomingMedia? = error("No one-time files")
-internal fun parseTimedMedia(content: JSONObject, at: Long, server: String, now: Long): TimedMedia? = error("No timers")
 private fun privateRosterExpiry(content: JSONObject, at: Long): Long = error("No groups")
 private fun parseTimedCard(content: JSONObject, at: Long, now: Long): ExcludedFeature? = error("No timers")
 internal fun messengerTransferName(text: String): String? {
@@ -68,7 +66,15 @@ def helpers():
             raise SystemExit("Review Android helper boundaries in " + file)
         return text[text.index(start):text.index(end, text.index(start))]
 
+    timed = (ANDROID / "MessengerTimedMedia.kt").read_text(encoding="utf8")
+    if timed.count("internal class TimedMedia(") != 1:
+        raise SystemExit("Review Android timed media parser")
     result = [SUPPORT,
+              part("MediaDocuments", "private val PRIVATE_TEXT_TYPES =", "internal fun ByteArray.hasPdfHeader()"),
+              part("MediaDocuments", "internal fun MessengerAttachment.isPrivateTextDocument()", "/** Store page offsets"),
+              part("TimedMedia", "private const val TIMED_MEDIA_VERSION =", "// Each selection starts"),
+              part("TimedMedia", "internal fun MessengerAttachment.supportsMediaTimer()", "// Use a new object"),
+              timed[timed.index("internal class TimedMedia("):],
               part("Models", "internal const val MAX_ATTACHMENT_BYTES =", "internal val MESSENGER_REACTIONS ="),
               part("MatrixMedia", "private const val MAX_CAPTION_BYTES =", "internal fun incomingMedia("),
               part("DeviceDelivery", "internal fun parseOrdinaryMedia(", "internal fun verifiedDeliveryPeer("),
@@ -149,10 +155,15 @@ def self_test(command):
             check(sealed["bytes"] != sample, "Clear upload")
             opened = step(b, "mediaOpen", packet=sealed["packet"], bytes=sealed["bytes"])
             check(opened["bytes"] == sample, "Media mismatch")
+            for lifetime in ("37000", "2419200000"):
+                timed = step(b, "mediaSeal", kind=kind, bytes=sample, duration=lifetime)
+                check(timed["bytes"] != sample, "Clear timed upload")
+                reply = step(a, "mediaOpen", packet=timed["packet"], bytes=timed["bytes"], duration=lifetime)
+                check(reply["bytes"] == sample and reply["duration"] == lifetime, "Timed media mismatch")
         a.stdin.close()
         b.stdin.close()
         check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
-    print("PASS Android ratchet, sealed direct and timed text, reloaded state and encrypted attachments")
+    print("PASS Android ratchet, sealed direct and timed text, reloaded state, encrypted attachments and expiring media")
 
 
 def main():

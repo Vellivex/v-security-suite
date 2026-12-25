@@ -100,7 +100,9 @@ private enum ComposerTool: String, Identifiable {
     @ObservedObject var protection: DeviceProtection
     let room: VxMatrixRoom
     @State private var draft = ""
-    @State private var timer: Int64 = 0
+    private var timer: Int64 { model.chat?.personalTimer ?? 0 }
+    @State private var showCustomTimer = false
+    @State private var customSeconds = ""
     @State private var showTimer = false
     @State private var tool: ComposerTool?
     @State private var attachment: StudioOutput?
@@ -154,7 +156,11 @@ private enum ComposerTool: String, Identifiable {
             if row.own { Spacer(minLength:36) }
             VStack(alignment:.leading,spacing:5) {
                 if StudioAttachment.recognizes(row.body) {
-                    Button("Open encrypted media",systemImage:"photo.on.rectangle") { viewing = row }
+                    if (try? StudioTimed.isForwarded(row.body)) == true {
+                        Label("Forwarded",systemImage:"arrowshape.turn.up.right").font(.caption)
+                    }
+                    Button(row.expires == .max ? "Open encrypted media" : "Open disappearing media",
+                           systemImage:"photo.on.rectangle") { viewing = row }
                 } else if let text = row.text {
                     if row.expires == .max && (try? VCipherTransfer(text)) != nil {
                         Button("View V Cipher package",systemImage:"qrcode") {
@@ -187,33 +193,32 @@ private enum ComposerTool: String, Identifiable {
                     Button("Discard pending copy",role:.destructive) { discard = true }
                 }
             } else if let attachment {
+                if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
                 HStack {
                     Label(attachment.filename,systemImage:"paperclip").lineLimit(1)
                     Spacer()
                     Button("Cancel") { self.attachment = nil }
                     Button("Send") {
                         Task {
-                            await model.perform { try await model.sendAttachment(attachment); self.attachment = nil }
+                            await model.perform { try await model.sendAttachment(attachment,timer:timer); self.attachment = nil }
                             if model.chat?.pendingLine != nil { self.attachment = nil }
                         }
                     }
-                        .disabled(!model.channelReady || timer != 0 || (attachment.requiresHardened && !model.entitlementCurrent))
+                        .disabled(!model.channelReady || (timer != 0 && attachment.mimeType == "text/plain") || (attachment.requiresHardened && !model.entitlementCurrent))
                 }
             } else {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
                 HStack(alignment:.bottom,spacing:9) {
                     Menu {
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
-                        if timer != 0 {
-                            Text("Turn off the timer to share ordinary media or V Cipher messages.")
-                        }
-                        if timer == 0 {
-                            Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
-                                .disabled(!model.channelReady)
-                        }
-                        if model.hardened && timer == 0 {
+                            .disabled(model.chat == nil)
+                        Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
+                            .disabled(!model.channelReady)
+                        if model.hardened {
                             Button("Voice and media studio",systemImage:"waveform") { tool = .studio }
-                            Button("V Cipher",systemImage:"qrcode") { initialCipher = nil; tool = .cipher }
+                            if timer == 0 {
+                                Button("V Cipher",systemImage:"qrcode") { initialCipher = nil; tool = .cipher }
+                            } else { Text("Turn off the timer to share a V Cipher package.") }
                         }
                     } label: { Image(systemName:"plus.circle.fill").font(.title).frame(minHeight:42) }
                     ProtectedTextComposer(text:$draft,protection:protection,hardened:model.hardened,prompt:"Message")
@@ -245,8 +250,13 @@ private enum ComposerTool: String, Identifiable {
         case 28_800_000: return "8 hours"
         case 86_400_000: return "24 hours"
         case 604_800_000: return "7 days"
-        default: return "4 weeks"
+        case 2_419_200_000: return "4 weeks"
+        default: return ms == 1000 ? "1 second" : "\(ms/1000) seconds"
         }
+    }
+    private func chooseTimer(_ value: Int64) {
+        let target = room.id
+        Task { await model.perform { try await model.setPersonalTimer(value,roomID:target) } }
     }
     @ToolbarContentBuilder private var tools: some ToolbarContent {
         ToolbarItemGroup(placement:.topBarTrailing) {
@@ -301,20 +311,37 @@ private enum ComposerTool: String, Identifiable {
         .sheet(item:$viewing) { row in
             NavigationStack {
                 Group {
-                    if row.expires > model.clock, let transport = try? model.mediaTransport() {
-                        StudioAttachmentViewer(content:row.body,server:VxHTTP.host,transport:transport)
-                    } else { Text("Media unavailable") }
+                    if row.expires > model.clock, let transport = try? model.mediaTransport(),
+                       let media = try? StudioTimed.view(row.body,sentAt:row.at,expires:row.expires,server:VxHTTP.host) {
+                        StudioAttachmentViewer(content:media,server:VxHTTP.host,expires:row.expires,transport:transport)
+                    } else { Text("Media unavailable or expired") }
                 }.toolbar { Button("Done") { viewing = nil } }
             }
         }
         .confirmationDialog("New messages disappear after",isPresented:$showTimer,titleVisibility:.visible) {
-            ForEach([0]+VxConversation.intervals,id:\.self) { value in Button(duration(value)) { timer = value } }
-        } message: { Text("A shorter shared timer takes priority. The other person may save a copy.") }
+            ForEach([0]+VxConversation.intervals,id:\.self) { value in Button(duration(value)) { chooseTimer(value) } }
+            Button("Custom…") {
+                customSeconds = timer == 0 ? "" : String(timer/1000)
+                showCustomTimer = true
+            }
+        } message: {
+            Text("Saved for outgoing messages in this chat on this iPhone. A shorter shared timer takes priority. Recipients can save a copy.")
+        }
+        .alert("Custom timer",isPresented:$showCustomTimer) {
+            TextField("Seconds",text:$customSeconds).keyboardType(.numberPad)
+            Button("Cancel",role:.cancel) {}
+            Button("Use timer") {
+                if let value = VxConversation.customTimer(customSeconds) { chooseTimer(value) }
+            }.disabled(VxConversation.customTimer(customSeconds) == nil)
+        } message: { Text("Enter 1 to 2,419,200 whole seconds (28 days).") }
         .confirmationDialog("Block this person on this phone?",isPresented:$confirmBlock,titleVisibility:.visible) {
             Button("Block",role:.destructive) { Task { await model.perform { try model.setBlock(room.peer,true) } } }
         }
         .confirmationDialog("The message may already have arrived. Stop trying to deliver it?",isPresented:$discard,titleVisibility:.visible) {
             Button("Discard local copy",role:.destructive) { Task { await model.perform { try model.discardPending() } } }
+        }
+        .onChange(of:model.clock) { _,now in
+            if let row = viewing, row.expires <= now || now < row.at { viewing = nil }
         }
         .onChange(of:model.calls.visible) { _,live in if live { tool = nil; viewing = nil } }
         .onChange(of:model.hardened) { _,enabled in

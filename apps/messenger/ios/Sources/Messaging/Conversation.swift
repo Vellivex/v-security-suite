@@ -22,6 +22,7 @@ struct VxConversation: Codable {
     var events = [String]()
     var timers = [String:Int64]()
     var lastTimer: String?
+    private(set) var personalTimer: Int64?
     var timerTimestamps: [String:Int64]?
     var pendingLine: VxLine?
     // Keep the access flag only in the local pending state, outside the wire format.
@@ -46,8 +47,20 @@ struct VxConversation: Codable {
         return try vxData(["msgtype":"m.text","body":timerFallback,
             VxSealedRoute.timed:["version":1,"text":value,"duration_ms":timer] as VXJSON] as VXJSON)
     }
-    mutating func effectiveTimer(_ personal: Int64, reference: String?) throws -> Int64 {
-        guard personal == 0 || VxSealedRoute.validTimer(personal) else { throw VxFailure.unsupported }
+    static func customTimer(_ seconds: String) -> Int64? {
+        guard (1...7).contains(seconds.utf8.count), seconds.utf8.allSatisfy({ (48...57).contains($0) }),
+              let amount = Int64(seconds), VxSealedRoute.validTimer(amount * 1_000) else { return nil }
+        return amount * 1_000
+    }
+    mutating func chooseTimer(_ value: Int64) throws {
+        guard value == 0 || VxSealedRoute.validTimer(value) else { throw VxFailure.unsupported }
+        personalTimer = value
+    }
+    mutating func effectiveTimer(_ requested: Int64, reference: String?) throws -> Int64 {
+        let stored = personalTimer ?? 0
+        guard requested == 0 || VxSealedRoute.validTimer(requested),
+              stored == 0 || VxSealedRoute.validTimer(stored) else { throw VxFailure.unsupported }
+        let personal = stored == 0 ? requested : (requested == 0 ? stored : min(stored,requested))
         guard let reference else {
             guard lastTimer == nil && timers.isEmpty else { throw VxFailure.changed }
             return personal

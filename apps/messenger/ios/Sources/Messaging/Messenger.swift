@@ -548,16 +548,25 @@ extension VxMessenger {
         }
         throw VxFailure.busy
     }
+    func setPersonalTimer(_ value: Int64, roomID: String) async throws {
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        guard selected?.id == roomID, var state = chat, state.pair.room == roomID,
+              paused == nil, state.pendingLine == nil else { throw VxFailure.changed }
+        try state.chooseTimer(value)
+        try save(state,account:account)
+    }
     func sendText(_ text: String, timer: Int64 = 0) async throws {
         guard text.utf8.count <= 4096 else { throw VxFailure.size }
         try await deliver(text:text,timer:timer)
     }
-    func sendAttachment(_ output: StudioOutput) async throws {
+    func sendAttachment(_ output: StudioOutput, timer: Int64) async throws {
         guard calls.stage == .idle, !output.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
         if output.mimeType == "text/plain" {
-            guard output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
+            guard timer == 0, output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
             try await deliver(text:text, courier:true)
-        } else { try await deliver(media:output) }
+        } else { try await deliver(timer:timer,media:output) }
     }
     func discardPending() throws {
         guard !delivering, !pumping, var state = chat else { throw VxFailure.busy }
@@ -587,8 +596,9 @@ extension VxMessenger {
                         content = try VCipherTransfer.chatContent(text)
                     } else { content = try VxConversation.text(text,timer:duration) }
                 } else if let media {
-                    guard duration == 0, calls.stage == .idle, !media.requiresHardened || entitlementCurrent else { throw VxFailure.unsupported }
-                    content = try await StudioAttachment.upload(media,server:VxHTTP.host,transport:mediaTransport())
+                    guard calls.stage == .idle, !media.requiresHardened || entitlementCurrent else { throw VxFailure.unsupported }
+                    let uploaded = try await StudioAttachment.upload(media,server:VxHTTP.host,transport:mediaTransport())
+                    content = duration == 0 ? uploaded : try StudioTimed.wrap(uploaded,duration:duration,server:VxHTTP.host)
                     guard try await matrix.timerReference(roomID:target.roomID) == reference,
                           try await signedDirectory(target) == state.pair, calls.stage == .idle,
                           !media.requiresHardened || entitlementCurrent else { throw VxFailure.changed }

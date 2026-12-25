@@ -56,8 +56,10 @@ if [[ "$phase" == peers ]]; then
     wait "$npm_pid" || result=1
     tail -5 build/playwright.log
     wait "$installer" || { tail -30 build/synapse-install.log | cut -c1-400; result=1; }
+    grep -F 'PASS two disposable registrations' build/synapse-install.log || result=1
     pids=()
-    if [[ -n "${CI:-}" && -d ../../../node_modules/playwright ]]; then
+    if [[ -n "${CI:-}" ]]; then
+        test -d ../../../node_modules/playwright || exit 1
         node Scripts/call_media_peer.mjs --self-test || result=1
     fi
     exit "$result"
@@ -80,7 +82,10 @@ result=0
 product=build/Derived/Build/Products/Debug-iphonesimulator/Vellivex.app
 if [[ "$phase" == build ]]; then
     echo "Building iPhone app, keyboard and tests"
-    xcodebuild "${options[@]}" build-for-testing >build/compile.log 2>&1 || {
+    xcodebuild "${options[@]}" build-for-testing 2>&1 | tee build/compile.log | awk '
+        /^(SwiftDriver |EmitSwiftModule |Ld |CompileAssetCatalog )|: error:|^error:/ {
+            line=substr($0,1,360); if (!seen[line]++) { print line; fflush() }
+        }' || {
         grep -Ei 'error:|failed|undefined symbol|Exception|unable to' build/compile.log | cut -c1-510 | awk '!seen[$0]++' | head -100 || true
         tail -16 build/compile.log | cut -c1-520
         exit 1
@@ -101,10 +106,31 @@ for log in build/loopback.log build/media-peer.log build/fixture.log; do
     grep -q '^READY' "$log" || { tail -10 "$log" | cut -c1-360; result=1; }
 done
 xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
-    -maximum-test-execution-time-allowance 240 test-without-building >build/test.log 2>&1 || result=1
+    -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '
+        /^Test Suite .* started|^Test Case .* started/ { print substr($0,1,190); fflush() }' || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
-for name in testEmptySignupAndLocalVault testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback testContactCheckAndReconfirmationAreSeparate testSwiftInitiatesAndroidReplies testAndroidInitiatesSwiftReplies testAndroidAttachmentInteroperability testDirectEncryptedExchange testGeneratedVoiceFromIPhoneToAndroid testProtectedVideoFromAndroidToIPhoneWithLocalEffects testGeneratedVoiceFromAndroidToIPhone testProtectedVideoFromIPhoneToAndroidWithLocalEffects testAnswerVideoWithoutCamera; do
+required=(
+    testPersonalTimerPersistsAndOnlyTheShorterLimitApplies
+    testTimedVoiceUsesRevocableMemoryWithoutAFileURL
+    testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval
+    testEmptySignupAndLocalVault
+    testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery
+    testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened
+    testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
+    testContactCheckAndReconfirmationAreSeparate
+    testSwiftInitiatesAndroidReplies
+    testAndroidInitiatesSwiftReplies
+    testAndroidAttachmentInteroperability
+    testDirectEncryptedExchange
+    testGeneratedVoiceFromIPhoneToAndroid
+    testProtectedVideoFromAndroidToIPhoneWithLocalEffects
+    testGeneratedVoiceFromAndroidToIPhone
+    testProtectedVideoFromIPhoneToAndroidWithLocalEffects
+    testAnswerVideoWithoutCamera
+
+)
+for name in "${required[@]}"; do
     grep -E "$name.*passed" build/test.log || { echo "Missing coverage $name"; result=1; }
 done
 tail -10 build/media-peer.log | cut -c1-300

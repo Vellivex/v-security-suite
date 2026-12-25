@@ -189,6 +189,26 @@ final class MailboxTests: XCTestCase {
         XCTAssertNil(chat.box.pending(now:now))
     }
 
+    func testPersonalTimerPersistsAndOnlyTheShorterLimitApplies() throws {
+        let (sender,_) = try sessions()
+        var chat = try VxConversation(sender.pair)
+        for input in ["0","-1","1.5"," 9","2419201","9999999999999999999"] {
+            XCTAssertNil(VxConversation.customTimer(input))
+        }
+        XCTAssertEqual(VxConversation.customTimer("2419200"),2_419_200_000)
+        try chat.chooseTimer(XCTUnwrap(VxConversation.customTimer("37")))
+        chat = try JSONDecoder().decode(VxConversation.self, from:JSONEncoder().encode(chat))
+        XCTAssertEqual(try chat.effectiveTimer(0,reference:nil),37_000)
+        XCTAssertEqual(try chat.effectiveTimer(300_000,reference:nil),37_000)
+        XCTAssertEqual(try chat.effectiveTimer(1_000,reference:nil),1_000)
+        XCTAssertThrowsError(try chat.chooseTimer(999))
+        XCTAssertEqual(chat.personalTimer,37_000)
+        chat.timers = ["$shared":30_000]
+        XCTAssertEqual(try chat.effectiveTimer(0,reference:"$shared"),30_000)
+        try chat.chooseTimer(0)
+        XCTAssertEqual(try chat.effectiveTimer(0,reference:"$shared"),30_000)
+    }
+
     func testCustomSharedTimerCannotRollbackOrDisappear() throws {
         let (sender,_) = try sessions()
         var chat = try VxConversation(sender.pair)

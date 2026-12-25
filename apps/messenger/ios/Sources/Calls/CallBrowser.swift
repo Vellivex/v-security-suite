@@ -35,7 +35,7 @@ import WebKit
         view.allowsLinkPreview = false
         view.navigationDelegate = self
         view.uiDelegate = self
-        config.userContentController.add(self, name: "vxCall")
+        view.configuration.userContentController.add(self, name: "vxCall")
         view.loadHTMLString(page, baseURL: Self.origin)
     }
 
@@ -79,11 +79,22 @@ import WebKit
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if live { event("failure", "media") }
+        if live && webView === view { event("failure", "media") }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if live && webView === view { event("failure", "media") }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if live && webView === view { event("failure", "media") }
     }
 
     func waitUntilReady(preview: Bool) async throws {
-        for _ in 0..<100 {
+        // Cold WebKit launch on a newly booted device can take several seconds.
+        // The invitation's own deadline and the foreground checks still apply.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        while .now < deadline {
             try Task.checkCancellation()
             guard live && authorized() else { throw CallFailure.denied }
             if loaded && view.window != nil {

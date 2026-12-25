@@ -96,6 +96,27 @@ final class CallCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try call.media(connected: true, now: origin))
     }
 
+    func testExplicitPermissionBeforePreviewOrCall() {
+        let blocked = CallAccess(microphone: false, camera: false)
+        let cameraOnly = CallAccess(microphone: false, camera: true)
+        let voice = CallAccess(microphone: true, camera: false)
+        XCTAssertFalse(blocked.permits(mic: true, video: false))
+        XCTAssertFalse(blocked.permits(mic: false, video: true))
+        XCTAssertTrue(cameraOnly.permits(mic: false, video: true))
+        XCTAssertFalse(cameraOnly.permits(mic: true, video: true))
+        XCTAssertTrue(voice.permits(mic: true, video: false))
+        XCTAssertFalse(voice.permits(mic: true, video: true))
+        XCTAssertTrue(CallAccess(microphone: true, camera: true).permits(mic: true, video: true))
+    }
+
+    @MainActor func testOnlyRelayCallsCanClaimNoDirectRouteWasAttempted() async {
+        XCTAssertEqual(CallCoordinator.mediaFailure("route", route: .direct), .media)
+        XCTAssertEqual(CallCoordinator.mediaFailure("route", route: .discover), .media)
+        XCTAssertEqual(CallCoordinator.mediaFailure("route", route: nil), .media)
+        XCTAssertEqual(CallCoordinator.mediaFailure("route", route: .relay), .relay)
+        XCTAssertEqual(CallCoordinator.mediaFailure("protection", route: .direct), .unsupported)
+    }
+
     func testPrecallConsentMatrix() {
         var settings = CallChoices()
         XCTAssertNil(settings.route)

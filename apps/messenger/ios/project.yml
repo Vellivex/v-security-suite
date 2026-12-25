@@ -32,6 +32,8 @@ targets:
     platform: iOS
     sources:
       - path: ../Sources
+      - path: AppAssets.xcassets
+        buildPhase: resources
       - path: Resources/messenger-call
         type: folder
         buildPhase: resources
@@ -54,6 +56,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(VELLIVEX_ID)
         PRODUCT_NAME: Vellivex
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_TESTABILITY: YES
         OTHER_LDFLAGS: "$(inherited) -lc++ -lz"
     info:

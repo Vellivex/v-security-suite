@@ -103,6 +103,13 @@ final class StudioAttachmentTests: XCTestCase {
             "bytes": encrypted.base64EncodedString(), "packet": String(decoding: inner, as: UTF8.self)
         ])
         XCTAssertEqual(reply["bytes"] as? String, input.data.base64EncodedString())
+        let wrapped = try StudioTimed.wrap(inner, duration:37_000, server:"fixture.test")
+        let short = try peer.call("mediaOpen", [
+            "bytes": encrypted.base64EncodedString(), "packet": String(decoding:wrapped, as:UTF8.self),
+            "duration":"37000"
+        ])
+        XCTAssertEqual(short["bytes"] as? String, input.data.base64EncodedString())
+        XCTAssertEqual(short["duration"] as? String, "37000")
         for kind in ["photo", "video", "voice"] {
             let sample = Data((0..<513).map { UInt8(truncatingIfNeeded: $0) })
             let response = try peer.call("mediaSeal", ["kind": kind, "bytes": sample.base64EncodedString()])
@@ -111,6 +118,17 @@ final class StudioAttachmentTests: XCTestCase {
             XCTAssertNotEqual(sample, ciphertext)
             let result = try await StudioAttachment.download(envelope, server: "fixture.test") { _, _, _, _ in ciphertext }
             XCTAssertEqual(result, sample)
+            let other = try peer.call("mediaSeal", [
+                "kind":kind, "bytes":sample.base64EncodedString(), "duration":"2419200000"
+            ])
+            let box = Data(try vxText(other,"packet").utf8)
+            let sent = vxNow(), deadline = sent + 2_419_200_000
+            XCTAssertEqual(try VxSealedRoute.expiry(box,at:sent,owner:"@bravo:fixture.test"),deadline)
+            let live = try StudioTimed.view(box,sentAt:sent,expires:deadline,server:"fixture.test",now:deadline-1)
+            let secret = try XCTUnwrap(Data(base64Encoded:try vxText(other,"bytes")))
+            let decoded = try await StudioAttachment.download(live,server:"fixture.test") { _,_,_,_ in secret }
+            XCTAssertEqual(decoded,sample)
+            XCTAssertThrowsError(try StudioTimed.view(box,sentAt:sent,expires:deadline,server:"fixture.test",now:deadline))
         }
     }
     #endif

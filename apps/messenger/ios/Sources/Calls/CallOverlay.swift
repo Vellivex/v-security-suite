@@ -5,6 +5,9 @@ import AVFoundation
 @MainActor struct CallOverlay: View {
     @ObservedObject var coordinator: CallCoordinator
     @Environment(\.scenePhase) private var scene
+    @State private var access = CallAccess.current
+    private var needsCamera: Bool { coordinator.video && !coordinator.choices.withoutCamera }
+    private var hasAccess: Bool { access.permits(mic: true, video: needsCamera) }
     private let accent = Color(red: 0.40, green: 0.91, blue: 0.83)
     private var title: String {
         let medium = coordinator.video ? "video" : "voice"
@@ -45,7 +48,17 @@ import AVFoundation
             }
         }
         .onChange(of: scene) { _, phase in
+            if phase == .active { access = .current }
             if phase == .background || (phase == .inactive && coordinator.browser != nil) { coordinator.interrupt() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            guard coordinator.browser != nil,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+            coordinator.interrupt()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
+            if coordinator.browser != nil { coordinator.interrupt() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             if UIScreen.main.isCaptured { coordinator.interrupt() }
@@ -67,17 +80,22 @@ import AVFoundation
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 heading.frame(maxWidth: .infinity)
+                if coordinator.video && coordinator.incoming {
+                    Toggle("Keep my camera off", isOn: $coordinator.choices.withoutCamera)
+                        .onChange(of: coordinator.choices.withoutCamera) { _, off in
+                            if off { coordinator.choices.blur = false }
+                        }
+                }
+                if !hasAccess {
+                    CallPermissionSettings(camera: needsCamera, embedded: true, refreshed: { access = .current })
+                }
                 routePanel
                 mediaPanel
-                if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized ||
-                   (coordinator.video && !coordinator.choices.withoutCamera &&
-                    AVCaptureDevice.authorizationStatus(for: .video) != .authorized) {
-                    CallPermissionSettings(camera: coordinator.video && !coordinator.choices.withoutCamera, embedded: true)
-                }
                 Label("Keep Messenger open. Leaving this screen or sharing your display ends the call.",
                       systemImage: "lock.fill").font(.footnote).foregroundStyle(.secondary)
             }.padding(.vertical, 6)
         }
+        .onAppear { access = .current }
         Button {
             coordinator.start()
         } label: {
@@ -85,7 +103,7 @@ import AVFoundation
                  (coordinator.video ? "Start video call" : "Start voice call"))
                 .font(.headline).frame(maxWidth: .infinity, minHeight: 40)
         }
-        .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!coordinator.canStart)
+        .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!hasAccess || !coordinator.canStart)
         Button(coordinator.incoming ? "Decline" : "Cancel", role: .destructive, action: coordinator.dismiss)
             .frame(minHeight: 34)
     }
@@ -129,12 +147,6 @@ import AVFoundation
     private var mediaPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Before you connect").font(.headline)
-            if coordinator.video && coordinator.incoming {
-                Toggle("Keep my camera off", isOn: $coordinator.choices.withoutCamera)
-                    .onChange(of: coordinator.choices.withoutCamera) { _, off in
-                        if off { coordinator.choices.blur = false }
-                    }
-            }
             if coordinator.hardened {
                 HStack {
                     Label("Voice effect", systemImage: "waveform")
@@ -153,10 +165,10 @@ import AVFoundation
             if coordinator.video && !coordinator.choices.withoutCamera {
                 Toggle("Use less data", isOn: $coordinator.choices.saveData)
                 Button { coordinator.preview(camera: true) } label: { Label("Preview camera", systemImage: "video") }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.bordered).disabled(!access.camera)
             }
             Button { coordinator.preview(camera: false) } label: { Label("Record a voice preview", systemImage: "waveform") }
-                .buttonStyle(.bordered)
+                .buttonStyle(.bordered).disabled(!access.microphone)
             Text("Previews stay on this phone. Your 2½ second sample plays back once.")
                 .font(.footnote).foregroundStyle(.secondary)
         }

@@ -41,10 +41,15 @@ function codec(android) {
   proc.on('error',()=>proc.stdout.destroy());
   proc.stdin.on('error',()=>proc.stdout.destroy());
   async function request(data) {
-    proc.stdin.write(JSON.stringify(data)+'\n');
-    const answer = await replies.next();
-    assert.ok(!answer.done,'Call signalling codec stopped');
-    return JSON.parse(answer.value);
+    const timer = setTimeout(()=>proc.kill('SIGKILL'),15_000);
+    try {
+      proc.stdin.write(JSON.stringify(data)+'\n');
+      const answer = await replies.next();
+      assert.ok(!answer.done,'Call signalling codec stopped or timed out');
+      return JSON.parse(answer.value);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   async function processMessages(op,signals) {
     const result=[];
@@ -135,7 +140,10 @@ async function peer(socket) {
   }
 }
 
+const liveSockets = new Set();
 const server = createServer(socket=>{
+  liveSockets.add(socket);
+  socket.once('close',()=>liveSockets.delete(socket));
   peer(socket).catch(()=>{socket.end('{"ok":false}\n');console.error('Synthetic media exchange failed');});
 });
 server.maxConnections=2;
@@ -146,12 +154,22 @@ if (!selfTest) {
   console.log('READY');
   for (const event of ['SIGTERM','SIGINT']) process.on(event,async()=>{
     server.close();
+    for (const socket of liveSockets) socket.destroy();
+    // A blocked Playwright operation must not hold the runner cleanup trap.
+    setTimeout(()=>process.exit(1),10_000).unref();
     await browser.close();
     process.exit(0);
   });
 } else {
+  // The per-call clock cannot fire inside a suspended browser evaluation.
+  const watchdog=setTimeout(()=>{console.error('Call media preflight timed out');process.exit(1);},420_000);
   try { await checkMedia(); }
-  finally { server.close(); await browser.close(); }
+  finally {
+    server.close();
+    for (const socket of liveSockets) socket.destroy();
+    await browser.close();
+    clearTimeout(watchdog);
+  }
 }
 
 // Optional preflight for development machines. Render the *actual* Swift page
@@ -173,8 +191,8 @@ async function render() {
     const sources = ['CallWire','CallPage'].map(name=>
       fileURLToPath(new URL('../Sources/Calls/'+name+'.swift',import.meta.url)));
     execFileSync(process.env.SWIFTC || 'swiftc',
-      ['-swift-version','5','-parse-as-library',...sources,input,'-o',output],{stdio:'inherit'});
-    return execFileSync(output,[fileURLToPath(root)],{encoding:'utf8'});
+      ['-swift-version','5','-parse-as-library',...sources,input,'-o',output],{stdio:'inherit',timeout:90_000,killSignal:'SIGKILL'});
+    return execFileSync(output,[fileURLToPath(root)],{encoding:'utf8',timeout:15_000,killSignal:'SIGKILL'});
   } finally {
     await rm(directory,{recursive:true,force:true});
   }
