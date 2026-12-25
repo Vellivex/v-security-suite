@@ -513,6 +513,7 @@ case "$suite" in
     exit ;;
   standard-ui)
     run_instrumentation MessengerSavedSessionTest
+    run_instrumentation MessengerSharingResetTest
     run_instrumentation MessengerConferenceTest
     run_instrumentation MessengerGroupUiTest
     run_instrumentation MessengerContactCodeReviewTest
@@ -721,6 +722,7 @@ if [[ $# == 1 ]]; then
   run_instrumentation MessengerContactDirectoryUiTest || overall_status=1
   run_instrumentation MessengerOpeningTextUiTest || overall_status=1
   run_instrumentation MessengerSavedSessionTest || overall_status=1
+  run_instrumentation MessengerSharingResetTest || overall_status=1
   run_instrumentation MessengerAppLockStoreTest || overall_status=1
   run_instrumentation MessengerAppLockFlowTest || overall_status=1
   run_instrumentation MessengerAppLockSettingsFlowTest || overall_status=1

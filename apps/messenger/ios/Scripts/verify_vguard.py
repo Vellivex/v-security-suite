@@ -6,6 +6,42 @@ import re
 import sys
 
 EXPECTED = {
+    "VGuardMaximumEmergencyTests": {
+        "testMaximumAllowsArmedEmergencyButHoldsPendingAccountChanges",
+        "testMaximumDeniesRemoteStartFreshBeforeAnyRequest",
+    },
+    "VGuardMaximumDeviceTests": {
+        "testMaximumOnlyNormalPINAndNoCapture",
+        "testMaximumBlocksLockRemovalAndAccountReplacement",
+        "testMaximumRejectsUnstartedMessengerWithSyntheticGrant",
+        "testMaximumPreferencePersistsWithoutGrantingAccess",
+    },
+    "VGuardMaximumTests": {
+        "testMaximumRequiresGrantPINNoConflictIdleAndNoAccountChange",
+        "testMaximumDeniesAllExceptComparedTrustedText",
+        "testMaximumRejectsStaleSessionDeviceRenewalAndLateCallbacks",
+        "testMaximumBlocksUnknownDNSProxyAndOffline",
+        "testMaximumStaleOrInvalidMonotonicSamplesHoldText",
+        "testMaximumInvalidSampleRevokesPreviousPermissionUntilFreshReading",
+        "testMaximumDetectsInterfaceProxyAndSamplingBreaks",
+        "testMaximumOnlyShowsBoundedPlainText",
+    },
+    "VGuardCatalogueTests": {
+        "testVGuardSignedBundleAndExactDomains",
+        "testVGuardRejectsURLsAddressesWildcardsAndOversizedHostnames",
+        "testVGuardTamperingTruncationAndExpiredDownloads",
+        "testVGuardAntiRollbackAndSerialConflicts",
+        "testVGuardStrictSyntaxDatesOrderAndUniqueRows",
+        "testVGuardUpdateRequiresConsentAndMatchingGrant",
+        "testVGuardUpdateRejectsRedirectsWrongTargetsAndOversize",
+    },
+    "VGuardWatchTests": {
+        "testVGuardHardwareResultNeverCertifiesSystemIntegrity",
+        "testVGuardPermissionChangesRefreshRowsWithoutStaleOrRepeatedAlerts",
+        "testVGuardProxyReplacementsAndLostRoutesClearHostnameResult",
+        "testVGuardPreviewAndNetworkChangesBoundedToForegroundReport",
+        "testVGuardProxySnapshotHidesEndpointsAndDoesNotFetchScripts",
+    },
     "VGuardPhoneTests": {
         "testUnstartedMessengerCannotOpenVGuardOrReadDeviceState",
     },

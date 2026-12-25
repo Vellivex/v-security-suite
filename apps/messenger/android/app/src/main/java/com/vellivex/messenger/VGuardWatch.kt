@@ -45,6 +45,7 @@ internal data class VGuardSnapshot(
     val apps: Map<VGuardTag, VGuardAppState>? = null,
     val gaps: Set<String> = emptySet(),
     val capabilities: Map<VGuardTag, Set<String>>? = null,
+    val secure: Boolean? = null,
 ) {
     override fun toString() = "VGuardSnapshot"
 }
@@ -150,9 +151,22 @@ internal object VGuardWatch {
         val old = previous?.takeIf { it.session === session }
         val alerts = mutableListOf<VGuardFinding>()
         val gaps = mutableSetOf<String>()
+        // This is the device credential setting, independent of whether the screen is currently locked.
+        if (facts.secure == null) gaps += "screen lock"
+        else if (old != null && facts.secure != old.secure) {
+            if (!facts.secure) {
+                alerts += VGuardFinding("lockChange", "Check your screen lock", VGuardStatus.REVIEW,
+                    "Android reports no PIN, password or pattern. Set a strong screen lock before using sensitive chats.",
+                    Settings.ACTION_SECURITY_SETTINGS)
+            } else if (old.secure == false) {
+                alerts += VGuardFinding("lockChange", "Screen lock set", VGuardStatus.INFO,
+                    "Android now reports a PIN, password or pattern.", Settings.ACTION_SECURITY_SETTINGS)
+            }
+        }
         val roles = roles(facts)
         val storedRoles = mutableMapOf<String, Set<VGuardTag>>()
         val gained = mutableMapOf<String, MutableSet<String>>()
+        val visibleAgain = mutableMapOf<String, MutableSet<String>>()
         var removed = 0
         for ((role, ids) in roles) {
             if (ids == null) {
@@ -166,6 +180,10 @@ internal object VGuardWatch {
                 val tag = session.tag("app", id)
                 tags += tag
                 if (before != null && tag !in before) gained.getOrPut(id) { mutableSetOf() } += role
+                // A gap breaks the comparison. Report current high-impact access without claiming a new grant.
+                if (old != null && role in old.gaps && role != "keyboard" && role != "accessibility") {
+                    visibleAgain.getOrPut(id) { mutableSetOf() } += role
+                }
             }
             storedRoles[role] = tags
             if (before != null) removed += (before - tags).size
@@ -192,6 +210,12 @@ internal object VGuardWatch {
             alerts += VGuardFinding("privilegeRemoval", "Special access changed", VGuardStatus.INFO,
                 "At least one previously reported role is no longer active or visible.", Settings.ACTION_SETTINGS)
         }
+        if (visibleAgain.isNotEmpty()) {
+            val lines = visibleAgain.map { (id, access) -> "${vGuardAppId(id)} · ${access.joinToString(", ")}" }
+            alerts += VGuardFinding("accessAfterGap", "Check access after a gap", VGuardStatus.REVIEW,
+                "Android reports this access again. It may have been active before the gap.\n" + examples(lines),
+                Settings.ACTION_SETTINGS)
+        }
 
         // Lightweight reads skip the installed-app pass and keep the last comparison point.
         val apps = when {
@@ -203,7 +227,7 @@ internal object VGuardWatch {
                 gaps += "app permissions"
                 null
             }
-            else -> compareApps(session, permissions.apps, old?.apps, alerts, active)
+            else -> compareApps(session, permissions.apps, old?.apps, storedRoles, alerts, active)
         }
         active()
         val current = facts.connection
@@ -217,19 +241,21 @@ internal object VGuardWatch {
             alerts += VGuardFinding("watchGap", "Some readings became unavailable", VGuardStatus.UNKNOWN,
                 "Could not compare " + (gaps - old.gaps).joinToString(", ") + ". Scan again when available.")
         }
-        return VGuardProbe(VGuardSnapshot(session, current, storedRoles, apps, gaps, capabilities), alerts)
+        return VGuardProbe(VGuardSnapshot(session, current, storedRoles, apps, gaps, capabilities, facts.secure), alerts)
     }
 
     private fun compareApps(
         session: VGuardSession,
         apps: Map<String, VGuardAppState>,
         old: Map<VGuardTag, VGuardAppState>?,
+        roles: Map<String, Set<VGuardTag>>,
         alerts: MutableList<VGuardFinding>,
         active: () -> Unit,
     ): Map<VGuardTag, VGuardAppState> {
         val stored = mutableMapOf<VGuardTag, VGuardAppState>()
         val gains = mutableListOf<String>()
         val activeChanges = mutableListOf<String>()
+        val privilegedUpdates = mutableListOf<String>()
         var lost = 0
         for ((id, app) in apps) {
             active()
@@ -242,16 +268,27 @@ internal object VGuardWatch {
                 gains += "${vGuardAppId(id)} · ${extra.sorted().joinToString(", ")}"
             }
             if (before != null && (before.grants - app.grants).isNotEmpty()) lost++
+            val installedAgain = before != null && before.installed > 0 && app.installed > before.installed
+            val updated = before != null && before.updated > 0 && app.updated > before.updated
+            if (!app.builtIn && app.enabled && (installedAgain || updated)) {
+                val special = roles.filterValues { tag in it }.keys
+                if (special.isNotEmpty()) {
+                    privilegedUpdates += "${vGuardAppId(id)} · ${special.joinToString(", ")}"
+                }
+            }
             val change = when {
                 before == null -> "newly visible"
                 before.enabled != app.enabled -> if (app.enabled) "enabled" else "disabled"
-                before.installed > 0 && app.installed > before.installed -> "installation changed"
-                before.updated > 0 && app.updated > before.updated -> "updated"
+                installedAgain -> "installation changed"
+                updated -> "updated"
                 else -> null
             }
             if (change != null) activeChanges += "${vGuardAppId(id)} · $change"
         }
         if (old == null) return stored
+        if (privilegedUpdates.isNotEmpty()) alerts += VGuardFinding("privilegedUpdate", "Apps with special access changed",
+            VGuardStatus.REVIEW, "Android reports an update or installation change. Check that you still trust these downloaded apps.\n" +
+                examples(privilegedUpdates), Settings.ACTION_APPLICATION_SETTINGS)
         if (gains.isNotEmpty()) alerts += VGuardFinding("grantChange", "Newly reported permissions",
             VGuardStatus.REVIEW, "Check these grants. New visibility or enabling an app can also explain this change.\n" +
                 examples(gains), Settings.ACTION_PRIVACY_SETTINGS)

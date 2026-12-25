@@ -52,6 +52,77 @@ class VGuardWatchTest {
         assertTrue(probe.changes.isEmpty())
     }
 
+    @Test fun lossOfScreenLockWarnsOnceAndRestoringItDoesNotEraseTheWarning() {
+        val insecure = basic.copy(secure = false)
+        val lost = VGuardWatch.compare(session, insecure, null, first())
+        assertEquals(VGuardStatus.REVIEW, lost.change("lockChange").status)
+        assertTrue(VGuardWatch.compare(session, insecure, null, lost.state).changes.isEmpty())
+        val secured = VGuardWatch.compare(session, basic, null, lost.state)
+        assertEquals(VGuardStatus.INFO, secured.change("lockChange").status)
+        val history = VGuardHistory().append("10:00", lost.changes).append("10:01", secured.changes)
+        assertEquals(VGuardStatus.REVIEW, history.events.last().finding.status)
+        assertTrue(VGuardWatch.compare(VGuardSession(), insecure, null, secured.state).changes.isEmpty())
+    }
+
+    @Test fun unreadableScreenLockIsAGapAndFirstReadableInsecureStateNeedsReview() {
+        val missing = basic.copy(secure = null)
+        val gap = VGuardWatch.compare(session, missing, null, first())
+        assertEquals(VGuardStatus.UNKNOWN, gap.changes.single().status)
+        assertTrue("screen lock" in gap.change("watchGap").detail)
+        assertTrue(VGuardWatch.compare(session, missing, null, gap.state).changes.isEmpty())
+        assertTrue(VGuardWatch.compare(session, basic, null, gap.state).changes.isEmpty())
+        val unsafe = VGuardWatch.compare(session, basic.copy(secure = false), null, gap.state)
+        assertEquals(VGuardStatus.REVIEW, unsafe.change("lockChange").status)
+        assertFalse("screen lock" in unsafe.state.gaps)
+    }
+
+    @Test fun recoveredRoleDataShowsCurrentSensitiveAccessWithoutClaimingANewGrant() {
+        val missing = basic.copy(services = null, listeners = null, admins = null, keyboard = null)
+        val gap = VGuardWatch.compare(session, missing, null, first())
+        val current = basic.copy(services = listOf(VGuardAccessService("test.reader", setOf("gestures"))),
+            listeners = setOf("test.reader"), admins = setOf("test.admin"))
+        val recovered = VGuardWatch.compare(session, current, null, gap.state)
+        val finding = recovered.changes.single()
+        assertEquals("accessAfterGap", finding.id)
+        assertEquals(VGuardStatus.REVIEW, finding.status)
+        assertTrue("test.admin" in finding.detail && "screen access" in finding.detail && "notifications" in finding.detail)
+        assertFalse("keyboard" in finding.detail)
+        assertTrue(VGuardWatch.compare(session, current, null, recovered.state).changes.isEmpty())
+        assertTrue(VGuardWatch.compare(session, basic, null, gap.state).changes.isEmpty())
+    }
+
+    @Test fun updatingOrReinstallingAPrivilegedAppWarnsEvenWithUnchangedPermissions() {
+        val facts = basic.copy(keyboard = "test.one", listeners = setOf("test.one"))
+        val original = VGuardWatch.compare(session, facts, permissions(), null)
+        val compact = VGuardWatch.compare(session, facts, null, original.state)
+        val updated = VGuardWatch.compare(session, facts, permissions(updated = now), compact.state)
+        val alert = updated.change("privilegedUpdate")
+        assertEquals(VGuardStatus.REVIEW, alert.status)
+        assertTrue("test.one" in alert.detail && "keyboard" in alert.detail && "notifications" in alert.detail)
+        assertFalse("test.one" in alert.toString())
+        assertTrue(VGuardWatch.compare(session, facts, permissions(updated = now), updated.state).changes.isEmpty())
+        val reinstalled = VGuardPermissions().apply {
+            inspect("test.one", null, null, false, installed = now, updated = now)
+        }
+        val next = VGuardWatch.compare(session, facts, reinstalled, updated.state)
+        assertEquals(VGuardStatus.REVIEW, next.change("privilegedUpdate").status)
+    }
+
+    @Test fun privilegedUpdateNeedsAnEnabledDownloadedAppAndComparableDatesAndRole() {
+        val facts = basic.copy(keyboard = "test.one")
+        val start = VGuardWatch.compare(session, facts, permissions(), null).state
+        fun shouldSkip(next: VGuardPermissions, observed: VGuardObservations = facts) {
+            val sample = VGuardWatch.compare(session, observed, next, start)
+            assertTrue(sample.changes.none { it.id == "privilegedUpdate" })
+        }
+        shouldSkip(permissions(updated = 0))
+        shouldSkip(permissions(updated = now), basic)
+        shouldSkip(permissions(updated = now), facts.copy(keyboard = null))
+        shouldSkip(permissions(updated = now).apply { incomplete() })
+        shouldSkip(VGuardPermissions().apply { inspect("test.one", null, null, true, updated = now) })
+        shouldSkip(permissions(updated = now, enabled = false).apply { inspect("test.second", null, null, false) })
+    }
+
     @Test fun newGrantsRemainDetectableAcrossLightReads() {
         val light = VGuardWatch.compare(session, basic, null, first())
         assertTrue(light.changes.isEmpty())

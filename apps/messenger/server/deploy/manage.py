@@ -172,6 +172,17 @@ def delivery_mount() -> dict:
     }]}}}
 
 
+def private_upstream_headers() -> list[str]:
+    """Minimise passive identifiers without changing the route, auth or body."""
+    headers = (
+        "Forwarded", "Referer", "Sec-CH-*", "Accept-Language", "X-Device-ID", "X-Advertising-ID",
+        "Traceparent", "Tracestate", "Baggage", "Sentry-Trace", "X-Amzn-Trace-Id", "B3", "X-B3-*",
+        "X-Request-ID", "X-Correlation-ID", "CF-Ray", "CDN-Loop", "Via",
+    )
+    return ["            header_up User-Agent Vellivex-Messenger",
+            *("            header_up -" + name for name in headers)]
+
+
 def delivery_routes(domain: str, mode: str, delivery: str | None) -> list[str]:
     if delivery is None:
         return []
@@ -196,9 +207,8 @@ def delivery_routes(domain: str, mode: str, delivery: str | None) -> list[str]:
         # Keep Authorization intact. The sidecar requires it on recipient and
         # publication operations and rejects it for anonymous send/log requests.
         routes.extend([f"        reverse_proxy unix/{DELIVERY_MOUNT}/sidecar.sock {{",
-                       "            header_up User-Agent Vellivex-Messenger"])
-        for header in ("Forwarded", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP",
-                       "True-Client-IP", "CF-IPCountry", "Referer", "Sec-CH-*"):
+                       *private_upstream_headers()])
+        for header in ("X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP", "CF-IPCountry"):
             routes.append("            header_up -" + header)
         routes.extend(["        }", "    }"])
     return routes
@@ -231,12 +241,7 @@ def proxy_config(domain: str, mode: str, *, delivery: str | None = None) -> str:
         "        reverse_proxy synapse:8008 {",
         "            header_up X-Forwarded-For " + client_ip,
         "            header_up X-Forwarded-Proto https",
-        "            header_up -Forwarded",
-        # The homeserver does not need browser referrers, client hints or device model strings.
-        # Preserve source address controls, authentication, the normal request body and route.
-        "            header_up -Referer",
-        "            header_up -Sec-CH-*",
-        "            header_up User-Agent Vellivex-Messenger",
+        *private_upstream_headers(),
         "        }", "    }",
         '    respond "Not found" 404', "}", "",
     ])

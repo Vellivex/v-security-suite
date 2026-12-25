@@ -12,6 +12,7 @@ import CoreImage.CIFilterBuiltins
 
     private var visible: [VxMatrixRoom] {
         matrix.rooms.filter { item in
+            (!model.maximumRequested || (item.trusted && !item.invited)) &&
             !model.blocked.contains(item.peer) && (search.isEmpty || item.title.localizedCaseInsensitiveContains(search) ||
                                                    item.peer.localizedCaseInsensitiveContains(search))
         }
@@ -28,12 +29,18 @@ import CoreImage.CIFilterBuiltins
                         if matrix.synced { Text("iPhone test").foregroundStyle(.secondary) }
                     }.font(.footnote.weight(.medium)).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
                 }
+                if model.maximumRequested {
+                    Section("Maximum Protection") {
+                        Label(model.maximumStatus.explanation, systemImage: "shield.lefthalf.filled")
+                        Text("Only chats with an existing contact code comparison can open.").font(.footnote)
+                    }
+                }
                 if visible.isEmpty {
                     Section {
                         VStack(spacing:14) {
                             Image(systemName:"bubble.left.and.text.bubble.right").font(.system(size:42)).foregroundStyle(Brand.ice)
-                            Text(search.isEmpty ? "Start a private chat" : "No matching chats").font(.title3.bold())
-                            if search.isEmpty {
+                            Text(search.isEmpty && !model.maximumRequested ? "Start a private chat" : "No matching chats").font(.title3.bold())
+                            if search.isEmpty && !model.maximumRequested {
                                 Text("Use a friend’s username, link or Vellivex ID. To finish setup, both of you need to open the conversation.")
                                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                                 Button("New chat") { adding = true }.buttonStyle(VxPrimary())
@@ -58,7 +65,7 @@ import CoreImage.CIFilterBuiltins
                                     Spacer()
                                     Image(systemName:room.trusted ? "lock" : "chevron.right").foregroundStyle(.secondary)
                                 }.padding(.vertical,5)
-                            }.listRowBackground(Brand.panel)
+                            }.disabled(model.maximumRequested && !model.maximumReady).listRowBackground(Brand.panel)
                         }
                     }
                 }
@@ -72,12 +79,12 @@ import CoreImage.CIFilterBuiltins
                     if protection.isEnabled { Button("Lock",systemImage:"lock.fill") { protection.lock() } }
                 }
                 ToolbarItem(placement:.topBarTrailing) {
-                    Button("New chat",systemImage:"square.and.pencil") { adding = true }.accessibilityIdentifier("new-chat")
+                    Button("New chat",systemImage:"square.and.pencil") { adding = true }.disabled(model.maximumRequested).accessibilityIdentifier("new-chat")
                 }
             }
             .confirmationDialog("Join this encrypted chat?",isPresented:Binding(get:{invite != nil},set:{ if !$0 { invite = nil } }),
                                 titleVisibility:.visible,presenting:invite) { room in
-                Button("Join chat") { Task { await model.perform { guard !model.blocked.contains(room.peer) else { throw VxFailure.access }; try await matrix.join(roomID:room.id,expectedPeer:room.peer) } } }
+                Button("Join chat") { Task { await model.perform { guard !model.maximumRequested, !model.blocked.contains(room.peer) else { throw VxFailure.access }; try await matrix.join(roomID:room.id,expectedPeer:room.peer) } } }
                 Button("Block on this phone",role:.destructive) { Task { await model.perform { try model.setBlock(room.peer,true) } } }
             } message: { room in Text(room.peer) }
             .navigationDestination(isPresented:Binding(get:{model.selected != nil},set:{ show in if !show { model.leave() } })) {
@@ -115,7 +122,7 @@ private enum ComposerTool: String, Identifiable {
     @State private var searching = false
 
     private var rows: [VxLine] {
-        guard let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
+        guard !model.maximumRequested || model.maximumReady, let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
         return chat.receipts.filter {
             $0.expires > model.clock && (search.isEmpty || ($0.text?.localizedCaseInsensitiveContains(search) ?? false))
         }
@@ -126,6 +133,7 @@ private enum ComposerTool: String, Identifiable {
         if !state.verified { return "Compare contact codes to unlock messages and calls" }
         if !state.ratchet.ready { return "Open this chat on both phones to exchange keys." }
         if !state.box.ready() { return "Waiting for the other phone’s sealed mailbox." }
+        if model.maximumRequested { return "Maximum Protection · " + model.maximumStatus.explanation }
         return "Sealed delivery · Contact code compared"
     }
     private func use(_ output: StudioOutput) {
@@ -162,7 +170,11 @@ private enum ComposerTool: String, Identifiable {
         HStack {
             if row.own { Spacer(minLength:36) }
             VStack(alignment:.leading,spacing:5) {
-                if row.onceClosed == true {
+                if model.maximumRequested {
+                    if let text = row.text, VGuardMaximum.canDisplay(text) {
+                        Text(verbatim:text).font(.body)
+                    } else { Label("Content held by Maximum Protection",systemImage:"lock.shield") }
+                } else if row.onceClosed == true {
                     Label(row.own ? "View-once media sent" : "Opened",systemImage:"1.circle")
                 } else if StudioOnce.recognizes(row.body) {
                     if !row.own, let item = try? StudioOnce.info(row.body,server:VxHTTP.host) {
@@ -201,16 +213,17 @@ private enum ComposerTool: String, Identifiable {
         VStack(spacing:8) {
             if model.chat?.verified != true {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
-                    .buttonStyle(VxPrimary()).disabled(model.link == nil || model.paused != nil)
+                    .buttonStyle(VxPrimary()).disabled(model.maximumRequested || model.link == nil || model.paused != nil)
             } else if model.chat?.pendingLine != nil {
-                Text("Delivery unconfirmed. Retrying reuses the original encrypted packet.").font(.footnote)
+                Text(model.maximumRequested ? "Delivery unconfirmed. Maximum Protection holds retries." :
+                     "Delivery unconfirmed. Retrying reuses the original encrypted packet.").font(.footnote)
                 HStack {
-                    if model.chat?.hasPending == true {
+                    if !model.maximumRequested && model.chat?.hasPending == true {
                         Button("Retry delivery") { Task { await model.perform { try await model.retryDelivery() } } }
                     }
                     Button("Discard pending copy",role:.destructive) { discard = true }
                 }
-            } else if let attachment {
+            } else if !model.maximumRequested, let attachment {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
                 if attachment.allowsOnce {
                     Toggle("View once",isOn:$sendOnce).disabled(timer != 0 || model.busy)
@@ -240,8 +253,8 @@ private enum ComposerTool: String, Identifiable {
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
                             .disabled(model.chat == nil)
                         Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
-                            .disabled(!model.channelReady)
-                        if model.hardened {
+                            .disabled(model.maximumRequested || !model.channelReady)
+                        if !model.maximumRequested && model.hardened {
                             Button("Voice and media studio",systemImage:"waveform") { tool = .studio }
                             if timer == 0 {
                                 Button("V Cipher",systemImage:"qrcode") { initialCipher = nil; tool = .cipher }
@@ -289,14 +302,15 @@ private enum ComposerTool: String, Identifiable {
         ToolbarItemGroup(placement:.topBarTrailing) {
             ForEach([false,true],id:\.self) { video in
                 Button {
-                    if model.chat?.verified == true { model.calls.dial(roomID:room.id,peerID:room.peer,video:video) }
+                    if !model.maximumRequested, model.chat?.verified == true { model.calls.dial(roomID:room.id,peerID:room.peer,video:video) }
                     else { tool = .compare }
                 } label: { Image(systemName:video ? "video" : "phone") }
-                .accessibilityLabel(video ? "Video call" : "Voice call").disabled(!model.channelReady)
+                .accessibilityLabel(video ? "Video call" : "Voice call").disabled(model.maximumRequested || !model.channelReady)
             }
             Menu {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
-                NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }.disabled(!model.channelReady)
+                    .disabled(model.maximumRequested)
+                NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }.disabled(model.maximumRequested || !model.channelReady)
                 Button("Search chat",systemImage:"magnifyingglass") { searching.toggle(); search = "" }
                 Button("Sync now",systemImage:"arrow.clockwise") { Task { await model.sync() } }
                 Button("Block on this phone",systemImage:"hand.raised",role:.destructive) { confirmBlock = true }
@@ -309,7 +323,7 @@ private enum ComposerTool: String, Identifiable {
                 Label(status,systemImage:model.channelReady ? "lock.fill" : "clock")
                     .font(.caption).foregroundStyle(model.channelReady ? Brand.mint : Brand.ice)
                     .padding(.vertical,10).padding(.horizontal,14)
-            }
+            }.disabled(model.maximumRequested && model.paused == nil)
             if searching { TextField("Find messages",text:$search).vxInput().padding(.horizontal) }
             timeline
             composer
@@ -325,9 +339,9 @@ private enum ComposerTool: String, Identifiable {
                     case .standardMedia:
                         if model.calls.stage == .idle { StandardMediaView(onUse:use) }
                     case .studio:
-                        if model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
+                        if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
                     case .cipher:
-                        if model.hardened { VCipherView(initialPackage:initialCipher,onUse:use) }
+                        if !model.maximumRequested && model.hardened { VCipherView(initialPackage:initialCipher,onUse:use) }
                     case .compare:
                         if let pair = model.link { CompareContact(model:model,pair:pair,close:{ tool = nil }) }
                         else { Text("Waiting for the encrypted room.") }
@@ -338,7 +352,7 @@ private enum ComposerTool: String, Identifiable {
         .sheet(item:$viewing) { row in
             NavigationStack {
                 Group {
-                    if !row.own, row.expires == .max, let info = try? StudioOnce.info(row.body,server:VxHTTP.host) {
+                    if !model.maximumRequested, !row.own, row.expires == .max, let info = try? StudioOnce.info(row.body,server:VxHTTP.host) {
                         StudioViewOnceViewer(kind:info.kind,expires:row.expires,consume:{
                             try await model.openOnce(row,roomID:room.id)
                         }).id(row.id)

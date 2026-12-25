@@ -2,6 +2,12 @@
 
 This source build tests one-to-one messaging, foreground calls and Hardened tools. This build supports view-once photos and videos. Group conversations and conference calling are outside this iPhone build. Use two disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
 
+## Maximum Protection
+
+See [VGuard for iPhone](VGuard.md) for local checks and PIN setup. Maximum Protection permits only text in existing chats with previously compared contacts. Calls and attachments stay unavailable while it is on. Loss of signed access or a valid connection check pauses chats. The normal Messenger PIN still lets you return to standard settings after access expires.
+
+Use a physical iPhone to check Secure Enclave operation, screen recording, route changes and the lock screen. The simulator cannot establish these protections on a real device.
+
 ## Build on a Mac
 
 Use Xcode 26 with an installed iPhone Simulator runtime, command-line tools, Python 3, Node.js 22.2 or newer and Git. From the repository root run the following commands.

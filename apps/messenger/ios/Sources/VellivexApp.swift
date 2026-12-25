@@ -16,6 +16,7 @@ import SwiftUI
             .tint(Brand.ice)
             .preferredColorScheme(.dark)
             .task {
+                messenger.bindMaximum(protection)
                 messenger.observeInvitations()
                 messenger.start()
                 protection.configureAccountActions(account:{ messenger.accountForProtection },
@@ -101,8 +102,10 @@ extension View {
                     TabView(selection:$tab) {
                         Inbox(model:model,matrix:matrix,protection:protection)
                             .tag(0).tabItem { Label("Chats",systemImage:"bubble.left.and.bubble.right") }
-                        DayScreen(model:model)
-                            .tag(1).tabItem { Label("My day",systemImage:"checklist") }
+                        if !model.maximumRequested {
+                            DayScreen(model:model)
+                                .tag(1).tabItem { Label("My day",systemImage:"checklist") }
+                        }
                         HardenedScreen(model:model,protection:protection)
                             .tag(2).tabItem { Label("Hardened",systemImage:"shield.lefthalf.filled") }
                         AccountScreen(model:model,protection:protection)
@@ -113,7 +116,7 @@ extension View {
             if model.busy && !calls.visible {
                 ProgressView().tint(Brand.ice).padding(18).background(.ultraThinMaterial,in:Circle())
             }
-            if let item = model.pendingCall, !calls.visible, model.ready, !model.lockedOut,
+            if !model.maximumRequested, let item = model.pendingCall, !calls.visible, model.ready, !model.lockedOut,
                !model.blocked.contains(item.peer), item.expires > model.clock, model.selected?.id != item.roomID {
                 VStack {
                     HStack(spacing:12) {
@@ -137,6 +140,9 @@ extension View {
                 }
             }
             CallOverlay(coordinator:calls)
+        }
+        .task(id: model.maximumScope(protection)) {
+            await model.watchMaximum(model.maximumScope(protection), protection: protection)
         }
         .onChange(of:model.clock) { _,now in
             if let item = model.pendingCall,

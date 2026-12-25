@@ -29,7 +29,7 @@ class MessengerUpdateTest {
         reject(JSONArray().put(item(36)).put(item(36)))
         reject(JSONArray().put(item(36).put("html_url","https://example.test")))
         reject(JSONArray().put(item(36).put("author",JSONObject().put("login","test"))))
-        for ((key, value) in listOf("name" to "different.apk", "state" to "new", "size" to 0,
+        for ((key, value) in listOf("name" to "different.apk", "state" to "new", "size" to 0, "size" to "130000000", "size" to 130000000.5,
             "browser_download_url" to "https://example.test", "digest" to "sha256:abc")) {
             val changed = item(37)
             changed.getJSONArray("assets").getJSONObject(0).put(key, value)

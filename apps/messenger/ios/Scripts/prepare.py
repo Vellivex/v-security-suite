@@ -79,6 +79,10 @@ let package = Package(name: "LibSignalClient", platforms: [.iOS(.v15)],
         shutil.copy2(PUBLIC/name, box/name)
     for asset in ('apps/cipher/protocol.js','apps/vault/crypto.js'):
         shutil.copy2(ROOT/asset,box/Path(asset).name)
+    indicators = PUBLIC/'vguard-indicators-v1.txt'
+    if digest(indicators) != 'dfb7202d5bc45fa79aa88f544fcd9b467b9dd2dbc1b580c20e723a09e65451e3':
+        raise ValueError('Unexpected signed VGuard starter list')
+    shutil.copy2(indicators, box/indicators.name)
     worker = box/'messenger-call/media-library.js'
     with worker.open('wb') as output:
         run('node','--input-type=module','-e',

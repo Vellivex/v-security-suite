@@ -96,6 +96,29 @@ class DeploymentTests(unittest.TestCase):
             self.assertNotIn("-Authorization", proxy)
             self.assertEqual(proxy.count("header_up X-Forwarded-For "), 1)
 
+    def test_minimise_tracing_headers_on_each_upstream_and_preserve_auth_and_limits(self):
+        for mode in ("direct", "tunnel"):
+            for delivery in (None, "sealed", "sealed-and-log"):
+                cfg = proxy_config("chat.example.test", mode, delivery=delivery)
+                upstreams = cfg.split("        reverse_proxy ")[1:]
+                self.assertEqual(len(upstreams), 3 if delivery else 1)
+                for upstream in upstreams:
+                    rules = upstream.split("        }", 1)[0]
+                    for header in ("Referer", "Sec-CH-*", "Accept-Language", "X-Device-ID",
+                                   "X-Advertising-ID", "Traceparent", "Tracestate", "Baggage",
+                                   "Sentry-Trace", "X-Amzn-Trace-Id", "B3", "X-B3-*", "X-Request-ID",
+                                   "X-Correlation-ID", "CF-Ray", "CDN-Loop", "Via"):
+                        self.assertEqual(rules.count("header_up -" + header + "\n"), 1)
+                    for header in ("Authorization", "Cookie", "Proxy-Authorization", "Origin", "Content-Type"):
+                        self.assertNotIn("header_up -" + header, rules)
+                    if upstream.startswith("synapse:"):
+                        self.assertIn("header_up X-Forwarded-For ", rules)
+                        self.assertNotIn("header_up -X-Forwarded-For", rules)
+                    else:
+                        for header in ("X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP",
+                                       "True-Client-IP", "CF-IPCountry"):
+                            self.assertIn("header_up -" + header + "\n", rules)
+
     def test_optional_sidecar_paths_match_the_real_api_and_keep_contact_routes(self):
         from vellivex_sealed import Application, SEALED, TRANSPARENCY
         for mode in ("tunnel", "direct"):

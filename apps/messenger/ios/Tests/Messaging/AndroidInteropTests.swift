@@ -8,25 +8,36 @@ import XCTest
 // Deliberately outside the application target. The listener accepts disposable
 // fixtures only. No server URL, credentials or user account are ever involved.
 final class KotlinPeer {
+    private enum FixtureError: Error {
+        case socketSetup, writeFailed, firstReplyTimeout, replyTimeout, peerClosed, readFailed(Int32)
+    }
     private let fd: Int32
+    private var firstReply = true
     init() throws {
-        fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard sock >= 0 else { throw FixtureError.socketSetup }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = UInt16(39741).bigEndian
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let sock = fd
         var timeout = timeval(tv_sec: 30, tv_usec: 0)
         var yes: Int32 = 1
-        _ = setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
-        _ = setsockopt(sock,SOL_SOCKET,SO_NOSIGPIPE,&yes,socklen_t(MemoryLayout.size(ofValue:yes)))
+        guard setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout))) == 0,
+              setsockopt(sock,SOL_SOCKET,SO_NOSIGPIPE,&yes,socklen_t(MemoryLayout.size(ofValue:yes))) == 0 else {
+            Darwin.close(sock)
+            throw FixtureError.socketSetup
+        }
         let status = withUnsafePointer(to:&address) {
             $0.withMemoryRebound(to:sockaddr.self,capacity:1) {
                 Darwin.connect(sock,$0,socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard status == 0 else { throw XCTSkip("Run Scripts/interop.py serve for the Android/JVM peer") }
+        guard status == 0 else {
+            Darwin.close(sock)
+            throw XCTSkip("Run Scripts/interop.py serve for the Android/JVM peer")
+        }
+        fd = sock
     }
     deinit { Darwin.close(fd) }
     func call(_ op: String, _ extra: [String:String] = [:]) throws -> VXJSON {
@@ -38,18 +49,37 @@ final class KotlinPeer {
             var sent = 0
             while sent < raw.count {
                 let written = Darwin.write(fd,p.advanced(by:sent),raw.count-sent)
-                guard written > 0 else { throw VxFailure.offline }
+                guard written > 0 else { throw FixtureError.writeFailed }
                 sent += written
             }
         }
+        // The first request starts a fresh JVM and verifies its pinned inputs.
+        // Bound the entire reply, even if bytes trickle in. Never replay a
+        // request or include any part of its contents in a failure message.
+        let deadline = ProcessInfo.processInfo.systemUptime + (firstReply ? 90 : 30)
+        let expired: FixtureError = firstReply ? .firstReplyTimeout : .replyTimeout
         var answer = Data(), buf = [UInt8](repeating:0,count:4096)
         while answer.count < 200_000 && answer.last != 10 {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { throw expired }
+            var timeout = timeval(tv_sec: Int(ceil(remaining)), tv_usec: 0)
+            guard setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout))) == 0
+                else { throw FixtureError.socketSetup }
             let count = buf.withUnsafeMutableBytes { Darwin.read(fd,$0.baseAddress,4096) }
-            guard count > 0 else { throw VxFailure.offline }
+            if count == 0 { throw FixtureError.peerClosed }
+            if count < 0 {
+                let code = errno
+                if code == EINTR { continue }
+                if code == EAGAIN || code == EWOULDBLOCK { throw expired }
+                throw FixtureError.readFailed(code)
+            }
+            guard ProcessInfo.processInfo.systemUptime <= deadline else { throw expired }
             answer.append(contentsOf:buf.prefix(count))
         }
+        guard answer.count <= 200_000, answer.last == 10 else { throw VxFailure.invalid }
         let json = try vxObject(answer)
         guard json["ok"] as? Bool == true else { throw VxFailure.invalid }
+        firstReply = false
         return json
     }
 }

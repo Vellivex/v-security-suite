@@ -50,6 +50,18 @@ prepare_matrix() {
     build/fixture-venv/bin/python -m pip install --disable-pip-version-check 'matrix-synapse==1.165.0'
     build/fixture-venv/bin/python -IB Scripts/matrix_fixture.py --smoke
 }
+require_peer_products() {
+    # A missing compiler or binary is a setup failure, not a failed message,
+    # application launch, or video exchange. Never start a partial peer set.
+    local artifact
+    for artifact in android-peer.jar peer.sha256 call-android.jar call-json.jar call-stdlib.jar call-swift; do
+        if [[ ! -s "build/interop/$artifact" ]]; then
+            echo "Missing required simulator peer product: $artifact" >&2
+            return 1
+        fi
+    done
+    [[ -x build/interop/call-swift ]] || { echo "Simulator Swift peer is not executable" >&2; return 1; }
+}
 if [[ "$phase" == peers ]]; then
     result=0
     prepare_matrix >build/synapse-install.log 2>&1 &
@@ -73,6 +85,7 @@ if [[ "$phase" == peers ]]; then
     grep -F 'PASS two disposable registrations' build/synapse-install.log || result=1
     pids=()
     if [[ -n "${CI:-}" ]]; then
+        require_peer_products || exit 1
         test -d ../../../node_modules/playwright || exit 1
         node Scripts/call_media_peer.mjs --self-test || result=1
     fi
@@ -117,6 +130,9 @@ if [[ "$phase" == vguard ]]; then
     }
     xcodebuild "${options[@]}" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 120 \
+        -only-testing:VellivexTests/VGuardMaximumEmergencyTests \
+        -only-testing:VellivexTests/VGuardMaximumTests -only-testing:VellivexTests/VGuardMaximumDeviceTests \
+        -only-testing:VellivexTests/VGuardCatalogueTests -only-testing:VellivexTests/VGuardWatchTests \
         -only-testing:VellivexTests/VGuardPhoneTests -only-testing:VellivexTests/VGuardReportTests \
         test-without-building 2>&1 | tee build/vguard.log | awk '
             /^Test Suite .* started|^Test Case .* (started|failed)|: error: |^[[:space:]]*Executed [0-9]+ tests/ {
@@ -128,6 +144,7 @@ if [[ "$phase" == vguard ]]; then
     if ((result)); then tail -12 build/vguard.log | cut -c1-380; fi
     exit "$result"
 fi
+require_peer_products || exit 1
 python3 Scripts/interop.py serve >build/loopback.log 2>&1 &
 pids+=("$!")
 node Scripts/call_media_peer.mjs >build/media-peer.log 2>&1 &

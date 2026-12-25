@@ -14,7 +14,7 @@ struct NewContactView: View {
     @State private var screen = UUID()
 
     private func allowed(_ peer: String) -> Bool {
-        !Task.isCancelled && model.ready && !model.lockedOut && !model.blocked.contains(peer)
+        !model.maximumRequested && !Task.isCancelled && model.ready && !model.lockedOut && !model.blocked.contains(peer)
     }
 
     private var request: VxContactRequest {
@@ -22,7 +22,7 @@ struct NewContactView: View {
     }
 
     private func proceed() {
-        guard !working, model.ready, !model.lockedOut else { return }
+        guard !model.maximumRequested, !working, model.ready, !model.lockedOut else { return }
         working = true
         problem = nil
         let token = screen
@@ -90,7 +90,7 @@ struct NewContactView: View {
                         Text(review.existingRoom == nil ? "Send invitation" : (review.existingRoom?.invited == true ? "Show invitations" : "Open existing chat"))
                     } else { Text("Check contact") }
                 }.buttonStyle(VxPrimary()).listRowBackground(Color.clear)
-                    .disabled(working || contact.isEmpty || !model.ready || model.lockedOut)
+                    .disabled(model.maximumRequested || working || contact.isEmpty || !model.ready || model.lockedOut)
                 Section("Your contact ID") {
                     Text(model.userID ?? "").font(.footnote.monospaced())
                     Button("Copy for 30 seconds") { _ = ProtectionClipboard.copy(model.userID ?? "") }
@@ -119,7 +119,7 @@ struct ContactSettings: View {
     @State private var job: Task<Void,Never>?
 
     private func send(_ change: VxContactProfile.Change?) async {
-        guard !working, model.ready, let owner = model.userID else { return }
+        guard !model.maximumRequested, !working, model.ready, let owner = model.userID else { return }
         working = true
         defer { working = false }
         note = nil

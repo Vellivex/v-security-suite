@@ -43,7 +43,9 @@ internal fun latestMessengerUpdate(body: String): MessengerUpdate {
     val asset = assets.getJSONObject(0)
     val checksum = asset.getString("digest")
     require(sha256.matches(checksum))
-    val bytes = asset.getLong("size")
+    val rawSize = asset.get("size")
+    require(rawSize is Int || rawSize is Long)
+    val bytes = (rawSize as Number).toLong()
     require(bytes in 1_000_000L..500_000_000L)
     val update = MessengerUpdate(version, bytes, checksum.removePrefix("sha256:"))
     require(asset.optString("state") == "uploaded" &&

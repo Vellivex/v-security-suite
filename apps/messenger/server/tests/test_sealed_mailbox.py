@@ -260,6 +260,36 @@ class Mailbox(Base):
         budget.take("three")
         self.assertEqual(budget.owners, {"three": 1})
 
+    def test_idle_server_releases_expired_account_digests_without_resetting_live_limits(self):
+        server = object.__new__(service.Server)
+        server.app = service.Application(self.store, None)
+        server.next_budget_expiry = self.now + 1
+        server.next_expiry = self.now + 60
+        digest = self.store.digest(b"account-limit", self.user.encode())
+        for budget in server.app.owners.values():
+            budget.now = lambda: self.now
+            budget.expire()
+        early, late = server.app.owners["publish"], server.app.owners["poll"]
+        for _ in range(early.per_owner):
+            early.take(digest)
+        with patch.object(service.time, "monotonic", side_effect=lambda: self.now), patch.object(
+                self.store, "expire") as purge:
+            self.now += 59
+            late.take(digest)
+            server.service_actions()
+            self.refuses(429, early.take, digest)
+            purge.assert_not_called()
+            self.now += 1
+            server.service_actions()
+            self.assertEqual(early.owners, {})
+            self.assertEqual(late.owners, {digest: 1})
+            self.now += 59
+            server.service_actions()
+            self.assertEqual(late.owners, {})
+            purge.assert_called_once_with()
+            early.take(digest)
+            self.assertEqual(early.owners, {digest: 1})
+
 
 class Endpoints(Base):
     @staticmethod

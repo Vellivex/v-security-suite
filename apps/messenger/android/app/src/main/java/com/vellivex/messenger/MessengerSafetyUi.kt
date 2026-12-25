@@ -22,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -29,7 +30,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import java.text.DateFormat
 import java.util.Date
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val ACCOUNT_BLOCK_NOTICE = "The messaging server and devices signed in to this account can read the blocked contact or group ID. These lists are not end-to-end encrypted. Account blocks survive sign-out. Other phones apply changes after syncing. Older apps may still show messages."
 
@@ -170,12 +174,57 @@ internal fun MessengerSafetyDialog(repo: MatrixRepository, state: MessengerState
 internal fun MessengerSafetySettings(account: String, repo: MatrixRepository) {
     var open by remember(account) { mutableStateOf(false) }
     OutlinedButton(onClick = { open = true }) { Text("Blocked contacts and devices") }
+    ResetChatSharing(account, repo)
     if (DIRECTORY_PIN.isNotBlank() && BuildConfig.PRODUCTION_SERVER_URL == SEALED_ORIGIN &&
         Regex("@vx_[0-9a-f]{32}:messenger[.]vellivex[.]com").matches(account)) {
         AccountKeyWithdrawal(account, repo)
     }
     OldGroupSettings(account, repo)
     if (open) SafetySettingsDialog(account, repo) { open = false }
+}
+
+@Composable
+private fun ResetChatSharing(account: String, repo: MatrixRepository) {
+    val app = LocalContext.current.applicationContext as? MessengerApplication ?: return
+    if (account.isBlank() || app.repository !== repo) return
+    val scope = rememberCoroutineScope()
+    var open by remember(account, repo) { mutableStateOf(false) }
+    var working by remember(account, repo) { mutableStateOf(false) }
+    var result by remember(account, repo) { mutableStateOf<String?>(null) }
+    OutlinedButton(enabled = !working, onClick = { result = null; open = true }) {
+        Text("Stop sharing chat activity")
+    }
+    if (!open) return
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { open = false }
+    AlertDialog(
+        onDismissRequest = { if (!working) open = false },
+        title = { Text(if (result == null) "Turn sharing off in every chat?" else "Chat activity") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(result ?: "On this phone, turn off typing indicators, read receipts and optional delivery confirmations " +
+                    "for messages and files in all chats and groups. You can turn each option back on in individual chats.")
+                if (result == null) Text("This leaves other devices, updates already sent or in progress and ordinary server routing unchanged.")
+            }
+        },
+        confirmButton = {
+            if (result == null) Button(enabled = !working, onClick = {
+                if (!working) {
+                    working = true
+                    scope.launch {
+                        try {
+                            val saved = withContext(Dispatchers.IO) {
+                                app.alertPreferences.resetChatSharing { isActive && repo.state.value.userId == account }
+                            }
+                            result = if (saved) "Optional chat activity sharing is off for all chats on this phone."
+                            else "Couldn’t confirm the change. Try again before restarting. Saved options may still apply."
+                        } finally { working = false }
+                    }
+                }
+            }) { Text(if (working) "Turning off…" else "Turn off") }
+        },
+        dismissButton = { TextButton(enabled = !working, onClick = { open = false }) {
+            Text(if (result == null) "Cancel" else "Done")
+        } })
 }
 
 @Composable

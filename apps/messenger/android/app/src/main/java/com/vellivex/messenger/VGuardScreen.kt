@@ -286,7 +286,7 @@ private fun VGuardReviewPane(
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Changes while VGuard is open", Modifier.semantics { heading() },
                     style = MaterialTheme.typography.titleMedium)
-                Text("Optional checks sample special access and the active connection about every 5 seconds, and app permissions about every 15 seconds. Short changes can be missed. Leaving VGuard stops checks and clears alerts.",
+                Text("Optional checks sample screen lock, special access and the active connection about every 5 seconds, and app permissions and updates about every 15 seconds. Short changes can be missed. Leaving VGuard stops checks and clears alerts.",
                     color = VxMuted, style = MaterialTheme.typography.bodyMedium)
                 if (watchStart != null) OutlinedButton(onClick = {
                     if (!watching && (checkingList || busy)) return@OutlinedButton

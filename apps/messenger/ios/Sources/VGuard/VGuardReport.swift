@@ -41,10 +41,10 @@ struct VGuardFinding: Identifiable, Equatable {
 }
 
 enum VGuardAuth { case available, noPasscode, unknown }
-enum VGuardPermission { case allowed, selected, denied, restricted, unrequested, unknown }
+enum VGuardPermission: Sendable { case allowed, selected, denied, restricted, unrequested, unknown }
 enum VGuardPreview: Sendable { case always, hidden, off, unknown }
 enum VGuardProxy: Sendable { case configured, direct, unknown }
-enum VGuardHistory { case conflict, observed, unknown }
+enum VGuardHistory: Sendable { case conflict, observed, unknown }
 enum VGuardRoute: Equatable, Sendable {
     enum Kind: String, Sendable {
         case wireless = "Wi-Fi", mobile = "Mobile data", wired = "Ethernet"
@@ -54,17 +54,27 @@ enum VGuardRoute: Equatable, Sendable {
     case offline, unknown
 }
 
+enum VGuardHardware { case verifiedOperation, unavailable, inconclusive }
+
+struct VGuardAccess: Sendable {
+    let microphone, camera, photos: VGuardPermission
+    let history: VGuardHistory
+}
+
 struct VGuardDevice {
     let system: String
     let authentication: VGuardAuth
     let pin: Bool
-    let microphone, camera, photos: VGuardPermission
-    let history: VGuardHistory
+    var microphone, camera, photos: VGuardPermission
+    var history: VGuardHistory
+    var hardware: VGuardHardware = .unavailable
 }
 
 enum VGuardEvent: Sendable {
     case route(VGuardRoute, VGuardProxy)
     case previews(VGuardPreview)
+    case access(VGuardAccess)
+    case proxyHost(VGuardCatalogue.Finding, replaced: Bool)
 }
 
 /// Only the foreground scan owns these values. No URLs, network names, IP
@@ -73,7 +83,17 @@ struct VGuardReport: Identifiable {
     let id = UUID()
     let scannedAt = Date()
     let scope: VGuardScope
-    private let phone: VGuardDevice
+    private var phone: VGuardDevice
+    private var proxyFinding = VGuardCatalogue.Finding.unavailable
+    private(set) var notices = [String]()
+
+    private mutating func notify(_ text: String) {
+        notices.removeAll { $0 == text }
+        notices.insert(text, at: 0)
+        if notices.count > 6 { notices.removeLast() }
+    }
+
+    mutating func dismissNotices() { notices.removeAll() }
     private var route = VGuardRoute.unknown
     private var proxy = VGuardProxy.unknown
     private var previews = VGuardPreview.unknown
@@ -91,12 +111,46 @@ struct VGuardReport: Identifiable {
         guard run == id, current == scope else { return false }
         switch event {
         case .previews(let result):
+            if previews != .unknown && result != .unknown && previews != result {
+                notify(result == .always ? "Lock Screen previews now allowed" : "Lock Screen previews changed")
+            }
             previews = result
+        case .access(let sample):
+            for (label, old, new) in [("Microphone", phone.microphone, sample.microphone),
+                                      ("Camera", phone.camera, sample.camera),
+                                      ("Photos", phone.photos, sample.photos)] {
+                if old != .unknown && new != .unknown && old != new {
+                    let expanded = new == .allowed || (new == .selected && old != .allowed)
+                    notify(label + (expanded ? " access expanded" : " access changed"))
+                }
+            }
+            if phone.history != .conflict && sample.history == .conflict { notify("Contact key conflict") }
+            phone.history = sample.history
+            phone.microphone = sample.microphone
+            phone.camera = sample.camera
+            phone.photos = sample.photos
         case .route(let path, let setting):
-            if observedRoute && (route != path || proxy != setting) { changed = true }
+            if observedRoute && route != path {
+                changed = true
+                notify("Connection or DNS availability changed")
+            }
+            if observedRoute && proxy != setting {
+                changed = true
+                if setting == .configured { notify("A proxy appeared for Messenger") }
+                else if setting == .direct { notify("Proxy settings changed") }
+            }
+            if proxy != setting || route != path { proxyFinding = .unavailable }
             observedRoute = true
             route = path
             proxy = setting
+        case .proxyHost(let result, let replaced):
+            guard case .connected = route, proxy == .configured else { return false }
+            if replaced {
+                changed = true
+                notify("Messenger’s proxy destination changed")
+            }
+            if result == .match && proxyFinding != .match { notify("Proxy hostname matches an indicator") }
+            proxyFinding = result
         }
         return true
     }
@@ -108,6 +162,15 @@ struct VGuardReport: Identifiable {
         func add(_ id: String, _ status: VGuardStatus, _ title: String, _ detail: String) {
             rows.append(VGuardFinding(id, status, title, detail))
         }
+        switch phone.hardware {
+        case .verifiedOperation:
+            add("enclave", .checked, "Secure Enclave operation", "A temporary hardware key signed a local challenge and its public key verified the result. The key was discarded. This does not verify iOS or rule out tampering.")
+        case .unavailable:
+            add("enclave", .notChecked, "Secure Enclave operation", "Hardware signing is unavailable in this environment. This is expected in the Simulator.")
+        case .inconclusive:
+            add("enclave", .notChecked, "Secure Enclave operation", "iOS could not complete the temporary key check. Unlock the iPhone and try again. This alone does not indicate compromise.")
+        }
+        add("integrity", .notChecked, "System integrity and jailbreaks", "Messenger cannot attest this iPhone’s operating system or determine whether it is jailbroken. Check software updates and unexpected management profiles.")
         switch phone.authentication {
         case .available:
             add("auth", .checked, "iPhone authentication", "iOS reports that device authentication is available. Passcode strength is private.")
@@ -168,6 +231,14 @@ struct VGuardReport: Identifiable {
             switch proxy {
             case .configured:
                 add("proxy", .review, "Proxy for Messenger", "iOS lists a proxy or automatic proxy rule for Messenger’s server. Work and school networks may require one. Check the Wi-Fi details or ask the administrator if unexpected.")
+                switch proxyFinding {
+                case .match:
+                    add("proxyHost", .review, "Proxy hostname matches an indicator", "An exact hostname appears in the local Echap list. Check the list date. Infrastructure can be shared or change owners. Verify this network with its administrator before using it for sensitive activity.")
+                case .absent:
+                    add("proxyHost", .information, "Proxy hostname", "No exact match in the local list for the reported hostnames. The list is incomplete and cannot assess what a proxy does.")
+                case .invalid, .unavailable:
+                    add("proxyHost", .notChecked, "Proxy hostname", "A signed list or an exact static hostname is missing. Automatic proxy scripts and numeric addresses are not tested.")
+                }
             case .direct:
                 add("proxy", .information, "Proxy for Messenger", "iOS lists a direct route for Messenger’s server. A VPN or network filter may still be present.")
             case .unknown:
@@ -182,6 +253,9 @@ struct VGuardReport: Identifiable {
         }
         add("updates", .notChecked, "Available updates", "This iPhone runs iOS \(phone.system). Check Settings › General › Software Update for security fixes.")
         add("spyware", .notChecked, "Other apps and spyware", "iOS keeps other apps and system files private. Review unfamiliar apps and check Safety Check and App Privacy Report in Settings › Privacy & Security.")
+        add("threats", .notChecked, "Apple threat notifications", "On a trusted device, type account.apple.com yourself and sign in to check for Apple threat notifications. Never follow instructions to install software from an unexpected alert.")
+        add("forensics", .notChecked, "Private logs and other apps", "VGuard cannot inspect iOS logs, backups or other apps. If you suspect targeted surveillance, use another trusted device to seek specialist help before erasing evidence or changing settings.")
+        add("privacy", .notChecked, "App activity", "In Settings › Privacy & Security › App Privacy Report, review Data & Sensor Access and App Network Activity. If enabled now, the report starts collecting from now on. Check a hostname here without opening it.")
         add("management", .notChecked, "VPN and management profiles", "Review Settings › General › VPN & Device Management. Check with the owner or administrator before changing any unfamiliar profile.")
         add("wifi", .notChecked, "Wi-Fi and router security", "In Settings › Wi-Fi, tap the info button beside the network. Review warnings, Configure DNS and Configure Proxy. This scan cannot verify access points, mobile towers or other devices.")
         return rows

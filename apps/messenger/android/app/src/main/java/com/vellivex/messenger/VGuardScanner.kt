@@ -76,7 +76,7 @@ internal object VGuardScanner {
             active()
             // The full report already explains changes in these modes. Include same-mode provider changes.
             addAll(probe.changes.filter { row -> when (row.id) {
-                "vpnChange", "wifiChange", "portalChange" -> false
+                "lockChange", "vpnChange", "wifiChange", "portalChange" -> false
                 "proxyChange" -> previous?.connection?.proxy == facts.connection?.proxy
                 "dnsChange" -> previous?.connection?.dns == facts.connection?.dns
                 else -> true

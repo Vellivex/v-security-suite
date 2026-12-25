@@ -23,6 +23,46 @@ def unique(fields):
     return dict(fields)
 
 
+def init_watch(root, operator, witness):
+    """Pin two public keys once, without creating or loading a signing key."""
+    service, log_raw = parse_key(operator, 1)
+    name, raw = parse_key(witness, 4)
+    require(name != service and raw != log_raw)
+    folder = private_path(root, True)
+    require(not any(folder.iterdir()))
+    path = folder / "watch.db"
+    create(path, b"")
+    with transaction(path, True) as db:
+        db.execute("CREATE TABLE watch (operator TEXT, witness TEXT, note TEXT, checked INTEGER)")
+        db.execute("INSERT INTO watch VALUES (?, ?, NULL, 0)", (operator, witness))
+
+
+def check_published(root, response, now=None):
+    """Verify what the service actually supplied, against a persistent witnessed prefix."""
+    path = private_path(root, True) / "watch.db"
+    with transaction(path, True) as db:
+        (operator, witness, prior, checked), = db.execute(
+            "SELECT operator, witness, note, checked FROM watch").fetchall()
+        now = int(time.time()) if now is None else now
+        require(0 < now < (1 << 63) and now >= checked)
+        leaves = unpack(response, operator)
+        require(leaves)
+        stamp = verify_note(response["checkpoint"], operator, leaves, witness, now)
+        if prior is None:
+            require(checked == 0)
+        else:
+            require(checked > 0)
+            previous = verify_note(prior, operator, leaves, witness, historical=True)
+            require(stamp >= previous)
+        # Store only the verified checkpoint and pinned signatures. Unrelated
+        # signatures and linkable account commitments must never reach SQLite.
+        text = body(parse_key(operator, 1)[0], leaves)
+        sigs = response["checkpoint"][len(text) + 1:]
+        note = text + "\n" + recognized(sigs, operator, 1) + recognized(sigs, witness, 4)
+        db.execute("UPDATE watch SET note=?, checked=?", (note, now))
+    return len(leaves), stamp
+
+
 def init_monitor(root, operator, name, *, peer=None):
     service, log_key = parse_key(operator, 1)
     require(name != service)
@@ -224,11 +264,14 @@ def main():
     check.add_argument("--operator", required=True)
     check.add_argument("--peer-key", required=True)
     check.add_argument("--peer-receipt", type=Path, required=True)
-    for command in ("init-monitor", "observe", "attach", "submit"):
+    for command in ("init-watch", "check-published", "init-monitor", "observe", "attach", "submit"):
         task = sub.add_parser(command)
         task.add_argument("state_dir", type=Path)
-        if command == "init-monitor":
+        if command in ("init-watch", "init-monitor"):
             task.add_argument("--operator", required=True, help="Pinned C2SP type 0x01 log vkey")
+        if command == "init-watch":
+            task.add_argument("--witness-key", required=True, help="Pinned C2SP type 0x04 witness vkey")
+        if command == "init-monitor":
             task.add_argument("--name", required=True, help="Distinct witness name")
             task.add_argument("--peer-key", help="Require this distinct monitor's fresh public receipt on every check")
         if command == "observe":
@@ -242,6 +285,12 @@ def main():
         snapshot = json.loads(read_stdin(), object_pairs_hook=unique)
         leaves, stamp = peer_note(snapshot, args.operator, args.peer_key, read_receipt(args.peer_receipt))
         print(json.dumps({"entries": len(leaves), "receipt_unix_seconds": stamp}, sort_keys=True))
+    elif args.action == "init-watch":
+        init_watch(args.state_dir, args.operator, args.witness_key)
+    elif args.action == "check-published":
+        snapshot = json.loads(read_stdin(), object_pairs_hook=unique)
+        count, stamp = check_published(args.state_dir, snapshot)
+        print(json.dumps({"entries": count, "receipt_unix_seconds": stamp}, sort_keys=True))
     elif args.action == "init-monitor":
         print(init_monitor(args.state_dir, args.operator, args.name, peer=args.peer_key))
     elif args.action == "observe":

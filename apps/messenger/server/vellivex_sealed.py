@@ -375,6 +375,15 @@ class Window:
         self.now = now
         self.lock = threading.Lock()
         self.end = 0
+        self.count = 0
+        self.owners = {}
+
+    def expire(self):
+        """Drop account digests even if nobody starts the next window."""
+        with self.lock:
+            if self.now() >= self.end:
+                self.owners.clear()
+                self.count = 0
 
     def take(self, owner=None):
         with self.lock:
@@ -513,6 +522,7 @@ class Server(ThreadingHTTPServer):
         address = port if self.address_family == socket.AF_UNIX else ("127.0.0.1", port)
         self.app = app
         self.workers = threading.BoundedSemaphore(16)
+        self.next_budget_expiry = time.monotonic() + 1
         self.next_expiry = time.monotonic() + 60
         super().__init__(address, Handler)
 
@@ -538,6 +548,10 @@ class Server(ThreadingHTTPServer):
         pass
 
     def service_actions(self):
+        if time.monotonic() >= self.next_budget_expiry:
+            for budget in self.app.owners.values():
+                budget.expire()
+            self.next_budget_expiry = time.monotonic() + 1
         if time.monotonic() >= self.next_expiry:
             self.app.boxes.expire()
             self.next_expiry = time.monotonic() + 60

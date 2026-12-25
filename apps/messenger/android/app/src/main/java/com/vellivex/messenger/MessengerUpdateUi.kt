@@ -29,13 +29,23 @@ internal class UpdateCheck {
     var failed by mutableStateOf(false)
         private set
 
-    suspend fun check(): MessengerUpdate? {
+    var installationMatched by mutableStateOf(false)
+        private set
+
+    suspend fun check(context: Context): MessengerUpdate? {
         if (checking || !alphaUpdateChannel) return null
         checking = true
         failed = false
         latest = null
+        installationMatched = false
         try {
-            latest = withContext(Dispatchers.IO) { readMessengerReleases() }
+            val (release, matched) = withContext(Dispatchers.IO) {
+                val offer = readMessengerReleases()
+                offer to rememberVerifiedRelease(context.noBackupFilesDir, BuildConfig.VERSION_CODE,
+                    java.io.File(context.applicationInfo.sourceDir), offer)
+            }
+            latest = release
+            installationMatched = matched
             return latest?.takeIf { it.number > BuildConfig.VERSION_CODE }
         } catch (cancel: CancellationException) {
             throw cancel
@@ -49,6 +59,7 @@ internal class UpdateCheck {
 @Composable
 internal fun rememberUpdateCheck(owner: String?, visible: Boolean, prefs: MessengerAlertPreferences,
     messages: SnackbarHostState, openProfile: () -> Unit): UpdateCheck {
+    val context = LocalContext.current.applicationContext
     val check = remember(owner) { UpdateCheck() }
     val revision by prefs.revision.collectAsStateWithLifecycle()
     val auto = remember(revision) { prefs.checkUpdates }
@@ -56,7 +67,7 @@ internal fun rememberUpdateCheck(owner: String?, visible: Boolean, prefs: Messen
         if (!alphaUpdateChannel || !auto || owner == null || !visible || check.checking) return@LaunchedEffect
         val allowed = withContext(Dispatchers.IO) { prefs.reserveUpdateCheck(System.currentTimeMillis()) }
         if (!allowed || !prefs.checkUpdates) return@LaunchedEffect
-        val offer = check.check() ?: return@LaunchedEffect
+        val offer = check.check(context) ?: return@LaunchedEffect
         if (prefs.checkUpdates && messages.showSnackbar("Messenger Alpha ${offer.number} is available", "Review",
             duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) openProfile()
     }
@@ -89,10 +100,11 @@ internal fun MessengerUpdateCard(check: UpdateCheck) {
             }
             Text("Checks contact GitHub, which sees your IP address. No Messenger account or chat details are sent.",
                 color = VxMuted, style = MaterialTheme.typography.bodySmall)
-            OutlinedButton(onClick = { scope.launch { error = null; check.check() } }, enabled = !check.checking) {
+            OutlinedButton(onClick = { scope.launch { error = null; check.check(context) } }, enabled = !check.checking) {
                 Text(if (check.checking) "Checking…" else "Check for updates")
             }
-            if (check.failed) Text("Couldn’t verify the release. New updates require an immutable GitHub release. Check again later.", color = VxCoral)
+            if (check.failed) Text("Couldn’t verify the update or installed file. Only locked GitHub releases qualify. Keep the app installed and check again later.", color = VxCoral)
+            if (check.installationMatched) Text("Installed file matches the locked release.", color = VxBlue)
             check.latest?.let { offer ->
                 if (offer.number <= BuildConfig.VERSION_CODE) Text("No newer test update found.")
                 else {

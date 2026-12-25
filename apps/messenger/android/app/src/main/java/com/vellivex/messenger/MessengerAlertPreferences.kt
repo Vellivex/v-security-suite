@@ -380,7 +380,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         return try {
             if (choice == null && !store.contains("timer_key")) return true
             val setup = choice != null && muted.isEmpty() && store.all.keys.none {
-                it == "timer_key" || it.startsWith("read_") || it.startsWith("typing_") || it.startsWith("delivery_")
+                it == "timer_key" || chatSharingKey(it)
             }
             val id = token(account, room ?: "outgoing text default", setup) ?: return false
             val name = if (room == null) "default_duration_$id" else "duration_$id"
@@ -420,6 +420,28 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
 
     // Reuse the account/room-scoped Keystore tag and the existing sign-out/emergency cleanup.
     private var sharingWriteFailed = false
+    private var sharingResetPending = false
+
+    private fun chatSharingKey(name: String) =
+        name.startsWith("read_") || name.startsWith("typing_") || name.startsWith("delivery_")
+
+    // The store belongs to one sign-in. Remove grants for all chats, even if they're no longer
+    // in the room list or the Keystore is unavailable. Keep timers, mutes and their key intact.
+    @Synchronized fun resetChatSharing(currentScope: () -> Boolean): Boolean {
+        if (!currentScope()) return false
+        val saved = try {
+            val edit = store.edit()
+            for (key in store.all.keys) if (chatSharingKey(key)) edit.remove(key)
+            if (!currentScope()) return false
+            edit.commit()
+        } catch (_: Exception) { false }
+        // A failed commit may change only the in-memory copy. Another room's save must
+        // never lift this block. Require a successful retry or a full sign-out cleanup.
+        sharingResetPending = !saved
+        if (saved) sharingWriteFailed = false
+        changes.value++
+        return saved
+    }
 
     private fun groupConsentMatches(account: String, id: String, room: String, group: GroupDeliveryAudience?): Boolean {
         if (group == null || group.room != room || !group.contains(account)) return false
@@ -429,7 +451,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
 
     @Synchronized fun chatSharing(account: String, room: String, group: GroupDeliveryAudience? = null): ChatSharing = try {
         val id = token(account, room, false)
-        if (id == null || sharingWriteFailed) ChatSharing() else {
+        if (id == null || sharingWriteFailed || sharingResetPending) ChatSharing() else {
             val agreed = groupConsentMatches(account, id, room, group)
             ChatSharing(store.getBoolean("read_$id", false), store.getBoolean("typing_$id", false),
                 group == null && store.getLong("delivery_$id", 0L) > 0L, group == null && store.getLong("delivery_file_$id", 0L) > 0L,
@@ -441,7 +463,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         group: GroupDeliveryAudience? = null): Long = try {
         val id = token(account, room, false)
         when {
-            id == null || sharingWriteFailed -> 0L
+            id == null || sharingWriteFailed || sharingResetPending -> 0L
             group == null -> store.getLong(if (attachment) "delivery_file_$id" else "delivery_$id", 0L)
             !groupConsentMatches(account, id, room, group) -> 0L
             else -> store.getLong(if (attachment) "delivery_group_file_$id" else "delivery_group_$id", 0L)
@@ -450,7 +472,7 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
 
     @Synchronized fun setChatSharing(account: String, room: String, setting: ChatSharing,
         group: GroupDeliveryAudience? = null, newestSeen: Long = 0L): Boolean {
-        if (account.isBlank() || room.isBlank()) return false
+        if (account.isBlank() || room.isBlank() || sharingResetPending) return false
         if (setting.sharesGroupDelivery && (group == null || group.room != room || !group.contains(account) ||
             setting.delivery || setting.attachmentDelivery)) return false
         return try {
@@ -512,7 +534,10 @@ internal class MessengerAlertPreferences(context: Context, namespace: String = "
         changes.value++
         timerWriteFailed = true
         hiddenWriteFailed = true
+        sharingResetPending = true
         if (!store.edit().clear().commit()) return false
+        sharingResetPending = false
+        sharingWriteFailed = false
         verificationWriteFailed = false
         scheduleFailed = false
         previewFailed = false

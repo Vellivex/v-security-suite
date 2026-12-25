@@ -145,3 +145,86 @@ final class DeviceProtectionTests: XCTestCase {
         XCTAssertThrowsError(try ProtectionRecord(salt: Data(), normal: Data()).checked())
     }
 }
+
+final class VGuardMaximumDeviceTests: XCTestCase {
+    @MainActor private func setup(_ store: ProtectionTestStore) async throws -> DeviceProtection {
+        let device = DeviceProtection(store: store, derive: { pin, _ in
+            Data(repeating: pin.utf8.first!, count: 32)
+        }, time: { 2_000 }, cleanUp: {})
+        device.update(active: true, captured: false, hardened: true)
+        try await device.authorize(.create, pin: "")
+        try await device.apply(.create, pin: "123456", confirmation: "123456", confirmed: true)
+        try await device.authorize(.emergency, pin: "123456")
+        try await device.apply(.emergency, pin: "987654", confirmation: "987654", confirmed: true)
+        return device
+    }
+
+    @MainActor func testMaximumOnlyNormalPINAndNoCapture() async throws {
+        let store = ProtectionTestStore()
+        let device = try await setup(store)
+        for value in ["777777", "987654"] {
+            do {
+                try await device.recheckMaximumPIN(value)
+                XCTFail("Wrong or emergency PIN accepted")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .denied) }
+        }
+        XCTAssertEqual(store.item?.failures, 2)
+        try await device.recheckMaximumPIN("123456")
+        XCTAssertEqual(store.item?.failures, 0)
+        device.update(active: true, captured: true, hardened: true)
+        do {
+            try await device.recheckMaximumPIN("123456")
+            XCTFail("Capture accepted")
+        } catch { XCTAssertEqual(error as? ProtectionFailure, .unavailable) }
+    }
+
+    @MainActor func testMaximumBlocksLockRemovalAndAccountReplacement() async throws {
+        let device = try await setup(ProtectionTestStore())
+        device.maximumRequested = { true }
+        for action in [ProtectionChange.disable, .sameEmail] {
+            try await device.authorize(action, pin: "123456")
+            do {
+                try await device.apply(action, confirmed: true, replacement: { XCTFail("Replaced") })
+                XCTFail("Protected action completed")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .blocked) }
+        }
+        XCTAssertTrue(device.isEnabled)
+        device.lock()
+        var erased = false
+        await device.unlock("987654") { erased = true }
+        XCTAssertTrue(erased)
+    }
+
+    @MainActor func testMaximumRejectsUnstartedMessengerWithSyntheticGrant() async throws {
+        let model = VxMessenger()
+        let device = try await setup(ProtectionTestStore())
+        model.bindMaximum(device)
+        let other = try XCTUnwrap(VGuardScope(account: ("test", "fixture", true), visibleUser: "test",
+                                             expiry: 110, now: 100, ready: true, foreground: true,
+                                             unlocked: true, captured: false))
+        XCTAssertFalse(model.mayEnableMaximum(device))
+        do {
+            try await model.changeMaximum(true, expected: other, protection: device, pin: "123456")
+            XCTFail("Enabled without live account")
+        } catch { }
+        XCTAssertFalse(model.maximumRequested)
+        XCTAssertEqual(model.maximumStatus, .standard)
+        XCTAssertNil(model.maximumScope(device))
+    }
+
+    func testMaximumPreferencePersistsWithoutGrantingAccess() throws {
+        let store = VxStore(service: "com.vellivex.iphone.xctest." + UUID().uuidString)
+        var account = try VxSession(vxData(["user_id":"@vx_"+String(repeating:"a",count:32)+":messenger.vellivex.com",
+                                           "device_id":"FIXTURE","access_token":"local-unit-test-only"]))
+        defer { try? store.erase(account) }
+        try store.save(account, fresh: true)
+        XCTAssertNil(try store.read()?.maximumProtection)
+        account.maximumProtection = true
+        try store.save(account)
+        let restored = try XCTUnwrap(try store.read())
+        XCTAssertEqual(restored.maximumProtection, true)
+        XCTAssertNil(restored.expiry())
+        try store.erase(account)
+        XCTAssertNil(try store.read())
+    }
+}

@@ -10,6 +10,8 @@ The optional [monthly call budgets](CALL-MONTHS.md) cover the existing Stockholm
 
 New instances and the isolated test homeserver disable presence tracking, require signed-in requests for profiles, disable federated profile lookups and omit an invitee’s profile details from invitations. Synapse is configured to prune IP history after one day. This policy applies to the user IP history table. Last-seen device records, backups, the network edge and abuse controls have separate lifetimes. Existing servers retain their configuration. The generated proxy passes a common Messenger user agent to Synapse and removes the referrer and client hints. The edge can still see original request headers. The service still processes routing information, source addresses, event timing and abuse limits.
 
+The generated proxy also removes the language preference, common advertising and device identifier headers, and common request and tracing identifiers before forwarding to Synapse or the delivery socket. Synapse keeps its trusted source address for abuse controls. The delivery socket receives no forwarded source address from this proxy. The sidecar drops expired per-account rate-limit digests on its regular housekeeping pass, including during idle periods. This clears in-memory counters and leaves message and account retention unchanged.
+
 These defaults do not modify a running host or historical records. Review existing settings against the generated config in an isolated environment. Preserve extra routes, account controls and caller limits. Test sign-in, invitations and calls with disposable accounts and verify an encrypted backup before any production change.
 
 ## Optional delivery socket and public log

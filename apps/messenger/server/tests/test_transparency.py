@@ -207,6 +207,86 @@ class DirectoryTest(unittest.TestCase):
         second = w.init_monitor(root, self.op, "second.test/key", peer=self.witness)
         return root, second
 
+    def test_public_watch_rejects_identity_reuse_reset_and_signer_directories(self):
+        self.configure()
+        root = self.folder / "reader"
+        root.mkdir(mode=0o700)
+        for pin in (kt.vkey("other.test", 4, kt.public(self.log.private)),
+                    kt.vkey(NAME, 4, fresh()), self.op):
+            self.assertRaises(ValueError, w.init_watch, root, self.op, pin)
+        self.assertFalse(any(root.iterdir()))
+        w.init_watch(root, self.op, self.witness)
+        for occupied in (root, self.host, self.independent):
+            self.assertRaises(ValueError, w.init_watch, occupied, self.op, self.witness)
+        self.assertEqual([p.name for p in root.iterdir()], ["watch.db"])
+        (root / "watch.db").chmod(0o644)
+        self.assertRaises(ValueError, w.check_published, root, self.log.snapshot(), NOW)
+
+    def test_public_watch_requires_fresh_published_witness_and_keeps_history_after_failure(self):
+        self.configure()
+        root = self.folder / "reader"
+        root.mkdir(mode=0o700)
+        w.init_watch(root, self.op, self.witness)
+
+        def signed(snapshot, stamp, key=None):
+            text = kt.body(NAME, self.inspect_root(snapshot))
+            receipt = kt.sign_witness("witness.test/key", key or self.key, text, stamp)
+            return dict(snapshot, checkpoint=snapshot["checkpoint"] + receipt)
+
+        empty = signed(self.log.snapshot(), NOW)
+        first = self.add(1, fresh())
+        for invalid in (empty, first, signed(first, NOW, kt.Ed25519PrivateKey.generate()),
+                        signed(first, NOW - kt.MAX_AGE - 1), signed(first, NOW + kt.SKEW + 1),
+                        signed(signed(first, NOW), NOW)):
+            self.assertRaises(ValueError, w.check_published, root, invalid, NOW)
+        original = signed(first, NOW)
+        self.assertEqual(w.check_published(root, original, NOW), (1, NOW))
+        second = self.add(2, fresh())
+        leaves = self.inspect_root(second)
+        fork = output(list(reversed(leaves)), self.log.private)
+        for invalid, clock in ((signed(fork, NOW + 1), NOW + 1), (signed(second, NOW - 1), NOW + 1),
+                               (original, NOW - 1), (second, NOW + 1)):
+            self.assertRaises(ValueError, w.check_published, root, invalid, clock)
+        later = NOW + kt.MAX_AGE + 1
+        self.assertRaises(ValueError, w.check_published, root, original, later)
+        self.assertEqual(w.check_published(root, signed(second, later), later), (2, later))
+        self.assertRaises(ValueError, w.check_published, root, signed(first, later), later)
+
+    def test_public_watch_cli_checks_real_attachment_without_saving_leaves_or_other_signatures(self):
+        self.configure()
+        root = self.folder / "reader"
+        root.mkdir(mode=0o700)
+        now = int(time.time())
+        data = self.add(1, fresh())
+        receipt = w.observe(self.independent, data, now)
+        w.attach(self.log, receipt, now)
+        published = self.log.snapshot()
+        extra = kt.sign_witness("unrelated.test", kt.Ed25519PrivateKey.generate(),
+                                kt.body(NAME, self.inspect_root(data)), now)
+        command = [sys.executable, "-B", w.__file__]
+        subprocess.run(command + ["init-watch", str(root), "--operator", self.op,
+                                  "--witness-key", self.witness], check=True, cwd=self.folder, timeout=10)
+
+        def run(text):
+            return subprocess.run(command + ["check-published", str(root)], input=text,
+                                  cwd=self.folder, capture_output=True, text=True, timeout=10)
+
+        wire = json.dumps(dict(published, checkpoint=published["checkpoint"] + extra))
+        for text in (json.dumps(data), '{"leaves":"", ' + wire[1:], wire + " " * kt.MAX_RESPONSE):
+            failed = run(text)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(failed.stdout, "")
+            self.assertNotIn(data["leaves"], failed.stderr)
+        for _ in range(2):
+            result = run(wire)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"entries": 1, "receipt_unix_seconds": now})
+        self.assertEqual([p.name for p in root.iterdir()], ["watch.db"])
+        db_bytes = (root / "watch.db").read_bytes()
+        self.assertIn(published["checkpoint"].encode(), db_bytes)
+        for value in (data["leaves"].encode(), kt.decode(data["leaves"]), b"unrelated.test"):
+            self.assertNotIn(value, db_bytes)
+
     def test_paired_monitor_requires_fresh_separate_receipt_on_a_nonempty_tree(self):
         root, second = self.paired()
         empty = self.log.snapshot()

@@ -25,8 +25,8 @@ def original_proxy():
     # Historical pilot kept its private group routes alongside device and media operations.
     raw = manage.proxy_config(op.DOMAIN, "tunnel")
     # The historical proxy predates the new header policy. Keep its exact pinned hash.
-    for rule in ("-Referer", "-Sec-CH-*", "User-Agent Vellivex-Messenger"):
-        raw = raw.replace("            header_up " + rule + "\n", "")
+    modern = "".join(rule + "\n" for rule in manage.private_upstream_headers())
+    raw = raw.replace(modern, "            header_up -Forwarded\n")
     line = next(row for row in raw.splitlines() if "@matrix path" in row)
     names = ("email/request email/verify erasure/request erasure/confirm erasure/status erasure/execute "
              "hardened/status hardened/checkout hardened/portal call/create call/send call/poll call/end "

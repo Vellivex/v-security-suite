@@ -53,6 +53,37 @@ On failure, keep the last good state and the failed sample. Check connectivity, 
 
 A single monitor only checks the history it receives. It cannot establish account ownership, identify a frozen first view or guarantee that every other reader received that history. Local receipts do not enable independent witness enforcement in the app.
 
+## Verify a published witness signature without a signing key
+
+Use this check when a separate operator has agreed to witness the log and you have authenticated their public key independently. It checks the signatures served to readers. A receipt kept only by the witness cannot satisfy it. A service publishing only the operator signature will fail this check.
+
+On a computer you control, use the verified operator key `$pin` from the first setup block above. Initialise an empty private directory once. This step creates no signing key and contacts no service.
+
+```bash
+set -euo pipefail
+umask 077
+watch_dir="$HOME/.vellivex-public-watch"
+read -r -p 'Verified witness public key: ' witness_pin
+mkdir -m 700 "$watch_dir"
+python3 -B apps/messenger/server/vellivex_witness.py init-watch "$watch_dir" \
+  --operator "$pin" --witness-key "$witness_pin"
+```
+
+Use the same directory for every check. The following request reads the public log without account credentials or a saved copy of the account commitments. The network edge can see the requesting address and time.
+
+```bash
+set -euo pipefail
+watch_dir="$HOME/.vellivex-public-watch"
+curl --disable --proto '=https' --fail --silent --show-error --max-time 20 \
+  --max-filesize 131072 --header 'Content-Type: application/json' --data-binary '{}' \
+  https://messenger.vellivex.com/_synapse/client/vellivex/transparency/v1/log |
+  python3 -B apps/messenger/server/vellivex_witness.py check-published "$watch_dir"
+```
+
+Success prints the log size and witness timestamp. The checker remembers the public pins, last signed checkpoint and check time in `watch.db`. It requires a nonempty log, a valid history from the previous checkpoint and a signature at most 24 hours old and no more than five minutes ahead. It rejects a decreasing witness timestamp or local clock. On failure, keep the database, investigate the clock, connectivity and witness status, and hold any release that depends on this check. An append may briefly precede its new witness signature.
+
+The first check establishes a local baseline. Repeated checks cannot prove that all readers saw the same view or that the two key holders operate independently. A fresh signature can still cover an unchanged tree. Keep comparing receipts across independent readers. This tool cannot enrol a witness or enable enforcement on a phone.
+
 ## Compare a separate operator’s receipt
 
 A monitor can cross-check its view against a second operator who controls their own computer, network and key. Confirm the second operator’s public key over a trusted channel separate from Vellivex. A different key by itself cannot establish that the operator is independent.

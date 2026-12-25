@@ -12,7 +12,7 @@ struct ProtectionRemoteControls: View {
     @State private var offered = false
 
     private var canStart: Bool {
-        hardened && protection.isEnabled && !protection.emergencyConfigured && actions.ticket == nil
+        !protection.maximumRequested() && hardened && protection.isEnabled && !protection.emergencyConfigured && actions.ticket == nil
     }
 
     var body: some View {
@@ -48,7 +48,9 @@ struct ProtectionRemoteControls: View {
             Button("Keep email and Hardened", role: .destructive) { active = .replace }
                 .disabled(!offered)
         } header: { Text("Start fresh") } footer: {
-            if actions.ticket != nil || protection.emergencyConfigured {
+            if protection.maximumRequested() {
+                Text("Return to standard settings in VGuard before replacing your account.")
+            } else if actions.ticket != nil || protection.emergencyConfigured {
                 Text("Finish the outstanding request or revoke emergency access before starting fresh.")
             } else if !canStart {
                 Text("Enable App Lock and Hardened first.")
