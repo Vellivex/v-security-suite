@@ -262,6 +262,13 @@ final class CallMediaPeerTests: XCTestCase {
         return "seen=" + labels.indices.filter { flags[$0] }.map { labels[$0] }.joined(separator: ",")
     }
 
+    @MainActor func testCallOptionsKeepBooleanAndNullTypes() throws {
+        let encoded = try CallBrowser.argumentData([true,false,NSNull(),["relay":true],0,1,"sample"])
+        XCTAssertEqual(encoded,#"[true,false,null,{"relay":true},0,1,"sample"]"#)
+        XCTAssertThrowsError(try CallBrowser.argumentData([Date()]))
+        XCTAssertThrowsError(try CallBrowser.argumentData([Double.infinity]))
+    }
+
     @MainActor private func hostWindow() async throws -> UIWindow {
         for _ in 0..<300 {
             if UIApplication.shared.applicationState == .active,

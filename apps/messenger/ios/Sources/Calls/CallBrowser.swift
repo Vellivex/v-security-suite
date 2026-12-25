@@ -157,9 +157,27 @@ import WebKit
         try Task.checkCancellation()
         guard live && loaded && authorized(), UIApplication.shared.applicationState == .active,
               !UIScreen.main.isCaptured else { throw CallFailure.denied }
-        // Runtime values never become JavaScript source. The command is a closed native enum.
-        let body = "await window.\(command.rawValue)(...values); return true"
-        _ = try await view.callAsyncJavaScript(body, arguments: ["values": arguments], in: nil, contentWorld: .page)
+        // One data argument preserves booleans and nulls across the WebKit
+        // bridge. In particular, relay-only must never become a numeric flag.
+        let payload = try Self.argumentData(arguments)
+        let body = """
+        const values = JSON.parse(payload)
+        if (!Array.isArray(values)) throw Error('Invalid call options')
+        if ('\(command.rawValue)' === 'callStart') {
+            const flags = [0,1,2,4,5,6,7,8,11]
+            if (values.length !== 12 || flags.some(i => typeof values[i] !== 'boolean') ||
+                (values[4] && !values[3])) throw Error('Invalid call options')
+        }
+        await window.\(command.rawValue)(...values)
+        return true
+        """
+        _ = try await view.callAsyncJavaScript(body, arguments: ["payload": payload], in: nil, contentWorld: .page)
+    }
+
+    static func argumentData(_ values: [Any]) throws -> String {
+        guard JSONSerialization.isValidJSONObject(values) else { throw CallFailure.denied }
+        let data = try JSONSerialization.data(withJSONObject: values)
+        return String(decoding: data, as: UTF8.self)
     }
 
     func stop() {
