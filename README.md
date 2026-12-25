@@ -2,19 +2,29 @@
 
 Open-source phone privacy tools, with an experimental small beta before a wider launch.
 
-**Status: early evaluation software, not independently audited. Do not use sensitive data.**
+**Use fictional data. This test release still needs an independent security review.**
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 53 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha53/Vellivex-Messenger-0.1.0-alpha53-universal.apk)**
+**[Download Vellivex Messenger Alpha 54 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha54/Vellivex-Messenger-0.1.0-alpha54-universal.apk)**
 
 **[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 53. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 54. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 52. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 53. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Check your voice and camera before you call
+
+Open a verified chat and choose voice or video. To preview an incoming call, unlock Messenger first. The preview stays on your phone. It won’t place or answer the call.
+
+1. Choose **Preview voice effects** or **Preview voice and blur** in Hardened. Tap **Record 3 seconds**, put on headphones and choose **Play sample**. Switch effects and play the same sample again.
+2. On video, choose **Full blur** and **Preview camera** to check the whole picture, including your background. You can also preview your usual voice or camera with a free account.
+3. Tap **Use for this call**, then start, join or answer. Your usual settings stay the same. Cancel to discard the changes. Closing the preview discards the sample.
+
+Test with a second phone. Check the first sound and picture and try reconnecting. Voices and surroundings may still be recognisable. Leave the camera off for sensitive scenes.
 
 ### Open Vellivex Life
 
@@ -62,11 +72,11 @@ Choose Original, Lower, Higher, Deep or Bright separately for voice notes, recor
 
 ### Follow a moving object
 
-Blur or cover part of a photo. For clips, try face detection or select an area on the first frame to follow it. For three-person calls, turn on blur before starting. Larger conferences use the saved voice effect and whole-picture blur throughout. A mask can miss a face or follow a different object. Watch the whole export or turn the camera off for sensitive scenes.
+Blur or cover part of a photo. For clips, try face detection or select an area on the first frame to follow it. Direct and three-person calls can start with the entire picture covered. You can adjust the mask during the call. Larger conferences keep the selected effect and whole-picture blur. A mask can miss a face or follow a different object. Watch the whole export or turn the camera off for sensitive scenes.
 
 ### Test account controls safely
 
-Only use a spare account. Start fresh permanently closes the old account and ends its access, including any complimentary upgrade. Your access does not transfer. You need your regular PIN, confirmation and an email code. Sign in again with a different unused email. Reusing the same email is unavailable on the public service. The emergency PIN stops working when Hardened access expires. Keep Messenger installed and reconnect to finish a pending closure. Copies on other devices and in backups can remain.
+Only use a spare account. Using a different email with Start fresh permanently closes the old account and ends its access, including any complimentary upgrade. You need your regular PIN, confirmation and an email code. Sign in again with a different unused email. Reusing the same email is unavailable on the public service. The emergency PIN stops working when Hardened access expires. Keep Messenger installed and reconnect to finish a pending closure. Copies on other devices and in backups can remain.
 
 ### Verify a contact
 
@@ -127,11 +137,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 53](https://github.com/Vellivex/v-security-suite/blob/92392677c3fcdc4f0f1cc947cff897c02c3e44b7/apps/messenger/docs/alpha53-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/92392677c3fcdc4f0f1cc947cff897c02c3e44b7/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/92392677c3fcdc4f0f1cc947cff897c02c3e44b7/apps/messenger) · [Previous release, Alpha 52](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha52)
+[Android guide for Alpha 54](https://github.com/Vellivex/v-security-suite/blob/44d93a223b1a66da87fc6bd09d972e2e6fc0c1ad/apps/messenger/docs/alpha54-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/44d93a223b1a66da87fc6bd09d972e2e6fc0c1ad/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/44d93a223b1a66da87fc6bd09d972e2e6fc0c1ad/apps/messenger) · [Previous release, Alpha 53](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha53)
 
-**APK size** 155,275,642 bytes
+**APK size** 155,312,506 bytes
 
-**APK SHA-256** `ca0ba063e830212b31927583596d36e40b88fa2ec97dd746336c3ae06809b334`
+**APK SHA-256** `26be461015e8bfd3c4ed9fbade02acb2ce7d831da5282f7270e500cdffa2a255`
 
 ## Other tools
 
