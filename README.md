@@ -6,15 +6,35 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 52 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha52/Vellivex-Messenger-0.1.0-alpha52-universal.apk)**
+**[Download Vellivex Messenger Alpha 53 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha53/Vellivex-Messenger-0.1.0-alpha53-universal.apk)**
 
 **[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 52. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 53. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 51. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 52. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Open Vellivex Life
+
+Use **Vellivex Life** above the inbox or in its menu. Choose **Customise** to pick your dashboard sections. Hiding a section keeps the data on your phone.
+
+Try a recipe in **My Day** with one ingredient per line. Leave a blank line before the instructions, then choose **Review shopping list**. Set a reminder, keep a diary, track goals or plan a birthday. Notifications need Android permission and can arrive late. Memories saves a reduced copy of a photo.
+
+Use **Money** for budgets, expenses and shared costs. **Business** keeps customers, quotes, invoices, prices and appointments. Payment records cannot transfer money or confirm a payment. Keep another copy of anything important. Signing out or losing the phone can lose private entries. Exports and original photos can survive deletion.
+
+### Try a shared plan or game
+
+Open **Together** in a verified chat. Review who can read your list, event or challenge before sending. Shared activities are messages. Your chat timer and missing history can affect the results. **Game room** includes daily challenges, group tournaments and trophies. The app offers 23 games. Scores are self-reported.
+
+Choose **Find & follow up** to look for questions or **Share carefully** to review personal details and remove tracking parameters from links. These on-device suggestions can miss things. Check the draft before sending.
+
+### Read World Alerts
+
+With Hardened, choose **Check sources now** or opt in to periodic checks. GOV.UK and UN News can see the timing and IP address of direct requests. A match can cover a past event or a policy discussion. Keep official emergency alerts on. The reader cannot confirm an attack or personal danger.
+
+**Start fresh** with the same email remains disabled on the public service. Moving to a different address permanently closes the old account. Never practise on an account you need.
 
 ### Lock Messenger in one tap
 
@@ -107,11 +127,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 52](https://github.com/Vellivex/v-security-suite/blob/cc86b5823d1aed4e6ace4f45ad0bc0bf9ed15f01/apps/messenger/docs/alpha52-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/cc86b5823d1aed4e6ace4f45ad0bc0bf9ed15f01/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/cc86b5823d1aed4e6ace4f45ad0bc0bf9ed15f01/apps/messenger) · [Previous release, Alpha 51](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha51)
+[Android guide for Alpha 53](https://github.com/Vellivex/v-security-suite/blob/92392677c3fcdc4f0f1cc947cff897c02c3e44b7/apps/messenger/docs/alpha53-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/92392677c3fcdc4f0f1cc947cff897c02c3e44b7/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/92392677c3fcdc4f0f1cc947cff897c02c3e44b7/apps/messenger) · [Previous release, Alpha 52](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha52)
 
-**APK size** 154,784,122 bytes
+**APK size** 155,275,642 bytes
 
-**APK SHA-256** `a882c207347748bfd81334b71b000a74b38b489e978b980ab3761bbcd1bfa6d9`
+**APK SHA-256** `ca0ba063e830212b31927583596d36e40b88fa2ec97dd746336c3ae06809b334`
 
 ## Other tools
 
