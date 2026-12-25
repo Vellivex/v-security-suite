@@ -38,6 +38,9 @@ reaction_gifs = {reaction_dir + name: digest for name, digest in {
     'yes.gif': '55bdc2aa155414065bbc7ff53da708fcebbbb6986a290d855f363501c175b6e2',
 }.items()}
 messenger_text_files = {
+    messenger_root + 'ios/Scripts/TurnFixture/main.go',
+    messenger_root + 'ios/Scripts/TurnFixture/go.mod',
+    messenger_root + 'ios/Scripts/TurnFixture/go.sum',
     messenger_root + 'NOTICE',
     messenger_android + '.gitattributes',
     messenger_android + 'app/src/main/assets/messenger-call/index.html',
