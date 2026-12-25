@@ -302,6 +302,7 @@ class MainActivity : FragmentActivity() {
 
     private fun instantLock() {
         if (locked || !appLock.enabled) return
+        vGuardSettings.clear()
         coverChat()
         lockWhenAway("Messenger is locked.")
         val muted = appLock.lockdown()
@@ -312,6 +313,7 @@ class MainActivity : FragmentActivity() {
     private fun showCover(generation: Long) {
         if (!locked || generation != gateGeneration || !resumed || isFinishing || isDestroyed ||
             coordinator.phase().blocksMessenger || !appLock.quietUntilPin || !appLock.decoyEnabled) return
+        vGuardSettings.clear()
         lockWhenAway()
         silenceWhileLocked()
         lockNote = null
@@ -331,6 +333,9 @@ class MainActivity : FragmentActivity() {
         if (coordinator.phase().blocksMessenger) null else ViewModelProvider(this)[MessengerToolFileState::class.java]
     }
     internal val historyPicker = HistoryPicker(this)
+    internal val vGuardSettings = VGuardSettingsReview(this) { owner ->
+        (application as MessengerApplication).vGuardVisitGrant(owner)
+    }
     private var resumed by mutableStateOf(false)
     private var privacyCover by mutableStateOf<View?>(null)
     private var originalAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -339,6 +344,7 @@ class MainActivity : FragmentActivity() {
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                vGuardSettings.clear()
                 runCatching { MessengerPrivateClipboard.clearOwned(this@MainActivity) }
                 (application as MessengerApplication).calls.leaveScreen()
                 activeTextDrafts?.clear()
@@ -348,6 +354,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun coverForRecording() {
+        vGuardSettings.clear()
         // Cover the current view immediately. The next composition removes all
         // chat, PIN, dialog and call content, including all their input handlers.
         if (resumed) coverChat(force = true)
@@ -451,6 +458,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onNewIntent(intent: Intent) {
+        vGuardSettings.clear()
         super.onNewIntent(intent)
         readErasurePhase()
         receiveInvitation(intent)
@@ -473,6 +481,7 @@ class MainActivity : FragmentActivity() {
             lockWhenAway("The phone screen is locked.")
         }
         if (!locked && appLock.quietUntilPin) lockWhenAway()
+        vGuardSettings.resume()
         if (recheckOnReturn) {
             locked = erasurePhase.blocksMessenger || appLock.enabled
             recheckOnReturn = false
@@ -485,6 +494,7 @@ class MainActivity : FragmentActivity() {
     private fun readErasurePhase() {
         val next = coordinator.phase()
         if (next.blocksMessenger) {
+            vGuardSettings.clear()
             historyUnlock = null
             entranceGeneration = null
             if (!clearedForErasure) {
@@ -559,6 +569,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        vGuardSettings.clear()
         unregisterReceiver(screenOff)
         toolFilePickers.detach()
         biometric.cancel()
@@ -571,7 +582,9 @@ class MainActivity : FragmentActivity() {
         entranceGeneration = null
         resumed = false
         // Opt-in immediate mode covers multi-window switches and system prompts.
-        if (coverInbox || (!locked && appLock.lockOnPause)) lockWhenAway()
+        vGuardSettings.paused()
+        if (coverInbox || (!locked && (appLock.lockOnPause ||
+                (vGuardSettings.visit != null && appLock.enabled)))) lockWhenAway()
         MessengerBackgroundSyncService.setAppVisible(false)
         super.onPause()
     }
@@ -653,7 +666,13 @@ class MainActivity : FragmentActivity() {
                         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                     }
                     if (!locked || alertsEnabled) RestoreBackgroundAlerts(model)
-                    if (locked) {
+                    val visit = vGuardSettings.visit
+                    val interrupt = visit != null && (incoming != null || current != null || app.calls.groupCallActive ||
+                        callGesture.id != null || callGesture.link != null || appLock.quietUntilPin)
+                    if (visit != null && interrupt) SideEffect { vGuardSettings.clear() }
+                    if (visit != null && !interrupt && (!locked || visit.visibleBeforeUnlock())) {
+                        key(visit) { vGuardSettings.Render(visit, resumed, locked) }
+                    } else if (locked) {
                         val generation = gateGeneration
                         key(generation) {
                             MessengerLockedScreen(

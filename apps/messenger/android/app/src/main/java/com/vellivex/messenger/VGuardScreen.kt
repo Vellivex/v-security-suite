@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.vellivex.messenger
 
-import android.content.Intent
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -321,9 +319,14 @@ private fun VGuardReviewPane(
                     Text(if (priorityOnly) "Show all results" else "Show warnings and gaps only")
                 }
             }
+            if (rows.any { it.settingsAction != null }) {
+                Text("Review several settings with one unlock", fontWeight = FontWeight.SemiBold)
+                Text("Use Review in Android, then press Back for the next category. The checklist shows shortcuts only. Private results clear when you leave. Unlock once at the end to scan again. The checklist closes after 10 minutes or when the phone locks.",
+                    style = MaterialTheme.typography.bodyMedium, color = VxMuted)
+            }
             for (row in rows) {
                 if (!priorityOnly || row.status == VGuardStatus.REVIEW || row.status == VGuardStatus.UNKNOWN) {
-                    key(row.id) { VGuardRow(row) }
+                    key(row.id) { VGuardRow(row, rows, userId, current) }
                 }
             }
             Text("The bundled list comes from Echap’s stalkerware indicators (CC BY 4.0). App identifiers and signing records can be shared or reused.",
@@ -342,8 +345,8 @@ private fun VGuardReviewPane(
 }
 
 @Composable
-private fun VGuardRow(row: VGuardFinding) {
-    val context = LocalContext.current
+private fun VGuardRow(row: VGuardFinding, rows: List<VGuardFinding>, owner: String, current: () -> Boolean) {
+    val host = LocalActivity.current as? MainActivity
     var noShortcut by remember { mutableStateOf(false) }
     val (label, tint) = when (row.status) {
         VGuardStatus.REVIEW -> "Review" to VxCoral
@@ -360,13 +363,10 @@ private fun VGuardRow(row: VGuardFinding) {
             if (noShortcut) {
                 Text("Open Android settings and search for ${row.title}.", color = VxSky)
             } else TextButton(onClick = {
-                try {
-                    val intent = Intent(action)
-                    val target = requireNotNull(context.packageManager.resolveActivity(intent,
-                        PackageManager.MATCH_DEFAULT_ONLY or PackageManager.MATCH_SYSTEM_ONLY)?.activityInfo)
-                    check(target.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM != 0)
-                    context.startActivity(intent.setClassName(target.packageName, target.name))
-                } catch (_: Exception) { noShortcut = true }
+                if (current()) {
+                    val steps = VGuardSettingsSteps.start(rows, action)
+                    noShortcut = steps == null || host?.vGuardSettings?.start(owner, steps) != true
+                }
             }) { Text("Review in Android") }
         }
     }
