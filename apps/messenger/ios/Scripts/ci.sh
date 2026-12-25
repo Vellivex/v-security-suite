@@ -78,17 +78,50 @@ if [[ "$phase" == peers ]]; then
     exit "$result"
 fi
 xcrun simctl list devices available
-id=$(xcrun simctl list devices available -j | python3 -c '
-import json, sys
-runtimes=json.load(sys.stdin)["devices"]
-def version(r): return tuple(map(int, r.split("iOS-")[-1].split("-")))
-for r in sorted([v for v in runtimes if ".iOS-" in v], key=version, reverse=True):
-    for d in runtimes[r]:
-        if d["isAvailable"] and d["name"].startswith("iPhone"):
-            print(d["udid"])
-            sys.exit(0)
-sys.exit("No available iPhone Simulator")
-')
+# Select a small phone, with a second installed runtime for a stalled cold boot.
+# Never shut down a simulator the owner was using and never retry an assertion.
+id=$(python3 - "$phase" <<'PYTHON'
+import json, os, subprocess, sys
+command = ["xcrun", "simctl"]
+devices = json.loads(subprocess.check_output(command + ["list","devices","available","-j"],timeout=45))["devices"]
+choices = []
+for runtime, group in devices.items():
+    if ".iOS-" not in runtime:
+        continue
+    version = tuple(map(int,runtime.split("iOS-")[-1].split("-")))
+    if version < (17,0):
+        continue
+    for phone in group:
+        if not phone["isAvailable"] or not phone["name"].startswith("iPhone"):
+            continue
+        name = phone["name"]
+        size = {"iPhone 16e":0, "iPhone SE (3rd generation)":1, "iPhone 16":2, "iPhone 17":3}.get(name,4)
+        choices.append((version,size,name,phone["udid"],phone["state"]))
+choices.sort(key=lambda row:(row[0] != (26,2),row[0][0] != 26,row[1],row[0],row[2]))
+if not choices:
+    sys.exit("No compatible iPhone Simulator")
+if sys.argv[1] == "build":
+    print(choices[0][3])
+    sys.exit(0)
+first = choices[0]
+alternate = next((row for row in choices[1:] if row[0] != first[0]),None)
+candidates = [first] + ([alternate] if alternate else choices[1:2])
+for version, _, name, uid, state in candidates:
+    print("Starting",name,"iOS",".".join(map(str,version)),file=sys.stderr,flush=True)
+    try:
+        subprocess.run(command+["bootstatus",uid,"-b"],stdout=subprocess.DEVNULL,check=True,timeout=400)
+        print(uid)
+        sys.exit(0)
+    except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+        print("iOS failed to finish booting on this simulator",file=sys.stderr,flush=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true" and state == "Shutdown":
+            try:
+                subprocess.run(command+["shutdown",uid],timeout=30,stdout=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                pass
+sys.exit("Neither simulator finished booting")
+PYTHON
+)
 options=(-project build/Vellivex.xcodeproj -scheme Vellivex -derivedDataPath build/Derived
     -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -skipPackageUpdates -jobs 3)
 result=0
@@ -113,7 +146,7 @@ node Scripts/call_media_peer.mjs >build/media-peer.log 2>&1 &
 pids+=("$!")
 build/fixture-venv/bin/python -IB Scripts/matrix_fixture.py >build/fixture.log 2>&1 &
 pids+=("$!")
-# Bring the isolated services up before a cold simulator takes the host's resources.
+# Keep browser media and Synapse off the host during simulator startup.
 logs=(build/loopback.log build/media-peer.log build/fixture.log)
 for index in 0 1 2; do
     log=${logs[$index]}
@@ -124,9 +157,8 @@ for index in 0 1 2; do
     done
     grep -q '^READY' "$log" || { tail -10 "$log" | cut -c1-360; result=1; }
 done
-xcrun simctl bootstatus "$id" -b
 for pid in "${pids[@]}"; do
-    kill -0 "$pid" 2>/dev/null || { echo 'A test peer stopped during boot'; result=1; }
+    kill -0 "$pid" 2>/dev/null || { echo 'A test peer stopped before the exchange'; result=1; }
 done
 xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '
