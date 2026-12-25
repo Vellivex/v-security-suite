@@ -55,6 +55,24 @@ private func changed(_ item: VxRosterDelivery, edit: (inout VXJSON) throws -> Vo
 }
 
 final class RosterTests: XCTestCase {
+    func testGroupCallVerifiesPairAndRequiresLargerRosterClaim() throws {
+        let two = [a:Data(repeating:1,count:32).base64EncodedString(),
+                   b:Data(repeating:2,count:32).base64EncodedString()]
+        var larger = two
+        larger[c] = Data(repeating:3,count:32).base64EncodedString()
+        let pair = VxRosterKeyCheck()
+        XCTAssertTrue(pair.permitsCall(members:[a,b],verified:two))
+        XCTAssertFalse(pair.permitsCall(members:[a,c],verified:two))
+        XCTAssertFalse(pair.permitsCall(members:[a,b],verified:larger))
+        XCTAssertFalse(pair.permitsCall(members:[a,b,c],verified:larger))
+        XCTAssertFalse(VxRosterKeyCheck(different:true).permitsCall(members:[a,b],verified:two))
+        var duplicate = two
+        duplicate[b] = String(try XCTUnwrap(two[a]).dropLast())
+        XCTAssertFalse(pair.permitsCall(members:[a,b],verified:duplicate))
+        XCTAssertTrue(VxRosterKeyCheck(available:true).permitsCall(members:[a,c,b],verified:larger))
+        XCTAssertFalse(VxRosterKeyCheck(available:true,different:true).permitsCall(members:[a,b,c],verified:larger))
+    }
+
     func testRosterBoundedNamesAndReservations() throws {
         var host = try VxRosterBook(owner:a)
         for name in ["", "Vellivex group", "com.vellivex.notes.v1", "first\nsecond", "bad\u{202e}name",

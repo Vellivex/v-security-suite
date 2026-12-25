@@ -9,6 +9,8 @@ final class StudioSession: ObservableObject {
     @Published private(set) var seconds = 0
     @Published private(set) var input: StudioInput?
     @Published private(set) var poster: CGImage?
+    @Published private(set) var frameTime: StudioVideoFrame?
+    @Published private(set) var selectingFrame = false
     @Published private(set) var result: StudioRender?
     @Published private(set) var photo: CGImage?
     @Published private(set) var player: AVPlayer?
@@ -40,10 +42,11 @@ final class StudioSession: ObservableObject {
                 guard let source = try await item.loadTransferable(type: StudioInput.self) else { throw StudioError.input }
                 try Task.checkCancellation()
                 if let videoVoice = editorVoice {
-                    let frame = try await StudioRenderer.poster(source)
+                    let reference = try await StudioRenderer.reference(source)
                     try Task.checkCancellation()
                     options = StudioOptions(voice: source.kind == .video && videoVoice != .original ? videoVoice : .muted)
-                    poster = frame
+                    poster = reference.image
+                    frameTime = reference.frame
                 }
                 input = source
             } catch { fail(error) }
@@ -51,15 +54,32 @@ final class StudioSession: ObservableObject {
     }
 
     func seek(to time: Double) {
-        guard let input, input.kind == .video else { return }
+        guard let input, input.kind == .video, !busy, result == nil else { return }
         posterJob?.cancel()
+        // An old thumbnail must never be used to mark a new time, including
+        // when a seek fails or a different clip is loaded before it finishes.
+        frameTime = nil
+        selectingFrame = true
+        error = nil
         posterJob = Task {
+            defer { if !Task.isCancelled { selectingFrame = false } }
             do {
-                let image = try await StudioRenderer.poster(input, time: time)
+                let reference = try await StudioRenderer.reference(input, time: time)
                 try Task.checkCancellation()
-                poster = image
+                guard self.input?.sourceID == input.sourceID else { return }
+                poster = reference.image
+                frameTime = reference.frame
             } catch { fail(error) }
         }
+    }
+
+    var canRender: Bool {
+        guard let input, !busy, !selectingFrame, options.applicable(to: input.kind) else { return false }
+        if let movement = options.movement {
+            guard let frameTime, frameTime.sourceID == input.sourceID else { return false }
+            return (try? movement.area(at: frameTime)) != nil
+        }
+        return true
     }
 
     func record(preset: StudioVoice) { recordSource(editorVoice: preset) }
@@ -149,7 +169,7 @@ final class StudioSession: ObservableObject {
     }
 
     func render() {
-        guard let input, options.applicable(to: input.kind), !busy else { return }
+        guard let input, canRender else { return }
         discardPreview()
         busy = true
         let settings = options
@@ -198,6 +218,10 @@ final class StudioSession: ObservableObject {
         discardPreview()
         seconds = 0
         poster = nil
+        frameTime = nil
+        selectingFrame = false
+        options.movement = nil
+        options.regions = []
         input = nil
         busy = false
     }

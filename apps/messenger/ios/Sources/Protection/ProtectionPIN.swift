@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
+import UIKit
 
 enum ProtectionStyle {
     static let ink = Color(red: 0.047, green: 0.082, blue: 0.106)
@@ -105,6 +106,17 @@ struct ProtectionUnlock: View {
 
     var body: some View {
         ScrollView {
+            if protection.biometricEnabled {
+                Button {
+                    Task {
+                        await protection.unlockWithBiometry {
+                            UIApplication.shared.applicationState == .active &&
+                                UIApplication.shared.isProtectedDataAvailable && !UIScreen.main.isCaptured
+                        }
+                    }
+                } label: { Label("Use Face ID or Touch ID", systemImage:"lock.open") }
+                .buttonStyle(.bordered).disabled(protection.busy).padding(.top)
+            }
             ProtectionPINEntry(title: "Unlock Messenger", action: "Unlock", shuffled: protection.shuffledPINEnabled,
                 blockedUntil: protection.retryAt, busy: protection.busy, note: protection.error?.message) { value in
                     Task { await protection.unlock(value, eraseLocal: eraseLocal) }
@@ -139,6 +151,11 @@ struct ProtectionSettings: View {
                 if protection.isEnabled {
                     Button("Lock now") { ProtectionClipboard.clearOwned(); protection.lock() }
                     Button("Change PIN") { edit = .change }
+                    if protection.canOfferBiometry {
+                        Button(protection.biometricEnabled ? "Turn off biometric unlock" : "Set up Face ID or Touch ID") {
+                            edit = .biometry(!protection.biometricEnabled)
+                        }
+                    }
                     Button("Turn off App Lock", role: .destructive) { edit = .disable }
                         .disabled(protection.accountActions?.ticket != nil)
                 } else {
@@ -251,6 +268,8 @@ private struct ProtectionEditor: View {
                 : "This PIN immediately erases Messenger data and any offline Vault on this iPhone without another prompt. You may lose messages permanently."
         case .decoy: return "This separate PIN will open only sample notes. Your regular PIN will still unlock Messenger. The decoy PIN cannot erase data."
         case .removeDecoy: return "The decoy PIN will stop working. Your normal PIN will stay the same."
+        case .biometry(true): return "Anyone enrolled in Face ID or Touch ID on this iPhone can open your real inbox. Your Messenger PIN will still be required for App Lock changes. Changing the PIN turns off biometric unlock."
+        case .biometry(false): return "You will need your Messenger PIN to unlock the app."
         case .disable: return "This removes your normal, decoy and emergency PINs and turns off the shuffled keypad."
         case .differentAccount: return "This starts over with another account. You may lose local messages and keys. Keep any recovery key you still need."
         case .sameEmail: return "This replaces your current account. You may lose access to it permanently. The same email can link the accounts."

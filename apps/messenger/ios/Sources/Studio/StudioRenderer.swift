@@ -12,17 +12,29 @@ private final class StudioMaskAudit: @unchecked Sendable {
     private let lock = NSLock()
     private var rendered = false
     private var failed = false
+    private var earliest = Double.infinity
+    private var latest = -Double.infinity
 
-    func record(_ success: Bool) {
+    func record(_ success: Bool, at time: StudioVideoFrame? = nil) {
         lock.lock()
         defer { lock.unlock() }
         if success { rendered = true } else { failed = true }
+        if let time {
+            earliest = min(earliest, time.seconds)
+            latest = max(latest, time.seconds)
+        }
     }
 
-    var applied: Bool {
+    func applied(_ movement: StudioMovement?, frameInterval: Double) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return rendered && !failed
+        guard rendered, !failed else { return false }
+        guard let movement else { return true }
+        // A single static callback is insufficient for a moving mask. Require
+        // both endpoints to be covered to within one composition frame.
+        guard let start = movement.start, let end = movement.end, movement.ready,
+              frameInterval.isFinite, frameInterval > 0, earliest < latest else { return false }
+        return earliest <= start.time.seconds + frameInterval && latest + frameInterval >= end.time.seconds
     }
 }
 
@@ -86,18 +98,39 @@ enum StudioRenderer {
     }
 
     static func poster(_ input: StudioInput, time: Double = 0) async throws -> CGImage {
-        if input.kind == .photo { return try sourcePhoto(input.url) }
-        let asset = try restrictedAsset(input.url, movie: input.kind == .video)
-        let duration = try await durationOf(asset)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 960, height: 960)
-        let point = CMTime(seconds: min(0.98, max(time, 0)) * duration.seconds, preferredTimescale: 600)
-        return try await generator.image(at: point).image
+        try await reference(input, time: time).image
     }
 
-    static func applyMask(_ input: CIImage, options: StudioOptions) throws -> CIImage {
-        guard options.mask != .none else { return input }
+    /// Decode the same upright, zero-based picture track used for export.
+    /// The slider requests a frame. Only the time actually returned by the
+    /// decoder can be saved as an endpoint.
+    static func reference(_ input: StudioInput, time: Double = 0) async throws
+        -> (image: CGImage, frame: StudioVideoFrame?) {
+        if input.kind == .photo { return (try sourcePhoto(input.url), nil) }
+        guard input.kind == .video, time.isFinite, (0...1).contains(time) else { throw StudioError.input }
+        let asset = try restrictedAsset(input.url, movie: true)
+        let duration = try await durationOf(asset)
+        let composition = AVMutableComposition()
+        let range = try await insertPicture(asset, into: composition, duration: duration)
+        let length = range.duration.seconds
+        let generator = AVAssetImageGenerator(asset: composition)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 960)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let point = CMTime(seconds: min(time * length, max(0, length - 0.001)), preferredTimescale: 60_000)
+        let picture = try await generator.image(at: point)
+        try Task.checkCancellation()
+        let frame = StudioVideoFrame(sourceID: input.sourceID, duration: length, seconds: picture.actualTime.seconds)
+        guard frame.valid else { throw StudioError.input }
+        return (picture.image, frame)
+    }
+
+    static func applyMask(_ input: CIImage, options: StudioOptions, frame: StudioVideoFrame? = nil) throws -> CIImage {
+        if options.mask == .none {
+            guard options.movement == nil else { throw StudioError.settings }
+            return input
+        }
         let extent = input.extent
         guard !extent.isEmpty, !extent.isInfinite else { throw StudioError.visual }
         // An alpha-bearing image must not let any original pixels show through
@@ -113,7 +146,7 @@ enum StudioRenderer {
                 faces = [] // The policy applies a whole-frame mask.
             }
         }
-        let areas = try options.protectedRects(faces: faces)
+        let areas = try options.protectedRects(faces: faces, frame: frame)
         guard !areas.isEmpty else { throw StudioError.visual }
         let protected: CIImage
         switch options.treatment {
@@ -225,6 +258,20 @@ enum StudioRenderer {
         return track
     }
 
+    private static func insertPicture(_ asset: AVAsset, into composition: AVMutableComposition,
+                                      duration: CMTime) async throws -> CMTimeRange {
+        guard let source = try await asset.loadTracks(withMediaType: .video).first else { throw StudioError.input }
+        let size = try await source.load(.naturalSize)
+        guard size.width > 0, size.height > 0, max(size.width, size.height) <= 4_096 else { throw StudioError.large }
+        let range = try await source.load(.timeRange)
+        let available = CMTimeMinimum(range.duration, duration)
+        guard range.start.seconds.isFinite, range.duration.seconds.isFinite, available.seconds > 0
+        else { throw StudioError.input }
+        let track = try await insert(source, into: composition, type: .video, duration: duration)
+        track.preferredTransform = try await source.load(.preferredTransform)
+        return CMTimeRange(start: range.start, duration: available)
+    }
+
     private static func exportMedia(_ input: StudioInput, options: StudioOptions,
                                     directory: StudioDirectory, output: URL) async throws {
         let asset = try restrictedAsset(input.url, movie: input.kind == .video)
@@ -232,14 +279,17 @@ enum StudioRenderer {
         let composition = AVMutableComposition()
         let isMovie = input.kind == .video
         var videoStart = CMTime.zero
+        let movementDuration: Double?
         if isMovie {
-            guard let source = try await asset.loadTracks(withMediaType: .video).first else { throw StudioError.input }
-            let size = try await source.load(.naturalSize)
-            guard size.width > 0, size.height > 0, max(size.width, size.height) <= 4_096 else { throw StudioError.large }
-            videoStart = try await source.load(.timeRange).start
-            let track = try await insert(source, into: composition, type: .video, duration: duration)
-            track.preferredTransform = try await source.load(.preferredTransform)
-        }
+            let range = try await insertPicture(asset, into: composition, duration: duration)
+            videoStart = range.start
+            if let movement = options.movement {
+                // Reject stale or mismatched selections before processing audio.
+                _ = try movement.area(at: StudioVideoFrame(sourceID: input.sourceID,
+                                                           duration: range.duration.seconds, seconds: 0))
+                movementDuration = range.duration.seconds
+            } else { movementDuration = nil }
+        } else { movementDuration = nil }
         if options.voice != .muted {
             guard let audio = try await asset.loadTracks(withMediaType: .audio).first else { throw StudioError.missingAudio }
             let range = try await audio.load(.timeRange)
@@ -275,8 +325,14 @@ enum StudioRenderer {
             filters = AVVideoComposition(asset: composition, applyingCIFiltersWithHandler: { request in
                 autoreleasepool {
                     do {
-                        let frame = try applyMask(request.sourceImage, options: options)
-                        audit.record(true)
+                        // Export may ask for frames out of order. Resolve each
+                        // mask independently, with no previous-frame fallback.
+                        let time = movementDuration.map {
+                            StudioVideoFrame(sourceID: input.sourceID, duration: $0,
+                                             seconds: request.compositionTime.seconds)
+                        }
+                        let frame = try applyMask(request.sourceImage, options: options, frame: time)
+                        audit.record(true, at: time)
                         request.finish(with: frame, context: context)
                     } catch {
                         audit.record(false)
@@ -288,7 +344,9 @@ enum StudioRenderer {
             filters = nil
         }
         try await export(composition, to: output, movie: isMovie, filters: filters)
-        guard filters == nil || audit.applied else { throw StudioError.visual }
+        if let filters, !audit.applied(options.movement, frameInterval: filters.frameDuration.seconds) {
+            throw StudioError.visual
+        }
         let result = try restrictedAsset(output, movie: isMovie)
         _ = try await durationOf(result)
         let audioCount = try await result.loadTracks(withMediaType: .audio).count

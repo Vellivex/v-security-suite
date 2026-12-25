@@ -6,7 +6,7 @@ enum ProtectionMode: Equatable {
 }
 
 enum ProtectionFailure: Error, Equatable {
-    case storage, blocked, invalidPIN, mismatch, duplicate, denied, unavailable, operation
+    case storage, blocked, invalidPIN, mismatch, duplicate, denied, unavailable, operation, biometry
 
     var message: String {
         switch self {
@@ -15,6 +15,7 @@ enum ProtectionFailure: Error, Equatable {
         case .invalidPIN: return "Use 6 to 12 digits."
         case .mismatch: return "The two entries did not match. Start again."
         case .duplicate: return "Choose a different PIN."
+        case .biometry: return "Biometric unlock is unavailable. Use your Messenger PIN."
         case .denied: return "Incorrect PIN."
         case .unavailable: return "This option is unavailable right now."
         case .operation: return "The change could not be confirmed. Check your account before trying again."
@@ -24,7 +25,7 @@ enum ProtectionFailure: Error, Equatable {
 
 enum ProtectionChange: Equatable, Identifiable {
     case create, change, disable, emergency, removeEmergency, decoy, removeDecoy
-    case shufflePIN(Bool), shuffleTyping(Bool)
+    case shufflePIN(Bool), shuffleTyping(Bool), biometry(Bool)
     case differentAccount, sameEmail
 
     var id: String { String(describing: self) }
@@ -67,6 +68,7 @@ struct ProtectionRecord: Codable, Equatable {
     var emergency: Data?
     var decoy: Data?
     var serverBound: Bool?
+    var biometricTag: UUID?
     var shufflePIN = false
     var shuffleTyping = false
     private(set) var failures = 0

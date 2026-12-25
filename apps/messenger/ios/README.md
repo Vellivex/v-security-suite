@@ -46,6 +46,20 @@ Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs J
 6. On a test account already entitled to Hardened, preview a voice effect and masked media. Check the received version, change effects mid-call, lock the phone and test capture protection. Enable Hold to read and check that direct and group text disappears on release. Set a decoy PIN and enter it after locking. Relock, use the normal PIN and check the original inbox is intact. Check the offline keyboard and Vault with synthetic content. Never test emergency deletion on a real account.
 7. Check a declined permission, a rejected invitation, an offline contact and a lost connection. Record only the build IDs, OS versions, direction, route, pass or failure, and a short description without account details.
 
+## Scheduled texts and media settings
+
+Schedule ordinary text from an established, verified direct chat. Set a near-future time and confirm the contact and expiry timer. Edit one draft and cancel a second one. Keep the first conversation open and unlocked until the send. Check both phones for a single copy. Repeat while offline or away from the conversation. Only the open chat can submit a due text. There is no scheduled background delivery. A changed identity or timer holds the message. Check an uncertain delivery with the other tester before choosing to send a new message.
+
+Choose separate settings for voice calls, video calls, voice notes and recorded videos under **Voice and camera**. Restart and check the choices for the same account. Old recording preferences shared across accounts require a fresh choice. Review every effect on both phones. If you intentionally select natural audio, check that the next protected recording still uses the saved preference.
+
+For a moving mask in the studio, select a short clip, choose **Areas** and **Add moving area**. Draw an area on the first and last selected frames and review the entire exported clip. The area follows a straight line and holds each endpoint outside the interval. It does not track a subject automatically. Test changes of direction and use fixed areas for anything else that must stay covered.
+
+## App Lock on a physical iPhone
+
+Biometric unlock starts off. Set a Messenger PIN first. From App Lock, confirm that PIN and explicitly approve Face ID or Touch ID. Only use this on a phone where everyone enrolled should be allowed to open the real inbox. The app still needs the Messenger PIN for App Lock changes.
+
+Try cancellation, an unsuccessful match, switching away during the prompt and a successful unlock. Check that a capture or interruption leaves the inbox hidden. Test a PIN change and verify biometric unlock turns off. The automated state tests use simulated biometric responses. Only an enrolled physical iPhone can verify the sensor and Keychain prompt.
+
 ## Three-phone checks
 
 1. Use three test accounts across both platforms. Establish a direct chat and confirm the contact code in person for each pair. Keep the private groups view open to exchange pending copies.
@@ -56,4 +70,4 @@ Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs J
 
 ## Limits
 
-Open Messenger to review calls and chat invitations. Background ringing is unavailable in this development build. Private groups need current clients and verified direct contacts. Older version 2 groups are unsupported. Group media does not include view-once or offline QR messages. Group calling still needs end-to-end physical testing. Manual video masks stay in place across frames. Contact keys and the signed log are checked locally. There is no claim of independent auditing. Screenshots and external cameras can still capture content. Server-dependent account actions require the matching service capability.
+Open Messenger to review calls and chat invitations. Background ringing is unavailable in this development build. Private groups need current clients and verified direct contacts. Older version 2 groups are unsupported. Group media does not include view-once or offline QR messages. Group calling still needs end-to-end physical testing. Manual video masks support one moving area and up to seven additional fixed areas. Contact keys and the signed log are checked locally. There is no claim of independent auditing. Screenshots and external cameras can still capture content. Server-dependent account actions require the matching service capability.

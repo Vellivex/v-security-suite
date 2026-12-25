@@ -27,12 +27,16 @@ final class DeviceProtection: ObservableObject {
     var shuffledTextEnabled: Bool { hardened && record?.shuffleTyping == true }
     var shuffledPINEnabled: Bool { hardened && record?.shufflePIN == true }
     var emergencyConfigured: Bool { record?.emergency != nil }
+    var biometricEnabled: Bool { record?.biometricTag != nil }
+    var canOfferBiometry: Bool { biometricEnabled || biometric.available }
     var decoyConfigured: Bool { record?.decoy != nil }
     private var featureOwner: ProtectionFeatureOwner? { hardened ? accountActions?.featureOwner : nil }
     var canEnableCover: Bool { isUnlocked && featureOwner != nil }
     var retryAt: TimeInterval { record?.retryAt ?? 0 }
 
     private let store: ProtectionStoring
+    private let biometric: ProtectionBiometricStoring
+    private var biometricPrompt = false
     private let derive: @Sendable (String, Data) throws -> Data
     private let time: () -> TimeInterval
     private let cleanUp: @MainActor () -> Void
@@ -45,16 +49,22 @@ final class DeviceProtection: ObservableObject {
     private var approval: (change: ProtectionChange, revision: UInt64, expiry: TimeInterval, owner: ProtectionFeatureOwner?)?
 
     init(store: ProtectionStoring = ProtectionKeychain(),
+         biometric: ProtectionBiometricStoring = ProtectionBiometricKeychain(),
          derive: @escaping @Sendable (String, Data) throws -> Data = { try ProtectionDerivation.token($0, salt: $1) },
          time: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
          cleanUp: @escaping @MainActor () -> Void = { ProtectionNotices.clearAll() }) {
         self.store = store
+        self.biometric = biometric
         self.derive = derive
         self.time = time
         self.cleanUp = cleanUp
     }
 
     private func invalidate() {
+        if biometricPrompt {
+            biometricPrompt = false
+            biometric.cancel()
+        }
         revision &+= 1
         approval = nil
         authenticated = false
@@ -75,10 +85,15 @@ final class DeviceProtection: ObservableObject {
 
     /// Returns true once per positive capture transition, including a cold start.
     @discardableResult
-    func update(active: Bool, captured nowCaptured: Bool, hardened entitled: Bool) -> Bool {
+    func update(active: Bool, captured nowCaptured: Bool, hardened entitled: Bool,
+                inactivePrompt: Bool = false) -> Bool {
         let beganCapture = !captured && nowCaptured
         let restarting = active && !foreground
-        if beganCapture || (!active && foreground) { invalidate() }
+        // A biometric system sheet may briefly make this scene inactive.
+        // The shield remains in place. Backgrounding always revokes the grant.
+        if beganCapture || (!active && (foreground || biometricPrompt) && !(biometricPrompt && inactivePrompt)) {
+            invalidate()
+        }
         if captured != nowCaptured { captured = nowCaptured }
         if beganCapture { requiresReturn = true }
         if hardened != entitled {
@@ -135,7 +150,9 @@ final class DeviceProtection: ObservableObject {
         do {
             if let next { try store.save(next.checked()) }
             else { try store.remove() }
+            let old = record?.biometricTag
             record = next
+            if let old, old != next?.biometricTag { biometric.remove(old) }
         } catch {
             invalidate()
             loaded = false
@@ -175,6 +192,41 @@ final class DeviceProtection: ObservableObject {
             try persist(value)
         }
         return match
+    }
+
+    func backgrounded() {
+        if biometricPrompt { invalidate() }
+        display()
+    }
+
+    func unlockWithBiometry(visible: @escaping @MainActor () -> Bool) async {
+        guard mode == .locked, !busy, visible(), let original = record, let tag = original.biometricTag,
+              original.wait(at:time()) == 0, !original.removing else { return }
+        busy = true
+        error = nil
+        biometricPrompt = true
+        let stamp = revision
+        defer {
+            biometricPrompt = false
+            busy = false
+            display()
+        }
+        let matched = await biometric.read(tag)
+        // On some devices the system callback arrives just before activation.
+        if matched {
+            for _ in 0..<20 where biometricPrompt && (!foreground || !visible()) {
+                do { try await Task.sleep(for:.milliseconds(50)) } catch { return }
+            }
+        }
+        guard matched, biometricPrompt, revision == stamp, foreground, visible(), mode == .locked,
+              !captured, !requiresReturn, !Task.isCancelled, loaded, record == original,
+              accountActions?.closing != true, accountActions?.failed != true,
+              (try? store.read()?.checked()) == original else {
+            if mode == .locked && stamp == revision { error = .biometry }
+            return
+        }
+        // This grants no settings approval and does not reset PIN retries.
+        authenticated = true
     }
 
     /// The emergency code is recognized only on this screen, never in settings.
@@ -286,7 +338,10 @@ final class DeviceProtection: ObservableObject {
                 next?.decoy = value
             }
             if change == .create { next = ProtectionRecord(salt: salt, normal: value) }
-            if change == .change { next?.normal = value }
+            if change == .change {
+                next?.normal = value
+                next?.biometricTag = nil
+            }
             if change == .emergency {
                 guard !serviceEmergency || accountActions?.allowsEmergency == true else { throw ProtectionFailure.blocked }
                 next?.emergency = value
@@ -294,6 +349,13 @@ final class DeviceProtection: ObservableObject {
             }
         } else {
             switch change {
+            case .biometry(let enabled):
+                guard let saved = next, (saved.biometricTag != nil) != enabled else { throw ProtectionFailure.blocked }
+                if enabled {
+                    let tag = UUID()
+                    try biometric.enrol(tag)
+                    next?.biometricTag = tag
+                } else { next?.biometricTag = nil }
             case .disable: next = nil
             case .removeDecoy: next?.decoy = nil
             case .removeEmergency: next?.emergency = nil; next?.serverBound = nil
@@ -306,12 +368,17 @@ final class DeviceProtection: ObservableObject {
                 catch { lock(); throw ProtectionFailure.operation }
                 next?.emergency = nil
                 next?.decoy = nil
+                next?.biometricTag = nil
                 next?.serverBound = nil
                 cleanUp()
             default: throw ProtectionFailure.unavailable
             }
         }
-        try persist(next)
+        do { try persist(next) }
+        catch {
+            if change == .biometry(true), let tag = next?.biometricTag { biometric.remove(tag) }
+            throw error
+        }
         if change.replacesAccount { lock() }
         else {
             authenticated = next != nil

@@ -19,6 +19,7 @@ final class ProtectionPlatformTests: XCTestCase {
         try vault.save(record)
         XCTAssertEqual(try vault.read(), record)
         record.shufflePIN = true
+        record.biometricTag = UUID()
         try vault.save(record)
         XCTAssertEqual(try vault.read(), record)
         try vault.remove()

@@ -280,6 +280,19 @@ required=(
     testRosterProtectionSurvivesInterruptionsAndStaysLocal
     testConfirmedSeatsExchangeOnlyProtectedDeviceKeys
     testStopWakesBlockedReaderAndDropsLateReply
+    testGroupCallVerifiesPairAndRequiresLargerRosterClaim
+    testBiometryBlocksStaleMatchesCaptureAndBackground
+    testBiometryRequiresPINForChangesAndInvalidatesOnNewPIN
+    testBiometryRespectsPINRetryHoldAndCanBeRevoked
+    testBiometrySheetIsShieldedAndErasureRevokesGrant
+    testManualVideoMaskProtectsEachDecodedFrameAndStripsPrivateMetadata
+    testMovingAreasRejectMissingCrossClipOrInvalidTimesEvenWithFixedRegions
+    testScheduledTextStagedOnceWithoutManualRetry
+    testScheduleUsesOnlyEncryptedAccountStorage
+    testScheduleReservationPersistsBeforeOneAttempt
+    testSavedChoicesFollowKeychainSessionAndAreErasedOnSignOut
+    testReceiptLapsePreservesSelectionsButPermitsExplicitRemoval
+    testCameraOffOnlyExemptsTheUnusedCameraTreatment
     testGeneratedVoiceFromIPhoneToAndroid
     testProtectedVideoFromAndroidToIPhoneWithLocalEffects
     testGeneratedVoiceFromAndroidToIPhone

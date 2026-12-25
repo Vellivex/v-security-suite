@@ -70,6 +70,9 @@ import SwiftUI
                     NavigationLink {
                         ProtectionSettings(protection:protection,hardened:model.hardened)
                     } label: { Label("Device protection",systemImage:"lock.shield") }
+                    NavigationLink { VoicePreferenceScreen(model:model) } label: {
+                        Label("Voice and camera",systemImage:"waveform")
+                    }
                     NavigationLink { CallPermissionSettings() } label: { Label("Call permissions",systemImage:"video") }
                     NavigationLink { SecurityDetails(model:model) } label: { Label("Encryption and screen privacy",systemImage:"checkmark.shield") }
                     if protection.isEnabled { Button("Lock now",systemImage:"lock.fill") { protection.lock() } }

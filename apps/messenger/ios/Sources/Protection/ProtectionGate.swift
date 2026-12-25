@@ -169,6 +169,14 @@ struct ProtectionGate<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             sync(active: false)
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            protection.backgrounded()
+            sync(active:false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+            protection.lock()
+            sync(active:false)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             sync(active: scene == .active)
         }
@@ -182,7 +190,8 @@ struct ProtectionGate<Content: View>: View {
         let captured = UIScreen.main.isCaptured
         if !visible || captured { shield.hide() }
         if !visible && protection.isEnabled { ProtectionClipboard.clearOwned() }
-        if protection.update(active: visible, captured: captured, hardened: hardened) {
+        let prompt = scene != .background && UIApplication.shared.applicationState != .background
+        if protection.update(active: visible, captured: captured, hardened: hardened, inactivePrompt:prompt) {
             ProtectionClipboard.clearOwned()
             onCapture()
         }

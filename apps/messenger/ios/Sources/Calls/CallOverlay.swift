@@ -114,10 +114,8 @@ import Combine
             VStack(alignment: .leading, spacing: 18) {
                 heading.frame(maxWidth: .infinity)
                 if coordinator.video && coordinator.incoming {
-                    Toggle("Keep my camera off", isOn: $coordinator.choices.withoutCamera)
-                        .onChange(of: coordinator.choices.withoutCamera) { _, off in
-                            if off { coordinator.choices.blur = false }
-                        }
+                    Toggle("Keep my camera off", isOn: Binding(
+                        get: { coordinator.choices.withoutCamera }, set: { coordinator.keepCameraOff($0) }))
                 }
                 if !hasAccess {
                     CallPermissionSettings(camera: needsCamera, embedded: true, refreshed: { access = .current })
@@ -180,7 +178,9 @@ import Combine
     private var mediaPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Before you connect").font(.headline)
-            if coordinator.hardened {
+            if let issue = coordinator.mediaIssue {
+                Label(issue.message,systemImage:"exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+            } else if coordinator.hardened {
                 HStack {
                     Label("Voice effect", systemImage: "waveform")
                     Spacer()
@@ -192,16 +192,19 @@ import Combine
                 if coordinator.video && !coordinator.choices.withoutCamera {
                     Toggle("Blur my whole picture", isOn: $coordinator.choices.blur)
                 }
-                Text("Check the effect first. Voice effects and blur can still leave you recognisable.")
+                Text("Changes here apply to this call only. Voice effects and blur can still leave you recognisable.")
                     .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text(needsCamera ? "Original voice and unmasked camera" : "Original voice")
+                    .font(.callout)
             }
             if coordinator.video && !coordinator.choices.withoutCamera {
                 Toggle("Use less data", isOn: $coordinator.choices.saveData)
                 Button { coordinator.preview(camera: true) } label: { Label("Preview camera", systemImage: "video") }
-                    .buttonStyle(.bordered).disabled(!access.camera)
+                    .buttonStyle(.bordered).disabled(!access.camera || !coordinator.canPreview)
             }
             Button { coordinator.preview(camera: false) } label: { Label("Record a voice preview", systemImage: "waveform") }
-                .buttonStyle(.bordered).disabled(!access.microphone)
+                .buttonStyle(.bordered).disabled(!access.microphone || !coordinator.canPreview)
             Text("Previews stay on this phone. Your 2½ second sample plays back once.")
                 .font(.footnote).foregroundStyle(.secondary)
         }

@@ -48,6 +48,19 @@ struct VxRosterKeyCheck: Equatable {
     var available = false
     var matching = 0
     var different = false
+
+    // Only for keys rechecked against the signed directory, the local trust
+    // record and the active direct sessions. Group claims exist from three
+    // members onwards. A pair has one verified direct session instead.
+    func permitsCall(members: [String], verified: [String:String]) -> Bool {
+        guard !different, (2...100).contains(members.count), verified.count == members.count,
+              Set(verified.keys) == Set(members), members.count == 2 || available else { return false }
+        var seen = Set<Data>()
+        for key in verified.values {
+            guard let decoded = try? VxDirectory.keyBytes(key), seen.insert(decoded).inserted else { return false }
+        }
+        return true
+    }
 }
 
 struct VxRosterClaim: Codable, Equatable {

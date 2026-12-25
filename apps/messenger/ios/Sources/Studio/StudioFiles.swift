@@ -32,6 +32,8 @@ final class StudioDirectory: Sendable {
 struct StudioInput: Transferable, Sendable {
     static let sizeLimit = 100_000_000
     static let durationLimit = 120.0
+    // A lifetime-only identity for manual video selections. Never exported.
+    let sourceID = UUID()
     let directory: StudioDirectory
     let url: URL
     let kind: StudioKind

@@ -4,12 +4,16 @@ import PhotosUI
 import SwiftUI
 
 /// Standard media has its own preview, user acknowledgement and export type.
-/// Share only the protected local capture lifecycle with Privacy studio. Its
-/// editing preferences, render pipeline and previous results are never used.
+/// A saved effect requires explicit consent to use original audio here.
+/// Use Privacy studio to apply it. The two export paths remain separate.
 @MainActor
 struct StandardMediaView: View {
     let onUse: (StudioOutput) -> Void
+    @EnvironmentObject private var messenger: VxMessenger
     @StateObject private var capture = StudioSession()
+    @State private var preferences: VoicePreferences?
+    @State private var originalNote = false
+    @State private var originalVideo = false
     @Environment(\.scenePhase) private var phase
     @State private var pick: PhotosPickerItem?
     @State private var preview: StandardMediaRender?
@@ -38,13 +42,35 @@ struct StandardMediaView: View {
                 } else if capture.input != nil || capture.busy {
                     if error == nil { ProgressView("Preparing a copy on this iPhone…") }
                 } else {
+                    if let preferences, !preferences.needsRecordingReview {
+                        if preferences.needsOriginalConsent(for:.note) || preferences.needsOriginalConsent(for:.video) {
+                            if messenger.entitlementCurrent {
+                                NavigationLink("Use saved effects in Privacy studio") {
+                                    HardenedStudioView(onUse:onUse)
+                                }
+                            } else {
+                                Text("Saved effects need Hardened access. You can still choose original sound for one item.")
+                                    .font(.footnote)
+                            }
+                        }
+                    } else {
+                        Text("Review your saved choices before recording or keeping the sound in a video.")
+                        NavigationLink("Voice and camera defaults") { VoicePreferenceScreen(model:messenger) }
+                    }
                     PhotosPicker(selection: $pick, matching: .any(of: [.images, .videos]),
                                  preferredItemEncoding: .current) {
                         Label("Choose a photo or video", systemImage: "photo").frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)
-                    Button { capture.recordStandard() } label: {
+                    if let preferences, preferences.needsOriginalConsent(for:.note), !preferences.needsRecordingReview {
+                        Text("Your saved voice is " + preferences.note.rawValue + ".").font(.footnote)
+                        Toggle("Use my original voice for this note",isOn:$originalNote)
+                    }
+                    Button {
+                        guard active, approved(.note,verify:true) else { changed(); return }
+                        capture.recordStandard()
+                    } label: {
                         Label("Record a voice note", systemImage: "mic").frame(maxWidth: .infinity)
-                    }.buttonStyle(.bordered)
+                    }.buttonStyle(.bordered).disabled(!approved(.note))
                     Text("Choose up to 100 MB and two minutes. Photos may download the selected item from iCloud. A still photo or clip of up to 12 MB can go into chat after review.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -60,6 +86,9 @@ struct StandardMediaView: View {
         .navigationTitle("Photo, video or voice")
         .navigationBarTitleDisplayMode(.inline)
         .privacySensitive()
+        .onAppear { loadDefaults() }
+        .onChange(of: messenger.userID) { _,_ in reset(); loadDefaults() }
+        .onChange(of: capture.error) { _,issue in if issue != nil { originalNote = false } }
         .onChange(of: pick) { _, selected in
             guard let selected else { return }
             reset()
@@ -87,7 +116,10 @@ struct StandardMediaView: View {
                 }
             }
         }
-        .onChange(of: phase) { _, next in if next != .active { reset() } }
+        .onChange(of: phase) { _, next in
+            if next != .active { reset() }
+            else { loadDefaults() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             if UIScreen.main.isCaptured { reset() }
         }
@@ -98,7 +130,28 @@ struct StandardMediaView: View {
     }
 
     private var active: Bool {
-        phase == .active && UIApplication.shared.applicationState == .active && !UIScreen.main.isCaptured
+        phase == .active && UIApplication.shared.applicationState == .active && !UIScreen.main.isCaptured &&
+            messenger.calls.stage == .idle && !messenger.conference.busy
+    }
+
+    private func loadDefaults() {
+        preferences = try? messenger.voicePreferences()
+        originalNote = false
+        originalVideo = false
+    }
+
+    private func approved(_ kind: StudioKind, audio: Bool = true, verify: Bool = false) -> Bool {
+        if kind == .photo || (kind == .video && !audio) { return true }
+        guard let preferences else { return false }
+        return preferences.permitsOriginal(kind,hasAudio:audio,
+            confirmed:kind == .note ? originalNote : originalVideo,
+            current:try? messenger.voicePreferences(verify:verify))
+    }
+
+    private func changed() {
+        reset()
+        loadDefaults()
+        error = "Check your voice settings and review this item again."
     }
 
     @ViewBuilder private func review(_ copy: StandardMediaRender) -> some View {
@@ -115,20 +168,36 @@ struct StandardMediaView: View {
                 Button("Pause") { player.pause() }
             }.buttonStyle(.bordered)
         }
+        if copy.derivative.kind == .video && copy.hasAudio {
+            if let preferences, !preferences.needsRecordingReview {
+                if preferences.needsOriginalConsent(for:.video) {
+                    Text("Your saved video sound is " + preferences.clip.rawValue + ".").font(.footnote)
+                    Toggle("Keep the original soundtrack for this video",isOn:$originalVideo)
+                        .onChange(of:originalVideo) { _,_ in reviewed = false }
+                }
+            } else {
+                Text("Discard this video and review Voice and camera in Settings before keeping the original sound.")
+            }
+        }
         Toggle("I reviewed this standard copy", isOn: $reviewed)
+            .disabled(!approved(copy.derivative.kind,audio:copy.hasAudio))
         Button("Add to chat", systemImage: "message") {
             guard active, reviewed, preview?.derivative.url == copy.derivative.url else { return }
+            guard approved(copy.derivative.kind,audio:copy.hasAudio,verify:true) else { changed(); return }
             do {
                 let output = try StudioOutput(standard: copy)
                 reset()
                 onUse(output)
             } catch { self.error = "Couldn’t attach this copy. Please record or select it again." }
-        }.buttonStyle(.borderedProminent).disabled(!reviewed || !active)
+        }.buttonStyle(.borderedProminent)
+            .disabled(!reviewed || !active || !approved(copy.derivative.kind,audio:copy.hasAudio))
         Text("Review the recipient in chat before sending.").font(.footnote).foregroundStyle(.secondary)
     }
 
     private func reset() {
         pick = nil
+        originalNote = false
+        originalVideo = false
         reviewed = false
         error = nil
         player?.pause()

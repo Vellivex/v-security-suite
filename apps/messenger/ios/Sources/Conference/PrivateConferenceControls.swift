@@ -17,6 +17,7 @@ import SwiftUI
     @Published var saveData = false
     private var session: ConferenceSession?
     private var invitation: PrivateCallInvite?
+    private var baseline: SavedCallMedia?
     private var generation = UUID()
     private var work, monitor: Task<Void,Never>?
     private var idleTimer: Bool?
@@ -35,6 +36,13 @@ import SwiftUI
         invitation = invite
         self.video = video
         step = .checking
+        guard let choice = try? model.voicePreferences().call(video:video) else {
+            fail(VoicePreferenceIssue.unavailable.message)
+            return
+        }
+        baseline = choice
+        voice = choice.voice
+        blur = choice.blur
         let id = generation
         work = Task { [weak self,weak model] in
             guard let self, let model else { return }
@@ -55,12 +63,20 @@ import SwiftUI
         other.status == .joined && !other.keyConflict && !other.paused
     }
 
+    func mediaIssue(_ model: VxMessenger, verify: Bool = false) -> VoicePreferenceIssue? {
+        guard let baseline else { return .unavailable }
+        return baseline.problem(current:try? model.voicePreferences(verify:verify).call(video:video),
+                                voice:voice,blur:blur,camera:video,entitled:model.entitlementCurrent)
+    }
+
     func approve(_ group: VxRoster, messenger model: VxMessenger) {
+        if let issue = mediaIssue(model,verify:true) { fail(issue.message); return }
         guard step == .review, group.id == groupID, let owner = model.userID, model.conferenceAllowed(owner),
               foreground, let latest = model.group(group.id), same(group,latest),
               CallAccess.current.permits(mic:true,video:video), !blur || video,
               model.entitlementCurrent || (voice == .original && !blur) else { stop(); return }
         let id = generation, requestedVideo = video, effects = voice != .original || blur
+        let reviewedVoice = voice, reviewedBlur = blur, reviewedSaveData = saveData
         step = .preparing
         status = joining ? "Checking the invitation…" : "Sending encrypted invitations…"
         work = Task { [weak self,weak model] in
@@ -93,6 +109,7 @@ import SwiftUI
                 let allowed: @MainActor () -> Bool = { [weak self,weak model] in
                     guard let self, let model, self.generation == id, self.foreground,
                           model.conferenceAllowed(owner), !effects || model.entitlementCurrent,
+                          self.voice == reviewedVoice, self.blur == reviewedBlur, self.mediaIssue(model) == nil,
                           CallAccess.current.permits(mic:true,video:requestedVideo) else { return false }
                     return review.valid(model.group(group.id))
                 }
@@ -100,8 +117,9 @@ import SwiftUI
                 self.status = "Checking participants and preparing the lobby…"
                 let session = try await ConferenceSession.open(model,review,video:requestedVideo,current:allowed)
                 guard allowed() else { session.stop(); throw VxFailure.changed }
-                let page = try ConferencePage(fragment:session.fragment,voice:self.voice.rawValue,
-                                              blur:self.blur,saveData:self.saveData)
+                if let issue = self.mediaIssue(model,verify:true) { session.stop(); throw issue }
+                let page = try ConferencePage(fragment:session.fragment,voice:reviewedVoice.rawValue,
+                                              blur:reviewedBlur,saveData:reviewedSaveData)
                 self.session = session
                 let browser = ConferenceBrowser(page:page,video:requestedVideo,effects:effects,capture:true,
                     authorized:allowed, receive:{ [weak session] in session?.submit($0) },failure:{ [weak self] in
@@ -164,6 +182,7 @@ import SwiftUI
         idleTimer = nil
         participants.removeAll()
         invitation = nil
+        baseline = nil
         delayed = false
         voice = .original
         blur = false
@@ -295,19 +314,22 @@ import SwiftUI
                 }
                 Section("Before joining") {
                     CallPermissionSettings(camera:panel.video,embedded:true) { access = .current }
-                    if messenger.entitlementCurrent {
+                    if let issue = panel.mediaIssue(messenger) {
+                        Label(issue.message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                    } else if messenger.entitlementCurrent {
                         Picker("Voice",selection:$panel.voice) {
                             ForEach(CallVoice.allCases,id:\.self) { value in Text(value.rawValue).tag(value) }
                         }
                         if panel.video { Toggle("Blur the full picture",isOn:$panel.blur) }
-                    }
+                        Text("Changes here apply to this call only.").font(.footnote)
+                    } else { Text("Original voice") }
                     if panel.video { Toggle("Use less video data",isOn:$panel.saveData) }
                     Text(panel.video && !panel.blur ? "The camera is unmasked. Check the preview in the lobby." :
                          "Check your microphone in the lobby before joining.").font(.footnote)
                 }
                 Button(panel.joining ? "Continue to lobby" : "Invite group and open lobby") {
                     panel.approve(group,messenger:messenger)
-                }.disabled(!access.permits(mic:true,video:panel.video))
+                }.disabled(!access.permits(mic:true,video:panel.video) || panel.mediaIssue(messenger) != nil)
             }
         }
     }

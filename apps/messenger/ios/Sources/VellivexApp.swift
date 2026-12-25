@@ -11,6 +11,7 @@ import SwiftUI
             ProtectionGate(protection:protection,hardened:messenger.hardened,
                            eraseLocal:{ try await messenger.purgeAccountData() },onCapture:{ messenger.calls.reset() }) {
                 MessengerHome(model:messenger,matrix:messenger.matrix,calls:messenger.calls,protection:protection)
+                    .environmentObject(messenger)
                     .privacySensitive()
             }
             .tint(Brand.ice)

@@ -36,6 +36,9 @@ import Combine
     private var active = false
     private var scope = UUID()
     private var selectedScope = UUID()
+    private var scheduleCheck: Int64 = 0
+    private var scheduleCleanup: Int64 = 0
+    private var schedulePanel: UUID?
     private var pumping = false
     private var capturedEvents = [VxMatrixEvent]()
     private var cachedLog: (time: Int64, value: VxLog)?
@@ -226,6 +229,7 @@ import Combine
         try await connect()
     }
     private func clearMedia() throws {
+        clearLegacyVoicePreferences()
         let media = FileManager.default.temporaryDirectory.appendingPathComponent("Studio")
         if FileManager.default.fileExists(atPath:media.path) { try FileManager.default.removeItem(at:media) }
     }
@@ -291,6 +295,7 @@ import Combine
             }
         }
         guard unlocked, active, !busy, let account = live else { return }
+        if !lockedOut, !delivering, clock >= scheduleCleanup { cleanSchedule(account,now:clock) }
         if !connected {
             if !dismissed {
                 dismissed = true
@@ -313,6 +318,7 @@ import Combine
            (!capturedEvents.isEmpty || clock-lastPoll >= (chat?.canSend == true ? 4000 : 3000)) {
             await sync()
         }
+        if unlocked { await sendDueText() }
     }
 
     func signedDirectory(_ target: VxMatrixPair) async throws -> VxPair {
@@ -366,6 +372,9 @@ import Combine
     func leave() {
         groupSession = UUID()
         selectedScope = UUID()
+        schedulePanel = nil
+        scheduleCheck = 0
+        scheduleCleanup = 0
         matrix.closeRoom()
         selected = nil
         chat = nil
@@ -383,11 +392,18 @@ import Combine
     func setBlock(_ peer: String, _ block: Bool) throws {
         let account = try current()
         var list = blocked
+        if !block && blocked.contains(peer) {
+            // An old draft must never silently reactivate upon unblock.
+            try holdSchedules(account,where:{ $0.target.pair.peer == peer })
+        }
         if block { list.insert(peer) } else { list.remove(peer) }
         try store.write(list,key:"blocked",session:account)
         blocked = list
         forgetGroups()
-        if block { clearInvites() }
+        if block {
+            clearInvites()
+            try? holdSchedules(account,where:{ $0.target.pair.peer == peer })
+        }
         if block && selected?.peer == peer { conference.stop(); calls.reset(); leave(); configureCalls(account) }
     }
     private func save(_ state: VxConversation, account: VxSession) throws {
@@ -406,7 +422,10 @@ import Combine
 
     private func configureCalls(_ account: VxSession) {
         let accountID = account.id
-        calls.configure(userID:account.userID,connection:CallConnection(
+        calls.configure(userID:account.userID,preferences:{ [weak self] verify in
+            guard let self, self.live?.id == accountID else { throw VxFailure.access }
+            return try self.voicePreferences(verify:verify)
+        },connection:CallConnection(
             request:{ [weak self] method,path,body in
                 guard let self, self.live?.id == accountID else { throw VxFailure.access }
                 return try await self.request(method,path,body,true)
@@ -578,6 +597,7 @@ extension VxMessenger {
         guard selected?.id == roomID, var state = chat, state.pair.room == roomID,
               paused == nil, state.pendingLine == nil else { throw VxFailure.changed }
         try state.chooseTimer(value)
+        try holdSchedules(account,where:{ $0.target.pair.room == roomID && $0.target.personal != value })
         try save(state,account:account)
     }
     func sendText(_ text: String, timer: Int64 = 0) async throws {
@@ -653,7 +673,8 @@ extension VxMessenger {
         try save(state,account:current())
     }
     func retryDelivery() async throws { try await deliver() }
-    private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false, once: Bool = false) async throws {
+    private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false,
+                         once: Bool = false, scheduled: VxScheduledText? = nil) async throws {
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -664,7 +685,18 @@ extension VxMessenger {
             if let note = state.box.peerCheckpoint { try log.compare(note) }
             let reference = try await matrix.timerReference(roomID:target.roomID)
             try checkEpoch(epoch,account)
+            if let scheduled {
+                guard scheduled.target.sharedID == reference, scheduled.target.personal == (state.personalTimer ?? 0)
+                else { throw VxFailure.changed }
+            }
             let duration = try state.effectiveTimer(timer,reference:reference)
+            if let scheduled {
+                try scheduleContext(target,panel:nil,epoch:epoch,account:account)
+                let exact = try VxScheduleTarget.capture(state,account:account,link:target,reference:reference)
+                guard let text, text == scheduled.body, media == nil, !courier, !once, timer == 0,
+                      duration == exact.duration, scheduled.action(now:vxNow(),matching:exact) == .send
+                else { throw VxFailure.changed }
+            }
             state.expire(vxNow())
             if text != nil || media != nil {
                 guard state.canSend else { throw VxFailure.waiting }
@@ -694,20 +726,41 @@ extension VxMessenger {
                 } else { throw VxFailure.invalid }
                 try checkEpoch(epoch,account)
                 try state.queue(content,checkpoint:log.checkpoint,requiresHardened:courier || media?.requiresHardened == true)
-                try save(state,account:account)
+                if scheduled == nil { try save(state,account:account) }
             }
             guard let message = state.box.pending(), let line = state.pendingLine, message.eventID == line.id,
                   duration == 0 || line.expires - line.at <= duration else { throw VxFailure.changed }
             try log.compare(message.checkpoint)
+            if scheduled != nil {
+                guard try await signedDirectory(target) == state.pair else { throw VxFailure.changed }
+            }
             guard try await matrix.checkedPair(roomID:target.roomID) == target,
                   try await matrix.timerReference(roomID:target.roomID) == reference else { throw VxFailure.changed }
             try checkEpoch(epoch,account)
             try state.checkPendingAccess(entitlementCurrent)
+            var reservation: VxScheduledText?
+            if let scheduled {
+                try scheduleContext(target,panel:nil,epoch:epoch,account:account)
+                guard let latest = chat else { throw VxFailure.changed }
+                let exact = try VxScheduleTarget.capture(latest,account:account,link:target,reference:reference)
+                let advanced = try state.reservedScheduleState(message,expected:scheduled,now:vxNow())
+                var list = try readSchedule(account)
+                reservation = try list.reserve(scheduled,matching:exact,now:vxNow())
+                try writeSchedule(list,account:account)
+                try save(advanced,account:account)
+                try scheduleContext(target,panel:nil,epoch:epoch,account:account)
+                guard scheduled.action(now:vxNow(),matching:exact) == .send else { throw VxFailure.expired }
+            }
             guard vxNow() < message.validUntil else { throw VxFailure.expired }
             try await VxHTTP.deposit(message.body)
             try checkEpoch(epoch,account)
             try state.submitted(message,at:vxNow())
             try save(state,account:account)
+            if let reservation {
+                var list = try readSchedule(account)
+                try list.cancel(reservation)
+                try writeSchedule(list,account:account)
+            }
         } catch {
             if case VxLog.Issue.conflict = error { conflict() }
             throw error
@@ -739,6 +792,54 @@ extension VxMessenger {
         }
     }
 }
+// These two keys were device-wide. Do not infer which account chose them.
+// Ask for fresh recording choices and remove the old keys after save or erase.
+extension VxMessenger {
+    private static let legacyVoices = ["studio.note.voice","studio.video.voice"]
+
+    private func clearLegacyVoicePreferences() {
+        for key in Self.legacyVoices { UserDefaults.standard.removeObject(forKey:key) }
+    }
+
+    var voiceAccount: UUID? { (try? current())?.id }
+
+    private func checkedVoiceAccount(_ id: UUID? = nil) throws -> VxSession {
+        let account = try current(id)
+        guard let saved = try store.read(), saved.id == account.id,
+              saved.voicePreferences == account.voicePreferences else { throw VoicePreferenceIssue.unavailable }
+        return account
+    }
+
+    // Re-read the keychain at review and capture. While a call is running the
+    // foreground checks use the live session, avoiding repeated Keychain I/O.
+    func voicePreferences(verify: Bool = true) throws -> VoicePreferences {
+        let account = try verify ? checkedVoiceAccount() : current()
+        let legacy = account.voicePreferences == nil &&
+            Self.legacyVoices.contains { UserDefaults.standard.object(forKey:$0) != nil }
+        return try VoicePreferences.read(account.voicePreferences,account:account.id,legacy:legacy)
+    }
+
+    func saveVoicePreferences(_ draft: VoicePreferences, replacing saved: VoicePreferences) throws {
+        guard !calls.visible, !conference.busy, !busy else { throw VxFailure.busy }
+        var account = try checkedVoiceAccount(draft.account)
+        guard try voicePreferences(verify:false) == saved else { throw VoicePreferenceIssue.changed }
+        account.voicePreferences = try draft.encoded(replacing:saved,entitled:entitlementCurrent)
+        try update(account)
+        clearLegacyVoicePreferences()
+    }
+
+    func resetUnreadableVoices(account id: UUID) throws {
+        guard !calls.visible, !conference.busy, !busy else { throw VxFailure.busy }
+        var account = try checkedVoiceAccount(id)
+        guard account.voicePreferences != nil, (try? voicePreferences(verify:false)) == nil
+        else { throw VoicePreferenceIssue.changed }
+        let reset = VoicePreferences(account:id)
+        account.voicePreferences = try reset.encoded(replacing:reset,entitled:false)
+        try update(account)
+        clearLegacyVoicePreferences()
+    }
+}
+
 extension VxMessenger {
     func readDay() throws -> Data? {
         try store.load(Data.self,key:"my-day",session:current())
@@ -1053,7 +1154,7 @@ extension VxMessenger {
         guard review.valid(group(review.group.id)), var draft = groupBook else { throw VxFailure.changed }
         let result = try draft.checkKeys(review.group.id,revision:review.group.revision,keys:keys)
         try commitBook(draft,account:account)
-        guard result.available, !result.different else { throw VxFailure.changed }
+        guard result.permitsCall(members:review.group.members,verified:keys) else { throw VxFailure.changed }
         return keys
     }
 
@@ -1077,5 +1178,147 @@ extension VxMessenger {
         guard old == nil || old == result.continuity else { throw VxFailure.changed }
         if old == nil { try store.write(result.continuity,key:"trust/"+target.peer,session:account) }
         return result
+    }
+}
+
+// The active, unlocked room is the only authorised delivery context. The
+// normal foreground tick and the manual composer share the same send gate.
+extension VxMessenger {
+    private func readSchedule(_ account: VxSession) throws -> VxTextSchedule {
+        guard active, !lockedOut, !account.conflict, !matrix.authRejected,
+              live?.id == account.id else { throw VxFailure.access }
+        let list = try store.load(VxTextSchedule.self,key:VxTextSchedule.key,session:account)
+            ?? VxTextSchedule(session:account.id,owner:account.userID)
+        try list.validate(session:account.id,owner:account.userID)
+        return list
+    }
+
+    private func writeSchedule(_ list: VxTextSchedule, account: VxSession) throws {
+        try list.validate(session:account.id,owner:account.userID)
+        guard active, live?.id == account.id, !lockedOut, !matrix.authRejected else { throw VxFailure.access }
+        // Write the empty list too. Removing the last row is an authenticated
+        // state transition, and only a durable reservation permits transport.
+        try store.write(list,key:VxTextSchedule.key,session:account)
+        guard try readSchedule(account) == list else { throw VxFailure.storage }
+        scheduleCleanup = list.nextCleanup
+        scheduleCheck = 0
+    }
+
+    // Expiry also runs offline and in the inbox. It never wakes a locked app.
+    private func cleanSchedule(_ account: VxSession, now: Int64) {
+        do {
+            var list = try readSchedule(account)
+            if list.expire(now:now) { try writeSchedule(list,account:account) }
+            scheduleCleanup = list.nextCleanup
+        } catch { scheduleCleanup = now + 60_000 }
+    }
+
+    private func holdSchedules(_ account: VxSession, where matches: (VxScheduledText) -> Bool) throws {
+        var list = try readSchedule(account)
+        if list.hold(where:matches) { try writeSchedule(list,account:account) }
+    }
+
+    func reviewSchedules(_ panel: UUID) throws -> [VxScheduledText] {
+        guard schedulePanel == nil || schedulePanel == panel else { throw VxFailure.busy }
+        schedulePanel = panel
+        let account = try current()
+        var list = try readSchedule(account)
+        if list.expire(now:vxNow()) { try writeSchedule(list,account:account) }
+        return list.items
+    }
+
+    func closeSchedules(_ panel: UUID) {
+        if schedulePanel == panel { schedulePanel = nil; scheduleCheck = 0 }
+    }
+
+    func cancelSchedule(_ expected: VxScheduledText, panel: UUID) throws {
+        guard panel == schedulePanel, !delivering else { throw VxFailure.busy }
+        let account = try current(expected.target.session)
+        var list = try readSchedule(account)
+        try list.cancel(expected)
+        try writeSchedule(list,account:account)
+    }
+
+    private func scheduleContext(_ target: VxMatrixPair, panel: UUID?, epoch: UUID, account: VxSession) throws {
+        try checkEpoch(epoch,account)
+        guard schedulePanel == panel, calls.stage == .idle, !conference.busy, !groupSyncing, !groupMutation,
+              paused == nil, !pumping, capturedEvents.isEmpty else { throw VxFailure.busy }
+        guard account.userID == target.owner, target == link, channelReady, chat?.verified == true,
+              selected?.id == target.roomID, selected?.peer == target.peer, !blocked.contains(target.peer),
+              matrix.rooms.contains(where: {
+                  $0.id == target.roomID && $0.peer == target.peer && $0.trusted && !$0.invited
+              }) else { throw VxFailure.changed }
+    }
+
+    func reviewScheduleTarget(_ room: VxMatrixRoom, panel: UUID) async throws -> VxScheduleTarget {
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        guard let target = link, target.roomID == room.id, target.peer == room.peer,
+              let snapshot = chat else { throw VxFailure.waiting }
+        try scheduleContext(target,panel:panel,epoch:epoch,account:account)
+        do {
+            guard try await signedDirectory(target) == snapshot.pair else { throw VxFailure.changed }
+            let log = try await logFor(target)
+            if let note = snapshot.box.peerCheckpoint { try log.compare(note) }
+            let reference = try await matrix.timerReference(roomID:room.id)
+            try scheduleContext(target,panel:panel,epoch:epoch,account:account)
+            return try VxScheduleTarget.capture(snapshot,account:account,link:target,reference:reference)
+        } catch {
+            if case VxLog.Issue.conflict = error { conflict() }
+            throw error
+        }
+    }
+
+    func saveSchedule(_ text: String, when: Int64, room: VxMatrixRoom, reviewed: VxScheduleTarget,
+                      replacing: VxScheduledText?, panel: UUID) async throws {
+        let checked = try await reviewScheduleTarget(room,panel:panel)
+        guard checked == reviewed, panel == schedulePanel else { throw VxFailure.changed }
+        let account = try current(checked.session)
+        var list = try readSchedule(account)
+        try list.save(text:text,when:when,matching:checked,replacing:replacing,now:vxNow())
+        try writeSchedule(list,account:account)
+    }
+
+    private func sendDueText() async {
+        let now = vxNow()
+        guard active, !lockedOut, ready, !busy, !pumping, !delivering, schedulePanel == nil,
+              now >= scheduleCheck, let target = link, let account = try? current(), chat?.verified == true,
+              channelReady, calls.stage == .idle, !conference.busy, !groupSyncing, !groupMutation,
+              chat?.pendingAck == nil, chat?.moreMail != true, chat?.scheduledPacket == nil,
+              capturedEvents.isEmpty else { return }
+        let epoch = selectedScope
+        scheduleCheck = now + 15_000
+        var candidate: VxScheduledText?
+        do {
+            var list = try readSchedule(account)
+            if list.expire(now:now) { try writeSchedule(list,account:account) }
+            guard let entry = list.items.first(where:{ $0.target.pair.room == target.roomID && $0.status == .pending }),
+                  let body = entry.body else { scheduleCheck = .max; return }
+            guard entry.when <= now else { scheduleCheck = entry.when; return }
+            candidate = entry
+            guard entry.target.pair == chat?.pair, entry.target.pair.peer == target.peer else { throw VxFailure.changed }
+            try scheduleContext(target,panel:nil,epoch:epoch,account:account)
+            try await deliver(text:body,scheduled:entry)
+        } catch {
+            guard active, !lockedOut, live?.id == account.id, selectedScope == epoch, !Task.isCancelled else { return }
+            do {
+                if let candidate {
+                    let list = try readSchedule(account)
+                    if list.items.contains(where:{ $0.id == candidate.id && $0.status == .unconfirmed }) {
+                        notice = "Scheduled delivery is unconfirmed. Check the conversation before sending again."
+                    } else if list.items.contains(candidate) {
+                        switch error {
+                        case VxFailure.changed, VxFailure.invalid, VxFailure.expired, VxFailure.access,
+                             VxFailure.unsupported, VxFailure.receipt:
+                            try holdSchedules(account,where:{ $0 == candidate })
+                            notice = "Scheduled text stopped. Review the contact and message timers before scheduling again."
+                        default: break // Still pending. A fresh online verification is required.
+                        }
+                    }
+                } else { notice = explain(error) }
+            } catch { notice = VxFailure.storage.localizedDescription }
+            scheduleCheck = vxNow() + 15_000
+        }
     }
 }

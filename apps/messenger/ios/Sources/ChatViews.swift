@@ -7,6 +7,7 @@ import CoreImage.CIFilterBuiltins
     @ObservedObject var matrix: VxMatrixTransport
     @ObservedObject var protection: DeviceProtection
     @State private var adding = false
+    @State private var schedules = false
     @State private var search = ""
     @State private var invite: VxMatrixRoom?
 
@@ -83,7 +84,10 @@ import CoreImage.CIFilterBuiltins
                 ToolbarItem(placement:.topBarLeading) {
                     if protection.isEnabled { Button("Lock",systemImage:"lock.fill") { protection.lock() } }
                 }
-                ToolbarItem(placement:.topBarTrailing) {
+                ToolbarItemGroup(placement:.topBarTrailing) {
+                    Button("Scheduled texts",systemImage:"clock") { schedules = true }
+                        .accessibilityIdentifier("scheduled-list")
+                        .disabled(model.busy || model.lockedOut)
                     Button("New chat",systemImage:"square.and.pencil") { adding = true }.accessibilityIdentifier("new-chat")
                 }
             }
@@ -99,12 +103,18 @@ import CoreImage.CIFilterBuiltins
                 }
             }
             .sheet(isPresented:$adding) { NewContactView(model:model,matrix:matrix) }
+            .sheet(isPresented:$schedules) {
+                NavigationStack {
+                    ScheduledTextsView(model:model,protection:protection,room:nil,initial:"",saved:{ _ in })
+                        .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Done") { schedules = false } } }
+                }
+            }
         }
     }
 }
 
 private enum ComposerTool: String, Identifiable {
-    case studio, cipher, compare, standardMedia
+    case studio, cipher, compare, standardMedia, scheduled
     var id: String { rawValue }
 }
 @MainActor private struct ConversationScreen: View {
@@ -247,6 +257,9 @@ private enum ComposerTool: String, Identifiable {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
                 HStack(alignment:.bottom,spacing:9) {
                     Menu {
+                        Button("Scheduled texts",systemImage:"clock") { tool = .scheduled }
+                            .accessibilityIdentifier("schedule-text")
+                            .disabled(model.delivering || model.lockedOut)
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
                             .disabled(model.chat == nil)
                         Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
@@ -332,6 +345,11 @@ private enum ComposerTool: String, Identifiable {
             NavigationStack {
                 Group {
                     switch item {
+                    case .scheduled:
+                        ScheduledTextsView(model:model,protection:protection,room:room,initial:draft) { old in
+                            if let old, draft == old { draft = "" }
+                            tool = nil
+                        }
                     case .standardMedia:
                         if model.calls.stage == .idle { StandardMediaView(onUse:use) }
                     case .studio:
