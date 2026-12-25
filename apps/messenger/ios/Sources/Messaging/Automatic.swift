@@ -70,8 +70,9 @@ struct VxRatchet: Codable {
     private var start: VxPacket?
     private var ack: VxPacket?
     private var repeatAck = false
-    init(pair: VxPair) throws {
-        guard pair.owner != pair.peer, pair.room.hasPrefix("!") else { throw VxFailure.invalid }
+    init(pair: VxPair, conference: Bool = false) throws {
+        guard pair.owner != pair.peer, conference ? (try? vxDecode(pair.room,size:32)) != nil : pair.room.hasPrefix("!")
+        else { throw VxFailure.invalid }
         self.pair = pair
         let id = IdentityKeyPair.generate(), once = PrivateKey.generate(), signed = PrivateKey.generate()
         let kem = KEMKeyPair.generate(), stamp = UInt64(vxNow())
@@ -144,12 +145,15 @@ struct VxRatchet: Codable {
             guard pair.initiator, session == nil else { throw VxFailure.invalid }
             try processPreKeyBundle(remote.bundle(),for:to,ourAddress:from,sessionStore:store,identityStore:store,context:NullContext())
         } else if session == nil { throw VxFailure.waiting }
+        // Only the in-memory, proof-bound conference session sends data to a
+        // device. A Matrix room identifier can never be a canonical digest.
+        let toDevice = kind == "data" && !pair.room.hasPrefix("!")
         var body: VXJSON = ["mode":Self.mode,"room":pair.room,"sender":pair.owner,"target":pair.peer,
                             "tag":local.tag,"mine":vxDigest(localWire),"other":vxDigest(remoteWire),
-                            "kind":kind,"expires":expires,"device":false]
+                            "kind":kind,"expires":expires,"device":toDevice]
         if let data { body["content"] = try vxObject(data,limit:24_576) }
         let bytes = try vxData(body)
-        let cipher = try signalEncrypt(message:data == nil ? bytes : padded(bytes),for:to,localAddress:from,
+        let cipher = try signalEncrypt(message:data == nil || toDevice ? bytes : padded(bytes),for:to,localAddress:from,
                                        sessionStore:store,identityStore:store,context:NullContext())
         guard cipher.messageType == (kind == "start" ? .preKey : .whisper) else { throw VxFailure.invalid }
         let message = cipher.serialize().base64EncodedString()
@@ -187,8 +191,16 @@ struct VxRatchet: Codable {
         pending = nil
     }
     mutating func seal(_ content: Data, mailbox: Bool = false, expires: Int64 = .max) throws -> VxPacket {
-        guard ready, expires > vxNow(), pending == nil else { throw VxFailure.waiting }
+        guard pair.room.hasPrefix("!"), ready, expires > vxNow(), pending == nil else { throw VxFailure.waiting }
         let result = try encrypted(mailbox ? "mailbox" : "data",content,expires:expires)
+        pending = result
+        return result
+    }
+    mutating func sealDevice(_ content: Data, expires: Int64) throws -> VxPacket {
+        let now = vxNow()
+        guard (try? vxDecode(pair.room,size:32)) != nil, ready, expires > now, expires - now <= 60_000,
+              pending == nil else { throw VxFailure.waiting }
+        let result = try encrypted("data",content,expires:expires)
         pending = result
         return result
     }
@@ -201,7 +213,14 @@ struct VxRatchet: Codable {
         self = copy
         return value
     }
-    private mutating func consume(_ item: VxPacket, from: String, now: Int64) throws -> Data? {
+    mutating func receiveDevice(_ item: VxPacket, from: String, now: Int64 = vxNow()) throws -> Data? {
+        guard item.kind == "data", (try? vxDecode(pair.room,size:32)) != nil else { throw VxFailure.invalid }
+        var copy = self
+        let value = try copy.consume(item,from:from,now:now,toDevice:true)
+        self = copy
+        return value
+    }
+    private mutating func consume(_ item: VxPacket, from: String, now: Int64, toDevice: Bool = false) throws -> Data? {
         guard item.sender == from, from == pair.peer, item.recipient == pair.owner, item.tag == pair.tag,
               now > 0 else { throw VxFailure.changed }
         var bytes = try vxDecode(item.data)
@@ -221,7 +240,7 @@ struct VxRatchet: Codable {
         case "ack":
             guard pair.initiator, session != nil else { throw VxFailure.invalid }
             if ready { return nil }
-        case "mailbox","data": guard ready else { throw VxFailure.waiting }
+        case "mailbox","data": guard ready, toDevice || pair.room.hasPrefix("!") else { throw VxFailure.waiting }
         default: throw VxFailure.invalid
         }
         guard let remote, let remoteWire else { throw VxFailure.waiting }
@@ -238,7 +257,7 @@ struct VxRatchet: Codable {
         guard clear["mode"] as? String == Self.mode, clear["room"] as? String == pair.room,
               clear["sender"] as? String == pair.peer, clear["target"] as? String == pair.owner,
               clear["tag"] as? String == local.tag, clear["kind"] as? String == item.kind,
-              let device = clear["device"] as? NSNumber, CFGetTypeID(device) == CFBooleanGetTypeID(), !device.boolValue,
+              let device = clear["device"] as? NSNumber, CFGetTypeID(device) == CFBooleanGetTypeID(), device.boolValue == toDevice,
               clear["mine"] as? String == vxDigest(remoteWire), clear["other"] as? String == vxDigest(localWire)
         else { throw VxFailure.changed }
         let expiry = try vxInt(clear["expires"])

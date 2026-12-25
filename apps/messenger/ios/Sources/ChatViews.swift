@@ -35,6 +35,18 @@ import CoreImage.CIFilterBuiltins
                         Text("Only chats with an existing contact code comparison can open.").font(.footnote)
                     }
                 }
+                if search.isEmpty && !model.maximumRequested {
+                    Section {
+                        NavigationLink {
+                            PrivateGroupsHome(model:model)
+                                .toolbar(.hidden,for:.tabBar)
+                        } label: {
+                            Label("Private groups",systemImage:"person.3.fill").font(.headline)
+                                .foregroundStyle(Brand.ice).padding(.vertical,6)
+                        }.disabled(!model.groupsAvailable || model.busy)
+                            .accessibilityIdentifier("private-groups")
+                    }.listRowBackground(Brand.panel)
+                }
                 if visible.isEmpty {
                     Section {
                         VStack(spacing:14) {
@@ -211,6 +223,13 @@ private enum ComposerTool: String, Identifiable {
     }
     private var composer: some View {
         VStack(spacing:8) {
+            if model.chat?.verified == true, model.chat?.groupFlight != nil {
+                Text(model.maximumRequested ? "Another delivery is pending. Maximum Protection holds group delivery." :
+                     "A private group delivery is pending. Open Private groups to resume.").font(.footnote)
+            }
+            if !model.maximumRequested, model.chat?.verified == true, model.chat?.groupInbox?.isEmpty == false {
+                Label("Open Private groups to check new activity.",systemImage:"person.3").font(.footnote)
+            }
             if model.chat?.verified != true {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
                     .buttonStyle(VxPrimary()).disabled(model.maximumRequested || model.link == nil || model.paused != nil)

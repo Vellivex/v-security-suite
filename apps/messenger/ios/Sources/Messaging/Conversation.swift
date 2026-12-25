@@ -34,6 +34,11 @@ struct VxConversation: Codable {
     // Keep the access flag only in the local pending state, outside the wire format.
     var pendingHardened: Bool?
     var pendingAck: Data?
+    // A group delivery uses the same sealed session but never appears in the
+    // direct chat timeline. Retain the inbox across a crash before book commit.
+    var groupInbox: [VxLine]?
+    var groupFlight: VxGroupFlight?
+    var moreMail: Bool?
     private(set) var verified = false
 
     // Only an explicit comparison of this exact room and both signed device
@@ -44,7 +49,7 @@ struct VxConversation: Codable {
     }
 
     var pair: VxPair { ratchet.pair }
-    var canSend: Bool { verified && ratchet.ready && box.ready(roster:"") && ratchet.pending == nil && pendingLine == nil }
+    var canSend: Bool { verified && ratchet.ready && box.ready(roster:"") && ratchet.pending == nil && pendingLine == nil && groupFlight == nil }
     var hasPending: Bool { pendingLine != nil && box.pending() != nil }
     init(_ pair: VxPair) throws { ratchet = try VxRatchet(pair:pair) }
 
@@ -99,12 +104,18 @@ struct VxConversation: Codable {
         return line.expires <= now || (now > line.at && now - line.at >= VxSealedRoute.lifetime)
     }
     mutating func discardPending() {
+        guard groupFlight == nil else { return }
         box.clearPending()
         pendingLine = nil
         pendingHardened = nil
     }
     mutating func expire(_ now: Int64) {
         receipts.removeAll { $0.expires <= now }
+        groupInbox?.removeAll { $0.expires <= now }
+        if let groupFlight, groupFlight.until <= now {
+            self.groupFlight = nil
+            box.clearPending()
+        }
         if pendingExpired(now) { discardPending() }
     }
     mutating func insert(_ item: VxLine, now: Int64) {
@@ -172,10 +183,12 @@ struct VxConversation: Codable {
     mutating func received(_ response: Data, request: Data, log: VxLog, now: Int64) throws {
         guard verified else { throw VxFailure.waiting }
         guard pendingAck == nil else { throw VxFailure.busy }
+        moreMail = false
         guard let receipt = try box.receive(response,request:request,roster:"",ratchet:&ratchet,now:now,verify:log.compare) else { return }
+        moreMail = receipt.more
         for message in receipt.messages {
             let item = VxLine(id:message.eventID,own:false,body:message.content,at:message.at,expires:message.expires)
-            insert(item,now:now)
+            try receivedLine(item,now:now)
         }
         pendingAck = receipt.ack
     }

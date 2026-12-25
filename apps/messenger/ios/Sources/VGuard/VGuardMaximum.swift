@@ -23,7 +23,7 @@ struct VGuardMaximum {
     }
 
     enum Action: CaseIterable {
-        case text, call, attachment, retry, confirmContact, profileChange, newChat, contactLookup, accountReplacement
+        case text, call, privateGroup, conference, attachment, retry, confirmContact, profileChange, newChat, contactLookup, accountReplacement
     }
 
     private let grant: VGuardScope

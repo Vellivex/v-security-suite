@@ -195,6 +195,38 @@ required=(
     testAndroidInitiatesSwiftReplies
     testAndroidAttachmentInteroperability
     testAndroidViewOnceInteroperability
+    testConferenceRequiresExistingComparisonAndBothPinnedDevices
+    testNoGroupOrConferenceBeforeSessionAndOutsideForeground
+    testMaximumHoldsGroupsAndConferenceEvenWithComparedContacts
+    testAndroidInvitationAndPrivateTicket
+    testMalformedOrRelabelledInvitesRejected
+    testMembershipPermissionsAndConfirmationAreLive
+    testPinnedServiceAndTokenOnly
+    testSeatAndDeviceBindingAndFrameShape
+    testNoRoomWritesOrUnverifiedParticipants
+    testBundledConferenceBootsWithoutACall
+    testConfirmedSeatsExchangeOnlyProtectedDeviceKeys
+    testDeviceSessionsCannotBeConstructedForDirectRooms
+    testStopWakesBlockedReaderAndDropsLateReply
+    testAndroidPrivateRosterInteroperability
+    testAndroidPrivateRosterSealedDelivery
+    testGroupCallVerifiesPairAndRequiresLargerRosterClaim
+    testRosterBoundedNamesAndReservations
+    testRosterProtectionSurvivesInterruptionsAndStaysLocal
+    testRosterAuthenticatesEveryCopyAndDeadline
+    testRosterFuturePostWaitsForExactSnapshotAndRetry
+    testRosterRevocationAndRejoinNeedFreshConsent
+    testRosterDelegatedPermissionsBindReviewedRevision
+    testRosterBlockConsumesReplayAndCancelsOutbox
+    testRosterMismatchHoldsAcrossExpiryAndRestart
+    testRosterReactionOrderingWithdrawalAndExpiredQuotes
+    testRosterCallRequiresExactAudienceAndOneSubmission
+    testRosterMediaRequiresStrictDescriptorAndFiniteExpiry
+    testRosterStoragePressurePreservesQueueAndRevocations
+    testRosterHundredSeatsAndIndependentFanout
+    testRosterReplayWindowSurvivesReorderingAndRestart
+    testRosterMasterKeysAreCanonicalUniqueAndNeverShared
+    testSealedGroupQueueSurvivesReopenAndNeverLeaksIntoDirectChat
     testViewOnceRowsDropKeysOnSubmissionAndOpening
     testMarkersSurviveReopenAndAreExclusiveAndRoomScoped
     testReceiptDirectoryCannotBeReplacedByASymlink

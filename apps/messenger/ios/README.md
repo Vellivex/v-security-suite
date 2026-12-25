@@ -1,6 +1,6 @@
 # Vellivex Messenger for iPhone
 
-This source build tests one-to-one messaging, foreground calls and Hardened tools. This build supports view-once photos and videos. Group conversations and conference calling are outside this iPhone build. Use two disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+This source build tests one-to-one messaging, foreground calls and Hardened tools. This build supports view-once photos and videos. This separate test branch also includes version 3 private groups and experimental group calls. Use two disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
 
 ## Maximum Protection
 
@@ -57,6 +57,15 @@ The account record uses the iPhone Keychain with device-only access while unlock
 6. On a test account already entitled to Hardened, preview a voice effect and masked media. Check the received version, change effects mid-call, lock the phone and test capture protection. Check the offline keyboard and Vault with synthetic content. Never test emergency deletion on a real account.
 7. Check a declined permission, a rejected invitation, an offline contact and a lost connection. Record only the build IDs, OS versions, direction, route, pass or failure, and a short description without account details.
 
+## Three-phone checks for the group test branch
+
+1. Use three disposable accounts with compatible Android and iPhone test builds. Compare the contact code for every pair before testing a group. Check that an unconfirmed contact cannot join the call or receive a group copy.
+2. Invite the other phones, accept on each and compare the participant lists. Test a message, reply, reaction and expiring file in each direction. Disconnect a phone, send a copy, then reconnect it. Check a removed member needs a fresh invitation. Verify that blocking a member pauses delivery.
+3. Turn on **Hold to read**. Check group text stays concealed until pressed. End the call, return to the chat list and enable **Maximum Protection**. The groups entry should disappear. Group delivery, group media and conferences remain unavailable in this mode. The shared direct mailbox can retain encrypted pending group data until standard mode resumes.
+4. Use only existing no-cost test capacity for physical conference checks. Confirm the participants, camera, microphone, media effects, permission denial and departure. Check that locking the phone or changing membership stops the relevant session. Record results without personal identifiers or content.
+
+The automated checks use synthetic fixtures and an offline conference page. A passing run does not establish live multi-phone media quality. Keep this branch separate from release builds until those checks are complete.
+
 ## Limits
 
-Calls and chat invitations are reviewed inside the open app. This build does not promise background ringing. The iPhone messaging path is for direct conversations. Group calling and private group parity remain separate work. Contact keys and the signed log are checked locally. There is no claim of independent auditing. Screenshots and external cameras can still capture content. Server-dependent account actions require the matching service capability.
+Calls and chat invitations are reviewed inside the open app. This build does not promise background ringing. Version 3 groups require compatible clients and compared direct contacts. Group view-once media and offline QR packages are unavailable. Real group calls still need physical testing. Contact keys and the signed log are checked locally. There is no claim of independent auditing. Screenshots and external cameras can still capture content. Server-dependent account actions require the matching service capability.

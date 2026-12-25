@@ -9,7 +9,7 @@ import SwiftUI
     var body: some Scene {
         WindowGroup {
             ProtectionGate(protection:protection,hardened:messenger.hardened,
-                           eraseLocal:{ try await messenger.purgeAccountData() },onCapture:{ messenger.calls.reset() }) {
+                           eraseLocal:{ try await messenger.purgeAccountData() },onCapture:{ messenger.conference.stop(); messenger.calls.reset() }) {
                 MessengerHome(model:messenger,matrix:messenger.matrix,calls:messenger.calls,protection:protection)
                     .privacySensitive()
             }
@@ -116,7 +116,7 @@ extension View {
             if model.busy && !calls.visible {
                 ProgressView().tint(Brand.ice).padding(18).background(.ultraThinMaterial,in:Circle())
             }
-            if !model.maximumRequested, let item = model.pendingCall, !calls.visible, model.ready, !model.lockedOut,
+            if !model.maximumRequested, !model.conference.busy, let item = model.pendingCall, !calls.visible, model.ready, !model.lockedOut,
                !model.blocked.contains(item.peer), item.expires > model.clock, model.selected?.id != item.roomID {
                 VStack {
                     HStack(spacing:12) {

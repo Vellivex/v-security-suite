@@ -86,7 +86,7 @@ class PersonalTests(unittest.TestCase):
             (folder / "app").write_bytes(b"fixture")
         (product / "Assets.car").touch()
         resources = self.root / "build/Resources"
-        for asset in ("messenger-call/media-library.js", "vguard-indicators-v1.txt", "protocol.js", "crypto.js",
+        for asset in ("messenger-call/media-library.js", "messenger-call/conference.html", "vguard-indicators-v1.txt", "protocol.js", "crypto.js",
                       "messenger-hardened-issuer.spki.b64", "libsignal-AGPL-3.0.txt"):
             for folder in [resources, product]:
                 (folder / asset).parent.mkdir(parents=True, exist_ok=True)

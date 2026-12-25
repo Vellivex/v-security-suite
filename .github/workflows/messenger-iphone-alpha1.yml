@@ -8,7 +8,7 @@ jobs:
   iphone:
     if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
     runs-on: macos-26
-    timeout-minutes: 105
+    timeout-minutes: 138
     steps:
       - name: Fetch the public source without credentials
         shell: bash
@@ -25,18 +25,18 @@ jobs:
         run: bash apps/messenger/ios/Scripts/ci.sh prepare
       - name: Compile Messenger, keyboard and iPhone tests
         id: simulator
-        timeout-minutes: 18
+        timeout-minutes: 23
         run: bash apps/messenger/ios/Scripts/ci.sh build
       - name: Run all VGuard checks without service fixtures
         timeout-minutes: 24
         run: bash apps/messenger/ios/Scripts/ci.sh vguard
       - name: Check Android, Chromium and disposable server peers
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 22
+        timeout-minutes: 32
         run: bash apps/messenger/ios/Scripts/ci.sh peers
       - name: Run XCTest cross-platform exchanges and verify first launch
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 30
+        timeout-minutes: 51
         run: bash apps/messenger/ios/Scripts/ci.sh test
 
   device:

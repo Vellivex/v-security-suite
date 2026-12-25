@@ -311,3 +311,60 @@ final class MailboxTests: XCTestCase {
         XCTAssertEqual(try vxObject(receipt.ack)["ids"] as? [String], [staged.id])
     }
 }
+
+extension MailboxTests {
+    func testSealedGroupQueueSurvivesReopenAndNeverLeaksIntoDirectChat() throws {
+        let (leftBox,rightBox) = try connect()
+        let (left,right) = try sessions()
+        let now = vxNow()
+        var a = try VxConversation(left.pair), b = try VxConversation(right.pair)
+        a.ratchet = left; a.box = leftBox
+        b.ratchet = right; b.box = rightBox
+        var sender = try VxRosterBook(owner:left.pair.owner)
+        var receiver = try VxRosterBook(owner:right.pair.owner)
+        let id = try sender.create(title:"Fixture group",peers:[right.pair.owner,"@third:example.test"])
+        let writes = try sender.nextOutgoing(now:now)
+        let item = try XCTUnwrap(writes.first { $0.peer == right.pair.owner })
+        let other = try XCTUnwrap(writes.first { $0.peer != right.pair.owner })
+        XCTAssertThrowsError(try a.prepareGroup(item,book:sender,checkpoint:note,now:now))
+        try a.recordComparison(for:left.pair)
+        XCTAssertThrowsError(try a.prepareGroup(other,book:sender,checkpoint:note,now:now))
+        let mail = try a.prepareGroup(item,book:sender,checkpoint:note,now:now)
+        XCTAssertNil(a.pendingLine)
+        XCTAssertFalse(a.canSend)
+        XCTAssertFalse(mail.reference == item.id)
+        let publicBody = String(decoding:mail.body,as:UTF8.self)
+        for forbidden in [id,item.id,left.pair.owner,right.pair.owner,"Fixture group",VxRosterBook.field] {
+            XCTAssertFalse(publicBody.contains(forbidden))
+        }
+        a = try JSONDecoder().decode(VxConversation.self,from:JSONEncoder().encode(a))
+        a.discardPending()
+        XCTAssertEqual(try a.prepareGroup(item,book:sender,checkpoint:note,now:now),mail)
+        let poll = try XCTUnwrap(b.box.poll())
+        let batch = try response(mail)
+        let result = try XCTUnwrap(b.box.receive(batch,request:poll,ratchet:&b.ratchet,now:now) {
+            XCTAssertEqual($0,self.note)
+        })
+        let received = try XCTUnwrap(result.messages.first)
+        let line = VxLine(id:received.eventID,own:false,body:received.content,at:received.at,expires:received.expires)
+        try b.receivedLine(line,now:now)
+        try b.receivedLine(line,now:now)
+        XCTAssertTrue(b.receipts.isEmpty)
+        XCTAssertEqual(b.groupInbox?.count,1)
+        b = try JSONDecoder().decode(VxConversation.self,from:JSONEncoder().encode(b))
+        XCTAssertThrowsError(try b.consumeGroupInbox(into:&receiver,now:now))
+        try b.recordComparison(for:right.pair)
+        try b.consumeGroupInbox(into:&receiver,now:now)
+        XCTAssertNil(b.groupInbox)
+        XCTAssertEqual(receiver.groups().first?.id,id)
+        XCTAssertEqual(receiver.groups().first?.status,.invited)
+        try b.receivedLine(line,now:now)
+        try b.consumeGroupInbox(into:&receiver,now:now)
+        XCTAssertEqual(receiver.groups().count,1)
+        XCTAssertTrue(try sender.delivered(item))
+        try a.retireGroupFlight(queued:sender.nextOutgoing(),now:now)
+        XCTAssertNil(a.box.pending())
+        XCTAssertTrue(a.canSend)
+        XCTAssertTrue(a.receipts.isEmpty)
+    }
+}

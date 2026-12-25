@@ -20,8 +20,9 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ANDROID = HERE.parents[1] / "android/app/src/main/java/com/vellivex/messenger"
 FULL = ["MessengerAutomatic", "MessengerProtected", "MessengerSealedMailbox",
-        "MatrixUserId", "MessengerPacketPrivacy", "MessengerProtectedMedia"]
-DRIVER = HERE / "Interop/AutomaticPeer.kt"
+        "MatrixUserId", "MessengerPacketPrivacy", "MessengerProtectedMedia",
+        "MessengerPrivateRoster", "MessengerRosterKeys"]
+DRIVERS = [HERE / "Interop/AutomaticPeer.kt", HERE / "Interop/RosterPeer.kt"]
 MAIN = "com.vellivex.messenger.AutomaticPeerKt"
 PINS = {
     "stdlib": {"f31cc53f105a7e48c093683bbd5437561d1233920513774b470805641bedbc09",
@@ -31,8 +32,8 @@ PINS = {
 }
 
 # MessengerSealedPayload combines its wire helpers and the Android UI channel.
-# Keep wire functions verbatim. This fixture handles direct and timed m.text
-# and synthetic Studio file payloads only. Fail on excluded feature paths.
+# Keep wire functions verbatim. Roster tests use the actual account book in
+# memory and no Android keystore. Unsupported feature paths must fail closed.
 SUPPORT = """
 package com.vellivex.messenger
 import java.security.MessageDigest
@@ -48,7 +49,10 @@ import org.json.JSONObject
 
 internal class MessengerRoom(val peerId: String?)
 private class ExcludedFeature(val expiresAt: Long?)
-private fun privateRosterExpiry(content: JSONObject, at: Long): Long = error("No groups")
+internal class MessengerProtectedStore {
+    fun readRoster(owner: String): ByteArray? = error("Memory fixture only")
+    fun saveRoster(owner: String, data: ByteArray) { error("Memory fixture only") }
+}
 private fun parseTimedCard(content: JSONObject, at: Long, now: Long): ExcludedFeature? = error("No timers")
 internal fun messengerTransferName(text: String): String? {
     require(text in setOf("photo.jpg", "video.mp4", "voice.m4a", "View-once media"))
@@ -70,6 +74,12 @@ def helpers():
     if timed.count("internal class TimedMedia(") != 1:
         raise SystemExit("Review Android timed media parser")
     result = [SUPPORT,
+              part("Models", "internal fun normalizedGroupName", "data class MessengerGroupMember("),
+              part("GroupProfile", "internal fun validPrivateGroupName", "internal data class GroupProfileText"),
+              part("PrivateConference", "internal const val PRIVATE_CALL_FIELD", "// The direct room is an SDK rendering context"),
+              part("ContactCode", "class ContactKeyRevision", "/**\n * A display fingerprint"),
+              part("RosterInteractions", "internal const val PRIVATE_INTERACTION", "internal fun rosterMentions"),
+              part("RosterUi", "internal fun privatePayloadAllowed", "internal fun privateMedia("),
               part("ViewOnce", "internal fun MessengerAttachment.allowsViewOnce()", "/** A recovered account"),
               part("ViewOnce", "internal fun viewOnceContent(", "// Empty, hashed markers"),
               part("MediaDocuments", "private val PRIVATE_TEXT_TYPES =", "internal fun ByteArray.hasPdfHeader()"),
@@ -86,10 +96,15 @@ def helpers():
               part("AutomaticTransport", "internal fun JSONObject.automaticEnvelope()", "internal fun MessengerRoom.automaticPeers"),
               part("AutomaticTransport", "internal fun automaticExpiry(", "internal class AutomaticChannels("),
               part("SealedPayload", "internal fun sealedPayloadAllowed(", "// A short-lived view used only")]
+    reactions = (ANDROID / "MessengerMessageOptions.kt").read_text(encoding="utf8")
+    if reactions.count("internal fun validChatReaction(") != 1:
+        raise SystemExit("Review Android reaction policy")
+    result.append(reactions[reactions.index("internal fun validChatReaction("):])
     for file, field in [
         ("AutomaticGroup", "AUTOMATIC_GROUP_FIELD"), ("AutomaticNotes", "AUTOMATIC_NOTE_FIELD"),
         ("AutomaticTransport", "CONTROL_FIELD"), ("CallProtocol", "CALL_INVITE_KEY"),
-        ("ViewOnce", "VIEW_ONCE_FIELD"), ("PrivateRoster", "PRIVATE_ROSTER_FIELD"),
+        ("ViewOnce", "VIEW_ONCE_FIELD"), ("Models", "GROUP_MAX_NAME_LENGTH"),
+        ("Inbox", "SELF_ROOM_TITLE"), ("GroupProfile", "PRIVATE_GROUP_NAME"),
         ("ViewOnce", "VIEW_ONCE_FALLBACK"), ("Inbox", "PROFILE_SHARE_FIELD"),
         ("DeviceDelivery", "DEVICE_DELIVERY_FIELD"), ("GroupCallProtocol", "GROUP_CALL_FIELD"),
         ("GroupProfile", "GROUP_PROFILE_FIELD"), ("GroupProfile", "GROUP_LABEL_FIELD"),
@@ -151,6 +166,24 @@ def self_test(command):
             check(sample not in packet, "Plaintext timed packet")
             reply = step(other, "sealedReceive", packet=packet)
             check(reply["text"] == sample and reply["duration"] == duration, "Timed message mismatch")
+        group = step(a, "roster", action="create")["id"]
+
+        def transfer(sender, recipient):
+            wire = step(sender, "sealedRoster")["packet"]
+            check(group not in wire and "com.vellivex.roster" not in wire, "Exposed private group")
+            reply = step(recipient, "sealedReceive", packet=wire)
+            check(reply["accepted"], "Group delivery refused")
+
+        transfer(a, b)
+        step(b, "roster", action="accept", id=group)
+        transfer(b, a)
+        transfer(a, b)
+        transfer(b, a)
+        for one, other in [(a, b), (b, a)]:
+            step(one, "roster", action="post", id=group, text="Private fixture")
+            transfer(one, other)
+            check(step(other, "roster", action="view", id=group)["messages"][-1]["body"] == "Private fixture",
+                  "Group text mismatch")
         for kind in ("photo", "video", "voice"):
             sample = base64.b64encode(bytes(range(251))).decode("ascii")
             sealed = step(a, "mediaSeal", kind=kind, bytes=sample)
@@ -170,7 +203,7 @@ def self_test(command):
         a.stdin.close()
         b.stdin.close()
         check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
-    print("PASS Android ratchet, sealed direct and timed text, reloaded state, encrypted attachments, view-once claims and expiring media")
+    print("PASS Android ratchet, sealed direct and timed text, reloaded state, encrypted attachments, view-once claims, expiring media and private groups")
 
 
 def main():
@@ -195,7 +228,7 @@ def main():
         check(os.pathsep not in str(path) and sha(path) in hashes, "Unrecognised " + field + " dependency")
         deps.append(str(path))
     check(os.pathsep not in str(jar), "Invalid build path")
-    full = [ANDROID / (name + ".kt") for name in FULL] + [DRIVER]
+    full = [ANDROID / (name + ".kt") for name in FULL] + DRIVERS
     support = helpers()
     source = hashlib.sha256((support + "".join(map(sha, full))).encode()).hexdigest()
     if args.action == "build":
