@@ -56,6 +56,7 @@ local_relay() {
         sleep 1
     done
     echo "The local-only media relay did not start." >&2
+    head -2 build/turn.log | cut -c1-170 >&2
     return 1
 }
 prepare_matrix() {
@@ -74,7 +75,28 @@ prepare_matrix() {
 if [[ "$phase" == peers ]]; then
     result=0
     (
+        # The Intel runner no longer bundles Go. Keep the verified test compiler
+        # local to the generated project and outside the Xcode target.
+        if [[ -n "${CI:-}" ]]; then
+            python3 -B - <<'PYTHON'
+import platform, sys
+sys.path.insert(0, "Scripts")
+from prepare import fetch, tree, run
+arch, checksum = {
+    "x86_64": ("amd64","2fe7122cfcb50fd1e41e804402900c9ff142bd00aa9e4ffaa0de4f0340b0b5e6"),
+    "arm64": ("arm64","8b4ad658d0e26c675a8ea1577dd19720e0abaa71d1b74745fb780e271889674d")
+}[platform.machine()]
+name = "go1.26.12.darwin-"+arch+".tar.gz"
+archive = fetch(name,"https://go.dev/dl/"+name,checksum)
+run("tar","-xzf",archive,"-C",tree("fixture-toolchain"))
+PYTHON
+            export GOROOT="$PWD/build/fixture-toolchain/go"
+            export PATH="$GOROOT/bin:$PATH"
+        fi
+        export GOTOOLCHAIN=local
+        export CGO_ENABLED=0
         cd Scripts/TurnFixture
+        go version
         go mod download
         go mod verify
         go build -mod=readonly -buildvcs=false -trimpath -p 2 -o ../../build/turn-peer .
