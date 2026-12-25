@@ -9,27 +9,39 @@ import XCTest
 // fixtures only. No server URL, credentials or user account are ever involved.
 final class KotlinPeer {
     private let fd: Int32
+    private var starting = true
+    private enum FixtureFailure: Error { case socket, setup, write, startupTimeout, replyTimeout, closed }
     init() throws {
-        fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard sock >= 0 else { throw FixtureFailure.socket }
+        var adopted = false
+        defer { if !adopted { Darwin.close(sock) } }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = UInt16(39741).bigEndian
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let sock = fd
+        // Each connection verifies the pinned jars and loads a fresh JVM. Give
+        // only that cold launch extra time. Never resend a packet on timeout.
         var timeout = timeval(tv_sec: 30, tv_usec: 0)
         var yes: Int32 = 1
-        _ = setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
-        _ = setsockopt(sock,SOL_SOCKET,SO_NOSIGPIPE,&yes,socklen_t(MemoryLayout.size(ofValue:yes)))
+        guard setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout))) == 0,
+              setsockopt(sock,SOL_SOCKET,SO_NOSIGPIPE,&yes,socklen_t(MemoryLayout.size(ofValue:yes))) == 0
+        else { throw FixtureFailure.setup }
         let status = withUnsafePointer(to:&address) {
             $0.withMemoryRebound(to:sockaddr.self,capacity:1) {
                 Darwin.connect(sock,$0,socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         guard status == 0 else { throw XCTSkip("Run Scripts/interop.py serve for the Android/JVM peer") }
+        fd = sock
+        adopted = true
     }
     deinit { Darwin.close(fd) }
     func call(_ op: String, _ extra: [String:String] = [:]) throws -> VXJSON {
+        var timeout = timeval(tv_sec: starting ? 110 : 30, tv_usec: 0)
+        guard setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout))) == 0
+        else { throw FixtureFailure.setup }
         var query = extra
         query["op"] = op
         let row = try vxData(query) + Data([10])
@@ -38,18 +50,25 @@ final class KotlinPeer {
             var sent = 0
             while sent < raw.count {
                 let written = Darwin.write(fd,p.advanced(by:sent),raw.count-sent)
-                guard written > 0 else { throw VxFailure.offline }
+                if written < 0 && errno == EINTR { continue }
+                guard written > 0 else { throw FixtureFailure.write }
                 sent += written
             }
         }
         var answer = Data(), buf = [UInt8](repeating:0,count:4096)
         while answer.count < 200_000 && answer.last != 10 {
             let count = buf.withUnsafeMutableBytes { Darwin.read(fd,$0.baseAddress,4096) }
-            guard count > 0 else { throw VxFailure.offline }
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                throw starting ? FixtureFailure.startupTimeout : FixtureFailure.replyTimeout
+            }
+            guard count > 0 else { throw FixtureFailure.closed }
             answer.append(contentsOf:buf.prefix(count))
         }
+        guard answer.count <= 200_000, answer.last == 10 else { throw VxFailure.invalid }
         let json = try vxObject(answer)
         guard json["ok"] as? Bool == true else { throw VxFailure.invalid }
+        starting = false
         return json
     }
 }
