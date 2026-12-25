@@ -51,33 +51,46 @@ internal object VGuardIndicators {
     }
 
     @Suppress("DEPRECATION")
-    fun check(context: Context, visible: Set<String>?): List<VGuardFinding> {
-        val rules = try { context.assets.open(FILE).use { load(it.readBytes()) } }
+    fun check(context: Context, visible: Set<String>?, active: () -> Unit = {}): List<VGuardFinding> {
+        active()
+        val list = try { VGuardFeed.local(context) }
+            catch (e: java.util.concurrent.CancellationException) { throw e }
             catch (_: Exception) { return unavailable() }
         if (visible.isNullOrEmpty()) return unavailable()
+        val rules = list.rules
         val matchedCerts = mutableSetOf<String>()
         val checked = mutableSetOf<String>()
         try {
             val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
                 else PackageManager.GET_SIGNATURES
+            active()
             for (pkg in context.packageManager.getInstalledPackages(flags)) {
+                active()
                 val id = pkg.packageName ?: continue
                 if (id !in visible) continue
-                val prints = try { fingerprints(pkg) } catch (_: Exception) { continue }
+                val prints = try { fingerprints(pkg) }
+                    catch (e: java.util.concurrent.CancellationException) { throw e }
+                    catch (_: Exception) { continue }
                 if (prints.isEmpty()) continue
                 checked.add(id)
                 if (prints.any { it in rules.fingerprints }) matchedCerts.add(id)
             }
+        } catch (e: java.util.concurrent.CancellationException) {
+            throw e
         } catch (_: RuntimeException) {
             // Keep package matches even when the OS refuses access to the signing information.
         }
-        return results(visible, rules.packages, matchedCerts, checked.size)
+        active()
+        val rows = results(visible, rules.packages, matchedCerts, checked.size, list.label)
+        return if (list.current(VGuardFeed.today())) rows else rows + VGuardFinding(
+            "historical", "Reference freshness", VGuardStatus.UNKNOWN,
+            "Only a historical list was available. Check the phone date and update the list.")
     }
 
     private fun unavailable() = listOf(VGuardFinding("indicators", "Stalkerware indicators",
         VGuardStatus.UNKNOWN, "The app list or the bundled reference data was unavailable. Try again after updating Messenger."))
 
-    internal fun results(visible: Set<String>, ids: Set<String>, certificateHits: Set<String>, checked: Int): List<VGuardFinding> {
+    internal fun results(visible: Set<String>, ids: Set<String>, certificateHits: Set<String>, checked: Int, origin: String = ORIGIN): List<VGuardFinding> {
         if (visible.isEmpty()) return unavailable()
         val names = visible.intersect(ids)
         val certificates = visible.intersect(certificateHits)
@@ -88,7 +101,7 @@ internal object VGuardIndicators {
                 checked != visible.size -> VGuardStatus.UNKNOWN
                 else -> VGuardStatus.OK
             }, buildString {
-                append("$ORIGIN\n")
+                append("$origin\n")
                 append("Visible app IDs checked · ${visible.size}\nSigning records checked · $checked of ${visible.size}\n")
                 if (hits.isEmpty()) {
                     append("No match in the data checked. New, hidden or modified spyware can be missed.")

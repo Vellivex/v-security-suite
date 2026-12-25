@@ -8,7 +8,7 @@ import android.provider.Settings
 /**
  * The Android permission grant bit is distinct from a declaration, actual use or a successful
  * read. App ops, GrapheneOS scopes and enterprise policy can impose further restrictions.
- * Retain counts and bounded examples only. No installed-app inventory leaves this scan.
+ * The raw map belongs only to one scan. Comparisons use session tags and never persist.
  */
 internal class VGuardPermissions(private val legacyLocation: Boolean = false) {
     // Before Android 10, location access had no separate background permission.
@@ -27,25 +27,36 @@ internal class VGuardPermissions(private val legacyLocation: Boolean = false) {
     private var missing = 0
     private var combinations = 0
     private val examples = mutableListOf<String>()
+    private val observed = mutableMapOf<String, VGuardAppState>()
+    internal val apps: Map<String, VGuardAppState> get() = observed
+    internal val complete: Boolean get() = missing == 0 && checked > 0
 
     fun incomplete() {
         missing++
     }
 
-    fun inspect(appId: String, requested: Array<String>?, flags: IntArray?, preinstalled: Boolean) {
+    fun inspect(
+        appId: String, requested: Array<String>?, flags: IntArray?, preinstalled: Boolean,
+        enabled: Boolean = true, installed: Long = 0L, updated: Long = 0L,
+    ) {
+        if (!enabled) {
+            observed[appId] = VGuardAppState(emptySet(), preinstalled, enabled, installed, updated)
+            return
+        }
         if ((requested?.size ?: 0) != (flags?.size ?: 0)) {
             incomplete()
             return
         }
         checked++
-        if (requested.isNullOrEmpty() || flags == null) return
         val granted = mutableSetOf<String>()
-        requested.forEachIndexed { index, name ->
+        requested?.forEachIndexed { index, name ->
             val capability = if (legacyLocation && name == permission.ACCESS_FINE_LOCATION) location else name
-            if (capability in counts && flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED != 0) {
+            if (capability in counts && flags != null && flags[index] and PackageInfo.REQUESTED_PERMISSION_GRANTED != 0) {
                 granted.add(capability)
             }
         }
+        val labels = granted.mapTo(mutableSetOf()) { grants.getValue(it) }
+        observed[appId] = VGuardAppState(labels, preinstalled, enabled, installed, updated)
         for (name in granted) counts[name] = counts.getValue(name) + 1
 
         // Include platform packages in the totals. Do not flag the stock dialler and core

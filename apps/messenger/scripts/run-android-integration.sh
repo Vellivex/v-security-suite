@@ -476,6 +476,9 @@ run_life_tests() {
 
 run_hardened_tests() {
   run_instrumentation VGuardScreenTest || return 1
+  run_instrumentation VGuardIntegrityDeviceTest || return 1
+  run_instrumentation VGuardFeedDeviceTest || return 1
+  run_instrumentation VGuardDomainUiTest || return 1
   run_instrumentation MessengerSecureKeyboardTest || return 1
   run_instrumentation MessengerPrivacyDeviceTest || return 1
   run_instrumentation MessengerVideoCompressionTest || return 1

@@ -213,6 +213,73 @@ class VGuardScreenTest {
         compose.onNodeWithText("Abandoned finding").assertDoesNotExist()
     }
 
+    @Test fun watchStartsOnlyAfterConsentAndStopsWithoutLosingWarnings() {
+        var account by mutableStateOf(owner)
+        val calls = AtomicInteger()
+        val fixture = report("Session fixture").copy(snapshot = VGuardSnapshot(VGuardSession()))
+        compose.setContent { VxTheme {
+            VGuardScreen(account, {}, accessUntil = { future }, collect = { fixture }, observe = { state, full ->
+                val pass = calls.incrementAndGet()
+                if (pass == 1) assertTrue(full)
+                val message = if (pass == 1) "First synthetic event" else "Second synthetic event"
+                VGuardProbe(state, listOf(VGuardFinding("change", "Setting changed", VGuardStatus.REVIEW, message)))
+            })
+        } }
+        awaitText("Scan this phone")
+        compose.onNodeWithText("Watch for changes").assertDoesNotExist()
+        scan()
+        awaitText("Watch for changes")
+        assertEquals(0, calls.get())
+        scan("Watch for changes")
+        awaitText("First synthetic event")
+        scan("Stop watching")
+        awaitText("Watch for changes")
+        compose.onNodeWithText("First synthetic event").assertExists()
+        scan("Watch for changes")
+        awaitText("Second synthetic event")
+        scan("Stop watching")
+        compose.onNodeWithText("First synthetic event").assertExists()
+        compose.runOnIdle { account = other }
+        awaitText("Scan this phone")
+        compose.onNodeWithText("First synthetic event").assertDoesNotExist()
+        compose.onNodeWithText("Stop watching").assertDoesNotExist()
+    }
+
+    @Test fun revokedWatchCannotDisplayANewReading() {
+        val eligible = AtomicBoolean(true)
+        val calls = AtomicInteger()
+        val fixture = report("Before watch").copy(snapshot = VGuardSnapshot(VGuardSession()))
+        compose.setContent { VxTheme {
+            VGuardScreen(owner, {}, accessUntil = { future.takeIf { eligible.get() } }, collect = { fixture },
+                observe = { state, _ ->
+                    calls.incrementAndGet()
+                    eligible.set(false)
+                    VGuardProbe(state, listOf(VGuardFinding("late", "Late reading", VGuardStatus.REVIEW, "Private event")))
+                })
+        } }
+        scan()
+        scan("Watch for changes")
+        assertLocked()
+        assertEquals(1, calls.get())
+        compose.onNodeWithText("Private event").assertDoesNotExist()
+        compose.onNodeWithText("Before watch").assertDoesNotExist()
+        compose.onNodeWithText("Watch for changes").assertDoesNotExist()
+    }
+
+    @Test fun failedWatchStopsWithAUserFacingErrorAndNoPrivateMessage() {
+        val fixture = report("Full scan fixture").copy(snapshot = VGuardSnapshot(VGuardSession()))
+        compose.setContent { VxTheme {
+            VGuardScreen(owner, {}, accessUntil = { future }, collect = { fixture },
+                observe = { _, _ -> throw SecurityException("Sensitive provider detail") })
+        } }
+        scan()
+        scan("Watch for changes")
+        awaitText("Watch interrupted. Check your settings and try again.")
+        compose.onNodeWithText("Sensitive provider detail", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Watch for changes").assertExists()
+        compose.onNodeWithText("Full scan fixture").assertExists()
+    }
+
     @Test fun packagedIndicatorListIsVerifiedAndFlagsASyntheticMatchWithoutInstallingApps() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val data = context.assets.open(VGuardIndicators.FILE).use { it.readBytes() }
@@ -237,11 +304,16 @@ class VGuardScreenTest {
             VGuardIndicators.check(context, visible)
         }
         assertTrue(second.findings.any { it.id == "indicators" })
+        val baseline = requireNotNull(second.snapshot)
+        val quick = VGuardScanner.followUp(context, baseline, false)
+        val appRead = VGuardScanner.followUp(context, quick.state, true)
+        assertTrue(appRead.state.session === baseline.session)
+        assertTrue((quick.changes + appRead.changes).none { it.id == "keystore" || it.id == "indicators" })
         for (report in listOf(first, second)) {
             val rows = report.findings.associateBy { it.id }
             assertEquals(report.findings.size, rows.size)
             for (id in listOf("permissions", "lock", "patch", "accessibility", "notifications", "keyboard", "admins",
-                "overlays", "integrity", "network", "wifi", "vpn", "proxy", "dns")) {
+                "overlays", "integrity", "network", "wifi", "vpn", "proxy", "dns", "localExits", "networkIndicators", "keystore")) {
                 val row = requireNotNull(rows[id]) { "Missing check: $id" }
                 assertTrue(id, row.title.isNotBlank() && row.detail.isNotBlank())
             }

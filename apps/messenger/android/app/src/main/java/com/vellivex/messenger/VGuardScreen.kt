@@ -14,21 +14,41 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+
+/** Check the IO job AND the live UI generation before each system query and batch step. */
+internal suspend fun <T> vGuardRead(
+    current: () -> Boolean,
+    block: (active: () -> Unit) -> T,
+): T = withContext(Dispatchers.IO) {
+    val checkpoint = {
+        ensureActive()
+        if (!current()) throw CancellationException("VGuard is no longer active")
+    }
+    checkpoint()
+    block(checkpoint).also { checkpoint() }
+}
 
 /** Local-only. The parent also clears the active tool on expiry, sign out and App Lock. */
 @Composable
@@ -37,6 +57,7 @@ internal fun VGuardScreen(
     onBack: () -> Unit,
     accessUntil: (() -> Long?)? = null,
     collect: ((VGuardReport?) -> VGuardReport)? = null,
+    observe: ((VGuardSnapshot, Boolean) -> VGuardProbe)? = null,
 ) {
     val app = LocalContext.current.applicationContext
     key(userId) {
@@ -45,9 +66,8 @@ internal fun VGuardScreen(
         val checkGrant by rememberUpdatedState(accessUntil ?: {
             if (erasure.permitsSessionAccess()) access.validUntil(userId) else null
         })
-        val read by rememberUpdatedState(collect ?: { old: VGuardReport? ->
-            VGuardScanner.scan(app, old) { ids -> VGuardIndicators.check(app, ids) }
-        })
+        val read by rememberUpdatedState(collect)
+        val followUp by rememberUpdatedState(observe)
         suspend fun expires(): Long? = withContext(Dispatchers.IO) {
             try {
                 checkGrant()?.takeIf { it > System.currentTimeMillis() / 1000L }
@@ -56,6 +76,7 @@ internal fun VGuardScreen(
         }
         var foreground by remember { mutableStateOf(false) }
         var allowed by remember { mutableStateOf<Boolean?>(null) }
+        var validUntil by remember { mutableLongStateOf(0L) }
         var generation by remember { mutableIntStateOf(0) }
         var firewall by remember { mutableStateOf(false) }
         LifecycleResumeEffect(userId) {
@@ -64,12 +85,14 @@ internal fun VGuardScreen(
                 generation++
                 foreground = false
                 allowed = null
+                validUntil = 0L
             }
         }
         LaunchedEffect(foreground, generation) {
             if (!foreground) return@LaunchedEffect
             while (true) {
                 val expiry = expires()
+                validUntil = expiry ?: 0L
                 allowed = expiry != null
                 if (expiry == null) {
                     firewall = false
@@ -83,6 +106,8 @@ internal fun VGuardScreen(
         } else Dialog(onDismissRequest = onBack, properties = DialogProperties(
             usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn
         )) {
+            val holder = LocalView.current.parent as? DialogWindowProvider
+            DisposableEffect(holder) { holder?.window?.protectVellivexContent(); onDispose {} }
             CompositionLocalProvider(LocalContentColor provides VxWhite) {
                 Column(Modifier.fillMaxSize().background(VxInk).safeDrawingPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally) {
@@ -97,9 +122,19 @@ internal fun VGuardScreen(
                         null -> Text("Checking Hardened access…", Modifier.padding(24.dp))
                         false -> Text("Hardened access required", Modifier.padding(24.dp))
                         true -> if (foreground) key(generation) {
+                            val opening = generation
                             VGuardReviewPane(
-                                hasAccess = { foreground && allowed == true && expires() != null },
-                                revoke = { allowed = false },
+                                userId = userId,
+                                current = {
+                                    foreground && generation == opening && allowed == true && !firewall &&
+                                        validUntil > System.currentTimeMillis() / 1000L
+                                },
+                                hasAccess = {
+                                    foreground && allowed == true && generation == opening &&
+                                        expires() != null && foreground && generation == opening && allowed == true
+                                },
+                                revoke = { if (foreground && generation == opening) allowed = false },
+                                observe = followUp,
                                 collect = read, openFirewall = { firewall = true },
                             )
                         }
@@ -112,41 +147,108 @@ internal fun VGuardScreen(
 
 @Composable
 private fun VGuardReviewPane(
+    userId: String,
+    current: () -> Boolean,
     hasAccess: suspend () -> Boolean,
     revoke: () -> Unit,
-    collect: (VGuardReport?) -> VGuardReport,
+    collect: ((VGuardReport?) -> VGuardReport)?,
+    observe: ((VGuardSnapshot, Boolean) -> VGuardProbe)?,
     openFirewall: () -> Unit,
 ) {
     // Never use saveable state, analytics, clipboard, files, notifications or a shared view model for findings.
     val scope = rememberCoroutineScope()
+    val app = LocalContext.current.applicationContext
     val scroll = rememberScrollState()
     var report by remember { mutableStateOf<VGuardReport?>(null) }
     var scannedAt by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var checkingList by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var priorityOnly by remember { mutableStateOf(false) }
+    val oneRead = remember { Mutex() }
+    var watching by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf(VGuardHistory()) }
+    var lastRead by remember { mutableStateOf("") }
+    var gaps by remember { mutableStateOf(emptySet<String>()) }
+    var watchFailed by remember { mutableStateOf(false) }
+    var watchStart by remember { mutableStateOf<VGuardSnapshot?>(null) }
+    val clock = remember { DateTimeFormatter.ofPattern("HH:mm:ss") }
     val rows = remember(report) { report?.findings.orEmpty().sortedBy { it.status.ordinal } }
     val reviews = rows.count { it.status == VGuardStatus.REVIEW }
     val missing = rows.count { it.status == VGuardStatus.UNKNOWN }
+    // One worker at a time. The timer lives only in the unlocked, resumed review pane.
+    // It never starts a service, persists state or re-runs certificate and hardware checks.
+    LaunchedEffect(watching) {
+        if (!watching) return@LaunchedEffect
+        var baseline = watchStart ?: return@LaunchedEffect
+        var iteration = 0
+        try {
+            while (watching) {
+                val probe = oneRead.withLock {
+                    if (!hasAccess()) return@LaunchedEffect revoke()
+                    vGuardRead({ watching && current() }) { active ->
+                        val full = iteration % 3 == 0
+                        observe?.invoke(baseline, full) ?: VGuardScanner.followUp(app, baseline, full, active)
+                    }
+                }
+                if (!hasAccess()) return@LaunchedEffect revoke()
+                ensureActive()
+                if (!watching) break
+                baseline = probe.state
+                watchStart = probe.state
+                lastRead = LocalTime.now().format(clock)
+                gaps = probe.state.gaps
+                history = history.append(lastRead, probe.changes)
+                iteration++
+                delay(VGuardWatch.INTERVAL)
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {
+            watchFailed = true
+            watching = false
+        }
+    }
     fun scan() {
-        if (busy) return
+        if (busy || watching || checkingList) return
         busy = true
         failed = false
         val previous = report
         report = null
+        watchStart = null
+        watchFailed = false
+        lastRead = ""
+        gaps = emptySet()
         priorityOnly = false
         scope.launch {
             try {
-                if (!hasAccess()) return@launch revoke()
-                val result = withContext(Dispatchers.IO) { collect(previous) }
+                val result = oneRead.withLock {
+                    if (!hasAccess()) return@launch revoke()
+                    vGuardRead(current) { active ->
+                        collect?.invoke(previous) ?: VGuardScanner.scan(app, previous, active) { ids ->
+                            VGuardIndicators.check(app, ids, active)
+                        }
+                    }
+                }
                 if (!hasAccess()) return@launch revoke()
                 check(result.findings.isNotEmpty())
                 report = result
-                scannedAt = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+                watchStart = result.snapshot
+                scannedAt = LocalTime.now().format(clock)
                 scroll.scrollTo(0)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { failed = true }
             finally { busy = false }
+        }
+    }
+    // Keep new alerts visible even when the full scan is scrolled to its last checks.
+    // Announce only the count, never package IDs or details in a live region.
+    if (history.events.isNotEmpty()) {
+        val warnings = history.events.count { it.finding.status == VGuardStatus.REVIEW }
+        TextButton(onClick = { scope.launch { scroll.scrollTo(0) } },
+            modifier = Modifier.widthIn(max = 660.dp).fillMaxWidth().heightIn(min = 48.dp)) {
+            Text("Watch activity · ${history.events.size} changes · $warnings to review",
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = if (warnings > 0) VxCoral else VxSky)
         }
     }
     Column(Modifier.widthIn(max = 660.dp).fillMaxWidth().verticalScroll(scroll).padding(16.dp),
@@ -160,6 +262,7 @@ private fun VGuardReviewPane(
                 missing == rows.size -> "No checks completed"
                 reviews == 1 -> "1 item to review"
                 reviews > 1 -> "$reviews items to review"
+                history.events.any { it.finding.status == VGuardStatus.REVIEW } -> "Review changes since the scan"
                 else -> "No warnings in completed checks"
             }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
             if (report != null) {
@@ -171,12 +274,47 @@ private fun VGuardReviewPane(
             }
             Text("Checks stay on this phone. Leaving the screen clears results. A scan cannot rule out spyware, inspect other profiles or prove a network is safe.",
                 style = MaterialTheme.typography.bodyMedium, color = VxMuted)
-            Button(onClick = ::scan, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            if (checkingList) Text("Checking the signed list. You can scan when the check finishes.",
+                color = VxSky, style = MaterialTheme.typography.bodyMedium)
+            Button(onClick = ::scan, enabled = !busy && !watching && !checkingList, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text(if (report == null) "Scan this phone" else "Scan again")
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
+        if (watchStart != null || history.events.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().background(VxPanel, RoundedCornerShape(18.dp)).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Changes while VGuard is open", Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium)
+                Text("Optional checks sample special access and the active connection about every 5 seconds, and app permissions about every 15 seconds. Short changes can be missed. Leaving VGuard stops checks and clears alerts.",
+                    color = VxMuted, style = MaterialTheme.typography.bodyMedium)
+                if (watchStart != null) OutlinedButton(onClick = {
+                    if (!watching && (checkingList || busy)) return@OutlinedButton
+                    watchFailed = false
+                    watching = !watching
+                }, enabled = watching || (!checkingList && !busy), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text(if (watching) "Stop watching" else "Watch for changes")
+                }
+                if (watchFailed) Text("Watch interrupted. Check your settings and try again.", color = VxCoral)
+                if (lastRead.isNotEmpty()) Text("Last reading · $lastRead", color = VxSky)
+                if (gaps.isNotEmpty()) Text("Unavailable · ${gaps.joinToString(", ")}", color = VxMuted)
+                if (history.events.isNotEmpty()) {
+                    Text("Earlier changes stay here even if a setting changes back. Run a full scan to refresh the results below.",
+                        style = MaterialTheme.typography.bodySmall, color = VxMuted)
+                    for (event in history.events) {
+                        HorizontalDivider(color = VxRaised)
+                        Text("${event.time} · ${event.finding.title}", color =
+                            if (event.finding.status == VGuardStatus.REVIEW) VxCoral else VxSky,
+                            style = MaterialTheme.typography.labelLarge)
+                        Text(event.finding.detail, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (history.omitted > 0) Text("Additional events omitted · ${history.omitted}", color = VxMuted)
+                    TextButton(onClick = { history = VGuardHistory() }) { Text("Clear changes") }
+                }
+            }
+        }
         if (report != null) {
+            if (report?.snapshot != null) Text("Full scan · $scannedAt", style = MaterialTheme.typography.titleMedium)
             if (reviews + missing > 0 && reviews + missing < rows.size) {
                 TextButton(onClick = { priorityOnly = !priorityOnly }) {
                     Text(if (priorityOnly) "Show all results" else "Show warnings and gaps only")
@@ -187,16 +325,18 @@ private fun VGuardReviewPane(
                     key(row.id) { VGuardRow(row) }
                 }
             }
-            Text("The reference list comes from Echap’s stalkerware indicators (CC BY 4.0). It is updated with Messenger releases. App identifiers and signing records can be shared or reused.",
+            Text("The bundled list comes from Echap’s stalkerware indicators (CC BY 4.0). App identifiers and signing records can be shared or reused.",
                 style = MaterialTheme.typography.bodySmall, color = VxMuted)
         }
         HorizontalDivider(color = VxRaised)
-        OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !busy,
+        OutlinedButton(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !busy && !watching,
             onClick = { scope.launch { if (hasAccess()) openFirewall() else revoke() } }) {
             Text("App firewall")
         }
         Text("Block selected apps locally. Starting the firewall uses Android’s VPN slot and can replace another VPN. It does not hide your IP address. Scanning leaves the firewall unchanged.",
             style = MaterialTheme.typography.bodyMedium, color = VxMuted)
+        VGuardUpdatesPanel(userId = userId, hasAccess = hasAccess, busy = busy || watching,
+            onUpdating = { checkingList = it })
     }
 }
 
