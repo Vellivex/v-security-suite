@@ -13,7 +13,8 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.lifecycle.LifecycleResumeEffect
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.CountDownLatch
@@ -35,6 +36,7 @@ class VGuardSettingsReturnTest {
         val screen = InstrumentationRegistry.getInstrumentation()
         val ui = screen.uiAutomation
         var left = CountDownLatch(1)
+        var returned = CountDownLatch(1)
         var locked by mutableStateOf(false)
         lateinit var review: VGuardSettingsReview
         val pages = listOf(Settings.ACTION_ACCESSIBILITY_SETTINGS, Settings.ACTION_WIFI_SETTINGS)
@@ -47,15 +49,22 @@ class VGuardSettingsReturnTest {
                 VGuardSettingsReview(activity) { VGuardVisitGrant(it, "local", Long.MAX_VALUE) }
             }
             var active by remember { mutableStateOf(false) }
-            LifecycleResumeEffect(Unit) {
-                review.resume()
-                active = true
-                onPauseOrDispose {
-                    active = false
-                    locked = true
-                    review.paused()
-                    left.countDown()
+            DisposableEffect(activity) {
+                val observer = object : DefaultLifecycleObserver {
+                    override fun onResume(owner: LifecycleOwner) {
+                        review.resume()
+                        active = true
+                        if (locked) returned.countDown()
+                    }
+                    override fun onPause(owner: LifecycleOwner) {
+                        active = false
+                        locked = true
+                        review.paused()
+                        left.countDown()
+                    }
                 }
+                activity.lifecycle.addObserver(observer)
+                onDispose { activity.lifecycle.removeObserver(observer) }
             }
             val trip = review.visit
             if (trip != null && (!locked || trip.visibleBeforeUnlock())) review.Render(trip,active,locked)
@@ -76,6 +85,7 @@ class VGuardSettingsReturnTest {
             assertTrue("System Settings never became visible", shown)
             ui.waitForIdle(300L, 6000L)
             assertTrue(ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            assertTrue("Settings did not return to the test activity", returned.await(20, TimeUnit.SECONDS))
             compose.waitUntil(20000L) {
                 compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
             }
@@ -84,7 +94,10 @@ class VGuardSettingsReturnTest {
         }
         compose.runOnIdle { assertTrue(review.start("owner",start)) }
         backFromSettings("1 of 2 opened")
-        compose.runOnIdle { left = CountDownLatch(1) }
+        compose.runOnIdle {
+            left = CountDownLatch(1)
+            returned = CountDownLatch(1)
+        }
         compose.onNodeWithText("Open Wi-Fi").performScrollTo().performClick()
         backFromSettings("2 of 2 opened")
         compose.onNodeWithText("Unlock & return to VGuard").performScrollTo().performClick()
