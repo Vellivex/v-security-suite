@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -174,6 +175,11 @@ def main():
     for key in PINS:
         parser.add_argument("--" + key + "-jar", type=Path, required=True)
     args = parser.parse_args()
+    java = shutil.which("java")
+    check(java, "Java 21 required by Android peer")
+    runtime = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=15, check=True)
+    version = re.search(r'version "([0-9]+)', runtime.stderr + runtime.stdout)
+    check(version and int(version[1]) >= 21, "Java 21 required by Android peer (class version 65)")
     directory = args.out.resolve()
     jar = directory / "android-peer.jar"
     fingerprint = directory / "peer.sha256"
@@ -194,14 +200,12 @@ def main():
             helper = Path(temp) / "DirectHelpers.kt"
             helper.write_text(support, encoding="utf8")
             product = Path(temp) / jar.name
-            subprocess.run([compiler, "-no-stdlib", "-no-reflect", "-jvm-target", "17",
+            subprocess.run([compiler, "-no-stdlib", "-no-reflect", "-jvm-target", "21",
                             "-classpath", os.pathsep.join(deps), "-d", product, *full, helper], check=True)
             os.replace(product, jar)
             fingerprint.write_text(source + "\n" + sha(jar) + "\n", encoding="ascii")
         return
     check(fingerprint.read_text(encoding="ascii").splitlines() == [source, sha(jar)], "Rebuild Android peer")
-    java = shutil.which("java")
-    check(java, "JDK 17 required")
     command = [java, "-Dfile.encoding=UTF-8", "-cp", os.pathsep.join([str(jar), *deps]), MAIN]
     if args.action == "run":
         os.execv(java, command)

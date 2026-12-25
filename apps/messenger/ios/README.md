@@ -17,7 +17,7 @@ Choose the Vellivex scheme and a simulator in Xcode. For a personal iPhone, add 
 
 ## Automated checks
 
-Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 17, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
+Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 21, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
 
 ## Two-phone checks
 

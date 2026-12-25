@@ -79,10 +79,21 @@ final class StudioRendererTests: XCTestCase {
             let file = input.directory.file(preset.rawValue + ".caf")
             try StudioAudio.shift(source: input.url, to: file, preset: preset)
             let changed = try AVAudioFile(forReading: file)
-            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: changed.processingFormat, frameCapacity: 44_100))
-            try changed.read(into: buffer)
-            XCTAssertEqual(buffer.frameLength, 44_100)
-            let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+            // AVAudioFile can return a short read at a packet boundary. Check
+            // both the file length and the exact number of decoded PCM frames.
+            XCTAssertEqual(changed.length, 44_100)
+            XCTAssertEqual(changed.processingFormat.sampleRate, 44_100)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: changed.processingFormat, frameCapacity: 8_192))
+            var samples = [Float]()
+            while samples.count < 44_100 {
+                try changed.read(into: buffer)
+                guard buffer.frameLength > 0 else { break }
+                let channel = try XCTUnwrap(buffer.floatChannelData?[0])
+                samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            }
+            XCTAssertEqual(samples.count, 44_100)
+            guard samples.count == 44_100 else { continue }
+            XCTAssertTrue(samples.allSatisfy { $0.isFinite })
             let crossings = (11_026..<33_075).filter { samples[$0 - 1] < 0 && samples[$0] >= 0 }.count
             XCTAssertGreaterThan(crossings, 100)
             if (preset.cents ?? 0) < 0 { XCTAssertLessThan(crossings, 208) }

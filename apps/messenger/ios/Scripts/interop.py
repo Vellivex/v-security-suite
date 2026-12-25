@@ -35,9 +35,11 @@ def prepare(files, check_calls):
     peer = [sys.executable, IOS/'Scripts/automatic_peer.py']
     args = [*common,'--signal-jar',files[-1]]
     run(*peer,'build',*args,cwd=ROOT)
-    run(*peer,'self-test',*args,cwd=ROOT)
-    if check_calls:
-        run(sys.executable,IOS/'Scripts/call_interop.py',*common,cwd=ROOT)
+    try:
+        run(*peer,'self-test',*args,cwd=ROOT)
+    finally:
+        if check_calls:
+            run(sys.executable,IOS/'Scripts/call_interop.py',*common,cwd=ROOT)
 
 class Local(socketserver.StreamRequestHandler):
     def handle(self):

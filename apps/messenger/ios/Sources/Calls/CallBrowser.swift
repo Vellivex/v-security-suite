@@ -9,6 +9,15 @@ import WebKit
     private var live = true
     private var loaded = false
     private var navigated = false
+    private var pendingHTML: String?
+    private var navigation = "waitingForWindow"
+    private var bridge = "noMessage"
+
+    // Closed labels only. Never include a URL, script message, media settings
+    // or a native/WebKit error description in simulator diagnostics.
+    var startupState: String {
+        "nav=\(navigation) bridge=\(bridge) attached=\(view.window != nil) sized=\(!view.bounds.isEmpty)"
+    }
     private let microphone: Bool
     private let camera: Bool
     private let authorized: () -> Bool
@@ -16,7 +25,7 @@ import WebKit
 
     init(microphone: Bool, camera: Bool, authorized: @escaping () -> Bool,
          event: @escaping (String, Any?) -> Void) throws {
-        let page = try CallPage.render()
+        pendingHTML = try CallPage.render()
         self.camera = camera
         self.microphone = microphone
         self.authorized = authorized
@@ -36,7 +45,6 @@ import WebKit
         view.navigationDelegate = self
         view.uiDelegate = self
         view.configuration.userContentController.add(self, name: "vxCall")
-        view.loadHTMLString(page, baseURL: Self.origin)
     }
 
     private func trusted(_ origin: WKSecurityOrigin) -> Bool {
@@ -48,7 +56,10 @@ import WebKit
         let url = navigationAction.request.url
         let allow = live && !navigated && webView === view && navigationAction.targetFrame?.isMainFrame == true &&
             (url == Self.origin || url?.absoluteString == "about:blank")
-        if allow { navigated = true }
+        if allow {
+            navigated = true
+            navigation = "allowed"
+        } else if live && !loaded { navigation = "denied" }
         decisionHandler(allow ? .allow : .cancel)
     }
 
@@ -70,37 +81,63 @@ import WebKit
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard live, message.name == "vxCall", message.webView === view,
-              message.frameInfo.isMainFrame, trusted(message.frameInfo.securityOrigin),
-              let object = message.body as? [String: Any], let kind = object["kind"] as? String else { return }
-        if kind == "ready" { loaded = true; return }
+        guard live, message.name == "vxCall", message.webView === view else { return }
+        guard message.frameInfo.isMainFrame else { bridge = "rejectedFrame"; return }
+        guard trusted(message.frameInfo.securityOrigin) else { bridge = "rejectedOrigin"; return }
+        guard let object = message.body as? [String: Any], let kind = object["kind"] as? String
+        else { bridge = "malformed"; return }
+        if kind == "ready" { bridge = "ready"; loaded = true; return }
         guard loaded else { return }
         event(kind, object["value"])
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if live && webView === view { self.navigation = "committed" }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if live && webView === view { self.navigation = "finished" }
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if live && webView === view { event("failure", "media") }
+        if live && webView === view { navigation = "terminated"; event("failure", "media") }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if live && webView === view { event("failure", "media") }
+        if live && webView === view { self.navigation = "failed"; event("failure", "media") }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if live && webView === view { event("failure", "media") }
+        if live && webView === view { self.navigation = "provisionalFailure"; event("failure", "media") }
     }
 
     func waitUntilReady(preview: Bool) async throws {
         // Cold WebKit launch on a newly booted device can take several seconds.
         // The invitation's own deadline and the foreground checks still apply.
+        #if targetEnvironment(simulator)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(45))
+        #else
         let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        #endif
         while .now < deadline {
             try Task.checkCancellation()
             guard live && authorized() else { throw CallFailure.denied }
+            if ["terminated","denied","failed","provisionalFailure"].contains(navigation) {
+                throw CallFailure.unsupported
+            }
+            // The media page shuts down on visibility loss. Start only once
+            // SwiftUI (or the simulator host) has attached and sized the view.
+            if let html = pendingHTML, view.window != nil, !view.bounds.isEmpty {
+                pendingHTML = nil
+                navigation = "requested"
+                view.loadHTMLString(html, baseURL: Self.origin)
+            }
             if loaded && view.window != nil {
                 if !preview {
                     let supported = try await view.evaluateJavaScript("window.vxSupported()")
                     guard supported as? Bool == true else { throw CallFailure.unsupported }
+                    try Task.checkCancellation()
+                    guard live, authorized(), view.window != nil else { throw CallFailure.denied }
                 }
                 return
             }
@@ -128,6 +165,7 @@ import WebKit
     func stop() {
         guard live else { return }
         live = false
+        pendingHTML = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "vxCall")
         view.setMicrophoneCaptureState(.none, completionHandler: nil)
         view.setCameraCaptureState(.none, completionHandler: nil)

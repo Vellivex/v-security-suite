@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import CoreGraphics
 import CoreImage
 import Foundation
 import Vision
@@ -11,13 +12,38 @@ final class OfflineVaultTests: XCTestCase {
         XCTAssertFalse(program.contains("import {encryptMessage"))
         XCTAssertThrowsError(try OfflineVaultScript.assemble(vault: "", cipher: ""))
         let envelope = try VCipherTransfer(VCipherTransferTests.envelope())
-        let qr = try XCTUnwrap(envelope.frames.first)
-        let image = try XCTUnwrap(VCipherQR.image(qr))
-        let ci = CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        try VNImageRequestHandler(ciImage: ci, options: [:]).perform([request])
-        XCTAssertTrue(request.results?.contains { $0.payloadStringValue == qr } == true)
+        // Render the actual production bitmap with the same nearest-neighbour
+        // sampling as the UI. Interpolated single-pixel QR modules blur together.
+        XCTAssertFalse(envelope.frames.isEmpty)
+        var collection = VCipherTransfer.Collector()
+        var recovered: VCipherTransfer?
+        for (index, qr) in envelope.frames.enumerated() {
+            let image = try XCTUnwrap(VCipherQR.image(qr))
+            let size = image.width * 8
+            let edge = size + 128
+            let context = try XCTUnwrap(CGContext(data: nil, width: edge, height: edge,
+                bitsPerComponent: 8, bytesPerRow: 4 * edge, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: edge, height: edge))
+            context.interpolationQuality = .none
+            context.setShouldAntialias(false)
+            context.draw(image, in: CGRect(x: 64, y: 64, width: size, height: size))
+            let pixels = try XCTUnwrap(context.makeImage())
+            let request = VNDetectBarcodesRequest()
+            #if targetEnvironment(simulator)
+            // The hosted iOS simulator has no neural accelerator.
+            request.revision = VNDetectBarcodesRequestRevision1
+            request.usesCPUOnly = true
+            #endif
+            request.symbologies = [.qr]
+            try VNImageRequestHandler(cgImage: pixels, options: [:]).perform([request])
+            let decoded = try XCTUnwrap(request.results?.first?.payloadStringValue,
+                                        "No native QR payload for frame \(index)")
+            XCTAssertEqual(decoded, qr)
+            recovered = try collection.add(decoded)
+        }
+        XCTAssertEqual(recovered?.text, envelope.text)
         XCTAssertNil(VCipherQR.image(String(repeating: "X", count: 471)))
         XCTAssertEqual(StudioOutput(transfer: envelope).data, Data(envelope.text.utf8))
     }

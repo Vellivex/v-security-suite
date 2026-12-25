@@ -177,8 +177,42 @@ final class CallMediaPeerTests: XCTestCase {
         try await exchange(video: true, iPhoneCaller: false, receiveOnly: true)
     }
 
+    // Ask only about fixed, public browser capabilities. Never forward a
+    // returned string or raw exception to CI. Diagnostic results cannot grant
+    // permission, install fallback transforms, or mark the app ready.
+    @MainActor private func readiness(_ browser: CallBrowser) async -> String {
+        let state = browser.startupState
+        let checks = #"""
+        (() => [
+          window.isSecureContext === true,
+          location.origin === 'https://call.invalid',
+          document.readyState === 'interactive' || document.readyState === 'complete',
+          !document.hidden,
+          typeof window.webkit?.messageHandlers?.vxCall?.postMessage === 'function',
+          typeof window.vxSupported === 'function',
+          typeof window.MessengerCall?.ready === 'function',
+          typeof window.callStart === 'function',
+          typeof navigator.mediaDevices?.getUserMedia === 'function',
+          typeof RTCPeerConnection === 'function',
+          typeof RTCRtpScriptTransform === 'function',
+          'transform' in (window.RTCRtpSender?.prototype ?? {}),
+          'transform' in (window.RTCRtpReceiver?.prototype ?? {}),
+          typeof window.RTCRtpTransceiver?.prototype?.setCodecPreferences === 'function',
+          !!window.crypto?.subtle,
+          typeof Worker === 'function'
+        ])()
+        """#
+        let names = ["secure","origin","dom","visible","handler","adapter","bridge","client","capture",
+                     "peer","scriptTransform","senderTransform","receiverTransform","codec","subtle","worker"]
+        guard let output = try? await browser.view.evaluateJavaScript(checks),
+              let capabilities = output as? [Bool], capabilities.count == names.count
+        else { return state + " probe=unavailable" }
+        let missing = names.indices.filter { !capabilities[$0] }.map { names[$0] }
+        return state + " missing=" + (missing.isEmpty ? "none" : missing.joined(separator: ","))
+    }
+
     @MainActor private func hostWindow() async throws -> UIWindow {
-        for _ in 0..<100 {
+        for _ in 0..<300 {
             if UIApplication.shared.applicationState == .active,
                let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
                 .flatMap(\.windows).first(where: { $0.isKeyWindow }) { return window }
@@ -189,7 +223,6 @@ final class CallMediaPeerTests: XCTestCase {
 
     @MainActor private func exchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool = false) async throws {
         let window = try await hostWindow()
-        let peer = try CallFixtureSocket()
         var pending = [String](), failed = false, status = "waiting"
         let browser = try CallBrowser(microphone: false, camera: false, authorized: { true }) { kind, value in
             switch kind {
@@ -206,9 +239,18 @@ final class CallMediaPeerTests: XCTestCase {
             browser.view.evaluateJavaScript("window.vxDisposeSample?.()", completionHandler: nil)
             browser.stop()
         }
-        try await browser.waitUntilReady(preview: false)
+        do {
+            try await browser.waitUntilReady(preview: false)
+        } catch {
+            let summary = await readiness(browser)
+            XCTFail("Protected WebKit startup failed. " + summary)
+            return
+        }
         let installed = try await browser.view.evaluateJavaScript(Self.generator)
-        XCTAssertEqual(installed as? Bool, true)
+        guard installed as? Bool == true else { XCTFail("Generated media setup failed"); return }
+        // Opening the loopback peer earlier needlessly burns its idle budget
+        // while WebKit starts on slower runners.
+        let peer = try CallFixtureSocket()
         // The Android process constructs or validates an actual invitation.
         // The in-process Swift endpoint sends and receives sealed SDP only.
         let room = "!test:example.test", android = "@android:example.test", ios = "@iphone:example.test"

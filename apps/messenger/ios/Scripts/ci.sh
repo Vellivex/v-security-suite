@@ -21,7 +21,14 @@ case "$phase" in
     *) echo "Unknown validation phase" >&2; exit 2 ;;
 esac
 export CHROME_EXECUTABLE="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-if [[ -n "${JAVA_HOME_17_arm64:-}" ]]; then export JAVA_HOME="$JAVA_HOME_17_arm64"; export PATH="$JAVA_HOME/bin:$PATH"; fi
+if [[ "$phase" == peers || "$phase" == test ]]; then
+    # The pinned Android client includes Java class version 65.
+    JAVA_HOME=${JAVA_HOME_21_X64:-${JAVA_HOME_21_arm64:-${JAVA_HOME_21_ARM64:-}}}
+    if [[ -z "$JAVA_HOME" ]]; then JAVA_HOME=$(/usr/libexec/java_home -v 21); fi
+    export JAVA_HOME
+    export PATH="$JAVA_HOME/bin:$PATH"
+    java -version
+fi
 pids=()
 cleanup() {
     if [[ "${#pids[@]}" -eq 0 ]]; then return; fi
@@ -31,7 +38,12 @@ cleanup() {
 trap cleanup EXIT
 prepare_matrix() {
     local py
-    py=$(command -v python3.12 || find "${RUNNER_TOOL_CACHE:-/Users/runner/hostedtoolcache}/Python" -path '*/3.12.*/arm64/bin/python3.12' | head -1)
+    py=$(command -v python3.12 || true)
+    if [[ -z "$py" ]]; then
+        for candidate in "${RUNNER_TOOL_CACHE:-/Users/runner/hostedtoolcache}/Python"/3.12.*/{x64,arm64}/bin/python3.12; do
+            if [[ -x "$candidate" ]]; then py=$candidate; break; fi
+        done
+    fi
     if [[ -z "$py" ]]; then py=$(command -v python3.13); fi
     "$py" -m venv build/fixture-venv
     build/fixture-venv/bin/python -m pip install --disable-pip-version-check 'matrix-synapse==1.165.0'
@@ -52,7 +64,8 @@ if [[ "$phase" == peers ]]; then
     npm_pid=$!
     pids+=("$npm_pid")
     wait "$interop" || result=1
-    tail -16 build/interop.log
+    grep -E 'UnsupportedClassVersion|Exception in thread|Java [0-9]+ required|UnsatisfiedLinkError|^PASS |^Verifying ' build/interop.log | cut -c1-280 || true
+    tail -22 build/interop.log | cut -c1-350
     wait "$npm_pid" || result=1
     tail -5 build/playwright.log
     wait "$installer" || { tail -30 build/synapse-install.log | cut -c1-400; result=1; }
