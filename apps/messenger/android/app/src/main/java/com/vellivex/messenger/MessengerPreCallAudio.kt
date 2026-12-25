@@ -25,8 +25,13 @@ internal suspend fun recordCallSample(pcm: ShortArray) = withContext(Dispatchers
     val format = AudioFormat.ENCODING_PCM_16BIT
     val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, channel, format)
     check(minimum > 0)
-    val input = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
-        channel, format, maxOf(minimum, SAMPLE_RATE))
+    val input = AudioRecord.Builder()
+        .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        .setAudioFormat(AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
+            .setEncoding(format).setChannelMask(channel).build())
+        .setBufferSizeInBytes(maxOf(minimum, SAMPLE_RATE))
+        .apply { if (android.os.Build.VERSION.SDK_INT >= 30) setPrivacySensitive(true) }
+        .build()
     try {
         check(input.state == AudioRecord.STATE_INITIALIZED)
         ensureActive()

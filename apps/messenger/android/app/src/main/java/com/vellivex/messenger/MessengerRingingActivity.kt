@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -24,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -45,11 +47,14 @@ class MessengerRingingActivity : ComponentActivity() {
     private var group by mutableStateOf(false)
     private var video by mutableStateOf(false)
     private var answering by mutableStateOf(false)
+    private var privacy by mutableStateOf<DirectCallPrivacy?>(null)
+    private var alwaysRelay by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.protectVellivexContent()
+        app.screenGuard.attach(this)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         if (!bindCall(intent)) return
         if (Build.VERSION.SDK_INT >= 27) {
@@ -60,15 +65,25 @@ class MessengerRingingActivity : ComponentActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
         }
         setContent {
+            if (app.screenGuard.blocked) {
+                LaunchedEffect(Unit) { finish() }
+                return@setContent
+            }
             VxTheme {
                 Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(VxRaised, VxInk)))
-                    .verticalScroll(rememberScrollState()).padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically),
+                    .safeDrawingPadding().padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
                     val mode = if (video) "video" else "voice"
-                    VxPinMark(false)
-                    Text(if (group) "Incoming group $mode call" else "Incoming Vellivex $mode call",
-                        textAlign = TextAlign.Center, color = VxWhite, style = MaterialTheme.typography.headlineMedium)
+                    // Keep Answer and Decline in reach in landscape and with large text.
+                    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
+                        Text(if (group) "Incoming group $mode call" else "Incoming Vellivex $mode call",
+                            textAlign = TextAlign.Center, color = VxWhite, style = MaterialTheme.typography.headlineMedium)
+                        privacy?.let { CallPrivacyControl(it, alwaysRelay, locked = true) }
+                        VxPinMark(false)
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         OutlinedButton(onClick = ::decline, enabled = !answering,
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = VxCoral),
@@ -95,7 +110,8 @@ class MessengerRingingActivity : ComponentActivity() {
         }
     }
 
-    private data class Ring(val video: Boolean, val expiresAt: Long, val group: Boolean)
+    private data class Ring(val video: Boolean, val expiresAt: Long, val group: Boolean,
+        val privacy: DirectCallPrivacy? = null)
 
     private fun liveCall(intent: Intent): Ring? {
         if (app.emergency.lock.quietUntilPin || app.emergency.phase().blocksMessenger || !app.alertPreferences.enabled.value ||
@@ -108,7 +124,7 @@ class MessengerRingingActivity : ComponentActivity() {
             it.callId == id && app.calls.current == null && !app.calls.groupCallActive &&
                 state.allowsRinging(it, System.currentTimeMillis()) && state.permitsIncomingAnswer(it) &&
                 !app.alertPreferences.isMuted(self, it.roomId)
-        }?.let { Ring(it.video, it.expiresAt, false) }
+        }?.let { Ring(it.video, it.expiresAt, false, app.calls.privacy.forInvite(it, app.alertPreferences.relayOnly)) }
 
         val groupId = MessengerGroupCallNotifications.ringingCallId(intent) ?: return null
         if (direct != null || app.calls.current != null || app.calls.groupCallActive) return null
@@ -130,13 +146,18 @@ class MessengerRingingActivity : ComponentActivity() {
         }
         group = call.group
         video = call.video
+        privacy = call.privacy
+        alwaysRelay = app.alertPreferences.relayOnly
         answering = false
         reviewOnResume = call.group && MessengerGroupCallNotifications.requestsReview(intent)
         watch = lifecycleScope.launch {
             combine(app.repository.incomingCall, app.repository.incomingGroupCall, app.repository.state,
                 app.alertPreferences.alertRevision, app.alertPreferences.enabled) { _, _, _, _, _ ->
                 liveCall(intent) != null
-            }.collect { if (!it) finish() }
+            }.collect {
+                if (!it) finish()
+                else alwaysRelay = app.alertPreferences.relayOnly
+            }
         }
         timeout = lifecycleScope.launch {
             delay((call.expiresAt - System.currentTimeMillis()).coerceAtLeast(0))
@@ -146,12 +167,20 @@ class MessengerRingingActivity : ComponentActivity() {
     }
 
     private fun answer() {
+        if (app.screenGuard.blocked) {
+            finish()
+            return
+        }
         if (answering || isFinishing || isDestroyed) return
         val request = intent
         if (liveCall(request) == null) { finish(); return }
         answering = true
         fun openMessenger() {
             if (isFinishing || isDestroyed || intent !== request) return
+            if (app.screenGuard.blocked) {
+                finish()
+                return
+            }
             val alert = liveCall(request)
             if (alert != null) {
                 val next = if (alert.group) MessengerGroupCallNotifications.reviewFromRinging(this, request)

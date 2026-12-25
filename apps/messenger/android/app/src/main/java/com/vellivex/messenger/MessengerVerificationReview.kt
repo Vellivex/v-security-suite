@@ -90,6 +90,6 @@ internal fun MessengerState.contactChecks(owner: String): List<MessengerRoom> {
     return rooms.filter {
         it.membership == MessengerMembership.Joined && !it.isGroup && !it.selfNotes && !it.archived &&
             it.encrypted && it.peerId != null && it.peerId != owner
-    }.distinctBy { it.id }.sortedWith(compareByDescending<MessengerRoom> { it.contactWarning() }
-        .thenBy { it.peerVerified }.thenBy { it.peerId })
+    }.sortedWith(compareByDescending<MessengerRoom> { it.contactWarning() }
+        .thenBy { it.contactReviewStatus() }.thenBy { it.peerId }).distinctBy { it.id }
 }

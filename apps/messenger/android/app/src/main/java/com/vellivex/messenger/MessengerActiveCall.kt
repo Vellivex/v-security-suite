@@ -104,6 +104,7 @@ internal class RelayRouteMemory<T : Any> {
 
 internal class MessengerActiveCalls(private val app: MessengerApplication) {
     val relayRoutes = RelayRouteMemory<Network>()
+    val privacy = DirectCallChoices()
     fun defaultNetwork(): Network? = try {
         app.getSystemService(ConnectivityManager::class.java)?.activeNetwork
     } catch (_: RuntimeException) { null }
@@ -115,7 +116,7 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
         private set
 
     @MainThread fun claimGroupCall(): Boolean {
-        if (current != null || groupCallActive || app.emergency.phase().blocksMessenger) return false
+        if (current != null || groupCallActive || app.screenGuard.blocked || app.emergency.phase().blocksMessenger) return false
         groupCallActive = true
         return true
     }
@@ -124,12 +125,13 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
 
     @MainThread fun start(request: AcceptedCall, self: String) {
         val invite = request.invite
-        if (current != null || groupCallActive || app.emergency.phase().blocksMessenger ||
+        if (current != null || groupCallActive || app.screenGuard.blocked || app.emergency.phase().blocksMessenger ||
             app.repository.state.value.userId != self || self !in listOf(invite.caller, invite.callee) ||
             !invite.isCurrent(invite.roomId, invite.caller, invite.callee) || !callScreenUnlocked(app) ||
             (request.withoutCamera && invite.callee != self) ||
             request.permissions().any { ContextCompat.checkSelfPermission(app, it) != PackageManager.PERMISSION_GRANTED }) return
-        val call = MessengerActiveCall(app, invite, self, request.allowStun && !app.alertPreferences.relayOnly,
+        val route = request.route.constrain(app.alertPreferences.relayOnly || privacy.requiresRelay(invite))
+        val call = MessengerActiveCall(app, invite, self, route,
             request.withoutCamera, request.media, request.mediaBaseline, ::finished)
         result = null
         current = call
@@ -235,11 +237,12 @@ internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean, route: 
 }
 
 internal class MessengerActiveCall(private val app: MessengerApplication, val invite: MessengerCallInvite,
-    val self: String, internal val allowStun: Boolean, val withoutCamera: Boolean,
+    val self: String, private val networkRoute: DirectCallRoute, val withoutCamera: Boolean,
     private val reviewedMedia: CallMediaChoice?, private val mediaBaseline: CallMediaChoice?,
     private val finished: (MessengerActiveCall, String) -> Unit) {
     val ticket = UUID.randomUUID().toString()
-    val relayOnly = app.alertPreferences.relayOnly
+    val relayOnly = networkRoute.relayOnly
+    internal val allowStun = networkRoute.allowStun
     private val reduceVideo = invite.video && app.alertPreferences.reduceCallVideo
     private val caller = invite.caller == self
     val peer = if (caller) invite.callee else invite.caller
@@ -561,10 +564,17 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             }
             retryingService = false
         }
+        fun startupBlocked(): String? = when {
+            app.screenGuard.blocked -> "Calling stopped while your screen was shared."
+            !relayOnly && (app.alertPreferences.relayOnly || app.calls.privacy.requiresRelay(invite)) ->
+                "Call privacy changed. Start again to use relay only."
+            else -> null
+        }
         try {
             awaitSync()
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
                 repository.checkCallPeer(invite.roomId, peer, refreshSavedCode = true))
+            startupBlocked()?.let { return finish(it) }
             step = CallStep.StartMedia
             val checked = checkedStartMedia()
             val settingsChanged = "Check your voice and camera settings and Hardened access before trying again."
@@ -579,10 +589,11 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             browser.prepare(app)
             withTimeout(10_000) { browser.ready.await() }
             val mediaRelay = if (allowStun || relayOnly) withContext(Dispatchers.IO) { relay.mediaRelay() } else null
-            if (relayOnly && mediaRelay == null) {
+            if (!networkRoute.canStart(mediaRelay != null)) {
                 finish(directCallRouteHelp(relayOnly, allowStun))
                 return
             }
+            startupBlocked()?.let { return finish(it) }
             if (caller) {
                 // The relay exists before publishing the invitation; a missing service can't ring a contact.
                 if (!canAnswer()) return expired()
@@ -591,6 +602,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                 withContext(Dispatchers.IO) { relay.create(invite) }
                 step = CallStep.Invite
                 if (!canAnswer()) return expired()
+                startupBlocked()?.let { return finish(it) }
                 check(repository.sendCallInvite(invite.roomId, invite))
                 progress = DirectCallStage.Waiting
             } else {
@@ -601,6 +613,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             if (checkedStartMedia()?.first != startup) return finish(settingsChanged)
             if (relayOnly) initialRelayNetwork = app.calls.defaultNetwork()
             val preferTcp = relayOnly && app.calls.relayRoutes.preferTcp(initialRelayNetwork, SystemClock.elapsedRealtime())
+            startupBlocked()?.let { return finish(it) }
             browser.start(caller, allowStun && !relayOnly, invite, mediaRelay, relayOnly, preferTcp, reduceVideo, voice, cameraMasked)
             if (!caller) {
                 val accept = withTimeout(8000) { browser.outgoing.receive() }
@@ -638,6 +651,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     repository.state.value.connection != MessengerConnection.Synced)
             }
             suspend fun sendDescription(value: String) {
+                startupBlocked()?.let { return finish(it) }
                 val state = repository.state.value
                 val now = SystemClock.elapsedRealtime()
                 check(!completed && now - started <= 3_600_000L && !continuity.timedOut(started, answered, now))
@@ -721,6 +735,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     val type = JSONObject(plain).getString("type")
                     require(if (caller) type == "accept" || type == "answer" else type == "offer")
                     if (!captureApproved && (type == "accept" || type == "offer")) {
+                        startupBlocked()?.let { return finish(it) }
                         if (checkedStartMedia()?.first != startup) return finish(settingsChanged)
                         captureApproved = true
                     }

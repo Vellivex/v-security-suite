@@ -159,7 +159,7 @@ private fun postOffice(context: Context) {
         .setContentTitle("Vellivex reminder")
         .setContentText("Open Vellivex Life to check what’s due.")
         .setContentIntent(open)
-        .setVisibility(Notification.VISIBILITY_SECRET)
+        .privateLifeAlert()
         .setAutoCancel(true)
         .setTimeoutAfter(TimeUnit.HOURS.toMillis(24))
         .build()

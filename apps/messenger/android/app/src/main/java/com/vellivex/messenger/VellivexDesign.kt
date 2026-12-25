@@ -37,6 +37,8 @@ import java.util.Locale
 /** Keep ordinary screen capture, content collection and untrusted overlays off Messenger.
  * Accessibility remains available. The device owner still needs to trust enabled services. */
 internal fun android.view.Window.protectVellivexContent() {
+    addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    decorView.filterTouchesWhenObscured = true
     if (android.os.Build.VERSION.SDK_INT >= 31) setHideOverlayWindows(true)
     if (android.os.Build.VERSION.SDK_INT >= 30) {
         decorView.importantForContentCapture = android.view.View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS

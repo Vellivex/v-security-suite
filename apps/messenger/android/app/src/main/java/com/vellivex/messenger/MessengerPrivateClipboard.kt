@@ -17,10 +17,11 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.AnnotatedString
 import java.util.UUID
 
-internal const val PRIVATE_CLIP_MARKER = "com.vellivex.messenger.recovery_clip"
+internal const val PRIVATE_CLIP_MARKER = "com.vellivex.messenger.private_clip"
 internal const val PRIVATE_CLIP_SENSITIVE = "android.content.extra.IS_SENSITIVE"
 internal const val PRIVATE_CLIP_LIFETIME = 30_000L
 
@@ -31,25 +32,40 @@ internal data class PrivateClipTicket(val id: String, val due: Long) {
 /** Tracks a per-copy nonce, never the copied text. Background clipboard access may be refused. */
 internal object MessengerPrivateClipboard {
     private var owned: PrivateClipTicket? = null
+    private var expiry: Runnable? = null
     private val handler by lazy { Handler(Looper.getMainLooper()) }
 
     fun copyRecovery(context: Context, key: String): Boolean =
-        write(context, ClipData.newPlainText("Messenger recovery key", key))
+        write(context, ClipData.newPlainText("Messenger", key))
 
     @Synchronized
     fun write(context: Context, clip: ClipData): Boolean {
         val app = context.applicationContext
-        val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return false
-        val ticket = PrivateClipTicket(UUID.randomUUID().toString(), SystemClock.elapsedRealtime() + PRIVATE_CLIP_LIFETIME)
+        val guard = (app as? MessengerApplication)?.screenGuard
+        if (guard?.blocked == true || clip.itemCount != 1) return false
         return try {
-            val extras = clip.description.extras?.let { PersistableBundle(it) } ?: PersistableBundle()
-            extras.putBoolean(PRIVATE_CLIP_SENSITIVE, true)
-            extras.putString(PRIVATE_CLIP_MARKER, ticket.id)
-            clip.description.extras = extras
-            clipboard.setPrimaryClip(clip)
+            val clipboard = app.getSystemService(ClipboardManager::class.java) ?: return false
+            val item = clip.getItemAt(0)
+            if (item.intent != null || item.uri != null) return false
+            // Only copy the selected text. Discard labels, links in style spans,
+            // HTML alternatives and application-supplied description extras.
+            val text = item.text?.toString() ?: return false
+            val payload = ClipData.newPlainText("Messenger", text)
+            val ticket = PrivateClipTicket(UUID.randomUUID().toString(), SystemClock.elapsedRealtime() + PRIVATE_CLIP_LIFETIME)
+            payload.description.extras = PersistableBundle().apply {
+                putBoolean(PRIVATE_CLIP_SENSITIVE, true)
+                putString(PRIVATE_CLIP_MARKER, ticket.id)
+            }
+            clipboard.setPrimaryClip(payload)
             owned = ticket
-            // Do not retain a clip, a window or an Activity while the timer runs.
-            handler.postDelayed({ clearIfDue(app) }, PRIVATE_CLIP_LIFETIME)
+            // Keep only a single timer. Never retain the text, an Activity or a window.
+            expiry?.let { handler.removeCallbacks(it) }
+            val task = Runnable { clearIfDue(app) }
+            expiry = task
+            if (guard?.blocked == true || !handler.postDelayed(task, PRIVATE_CLIP_LIFETIME)) {
+                clearOwned(app)
+                return false
+            }
             true
         } catch (_: Exception) { false }
     }
@@ -73,17 +89,26 @@ internal object MessengerPrivateClipboard {
             if (ticket.matches(description.extras?.getString(PRIVATE_CLIP_MARKER), now)) {
                 if (Build.VERSION.SDK_INT >= 28) clipboard.clearPrimaryClip()
                 else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                // Some devices silently ignore a clear. Keep a retry if the
+                // same marker is still present. Never inspect clipboard text.
+                if (ticket.matches(clipboard.primaryClipDescription?.extras?.getString(PRIVATE_CLIP_MARKER), now)) return
             }
-            if (owned == ticket) owned = null
+            if (owned == ticket) {
+                owned = null
+                expiry?.let { handler.removeCallbacks(it) }
+                expiry = null
+            }
         } catch (_: Exception) { /* Retry on focus if Android denied access. */ }
     }
 }
 
-/** Dialogs get separate Android composition roots. Install just the write interceptors here.
- * Focus changes and expiry retries belong to the Activity, outside transient dialog content. */
+/** Dialogs have separate composition roots. Retry on each focused root, including
+ * returning to an open dialog while the Activity itself remains unfocused. */
 @Composable
 internal fun privateClipboardValues(): Array<ProvidedValue<*>> {
     val context = LocalContext.current.applicationContext
+    val focused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(context, focused) { if (focused) MessengerPrivateClipboard.clearIfDue(context) }
     val platform = LocalClipboard.current
     val legacy = LocalClipboardManager.current
     fun write(entry: ClipEntry?) {

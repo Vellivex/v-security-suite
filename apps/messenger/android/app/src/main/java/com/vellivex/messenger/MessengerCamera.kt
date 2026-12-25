@@ -214,7 +214,10 @@ private class ChatCamera(
             recorder = capture
             active.unlock()
             capture.setCamera(active)
-            if (withSound) capture.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            if (withSound) {
+                capture.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+                if (Build.VERSION.SDK_INT >= 30) capture.setPrivacySensitive(true)
+            }
             capture.setVideoSource(MediaRecorder.VideoSource.CAMERA)
             capture.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             capture.setVideoSize(size.width, size.height)

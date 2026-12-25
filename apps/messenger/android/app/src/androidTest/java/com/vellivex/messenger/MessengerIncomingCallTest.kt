@@ -20,6 +20,9 @@ import android.widget.FrameLayout
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -30,7 +33,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
-import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.core.view.ViewCompat
@@ -175,22 +178,31 @@ class MessengerIncomingCallTest {
                     try {
                         withContext(Dispatchers.Main) { engine.start(true, false, invite) }
                         awaitText(if (video) "Incoming video call" else "Incoming voice call")
+                        mark("incoming call card displayed")
                         assertNull("Ringing must not open the sending chat", pair.recipient.state.value.selectedRoomId)
-                        compose.onNodeWithTag("pre_call_setup").performScrollTo().performClick()
+                        openPreview()
                         compose.onNodeWithTag("pre_call_record").assertExists()
                         if (video) compose.onNodeWithTag("pre_call_camera").assertExists()
                         else compose.onNodeWithTag("pre_call_camera").assertDoesNotExist()
                         assertNull("Previewing the controls cannot answer", app.calls.current)
                         assertEquals(invite, pair.recipient.incomingCall.value)
                         compose.onNodeWithTag("pre_call_apply").performClick()
+                        compose.waitUntil(8_000) {
+                            compose.onAllNodes(hasTestTag("pre_call_editor")).fetchSemanticsNodes().isEmpty()
+                        }
                         assertNull("Applying preferences cannot answer", app.calls.current)
-                        compose.onNodeWithTag("incoming_call_answer").performClick()
+                        mark("preview closed without accepting")
+                        compose.onNodeWithTag("incoming_call_answer").assertIsDisplayed().assertIsEnabled().performClick()
+                        if (video) compose.waitUntil(8_000) { app.calls.current?.invite == invite }
+                        mark("answer tapped")
                         if (promptForMicrophone) {
                             allowMicrophone()
                             assertEquals(PackageManager.PERMISSION_GRANTED, context.checkSelfPermission(Manifest.permission.RECORD_AUDIO))
                         }
                         awaitText("End call")
+                        mark("active call displayed")
                         val receivingWeb = observeRecipient(peerWeb)
+                        mark("recipient WebRTC page ready")
                         var lastReceiver = "{}"
                         // The broker queues the recipient's consent before the sender can issue an offer.
                         var last = 0
@@ -226,6 +238,7 @@ class MessengerIncomingCallTest {
                                     // A single caller-led restart requires its own authenticated answer.
                                     assertEquals(sentOfferCount > 0, JSONObject(message).optBoolean("restart"))
                                     sentOfferCount += 1
+                                    mark("offer ready")
                                     assertTrue(sentOfferCount <= 2)
                                     receivedAnswer = false
                                     withContext(Dispatchers.IO) { pair.relay.send(invite.callId, cipher.seal(message)) }
@@ -251,8 +264,8 @@ class MessengerIncomingCallTest {
                                     assertEquals(last + 1, event.getInt("seq"))
                                     val message = cipher.open(event.getString("data"))
                                     when (JSONObject(message).getString("type")) {
-                                        "accept" -> { assertFalse(accepted); accepted = true }
-                                        "answer" -> { assertTrue(accepted && sentOffer); receivedAnswer = true }
+                                        "accept" -> { assertFalse(accepted); accepted = true; mark("accept received") }
+                                        "answer" -> { assertTrue(accepted && sentOffer); receivedAnswer = true; mark("answer received") }
                                         else -> error("Unexpected signaling message")
                                     }
                                     withContext(Dispatchers.Main) { engine.receive(message) }
@@ -346,20 +359,49 @@ class MessengerIncomingCallTest {
         context.getSystemService(NotificationManager::class.java).activeNotifications
             .firstOrNull { it.id == MessengerActiveCallService.ID }?.notification
 
+    private fun previewControl(tag: String): SemanticsNodeInteraction {
+        // ScrollBy runs on the controlled Compose dispatcher. Give each scroll a
+        // frame and a finite number of attempts, even with a clipped video card.
+        val target = compose.onNodeWithTag(tag)
+        repeat(7) { attempt ->
+            val node = target.fetchSemanticsNode()
+            if (node.size.height > 0 && node.boundsInRoot.height >= node.size.height - 1f) {
+                mark("$tag displayed after $attempt scrolls")
+                return target.assertIsDisplayed()
+            }
+            if (attempt == 6) throw AssertionError("$tag still clipped after six scrolls")
+            val panel = compose.onNode(hasScrollAction() and hasAnyDescendant(hasTestTag(tag)))
+            val box = panel.fetchSemanticsNode().boundsInRoot
+            assertTrue("Call review panel needs visible space", box.height > 0f)
+            val delta = node.positionInRoot.y + node.size.height / 2f - box.center.y
+            panel.performSemanticsAction(SemanticsActions.ScrollBy) { scroll -> scroll(0f, delta) }
+            compose.mainClock.advanceTimeBy(700)
+            compose.waitForIdle()
+        }
+        throw AssertionError("Preview control unavailable")
+    }
+
+    private fun openPreview() {
+        compose.onNodeWithTag("direct_call_privacy").assertExists()
+        previewControl("pre_call_setup").assertIsEnabled().performClick()
+        compose.onNodeWithTag("pre_call_editor").assertIsDisplayed()
+        mark("preview editor displayed")
+    }
+
     private fun previewBeforeDialling(pair: CallPair, video: Boolean) {
-        compose.onNodeWithTag("pre_call_setup").performScrollTo().performClick()
+        openPreview()
         if (video) {
-            compose.onNodeWithTag("pre_call_camera").performScrollTo().performClick()
+            previewControl("pre_call_camera").performClick()
             compose.waitUntil(15_000) {
                 compose.onAllNodes(hasTestTag("pre_call_frame")).fetchSemanticsNodes().size == 1
             }
-            compose.onNodeWithTag("pre_call_frame").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithTag("pre_call_camera").performScrollTo().performClick()
+            previewControl("pre_call_frame").assertIsDisplayed()
+            previewControl("pre_call_camera").performClick()
             compose.onNodeWithTag("pre_call_frame").assertDoesNotExist()
         } else {
-            compose.onNodeWithTag("pre_call_record").performScrollTo().performClick()
+            previewControl("pre_call_record").performClick()
             awaitText("Play sample")
-            compose.onNodeWithTag("pre_call_play").performScrollTo().performClick()
+            previewControl("pre_call_play").performClick()
             awaitText("Playing your sample…")
             awaitText("Play sample")
             compose.onNodeWithText("Couldn’t preview this voice. No call was started.").assertDoesNotExist()

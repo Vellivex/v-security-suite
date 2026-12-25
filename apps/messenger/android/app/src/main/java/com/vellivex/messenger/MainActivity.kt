@@ -104,12 +104,25 @@ class MessengerApplication : Application() {
     val repository by lazy { MatrixRepository(this) }
     internal val emergency by lazy { MessengerEmergencyCoordinator(this) }
     internal val calls by lazy { MessengerActiveCalls(this) }
+    internal val screenGuard by lazy {
+        MessengerScreenGuard {
+            calls.end()
+            calls.recents.clear()
+            runCatching { MessengerPrivateClipboard.clearOwned(this) }
+            runCatching { alertPreferences.hideShownPreviewForAppLock() }
+        }
+    }
     internal val alertPreferences by lazy { MessengerAlertPreferences(this) }
 
     override fun onCreate() {
         super.onCreate()
         // The isolated PDF renderer must not initialise account, call or erasure services.
         if (android.os.Build.VERSION.SDK_INT >= 28 && android.os.Process.isIsolated()) return
+        // Set the process policy before a player, WebView or call can start playback.
+        if (Build.VERSION.SDK_INT >= 29) runCatching {
+            getSystemService(android.media.AudioManager::class.java)
+                ?.setAllowedCapturePolicy(android.media.AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+        }
         scheduleRetiredHardenedCleanup(this)
         clearMessengerVoiceDrafts(this)
         runCatching { clearInterruptedHistoryChecks(java.io.File(noBackupFilesDir, "messenger/default")) }
@@ -259,6 +272,7 @@ class MessengerViewModel(application: Application) : AndroidViewModel(applicatio
 class MainActivity : FragmentActivity() {
     private val coordinator get() = (application as MessengerApplication).emergency
     private val appLock get() = coordinator.lock
+    private val screenGuard get() = (application as MessengerApplication).screenGuard
     private var erasurePhase by mutableStateOf(ErasurePhase.Unavailable)
     private var erasureMessage by mutableStateOf<String?>(null)
     private var clearedForErasure = false
@@ -325,6 +339,7 @@ class MainActivity : FragmentActivity() {
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                runCatching { MessengerPrivateClipboard.clearOwned(this@MainActivity) }
                 (application as MessengerApplication).calls.leaveScreen()
                 activeTextDrafts?.clear()
                 lockWhenAway("The phone screen turned off.")
@@ -332,8 +347,19 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun coverChat() {
-        if (!appLock.enabled || locked || privacyCover != null) return
+    private fun coverForRecording() {
+        // Cover the current view immediately. The next composition removes all
+        // chat, PIN, dialog and call content, including all their input handlers.
+        if (resumed) coverChat(force = true)
+        callGesture.id = null
+        callGesture.link = null
+        invitedContact = null
+        activeTextDrafts?.clear()
+        lockWhenAway("Messenger was visible in a recording.")
+    }
+
+    private fun coverChat(force: Boolean = false) {
+        if (privacyCover != null || (!force && (!appLock.enabled || locked))) return
         val content = findViewById<ViewGroup>(android.R.id.content) ?: return
         originalAccessibility = content.importantForAccessibility
         content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -371,7 +397,7 @@ class MainActivity : FragmentActivity() {
 
     private fun unlock(generation: Long) {
         readErasurePhase()
-        if (erasurePhase.blocksMessenger || generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed || appLock.quietUntilPin) return
+        if (screenGuard.blocked || erasurePhase.blocksMessenger || generation != gateGeneration || !locked || !resumed || isFinishing || isDestroyed || appLock.quietUntilPin) return
         if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
             getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) return
         val app = application as MessengerApplication
@@ -394,6 +420,10 @@ class MainActivity : FragmentActivity() {
     private var invitedContact by mutableStateOf<String?>(null)
 
     private fun receiveInvitation(intent: Intent) {
+        if (screenGuard.blocked) {
+            setIntent(Intent(Intent.ACTION_MAIN).setClass(this, MainActivity::class.java))
+            return
+        }
         if (erasurePhase.blocksMessenger) return
         if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) pickerState.shares.offer(this, intent)
@@ -428,7 +458,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (coordinator.phase().blocksMessenger) {
+        if (screenGuard.blocked || coordinator.phase().blocksMessenger) {
             // No draft, invitation or navigation state belongs on the erased screen.
             outState.clear()
         } else invitedContact?.takeUnless { ContactInvite.parse(it) != null || parseGroupLink(it) != null }
@@ -448,7 +478,7 @@ class MainActivity : FragmentActivity() {
             recheckOnReturn = false
         }
         resumed = true
-        MessengerBackgroundSyncService.setAppVisible(!erasurePhase.blocksMessenger && !locked)
+        MessengerBackgroundSyncService.setAppVisible(!screenGuard.blocked && !erasurePhase.blocksMessenger && !locked)
     }
 
     // Check the durable record at security boundaries as well as when workers publish a phase change.
@@ -555,7 +585,8 @@ class MainActivity : FragmentActivity() {
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF),
             ContextCompat.RECEIVER_NOT_EXPORTED)
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        if (savedInstanceState != null && !erasurePhase.blocksMessenger) invitedContact = savedInstanceState.getString("invitedContact")
+        screenGuard.attach(this, ::coverForRecording)
+        if (savedInstanceState != null && !erasurePhase.blocksMessenger && !screenGuard.blocked) invitedContact = savedInstanceState.getString("invitedContact")
         if (savedInstanceState == null || intent.action !in setOf(Intent.ACTION_VIEW, Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE))
             receiveInvitation(intent)
         enableEdgeToEdge(
@@ -577,7 +608,15 @@ class MainActivity : FragmentActivity() {
                 LaunchedEffect(silenceRevision) {
                     if (!locked && appLock.quietUntilPin) lockWhenAway()
                 }
-                if (erasurePhase.blocksMessenger) {
+                if (screenGuard.blocked) {
+                    ScreenRecordingCover(screenGuard.watch.status) {
+                        if (screenGuard.watch.requestReturn(resumed && hasWindowFocus() && !isFinishing && !isDestroyed)) {
+                            readErasurePhase()
+                            lockWhenAway("Messenger was visible in a recording.")
+                            MessengerBackgroundSyncService.setAppVisible(!locked && !erasurePhase.blocksMessenger)
+                        }
+                    }
+                } else if (erasurePhase.blocksMessenger) {
                     MessengerEmergencyStatusScreen(erasurePhase, onRetry = ::retryErasure,
                         onUninstall = { offerUninstall(automatic = false) }, message = erasureMessage,
                         onFinish = if (erasurePhase == ErasurePhase.Completed && coordinator.ticket.isVoluntaryClosure()) ({

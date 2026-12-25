@@ -76,7 +76,10 @@ class MessengerBackgroundSyncService : Service() {
     private val deviceState = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> redactPostedPreview()
+                Intent.ACTION_SCREEN_OFF -> {
+                    MessengerPrivateClipboard.clearOwned(context)
+                    redactPostedPreview()
+                }
                 Intent.ACTION_SCREEN_ON -> reconnect.check()
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED ->
                     if (getSystemService(PowerManager::class.java)?.isDeviceIdleMode == false)
@@ -355,13 +358,15 @@ class MessengerBackgroundSyncService : Service() {
             .setContentText(status)
             .setContentIntent(openAppIntent(this, SYNC_STATUS_NOTIFICATION_ID))
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setLocalOnly(true)
+            .setAllowSystemGeneratedContextualActions(false)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setSilent(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setOngoing(true)
-            .addAction(0, "Stop", stop)
+            .addAction(NotificationCompat.Action.Builder(0, "Stop", stop).setAuthenticationRequired(true).build())
             .build()
     }
 
@@ -372,6 +377,7 @@ class MessengerBackgroundSyncService : Service() {
         MessengerQuickReply.invalidate()
         lastAccount = null
         lastRoom = null
+        previewRoom = null
     }
 
     // Serialize the last privacy check and reply ticket creation with preference
@@ -389,7 +395,8 @@ class MessengerBackgroundSyncService : Service() {
         replyExpiry?.cancel()
         MessengerQuickReply.invalidate()
         // A chat can be hidden after decryption but before the notification is posted.
-        val preview = if (!pending && deadline == null && MessengerQuickReply.unlocked(this) && event.preview != null)
+        val preview = if (!messenger.screenGuard.blocked && !pending && deadline == null &&
+            MessengerQuickReply.unlocked(this) && event.preview != null)
             messenger.alertPreferences.previewForVerifiedText(event.account, event.roomId, event.preview,
                 messenger.emergency.lock.enabled) else null
         val reply = event.reply?.takeIf { target ->
@@ -400,19 +407,27 @@ class MessengerBackgroundSyncService : Service() {
         }
         lastAccount = event.account
         lastRoom = event.roomId
-        previewRoom = event.roomId.takeIf { preview != null }
-        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, preview, reply = reply, timedFor = timeout))
-        if (reply != null) replyExpiry = scope.launch {
-            val remaining = reply.sentAt + QUICK_REPLY_LIFETIME - System.currentTimeMillis()
-            kotlinx.coroutines.delay(remaining.coerceIn(1L, QUICK_REPLY_LIFETIME))
+        val notification = incomingNotification(this, preview, reply = reply, timedFor = timeout, sentAt = event.timestamp)
+        val hasPreview = notification.visibility == Notification.VISIBILITY_SECRET
+        previewRoom = event.roomId.takeIf { hasPreview }
+        postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, notification)
+        val expiry = notification.timeoutAfter
+        if (hasPreview && reply != null) replyExpiry = scope.launch {
+            kotlinx.coroutines.delay(expiry)
             if (MessengerQuickReply.target() === reply) redactPostedPreview()
         }
     }
 
     private fun redactPostedPreview() {
         MessengerQuickReply.invalidate()
+        val mayBeQueued = previewRoom != null
+        previewRoom = null
         val previous = notifications.activeNotifications.firstOrNull { it.id == INCOMING_MESSAGE_NOTIFICATION_ID }
-        if (previous?.notification?.visibility != Notification.VISIBILITY_SECRET) return
+        if (previous?.notification?.visibility != Notification.VISIBILITY_SECRET) {
+            // A notify() submitted just before screen-off may still be queued.
+            if (mayBeQueued) notifications.cancel(INCOMING_MESSAGE_NOTIFICATION_ID)
+            return
+        }
         postNotification(INCOMING_MESSAGE_NOTIFICATION_ID, incomingNotification(this, null, quietUpdate = true))
     }
 
@@ -492,16 +507,20 @@ class MessengerBackgroundSyncService : Service() {
         }
 
         internal fun incomingNotification(context: Context, preview: String?, quietUpdate: Boolean = false,
-            reply: QuickReplyTarget? = null, timedFor: Long? = null): Notification {
+            reply: QuickReplyTarget? = null, timedFor: Long? = null, sentAt: Long? = reply?.sentAt): Notification {
             // Zero is an unread local timer with no fixed deadline. It still gets
             // a generic, phone-only alert with no reply action.
-            val snippet = preview.takeIf { timedFor == null }
+            val blocked = (context.applicationContext as? MessengerApplication)?.screenGuard?.blocked == true
+            val exposure = messageAlertExposure(preview != null, timedFor, sentAt, System.currentTimeMillis(), blocked)
+            val snippet = preview.takeIf { exposure.showText }
             fun builder(text: String) = NotificationCompat.Builder(context, INCOMING_MESSAGES_CHANNEL)
                 .setSmallIcon(R.drawable.ic_messenger_notification)
                 .setContentTitle("New Vellivex message")
                 .setContentText(text)
                 .setContentIntent(openAppIntent(context, INCOMING_MESSAGE_NOTIFICATION_ID))
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setLocalOnly(true)
+                .setAllowSystemGeneratedContextualActions(false)
                 .setOnlyAlertOnce(quietUpdate)
                 .setAutoCancel(true)
             val generic = "Open Vellivex to view it."
@@ -510,11 +529,9 @@ class MessengerBackgroundSyncService : Service() {
             // broadcast arrives. Replace it with a normal generic alert once the device is locked.
             return builder(snippet ?: generic)
                 .setVisibility(if (snippet == null) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_SECRET)
-                .setLocalOnly(snippet != null || timedFor != null)
-                .setAllowSystemGeneratedContextualActions(false)
                 .apply {
-                    if (timedFor != null && timedFor > 0L) setTimeoutAfter(timedFor)
-                    if (snippet != null && reply != null && !quietUpdate) {
+                    if (exposure.timeoutMillis > 0L) setTimeoutAfter(exposure.timeoutMillis)
+                    if (snippet != null && reply != null && reply.sentAt == sentAt && !quietUpdate) {
                         setContentTitle(reply.label)
                         addAction(MessengerQuickReply.action(context, reply))
                     }

@@ -76,7 +76,7 @@ internal fun MessengerNotificationOptions() {
             }
         }
         Text(if (hold) "Hold to read keeps previews hidden." else if (appLocked) "App Lock keeps message previews hidden." else
-            "Text previews require a screen lock. Android notification history and connected devices may retain shown text.")
+            "Text previews require a screen lock. Messenger asks Android to remove them within five minutes. Notification history and connected devices may retain shown text.")
         MessengerAlertSwitch("Reply from notifications", replies && enabled && !appLocked && !hold, enabled && !appLocked && !hold) { value ->
             scope.launch {
                 val ok = withContext(Dispatchers.IO) { prefs.setQuickReplies(value) }

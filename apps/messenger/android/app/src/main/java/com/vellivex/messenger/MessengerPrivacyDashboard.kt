@@ -10,7 +10,6 @@ import android.provider.Settings
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.LocalActivity
-import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
@@ -22,40 +21,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
-import java.util.function.Consumer
-
-internal enum class RecordingVisibility(val report: String) {
-    Unsupported("Android 15 or newer is needed for recording visibility checks."),
-    Unknown("Android did not return a recording status."),
-    Visible("Android reports Messenger visible in a recording. Stop sharing before opening private content."),
-    NotVisible("Android does not currently report Messenger visible in a recording.")
-}
-
-@RequiresApi(35)
-@Composable
-private fun recordingVisibility(): RecordingVisibility {
-    val context = LocalContext.current
-    var status by remember(context) { mutableStateOf(RecordingVisibility.Unknown) }
-    DisposableEffect(context) {
-        var attached = true
-        val manager = context.getSystemService(WindowManager::class.java)
-        val update = Consumer<Int> { state ->
-            if (attached) status = when (state) {
-                WindowManager.SCREEN_RECORDING_STATE_VISIBLE -> RecordingVisibility.Visible
-                WindowManager.SCREEN_RECORDING_STATE_NOT_VISIBLE -> RecordingVisibility.NotVisible
-                else -> RecordingVisibility.Unknown
-            }
-        }
-        val registered = runCatching {
-            update.accept(requireNotNull(manager).addScreenRecordingCallback(context.mainExecutor, update))
-        }.isSuccess
-        onDispose {
-            attached = false
-            if (registered) runCatching { manager?.removeScreenRecordingCallback(update) }
-        }
-    }
-    return status
-}
 
 private fun accessibilityReport(context: Context): String = runCatching {
     val manager = requireNotNull(context.getSystemService(AccessibilityManager::class.java))
@@ -120,7 +85,7 @@ internal fun MessengerPrivacyDashboard(owner: String, access: Boolean) {
     val secure = remember(activity, revision) {
         activity?.window?.attributes?.flags?.let { it and WindowManager.LayoutParams.FLAG_SECURE != 0 }
     }
-    val visibility = if (Build.VERSION.SDK_INT >= 35) recordingVisibility() else RecordingVisibility.Unsupported
+    val visibility = app?.screenGuard?.watch?.status ?: RecordingVisibility.Unknown
     Text("Screen capture", style = MaterialTheme.typography.titleSmall)
     Text(when (secure) {
         true -> "Messenger has asked Android to block capture of this window."
@@ -128,7 +93,7 @@ internal fun MessengerPrivacyDashboard(owner: String, access: Boolean) {
         null -> "Couldn’t check capture protection."
     }, style = MaterialTheme.typography.bodySmall)
     Text(visibility.report, color = if (visibility == RecordingVisibility.Visible) MaterialTheme.colorScheme.error else VxWhite)
-    Text("These checks run on this phone while this panel is open. They can miss screen sharing, spyware and external cameras. Review services you don’t recognise. Many accessibility tools have legitimate uses.",
+    Text("On Android 15 and later, Messenger hides private screens and stops calls if Android reports a recording. Android may miss sharing or spyware. External cameras cannot be detected. Review unfamiliar services. Accessibility tools can have legitimate uses.",
         color = VxMuted, style = MaterialTheme.typography.bodySmall)
     val locked = remember(context, revision) {
         runCatching { context.getSystemService(KeyguardManager::class.java)?.isDeviceSecure }.getOrNull()
@@ -149,7 +114,7 @@ internal fun MessengerPrivacyDashboard(owner: String, access: Boolean) {
         Settings.ACTION_INPUT_METHOD_SETTINGS)
     HorizontalDivider(color = VxRaised)
     Text("Clipboard", style = MaterialTheme.typography.titleSmall)
-    Text("Messenger marks in-app copies as sensitive and tries to clear its last copy after 30 seconds. If Android blocks access, it retries when you return while the app is still running. Keyboard histories and copies elsewhere may remain.",
+    Text("Messenger marks in-app copies as sensitive and tries to clear its last copy after 30 seconds or when the screen switches off. If Android blocks access, it retries when you return while the app is still running. Keyboard histories and copies elsewhere may remain.",
         color = VxMuted, style = MaterialTheme.typography.bodySmall)
     TextButton(onClick = { revision++ }) { Text("Refresh checks") }
 }

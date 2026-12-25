@@ -4,6 +4,8 @@ package com.vellivex.messenger
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.os.PersistableBundle
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -93,6 +95,7 @@ class MessengerPrivacyDeviceTest {
         compose.runOnIdle {
             val synthetic = "test-only-key"
             assertTrue(MessengerPrivateClipboard.copyRecovery(app, synthetic))
+            assertEquals("Messenger", clipboard.primaryClipDescription?.label?.toString())
             val extras = requireNotNull(clipboard.primaryClipDescription?.extras)
             assertTrue(extras.getBoolean(PRIVATE_CLIP_SENSITIVE))
             assertFalse(extras.getString(PRIVATE_CLIP_MARKER).isNullOrBlank())
@@ -103,6 +106,32 @@ class MessengerPrivacyDeviceTest {
             assertTrue(MessengerPrivateClipboard.copyRecovery(app, synthetic))
             MessengerPrivateClipboard.clearOwned(app)
             assertNull(clipboard.primaryClipDescription?.extras?.getString(PRIVATE_CLIP_MARKER))
+        }
+    }
+
+    @Test fun textCopyDropsSourceMetadataAndRefusesAdditionalPayloads() {
+        compose.setContent { Text("Private clipboard test") }
+        val clipboard = requireNotNull(app.getSystemService(ClipboardManager::class.java))
+        compose.runOnIdle {
+            val text = "synthetic selection"
+            val source = ClipData.newHtmlText("Private title", text, "<b>hidden HTML alternative</b>")
+            source.description.extras = PersistableBundle().apply { putString("hidden.extra", "private") }
+            try {
+                assertTrue(MessengerPrivateClipboard.write(app, source))
+                val copied = requireNotNull(clipboard.primaryClip)
+                assertEquals("Messenger", copied.description.label.toString())
+                assertEquals(text, copied.getItemAt(0).text.toString())
+                assertNull(copied.getItemAt(0).htmlText)
+                val extras = requireNotNull(copied.description.extras)
+                assertTrue(extras.getBoolean(PRIVATE_CLIP_SENSITIVE))
+                assertFalse(extras.containsKey("hidden.extra"))
+                val token = requireNotNull(extras.getString(PRIVATE_CLIP_MARKER))
+                assertNull(source.description.extras?.getString(PRIVATE_CLIP_MARKER))
+                source.addItem(ClipData.Item("unrequested text"))
+                assertFalse(MessengerPrivateClipboard.write(app, source))
+                assertFalse(MessengerPrivateClipboard.write(app, ClipData.newIntent("test", Intent("test.invalid"))))
+                assertEquals(token, clipboard.primaryClipDescription?.extras?.getString(PRIVATE_CLIP_MARKER))
+            } finally { MessengerPrivateClipboard.clearOwned(app) }
         }
     }
 

@@ -30,7 +30,8 @@ internal fun MessengerState.matchesPrivateCopy(owner: String, reviewed: Messenge
         reviewed.contactWarning() || !reviewed.mayShareProfile(owner)) return false
     val live = rooms.singleOrNull { it.id == reviewed.id } ?: return false
     return !live.archived && !live.contactWarning() && reviewed.sameProfileRecipient(owner, live) &&
-        reviewed.title == live.title && reviewed.contactComparison == live.contactComparison
+        reviewed.title == live.title && reviewed.contactComparison == live.contactComparison &&
+        reviewed.firstContact == live.firstContact && reviewed.automaticContactCheck == live.automaticContactCheck
 }
 
 internal fun MessengerState.privateListReady(owner: String, chosen: List<MessengerRoom>): Boolean =

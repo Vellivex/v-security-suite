@@ -1,5 +1,7 @@
 # Vellivex Messenger Android alpha
 
+**Alpha 55 adds contact review, one-call relay controls and screen protection.** See the [Android test guide](docs/alpha55-android.md) for a two-phone walkthrough and limits on recording, alerts and clipboard cleanup.
+
 **Alpha 54 adds call setup and improves Start fresh recovery.** The [Android test guide](docs/alpha54-android.md) explains private previews, protected media and the server-controlled same-email pilot.
 
 **Alpha 53 introduces Vellivex Life.** See the [Android test guide](docs/alpha53-android.md) for the organiser, games, business tools, optional source checks and known limits.
