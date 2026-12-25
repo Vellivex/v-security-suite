@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import XCTest
 import CryptoKit
+import Security
 @testable import Vellivex
 
 final class LocalStorageTests: XCTestCase {
@@ -36,7 +37,25 @@ final class LocalStorageTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.path))
         XCTAssertNil(try store.read())
         XCTAssertThrowsError(try store.write(sample,key:"one",session:account))
+        XCTAssertThrowsError(try store.load(String.self,key:"one",session:account))
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.path))
+    }
+
+    func testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession() throws {
+        let service = "com.vellivex.iphone.xctest."+UUID().uuidString
+        let store = VxStore(service:service)
+        let account = try fixture()
+        let query: [String:Any] = [
+            kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service,
+            kSecAttrAccount as String:"session", kSecAttrSynchronizable as String:false]
+        defer { _ = SecItemDelete(query as CFDictionary) }
+        try store.save(account,fresh:true)
+        let fields: [String:Any] = [kSecAttrAccessible as String:kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        XCTAssertEqual(SecItemUpdate(query as CFDictionary,fields as CFDictionary),errSecSuccess)
+        XCTAssertThrowsError(try store.read())
+        XCTAssertThrowsError(try store.save(account))
+        XCTAssertThrowsError(try store.load(String.self,key:"one",session:account))
+        XCTAssertThrowsError(try store.save(fixture(),fresh:true))
     }
 
     func testInterruptedCleanupResumesWithoutSessionAndCannotRemoveDifferentAccount() throws {

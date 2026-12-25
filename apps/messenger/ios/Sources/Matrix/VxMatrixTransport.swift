@@ -88,7 +88,7 @@ final class VxMatrixTransport: ObservableObject {
             let store = SqliteStoreBuilder(dataPath: directory.path, cachePath: directory.path).key(key: storeKey)
             let active = try await ClientBuilder()
                 .homeserverUrl(url: endpoint)
-                .httpSettings(settings: HttpSettings(userAgent: "Vellivex Messenger iOS"))
+                .httpSettings(settings: HttpSettings(userAgent: "Vellivex"))
                 .disableWellKnownLookup(disableWellKnownLookup: true)
                 .sqliteStore(config: store)
                 .slidingSyncVersionBuilder(versionBuilder: .discover)

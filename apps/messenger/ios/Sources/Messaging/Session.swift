@@ -67,11 +67,18 @@ struct VxStore {
     func read() throws -> VxSession? {
         var q = query
         q[kSecReturnData as String] = true
+        q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary,&item)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else { throw VxFailure.storage }
+        // Read the protection attributes with the session. An unexpected
+        // accessibility class is a storage failure, never a new login.
+        guard status == errSecSuccess, let fields = item as? [String:Any],
+              let accessibility = fields[kSecAttrAccessible as String] as? String,
+              accessibility == (kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String),
+              (fields[kSecAttrSynchronizable as String] as? Bool) != true,
+              let data = fields[kSecValueData as String] as? Data else { throw VxFailure.storage }
         let session = try JSONDecoder().decode(VxSession.self,from:data)
         guard session.matrixKey.count == 32, session.storageKey.count == 32 else { throw VxFailure.storage }
         return session
@@ -103,6 +110,9 @@ struct VxStore {
         return try directory(session).appendingPathComponent(name+".vx")
     }
     func load<T: Decodable>(_ type: T.Type, key: String, session: VxSession) throws -> T? {
+        // A retained in-memory snapshot cannot outlive an account removal
+        // or replace the current device's Keychain access check.
+        guard try read()?.id == session.id else { throw VxFailure.access }
         let url = try file(key,session)
         guard FileManager.default.fileExists(atPath:url.path) else { return nil }
         let sealed = try AES.GCM.SealedBox(combined:Data(contentsOf:url))

@@ -166,6 +166,8 @@ required=(
     testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened
     testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
     testContactCheckAndReconfirmationAreSeparate
+    testContactComparisonRequiredForSealedDeliveryAndRetry
+    testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
     testSwiftInitiatesAndroidReplies
     testAndroidInitiatesSwiftReplies
     testAndroidAttachmentInteroperability

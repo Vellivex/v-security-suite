@@ -141,12 +141,42 @@ final class MailboxTests: XCTestCase {
         XCTAssertThrowsError(try a.prepare(plain, checkpoint:note, reference:staged.reference, ratchet:&sender))
     }
 
+    func testContactComparisonRequiredForSealedDeliveryAndRetry() throws {
+        let (sender,_) = try sessions()
+        var state = try VxConversation(sender.pair)
+        state.ratchet = sender
+        state.box = try connect().0
+        let body = try VxConversation.text("comparison required",timer:0)
+        XCTAssertFalse(state.canSend)
+        XCTAssertThrowsError(try state.queue(body,checkpoint:note,requiresHardened:false))
+        XCTAssertNil(state.box.pending())
+        let p = sender.pair
+        let other = VxPair(owner:p.owner,peer:p.peer,room:p.room,mine:p.mine,other:"replacement",
+                           tag:p.tag,continuity:p.continuity)
+        XCTAssertThrowsError(try state.recordComparison(for:other))
+        let otherRoom = VxPair(owner:p.owner,peer:p.peer,room:"!other:example.test",mine:p.mine,
+                               other:p.other,tag:p.tag,continuity:p.continuity)
+        XCTAssertThrowsError(try state.recordComparison(for:otherRoom))
+        XCTAssertFalse(state.verified)
+        // Pending content from a build that permitted delivery before comparison.
+        let queued = try state.box.prepare(body,checkpoint:note,reference:VxMailbox.reference(),ratchet:&state.ratchet)
+        state.pendingLine = VxLine(id:queued.eventID,own:true,body:body,at:queued.at,expires:queued.expires)
+        state = try JSONDecoder().decode(VxConversation.self, from:JSONEncoder().encode(state))
+        XCTAssertThrowsError(try state.checkPendingAccess(true))
+        XCTAssertEqual(state.box.pending(),queued)
+        try state.recordComparison(for:p)
+        XCTAssertNoThrow(try state.checkPendingAccess(false))
+        state.discardPending()
+        XCTAssertTrue(state.canSend)
+    }
+
     func testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery() throws {
         for hardened in [false, true] {
             let (sender, _) = try sessions()
             var chat = try VxConversation(sender.pair)
             chat.ratchet = sender
             chat.box = try connect().0
+            try chat.recordComparison(for:sender.pair)
             let body = try VxConversation.text("synthetic courier", timer:0)
             try chat.queue(body, checkpoint:note, requiresHardened:hardened)
             chat = try JSONDecoder().decode(VxConversation.self, from:JSONEncoder().encode(chat))
@@ -183,6 +213,9 @@ final class MailboxTests: XCTestCase {
         var sent = try VxConversation(sender.pair)
         sent.ratchet = sender
         sent.box = outbox
+        XCTAssertThrowsError(try sent.queue(once,checkpoint:note,requiresHardened:true))
+        XCTAssertNil(sent.box.pending())
+        try sent.recordComparison(for:sender.pair)
         try sent.queue(once,checkpoint:note,requiresHardened:true)
         let deposit = try XCTUnwrap(sent.box.pending())
         XCTAssertThrowsError(try sent.checkPendingAccess(false))
@@ -198,6 +231,8 @@ final class MailboxTests: XCTestCase {
         var chat = try VxConversation(receiver.pair)
         let line = VxLine(id:data.eventID,own:false,body:data.content,at:data.at,expires:data.expires)
         chat.insert(line,now:vxNow())
+        XCTAssertThrowsError(try chat.finishOpening(line))
+        try chat.recordComparison(for:receiver.pair)
         try chat.finishOpening(line)
         XCTAssertThrowsError(try chat.finishOpening(line))
         chat = try JSONDecoder().decode(VxConversation.self,from:JSONEncoder().encode(chat))
@@ -213,6 +248,7 @@ final class MailboxTests: XCTestCase {
         var chat = try VxConversation(sender.pair)
         chat.ratchet = sender
         chat.box = box
+        try chat.recordComparison(for:sender.pair)
         let now = vxNow()
         let body = try VxConversation.text("temporary",timer:37_000)
         let deposit = try chat.box.prepare(body,checkpoint:note,reference:VxMailbox.reference(),ratchet:&chat.ratchet,now:now)

@@ -379,12 +379,32 @@ import Combine
         chat = state
     }
     func confirm(_ reviewed: VxMatrixPair) async throws {
-        guard let link, link == reviewed, var state = chat, !pumping, !delivering else { throw VxFailure.changed }
-        let account = try current()
-        try await matrix.confirmComparison(pair:reviewed)
-        guard self.link == reviewed, chat?.pair == state.pair else { throw VxFailure.changed }
-        state.verified = true
-        try save(state,account:account)
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        guard link == reviewed, paused == nil, !blocked.contains(reviewed.peer),
+              var state = chat else { throw VxFailure.changed }
+        do {
+            // Bind the code the user saw to this room and device pair. Never
+            // use a previous log snapshot to approve a first comparison.
+            cachedLog = nil
+            let log = try await logFor(reviewed)
+            if let note = state.box.peerCheckpoint { try log.compare(note) }
+            try checkEpoch(epoch,account)
+            let currentPair = try await signedDirectory(reviewed)
+            try checkEpoch(epoch,account)
+            guard currentPair == state.pair else { throw VxFailure.changed }
+            try await matrix.confirmComparison(pair:reviewed)
+            try checkEpoch(epoch,account)
+            guard link == reviewed, chat?.pair == currentPair, paused == nil,
+                  !blocked.contains(reviewed.peer) else { throw VxFailure.changed }
+            try state.recordComparison(for:currentPair)
+            try save(state,account:account)
+            lastPoll = 0
+        } catch {
+            if case VxLog.Issue.conflict = error { conflict() }
+            throw error
+        }
     }
 
     private func configureCalls(_ account: VxSession) {
@@ -398,7 +418,9 @@ import Combine
                       self.live?.id == accountID, self.chat?.verified == true else { return false }
                 do {
                     let result = try await self.signedDirectory(link)
-                    return self.chat?.pair == result && self.link == link
+                    return self.live?.id == accountID && self.active && self.ready && !self.lockedOut
+                        && self.paused == nil && !self.blocked.contains(peer) && self.chat?.verified == true
+                        && self.chat?.pair == result && self.link == link
                 } catch { return false }
             },send:{ [weak self] room,content in
                 guard let self, self.live?.id == accountID else { throw VxFailure.access }
@@ -406,19 +428,25 @@ import Combine
             },hardened:{ [weak self] in self?.entitlementCurrent == true },
             localCheck:{ [weak self] room,peer in
                 guard let self, self.live?.id == accountID, self.active, self.ready, !self.lockedOut,
-                      let link = self.link, link.roomID == room, link.peer == peer, self.chat?.verified == true,
+                      self.paused == nil, let link = self.link, link.roomID == room, link.peer == peer, self.chat?.verified == true,
                       self.chat?.pair.room == room, !self.blocked.contains(peer) else { return false }
                 return true
             }))
     }
     func mediaTransport() throws -> (String,String,Data?,String) async throws -> Data {
         let epoch = selectedScope, account = try current()
+        guard let selectedPair = chat?.pair, chat?.verified == true, paused == nil,
+              link?.roomID == selectedPair.room else { throw VxFailure.changed }
         return { [weak self] method,path,body,type in
             guard let self else { throw VxFailure.access }
             try self.checkEpoch(epoch,account)
+            guard self.chat?.verified == true, self.chat?.pair == selectedPair,
+                  self.paused == nil, !self.blocked.contains(selectedPair.peer) else { throw VxFailure.changed }
             guard path.hasPrefix("/_matrix/client/v1/media/download/") || path == "/_matrix/media/v3/upload" else { throw VxFailure.invalid }
             let result = try await self.request(method,path,body,true,type:type)
             try self.checkEpoch(epoch,account)
+            guard self.chat?.verified == true, self.chat?.pair == selectedPair,
+                  self.paused == nil, !self.blocked.contains(selectedPair.peer) else { throw VxFailure.changed }
             return result
         }
     }
@@ -503,7 +531,9 @@ extension VxMessenger {
             try state.delivered(next)
             try save(state,account:account)
         }
-        guard state.box.ready() else { return }
+        // Allow setup to proceed so the other client can display its code.
+        // Hold personal mail and acknowledgements until comparison succeeds.
+        guard state.verified, state.box.ready() else { return }
         if let ack = state.pendingAck {
             _ = try await request("POST",VxHTTP.sealed+"ack",ack,true)
             try checkEpoch(epoch,account)
@@ -582,7 +612,7 @@ extension VxMessenger {
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
-        guard let target = link, target.roomID == roomID, var state = chat,
+        guard let target = link, target.roomID == roomID, var state = chat, state.verified,
               state.pair.room == roomID, !row.own, row.expires == .max, row.at <= vxNow(),
               state.receipts.contains(row), !blocked.contains(target.peer), paused == nil,
               calls.stage == .idle else { throw VxFailure.changed }
@@ -634,7 +664,8 @@ extension VxMessenger {
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
-        guard let target = link, var state = chat, paused == nil, !blocked.contains(target.peer) else { throw VxFailure.waiting }
+        guard let target = link, var state = chat, state.verified, paused == nil,
+              !blocked.contains(target.peer) else { throw VxFailure.waiting }
         do {
             guard try await signedDirectory(target) == state.pair else { throw VxFailure.changed }
             let log = try await logFor(target)

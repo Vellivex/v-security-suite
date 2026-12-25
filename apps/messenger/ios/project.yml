@@ -57,8 +57,12 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(VELLIVEX_ID)
         PRODUCT_NAME: Vellivex
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ENABLE_TESTABILITY: YES
         OTHER_LDFLAGS: "$(inherited) -lc++ -lz"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+        Release:
+          ENABLE_TESTABILITY: NO
     info:
       path: Generated/App-Info.plist
       properties:

@@ -34,10 +34,17 @@ struct VxConversation: Codable {
     // Keep the access flag only in the local pending state, outside the wire format.
     var pendingHardened: Bool?
     var pendingAck: Data?
-    var verified = false
+    private(set) var verified = false
+
+    // Only an explicit comparison of this exact room and both signed device
+    // identities enables contact traffic. Session setup alone is insufficient.
+    mutating func recordComparison(for reviewed: VxPair) throws {
+        guard reviewed == pair else { throw VxFailure.changed }
+        verified = true
+    }
 
     var pair: VxPair { ratchet.pair }
-    var canSend: Bool { ratchet.ready && box.ready(roster:"") && ratchet.pending == nil && pendingLine == nil }
+    var canSend: Bool { verified && ratchet.ready && box.ready(roster:"") && ratchet.pending == nil && pendingLine == nil }
     var hasPending: Bool { pendingLine != nil && box.pending() != nil }
     init(_ pair: VxPair) throws { ratchet = try VxRatchet(pair:pair) }
 
@@ -81,7 +88,7 @@ struct VxConversation: Codable {
     }
 
     func checkPendingAccess(_ entitled: Bool) throws {
-        guard let line = pendingLine else { throw VxFailure.waiting }
+        guard verified, let line = pendingLine else { throw VxFailure.waiting }
         // Prior builds allowed only Hardened attachments. Preserve that restriction.
         let restricted = pendingHardened ?? (StudioAttachment.recognizes(line.body)
             || (line.text.flatMap { try? VCipherTransfer.chatContent($0) } != nil))
@@ -163,6 +170,7 @@ struct VxConversation: Codable {
         pendingLine = VxLine(id:message.eventID,own:true,body:content,at:message.at,expires:message.expires)
     }
     mutating func received(_ response: Data, request: Data, log: VxLog, now: Int64) throws {
+        guard verified else { throw VxFailure.waiting }
         guard pendingAck == nil else { throw VxFailure.busy }
         guard let receipt = try box.receive(response,request:request,roster:"",ratchet:&ratchet,now:now,verify:log.compare) else { return }
         for message in receipt.messages {
@@ -172,7 +180,7 @@ struct VxConversation: Codable {
         pendingAck = receipt.ack
     }
     mutating func finishOpening(_ line: VxLine) throws {
-        guard !line.own, let index = receipts.firstIndex(of:line) else { throw VxFailure.changed }
+        guard verified, !line.own, let index = receipts.firstIndex(of:line) else { throw VxFailure.changed }
         receipts[index] = try line.closedCopy()
     }
     mutating func submitted(_ item: VxDeposit, at: Int64) throws {

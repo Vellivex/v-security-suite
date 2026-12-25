@@ -19,10 +19,16 @@ Choose the Vellivex scheme and a simulator in Xcode. For a personal iPhone, add 
 
 Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 21, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
 
+## Contact and device protections
+
+This iPhone build requires an explicit comparison before personal messages, files, mail collection, delivery retries and calls. Invitation and encrypted setup traffic still reaches the service. Tap **Compare contact codes** and check every character with the other person, in person or over a separate trusted channel. Never confirm a mismatch. The app checks the signed device directory and refreshes the operator's log when saving. The log can lack an entry and still has no independent witness.
+
+The account record uses the iPhone Keychain with device-only access while unlocked. Messenger checks the access class when it reads the record. A phone passcode is important. This setting cannot protect content on a compromised or unlocked device. The release build disables Xcode testability.
+
 ## Two-phone checks
 
 1. Open the test build on an iPhone and the current compatible Android test build on another phone. Sign in with distinct test accounts. Keep recovery keys off the other phone. Never place codes, tokens, keys or message bodies in a bug report.
-2. Start with an exact username or fresh contact link. Check the displayed ID before confirming. Accept the invitation on the second phone. Open the chat on both, compare contact codes in person and confirm on each. Check that a revoked link no longer finds the contact.
+2. Start with an exact username or fresh contact link. Check the displayed ID before confirming. Accept the invitation on the second phone. Open the chat on both phones. On iPhone confirm that the composer and calls stay unavailable before comparison. Compare contact codes in person and confirm on each. Close both apps, reopen and check the saved comparison on the same device and room. Check that a revoked link no longer finds the contact.
 3. Send different messages both ways. Repeat after closing and reopening each app. Test an expiring message, a pending send while offline and reconnection. Send ordinary and disappearing photos, voice notes and clips both ways. Check expiry during download and paused playback. A shorter shared timer takes priority. Check that there are no duplicate messages or silent changes of delivery method.
 4. Turn off shared and personal timers and send a view-once photo and video in both directions. Check that dismissing the prompt before opening preserves the view, and that leaving the open photo or finishing the video consumes it. Try reopening after a restart. The server must approve the single use. If interrupted after approval, a view may be lost. The sender can retain the original.
 5. Call from each phone in turn. Check the earpiece, speaker, mute, hang-up and call timer. Repeat with video, front and rear cameras, full screen and a camera-free answer. Check the received picture and voice on the other phone. A route choice or preview by itself must never start a call.

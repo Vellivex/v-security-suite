@@ -115,16 +115,18 @@ private enum ComposerTool: String, Identifiable {
     @State private var searching = false
 
     private var rows: [VxLine] {
-        (model.chat?.receipts ?? []).filter {
+        guard let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
+        return chat.receipts.filter {
             $0.expires > model.clock && (search.isEmpty || ($0.text?.localizedCaseInsensitiveContains(search) ?? false))
         }
     }
     private var status: String {
         if let paused = model.paused { return paused }
         guard let state = model.chat else { return "Checking identity and device keys…" }
+        if !state.verified { return "Compare contact codes to unlock messages and calls" }
         if !state.ratchet.ready { return "Open this chat on both phones to exchange keys." }
         if !state.box.ready() { return "Waiting for the other phone’s sealed mailbox." }
-        return state.verified ? "Sealed delivery · Contact code compared" : "Sealed delivery · Compare contact codes before calling"
+        return "Sealed delivery · Contact code compared"
     }
     private func use(_ output: StudioOutput) {
         tool = nil
@@ -139,7 +141,10 @@ private enum ComposerTool: String, Identifiable {
                         VStack(spacing:10) {
                             Image(systemName:"lock.shield.fill").font(.largeTitle).foregroundStyle(Brand.ice)
                             Text(searching ? "No matches" : "Your conversation").font(.headline)
-                            if !searching {
+                            if model.chat?.verified == false {
+                                Text("Confirm all four lines with the other person before reading, sending or calling. An encrypted connection alone cannot identify them.")
+                                    .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary)
+                            } else if !searching {
                                 Text("Keep this chat open to receive calls in this test build. A call starts only after you review its settings.")
                                     .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary)
                             }
@@ -194,7 +199,10 @@ private enum ComposerTool: String, Identifiable {
     }
     private var composer: some View {
         VStack(spacing:8) {
-            if model.chat?.pendingLine != nil {
+            if model.chat?.verified != true {
+                Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
+                    .buttonStyle(VxPrimary()).disabled(model.link == nil || model.paused != nil)
+            } else if model.chat?.pendingLine != nil {
                 Text("Delivery unconfirmed. Retrying reuses the original encrypted packet.").font(.footnote)
                 HStack {
                     if model.chat?.hasPending == true {
@@ -381,7 +389,7 @@ private enum ComposerTool: String, Identifiable {
     @ObservedObject var model: VxMessenger
     let pair: VxMatrixPair
     let close: () -> Void
-    @State private var compared = false
+    @State private var compared: VxMatrixPair?
     private var code: String? { try? VxDirectory.digits(pair.owner,pair.ownerKey,pair.peer,pair.peerKey) }
     private func qr(_ code: String) -> CGImage? {
         let filter = CIFilter.qrCodeGenerator()
@@ -404,10 +412,13 @@ private enum ComposerTool: String, Identifiable {
                     }
                     Text(stride(from:0,to:64,by:16).map { String(code.dropFirst($0).prefix(16)) }.joined(separator:"\n"))
                         .font(.title3.monospaced()).tracking(2).frame(maxWidth:.infinity)
-                    Toggle("Every character matches",isOn:$compared)
+                    Toggle("Every character matches",isOn:Binding(
+                        get:{ compared == pair }, set:{ compared = $0 ? pair : nil }))
                     Button("Save comparison") {
-                        Task { await model.perform { try await model.confirm(pair); close() } }
-                    }.buttonStyle(VxPrimary()).disabled(!compared || model.busy)
+                        guard compared == pair else { return }
+                        let reviewed = pair
+                        Task { await model.perform { try await model.confirm(reviewed); close() } }
+                    }.buttonStyle(VxPrimary()).disabled(compared != pair || model.busy || model.paused != nil || model.lockedOut)
                 }
             }.padding(22)
         }

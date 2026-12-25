@@ -119,7 +119,7 @@ import SwiftUI
     var body: some View {
         List {
             Section("What is checked") {
-                Text("Each direct conversation requires one signed device on each account. Messages use a Signal protocol session and a sealed mailbox. Compare contact codes in person before calling.")
+                Text("Each direct conversation requires one signed device on each account. Messages use a Signal protocol session and a sealed mailbox. Compare contact codes in person or over another trusted channel to unlock messages, files and calls.")
                 Text("The server still sees account activity, network addresses and timing. A direct call may reveal your network address to the other person. Choose Relay only to avoid a direct connection.")
             }
             Section("Public key log") {
