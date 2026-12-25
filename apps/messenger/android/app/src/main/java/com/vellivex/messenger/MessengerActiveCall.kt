@@ -130,7 +130,7 @@ internal class MessengerActiveCalls(private val app: MessengerApplication) {
             (request.withoutCamera && invite.callee != self) ||
             request.permissions().any { ContextCompat.checkSelfPermission(app, it) != PackageManager.PERMISSION_GRANTED }) return
         val call = MessengerActiveCall(app, invite, self, request.allowStun && !app.alertPreferences.relayOnly,
-            request.withoutCamera, ::finished)
+            request.withoutCamera, request.media, request.mediaBaseline, ::finished)
         result = null
         current = call
         try {
@@ -236,6 +236,7 @@ internal fun directCallRouteHelp(relayOnly: Boolean, allowStun: Boolean, route: 
 
 internal class MessengerActiveCall(private val app: MessengerApplication, val invite: MessengerCallInvite,
     val self: String, internal val allowStun: Boolean, val withoutCamera: Boolean,
+    private val reviewedMedia: CallMediaChoice?, private val mediaBaseline: CallMediaChoice?,
     private val finished: (MessengerActiveCall, String) -> Unit) {
     val ticket = UUID.randomUUID().toString()
     val relayOnly = app.alertPreferences.relayOnly
@@ -501,6 +502,28 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
         finished(this, message)
     }
 
+    // The invitation owns this selection through permission prompts, ringing and negotiation.
+    // A missing half of an explicit review must never become consent to use the original tracks.
+    private suspend fun checkedStartMedia(): Pair<CallMediaChoice, Boolean>? = withContext(Dispatchers.IO) {
+        runCatching {
+            if (repository.state.value.userId != self) return@runCatching null
+            val useCamera = invite.video && !withoutCamera
+            val active = MessengerHardenedAccess(app).validUntil(self) != null
+            val media = if (reviewedMedia == null && mediaBaseline == null) {
+                val saved = MessengerVoiceSettings(app)
+                CallMediaChoice(saved.read(self, if (invite.video) VoiceUse.VideoCall else VoiceUse.VoiceCall),
+                    useCamera && saved.maskOnStart(self))
+            } else {
+                val chosen = checkNotNull(reviewedMedia)
+                check(reviewedCallMediaAllowed(app, self, invite.video, useCamera, chosen, checkNotNull(mediaBaseline)))
+                chosen
+            }
+            check(!media.blur || useCamera)
+            check(active || !media.blur && media.voice == MessengerVoiceEffect.Original)
+            media to active
+        }.getOrNull()
+    }
+
     private suspend fun signal() {
         val cipher = MessengerCallCipher(invite, self)
         var step = CallStep.VerifyPeer
@@ -543,26 +566,14 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             check(invite.isCurrent(invite.roomId, invite.caller, invite.callee) &&
                 repository.checkCallPeer(invite.roomId, peer, refreshSavedCode = true))
             step = CallStep.StartMedia
-            val choice = withContext(Dispatchers.IO) {
-                runCatching { MessengerVoiceSettings(app).read(self,
-                    if (invite.video) VoiceUse.VideoCall else VoiceUse.VoiceCall) }.getOrNull() to
-                    runCatching { MessengerHardenedAccess(app).validUntil(self) != null }.getOrDefault(false)
-            }
-            voiceAvailable = choice.second
-            val requested = choice.first
-            if (requested == null || requested != MessengerVoiceEffect.Original && !voiceAvailable) {
-                finish("Couldn’t use the saved voice effect. Check Hardened or choose Original in voice settings.")
-                return
-            }
-            if (invite.video && !withoutCamera) {
-                val mask = runCatching { MessengerVoiceSettings(app).maskOnStart(self) }.getOrNull()
-                if (mask == null || mask && !voiceAvailable) {
-                    finish("Couldn’t start the camera with the chosen mask. Check voice and camera settings.")
-                    return
-                }
-                cameraMasked = mask
-            }
-            voice = requested
+            val checked = checkedStartMedia()
+            val settingsChanged = "Check your voice and camera settings and Hardened access before trying again."
+            if (checked == null) return finish(settingsChanged)
+            val startup = checked.first
+            voiceAvailable = checked.second
+            cameraMasked = startup.blur
+            voice = startup.voice
+            var captureApproved = false
             // The activity may have paused before Compose ever attached the renderer.
             if (!callScreenUnlocked(app)) leaveScreen()
             browser.prepare(app)
@@ -587,6 +598,7 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
             }
             step = CallStep.StartMedia
             if (!canAnswer()) return expired()
+            if (checkedStartMedia()?.first != startup) return finish(settingsChanged)
             if (relayOnly) initialRelayNetwork = app.calls.defaultNetwork()
             val preferTcp = relayOnly && app.calls.relayRoutes.preferTcp(initialRelayNetwork, SystemClock.elapsedRealtime())
             browser.start(caller, allowStun && !relayOnly, invite, mediaRelay, relayOnly, preferTcp, reduceVideo, voice, cameraMasked)
@@ -708,6 +720,10 @@ internal class MessengerActiveCall(private val app: MessengerApplication, val in
                     step = CallStep.ApplySignal
                     val type = JSONObject(plain).getString("type")
                     require(if (caller) type == "accept" || type == "answer" else type == "offer")
+                    if (!captureApproved && (type == "accept" || type == "offer")) {
+                        if (checkedStartMedia()?.first != startup) return finish(settingsChanged)
+                        captureApproved = true
+                    }
                     if (type == "accept") {
                         if (!canAnswer()) return expired()
                         answered = true

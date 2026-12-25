@@ -305,7 +305,7 @@ stage_media_open_fixture() {
 }
 
 instrumentation_output() {
-  if [[ $1 != MessengerPrivateRosterSynapseTest && $1 != MessengerSealedSynapseTest ]]; then
+  if [[ $1 != MessengerPrivateRosterSynapseTest && $1 != MessengerSealedSynapseTest && $1 != MessengerProfileLifecycleTest ]]; then
     cat
     return
   fi
@@ -313,7 +313,7 @@ instrumentation_output() {
   # and source locations without exporting synthetic identities or messages.
   awk '
     /^INSTRUMENTATION_(STATUS_)?CODE: -?[0-9]+$/ || /^OK \([1-9][0-9]* tests?\)$/ || /^FAILURES!!!$/ { print; next }
-    match($0, /Messenger(PrivateRoster|Sealed)SynapseTest[.]kt:[0-9]+/) && n++ < 4 {
+    match($0, /Messenger((PrivateRoster|Sealed)Synapse|ProfileLifecycle)Test[.]kt:[0-9]+/) && n++ < 4 {
       print "Android test location " substr($0, RSTART, RLENGTH)
     }
   '
@@ -441,8 +441,30 @@ run_incoming_call() {
   return "$result"
 }
 
+run_profile_test() {
+  local tool="$messenger_dir/server/tests/profile_device_fixture.py"
+  local state="$work_dir/rotate" issuer result=1
+  if start_synapse rotate --profile-device-fixture > /dev/null 2>&1 &&
+     "$python" "$tool" seed "$state" &&
+     issuer=$(<"$state/fixture-issuer/public/messenger-hardened-issuer.spki.b64") &&
+     [[ $issuer =~ ^[A-Za-z0-9+/]{122}==$ ]] &&
+     run_instrumentation MessengerProfileLifecycleTest -e messengerMailboxKey "$mailbox_key" \
+        -e messengerProfileTestIssuer "$issuer" &&
+     "$python" "$tool" verify "$state" | tee "$evidence_dir/MessengerProfileLinked.log" &&
+     grep -Fqx 'Linked profile retired and replacement isolated' "$evidence_dir/MessengerProfileLinked.log"; then
+    result=0
+  fi
+  stop_synapse
+  unset mailbox_key
+  return "$result"
+}
+
 run_life_tests() {
   local failed=0 class
+  run_instrumentation MessengerFixtureReadinessTest || failed=1
+  run_instrumentation MessengerPreCallUiTest || failed=1
+  run_profile_test || failed=1
+  run_instrumentation MessengerErasureTransportTest || failed=1
   for class in MessengerLifeDeviceTest MessengerTogetherUiTest MessengerDayPlannerUiTest MessengerOfficeDeviceTest MessengerOfficeUiTest MessengerArcadeDeviceTest; do
     run_instrumentation "$class" || failed=1
   done

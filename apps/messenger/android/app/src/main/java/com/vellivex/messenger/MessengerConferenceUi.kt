@@ -171,6 +171,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
     }
     asking?.takeIf { it.service == endpoint && repository.conferenceReviewCurrent(it.review) }?.let { choice ->
         val label = if (choice.video) "video" else "voice"
+        val setup = rememberPreCall(owner, choice.video, choice, CallMediaChoice(choice.media.voice, choice.media.masked))
         AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Join group $label call?") },
             text = {
@@ -181,6 +182,7 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
                 var expanded by remember(choice) { mutableStateOf(false) }
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("Up to $CONFERENCE_LIMIT members of ${room.title} can join. $attendance")
+                    CallMediaSetup(setup, choice.video, conference = true)
                     if (room.members.size == 3) {
                         Text("This uses a separate conference server. Ask each person to choose Use a conference instead in this chat. Nobody is called automatically.")
                     }
@@ -188,7 +190,6 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
                         Text(callTrialNotice(conference = true))
                     }
                     Text("${reviewed.joined} joined the chat · ${reviewed.invited} invited · ${reviewed.members.size} of $GROUP_MAX_MEMBERS group places used")
-                    Text(choice.media.notice(choice.video))
                     Text("A place in the call is checked when you join.")
                     TextButton(onClick = { expanded = !expanded }) {
                         Text(if (expanded) "Hide member IDs" else "Review member IDs")
@@ -206,12 +207,14 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
                         "Check your microphone and camera in the lobby. The screen stays on. Locking your phone or leaving Messenger ends the call for you.")
                 }
             },
-            confirmButton = { Button(onClick = {
+            confirmButton = { Button(enabled = setup.ready(choice.video) && !setup.editing, onClick = {
                 asking = null
                 if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) onStatus(REVIEW_CHANGED)
+                else if (!setup.allowed(context,choice.video)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
                 else if (unlocked()) {
-                    if (granted(choice.video)) approved = choice
-                    else { pending = choice; launcher.launch(permissions(choice.video)) }
+                    val reviewed = choice.copy(media = setup.conferenceChoice())
+                    if (granted(choice.video)) approved = reviewed
+                    else { pending = reviewed; launcher.launch(permissions(choice.video)) }
                 }
             }) { Text("Continue") } },
             dismissButton = { TextButton(onClick = { asking = null }) { Text("Cancel") } })
@@ -221,8 +224,8 @@ private fun ConferenceControls(owner: String, room: MessengerRoom, repository: M
         if (!foreground) return@LaunchedEffect
         approved = null
         if (choice.service != endpoint || !repository.conferenceReviewCurrent(choice.review)) onStatus(REVIEW_CHANGED)
-        else if (conferenceMedia(context,owner,choice.video) != choice.media) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
-        else if (unlocked() && granted(choice.video) && calls.claimGroupCall()) active = choice
+        else if (!choice.media.allowed(context,owner,choice.video)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+        else if (unlocked() && granted(choice.video) && callPreviewGate.stopForCall() && calls.claimGroupCall()) active = choice
         else onStatus("Unlock Messenger and finish your current call before joining.")
     }
     active?.let { choice ->

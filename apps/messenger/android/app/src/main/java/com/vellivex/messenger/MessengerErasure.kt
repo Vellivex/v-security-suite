@@ -342,6 +342,21 @@ internal class MessengerErasure(
         if (synchronized(disk) { closureDraft.read().submitted }) scheduleClosureCheck(false)
     }
 
+    /** A successful retirement invalidates the old bearer. Only query its already submitted
+     * receipt here. Never request a code or submit consent from an access or recovery check. */
+    fun reconcileProfileReplacement(userId: String): Boolean = synchronized(enrollment) {
+        val draft = voluntarySetup(userId)
+        draft?.action == PROFILE_REPLACEMENT && draft.submitted && reconcileVoluntaryClosure()
+    }
+
+    /** A dropped confirmation can still be committing when the first receipt check returns
+     * 403. Allow two more checks with WorkManager backoff. Never replay the confirmation. */
+    fun checkSubmittedClosure(attempt: Int): Boolean = synchronized(enrollment) {
+        if (reconcileVoluntaryClosure() || attempt >= 2) return@synchronized true
+        val draft = synchronized(disk) { closureDraft.read() }
+        !(draft.submitted && draft.action == PROFILE_REPLACEMENT)
+    }
+
     fun reconcileVoluntaryClosure(): Boolean = synchronized(enrollment) {
         val draft = synchronized(disk) { closureDraft.read() }
         if (draft.phase == ErasurePhase.Off || !draft.submitted) return@synchronized false
@@ -431,7 +446,9 @@ internal class MessengerErasure(
 
     fun dismissCompleted(): Unit = safe {
         synchronized(disk) {
-            check(file.read().phase == ErasurePhase.Completed)
+            val current = file.read().phase
+            if (current == ErasurePhase.Off) return@synchronized
+            check(current == ErasurePhase.Completed)
             save(ErasureTicket(ErasurePhase.Off))
         }
     }

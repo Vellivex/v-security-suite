@@ -48,9 +48,9 @@ class MessengerVoluntaryClosureWorker(context: Context, params: WorkerParameters
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val journal = MessengerErasure(applicationContext)
         try {
-            journal.reconcileVoluntaryClosure()
+            val done = journal.checkSubmittedClosure(runAttemptCount)
             journal.resumePending()
-            Result.success()
+            if (done) Result.success() else Result.retry()
         } catch (e: CancellationException) { throw e }
         catch (error: ErasureHttpFailure) {
             if (error.status in setOf(408, 425, 429) || error.status in 500..599) Result.retry() else Result.failure()

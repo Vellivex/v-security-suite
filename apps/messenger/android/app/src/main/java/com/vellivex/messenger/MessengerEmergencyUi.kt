@@ -267,7 +267,7 @@ internal fun MessengerEmergencyStatusScreen(phase: ErasurePhase, onRetry: () -> 
             })
             message?.let { PinMessage(it) }
             if (phase == ErasurePhase.Completed && onFinish != null) {
-                Text(if (replacing) "Choose Done and verify the same email again. Set up fresh recovery keys and verify your contacts."
+                Text(if (replacing) "Choose Done and verify the same email again. Allow at least one minute between codes. If you reached the hourly limit, try again later. Set up fresh recovery keys and verify your contacts."
                     else "Choose Done to return to sign-in. Verify a different, unused email for a new account with fresh keys.")
                 Button(onClick = onFinish) { Text("Done") }
             }

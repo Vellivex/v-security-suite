@@ -143,15 +143,16 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
     }
     asking?.let { choice ->
         val kind = if (choice.video) "video" else "voice"
+        val setup = rememberPreCall(owner, choice.video, choice, CallMediaChoice(choice.media.voice, choice.media.masked))
         AlertDialog(onDismissRequest = { asking = null }, properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text(if (choice.send) "Invite the group to a $kind call?" else "Join by $kind?") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(thread.title + " · " + thread.members.size + " joined")
+                CallMediaSetup(setup, choice.video, conference = true)
                 if (choice.send) Text(if (thread.direct)
                     "Invitations use your encrypted direct chats with joined members. Check any pending connections in Members."
                     else "Only joined members receive the encrypted invitation. Delivery may wait for the host phone.")
                 Text("Up to $CONFERENCE_LIMIT people can join. The invitation and call expire one hour after creation. Anyone joining checks their microphone and camera in the lobby.")
-                Text(choice.media.notice(choice.video))
                 Text("The call service sees who requests a place and their IP addresses. It receives a random call ID. The group name and membership list stay on the phones.")
                 Text("Keep Messenger open and the phone unlocked. A change to group membership or permissions ends this call on your phone.")
                 if (choice.service.homeserver == "https://messenger.vellivex.com") Text(callTrialNotice(conference = true))
@@ -160,11 +161,16 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
                 if (expanded) thread.members.forEach { Text(if (it == owner) "You" else it) }
             } },
             dismissButton = { TextButton(onClick = { asking = null }) { Text("Cancel") } },
-            confirmButton = { Button(onClick = {
+            confirmButton = { Button(enabled = setup.ready(choice.video) && !setup.editing, onClick = {
                 asking = null
                 if (!unlocked() || !allowed(choice)) onStatus("Check the current group before calling.")
-                else if (granted(choice.video)) approved = choice
-                else { pending = choice; launcher.launch(permissions(choice.video)) }
+                else if (!setup.allowed(context, choice.video)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+                else {
+                    val reviewed = PrivateConferenceChoice(choice.invite, choice.video, choice.service,
+                        choice.send, setup.conferenceChoice())
+                    if (granted(choice.video)) approved = reviewed
+                    else { pending = reviewed; launcher.launch(permissions(choice.video)) }
+                }
             }) { Text(if (choice.send) "Invite and join" else "Continue") } })
     }
     // An Android permission result may arrive before the activity resumes.
@@ -172,12 +178,13 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
     LaunchedEffect(approved,resumed) {
         val choice = approved ?: return@LaunchedEffect
         if (!resumed) return@LaunchedEffect
-        if (conferenceMedia(context,owner,choice.video) != choice.media) {
+        if (!choice.media.allowed(context,owner,choice.video)) {
             approved = null
             onStatus(CONFERENCE_VOICE_UNAVAILABLE)
             return@LaunchedEffect
         }
-        if (!allowed(choice) || !unlocked() || !granted(choice.video) || !calls.claimGroupCall()) {
+        if (!allowed(choice) || !unlocked() || !granted(choice.video) ||
+            !callPreviewGate.stopForCall() || !calls.claimGroupCall()) {
             approved = null
             onStatus("Check the invitation, unlock Messenger and finish your current call.")
             return@LaunchedEffect
@@ -199,7 +206,8 @@ private fun PrivateCallButtons(state: MessengerState, owner: String, repository:
                 }
             }
             val latest = repository.currentPrivateRoster(thread.id)
-            if (unlocked() && granted(choice.video) && latest != null && choice.invite.fits(latest,owner)) active = choice
+            if (!choice.media.allowed(context,owner,choice.video)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+            else if (unlocked() && granted(choice.video) && latest != null && choice.invite.fits(latest,owner)) active = choice
             else onStatus("The group changed or the invitation expired.")
         } catch (e: CancellationException) { throw e }
           catch (_: Exception) { onStatus("This call could not be started.") }

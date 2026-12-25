@@ -66,7 +66,12 @@ private data class GroupCallConsent(
     val publishCamera: Boolean,
     val voice: MessengerVoiceEffect,
     val maskOnStart: Boolean,
-)
+    val baseline: CallMediaChoice,
+) {
+    fun allowed(context: android.content.Context, owner: String) =
+        reviewedCallMediaAllowed(context, owner, request.video, publishCamera,
+            CallMediaChoice(voice, maskOnStart), baseline)
+}
 
 @Composable
 private fun GroupCallChoice(label: String, selected: Boolean, onChange: (Boolean) -> Unit) {
@@ -140,17 +145,12 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
         if (!foreground || !unlocked()) return@LaunchedEffect
         val request = consent.request
         val invitation = request.invitation
-        if (groupVoiceEffect(context,self,request.video) != consent.voice) {
+        if (!consent.allowed(context,self)) {
             confirmed = null
-            onStatus(GROUP_VOICE_UNAVAILABLE)
+            onStatus(CONFERENCE_VOICE_UNAVAILABLE)
             return@LaunchedEffect
         }
-        if (consent.publishCamera && groupMaskOnStart(context,self) != consent.maskOnStart) {
-            confirmed = null
-            onStatus(GROUP_MASK_UNAVAILABLE)
-            return@LaunchedEffect
-        }
-        if (!calls.claimGroupCall()) {
+        if (!callPreviewGate.stopForCall() || !calls.claimGroupCall()) {
             confirmed = null
             onStatus("End your current call before joining another.")
             return@LaunchedEffect
@@ -160,6 +160,7 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
             val verified = if (invitation != null) repository.openGroupCallInvitation(invitation)
                 else repository.checkedGroupCallRoom(request.room.id)?.takeIf { state.selectedRoomId == it.id }
             if (verified == null || !unlocked() || !granted(consent)) onStatus("This group call is no longer available.")
+            else if (!consent.allowed(context,self)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
             else {
                 active = consent.copy(request = request.copy(room = verified), relayOnly = consent.relayOnly || app.alertPreferences.relayOnly)
                 admitted = true
@@ -181,19 +182,17 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
     val request = if (event != null && incomingRoom != null) GroupCallRequest(incomingRoom, event.call.video, event)
         else outgoing?.let { (roomId, video) -> state.selectedRoom?.takeIf { it.id == roomId }?.let { GroupCallRequest(it, video) } }
     val muted = remember(incomingRoom?.id, preferencesRevision) { incomingRoom?.let { !app.alertPreferences.callsAllowedNow() || app.alertPreferences.isMuted(self, it.id) } ?: true }
-    MessengerIncomingRingtone(event?.call?.id?.takeIf { foreground && !muted })
-    if (request != null && foreground && active == null && confirmed == null && pending == null && !calls.groupCallActive && calls.current == null) {
+    val media = request?.let { rememberPreCall(self, it.video, it.room.id to it.invitation?.call?.id) }
+    val scopeKey = Triple(request?.room?.id, request?.video, request?.invitation?.call?.id)
+    var discover by remember(scopeKey, relayOnly) { mutableStateOf(app.alertPreferences.discoverNetworks) }
+    var startMuted by remember(scopeKey) { mutableStateOf(false) }
+    var withoutCamera by remember(scopeKey) { mutableStateOf(false) }
+    MessengerIncomingRingtone(event?.call?.id?.takeIf { foreground && !muted && media?.editing != true })
+    if (request != null && media != null && foreground && active == null && confirmed == null &&
+        pending == null && !calls.groupCallActive && calls.current == null && direct == null) {
         val invite = request.invitation
         val mode = if (request.video) "video" else "voice"
-        val voice = remember(self, request.video, request.room.id, invite?.call?.id) {
-            groupVoiceEffect(context,self,request.video)
-        }
-        val mask = remember(self, request.video, request.room.id, invite?.call?.id) {
-            if (request.video) groupMaskOnStart(context,self) else false
-        }
-        var discover by remember(invite?.call?.id, request.room.id, request.video, relayOnly) { mutableStateOf(app.alertPreferences.discoverNetworks) }
-        var startMuted by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
-        var withoutCamera by remember(invite?.call?.id, request.room.id, request.video) { mutableStateOf(false) }
+        val camera = request.video && !withoutCamera
         var retry by remember(invite?.call?.id, request.room.id) { mutableStateOf(0) }
         val offered = checkCallRelay(self, relayOnly, retry)
         fun dismiss() {
@@ -209,14 +208,12 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                     Text(request.room.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 }
                 if (invite != null) Text("Calling from ${invite.sender}")
+                CallMediaSetup(media, camera)
                 Text(request.room.members.filter { it.userId != self }.joinToString("\n") { it.userId })
                 Text("The call starts once all three people accept. The screen stays on. Locking your phone or leaving Messenger ends the call.")
-                if (voice == null) Text(GROUP_VOICE_UNAVAILABLE)
-                else Text("Microphone voice · " + voice.name)
                 GroupCallChoice("Start muted", startMuted) { startMuted = it }
                 if (request.video) GroupCallChoice("Join without my camera", withoutCamera) { withoutCamera = it }
-                if (!withoutCamera && mask == null) Text(GROUP_MASK_UNAVAILABLE)
-                if (!withoutCamera && mask == true) Text("Your whole picture starts blurred. Choose a fixed or moving mask during the call. Check your preview as you move.")
+                if (camera && media.media?.blur == true) Text("Your whole picture starts blurred. Choose a fixed or moving mask during the call. Check your preview as you move.")
                 Text(buildString {
                     append(if (startMuted) "Your microphone starts muted." else "Your microphone turns on.")
                     if (request.video) append(if (withoutCamera)
@@ -227,12 +224,14 @@ internal fun MessengerGroupCallHost(state: MessengerState, repository: MatrixRep
                     GroupCallChoice("Help connect across networks", discover) { discover = it }
                     if (discover) Text("Cloudflare sees your IP address for discovery. If needed and available, the Messenger relay can see your IP address and forward encrypted call traffic.")
                 }
-            } }, confirmButton = { Button(enabled = voice != null && (withoutCamera || mask != null) &&
+            } }, confirmButton = { Button(enabled = media.ready(camera) && !media.editing &&
                 (!relayOnly || offered == true), onClick = {
-                if (voice != null && (withoutCamera || mask != null) && foreground && unlocked()) {
+                if (!media.allowed(context, camera)) onStatus(CONFERENCE_VOICE_UNAVAILABLE)
+                else if (!media.editing && foreground && unlocked()) {
                     clearOutgoing()
-                    val consent = GroupCallConsent(request, discover, relayOnly, startMuted, request.video && !withoutCamera,
-                        voice, !withoutCamera && mask == true)
+                    val chosen = checkNotNull(media.media).forCamera(camera)
+                    val consent = GroupCallConsent(request, discover, relayOnly, startMuted, camera,
+                        chosen.voice, chosen.blur, checkNotNull(media.baseline))
                     if (granted(consent)) confirmed = consent
                     else { pending = consent; launcher.launch(permissions(consent.publishCamera)) }
                 }
@@ -281,10 +280,10 @@ private fun GroupCallDialog(room: MessengerRoom, self: String, consent: GroupCal
     }, { finish(if (consent.relayOnly) "The group call ended. Check relay audio on all three phones. Direct calling stayed off."
         else "The group call ended. Check the phone permissions and try the same Wi-Fi network.") }, reduceVideo,
         protectionFailed = { finish(CALL_FRAME_FAILURE) }, voice = consent.voice,
-        voiceAllowed = { groupVoiceEffect(application,self,video) == consent.voice },
+        voiceAllowed = { consent.allowed(application,self) },
         voiceFailed = { finish("Voice processing stopped. The group call ended to protect your microphone.") },
         maskOnStart = consent.maskOnStart,
-        maskAllowed = { !consent.publishCamera || groupMaskOnStart(application,self) == consent.maskOnStart },
+        maskAllowed = { consent.allowed(application,self) },
         maskFailed = { finish("The camera mask stopped. The group call ended to protect your video.") }) }
     DisposableEffect(browser) { onDispose { browser.close() } }
     LifecycleResumeEffect(browser) { onPauseOrDispose { browser.close(); finish("Group call ended.") } }

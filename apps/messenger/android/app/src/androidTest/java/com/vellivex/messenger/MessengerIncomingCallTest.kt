@@ -30,8 +30,12 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -172,6 +176,14 @@ class MessengerIncomingCallTest {
                         withContext(Dispatchers.Main) { engine.start(true, false, invite) }
                         awaitText(if (video) "Incoming video call" else "Incoming voice call")
                         assertNull("Ringing must not open the sending chat", pair.recipient.state.value.selectedRoomId)
+                        compose.onNodeWithTag("pre_call_setup").performScrollTo().performClick()
+                        compose.onNodeWithTag("pre_call_record").assertExists()
+                        if (video) compose.onNodeWithTag("pre_call_camera").assertExists()
+                        else compose.onNodeWithTag("pre_call_camera").assertDoesNotExist()
+                        assertNull("Previewing the controls cannot answer", app.calls.current)
+                        assertEquals(invite, pair.recipient.incomingCall.value)
+                        compose.onNodeWithTag("pre_call_apply").performClick()
+                        assertNull("Applying preferences cannot answer", app.calls.current)
                         compose.onNodeWithTag("incoming_call_answer").performClick()
                         if (promptForMicrophone) {
                             allowMicrophone()
@@ -308,11 +320,10 @@ class MessengerIncomingCallTest {
                 }
                 // Reverse roles using the app’s actual outgoing controls. The peer receives a
                 // fresh encrypted invitation and declining it must stop the caller’s window.
-                assertTrue(pair.recipient.openRoom(pair.room))
                 val mode = if (video) "Video call" else "Voice call"
-                awaitText(mode)
-                compose.onNodeWithText(mode).performClick()
+                openReverseCall(pair, mode)
                 awaitText("Call")
+                previewBeforeDialling(pair, video)
                 compose.onNodeWithText("Call").performClick()
                 awaitText("End call")
                 val outgoing = withTimeout(35_000) {
@@ -334,6 +345,76 @@ class MessengerIncomingCallTest {
     private fun ongoingCallNotification(): Notification? =
         context.getSystemService(NotificationManager::class.java).activeNotifications
             .firstOrNull { it.id == MessengerActiveCallService.ID }?.notification
+
+    private fun previewBeforeDialling(pair: CallPair, video: Boolean) {
+        compose.onNodeWithTag("pre_call_setup").performScrollTo().performClick()
+        if (video) {
+            compose.onNodeWithTag("pre_call_camera").performScrollTo().performClick()
+            compose.waitUntil(15_000) {
+                compose.onAllNodes(hasTestTag("pre_call_frame")).fetchSemanticsNodes().size == 1
+            }
+            compose.onNodeWithTag("pre_call_frame").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("pre_call_camera").performScrollTo().performClick()
+            compose.onNodeWithTag("pre_call_frame").assertDoesNotExist()
+        } else {
+            compose.onNodeWithTag("pre_call_record").performScrollTo().performClick()
+            awaitText("Play sample")
+            compose.onNodeWithTag("pre_call_play").performScrollTo().performClick()
+            awaitText("Playing your sample…")
+            awaitText("Play sample")
+            compose.onNodeWithText("Couldn’t preview this voice. No call was started.").assertDoesNotExist()
+            compose.onNodeWithText("Preview timed out. Try again.").assertDoesNotExist()
+        }
+        compose.onNodeWithTag("pre_call_apply").performClick()
+        compose.onNodeWithTag("pre_call_editor").assertDoesNotExist()
+        assertNull("No call before explicit dial", app.calls.current)
+        assertNull(ongoingCallNotification())
+        assertFalse(pair.caller.state.value.messages.any {
+            !it.own && it.callInvite?.isCurrent(pair.room,pair.calleeId,pair.callerId) == true
+        })
+        mark(if (video) "local camera preview closed before dial" else "local audio preview closed before dial")
+    }
+
+    private suspend fun openReverseCall(pair: CallPair, mode: String) {
+        var keyboardVisible = false
+        var hideRequested = false
+        try {
+            // Hangup can finish before focus returns from the call window or sync reconnects.
+            compose.waitUntil(20_000) {
+                val state = pair.recipient.state.value
+                state.userId == pair.calleeId && state.connection == MessengerConnection.Synced &&
+                    state.recovery == MessengerRecovery.Ready && !state.busy && pinWindowReady()
+            }
+            assertTrue("Could not open the reverse call conversation", pair.recipient.openRoom(pair.room))
+            compose.waitUntil(20_000) {
+                val state = pair.recipient.state.value
+                if (!state.readyForReverseCall(pair.calleeId, pair.callerId, pair.room) || !pinWindowReady())
+                    return@waitUntil false
+                // A lingering PIN keyboard hides direct-call controls in Chat. Dismiss only
+                // that keyboard. A generic Back action could navigate away from the room.
+                keyboardVisible = compose.runOnUiThread {
+                    val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                        .filterIsInstance<MainActivity>().singleOrNull() ?: return@runOnUiThread false
+                    val decor = activity.window.decorView
+                    val ime = WindowInsetsCompat.Type.ime()
+                    val visible = (ViewCompat.getRootWindowInsets(decor)?.getInsets(ime)?.bottom ?: 0) > 0
+                    if (visible && activity.hasWindowFocus() && !hideRequested) {
+                        WindowCompat.getInsetsController(activity.window, decor).hide(ime)
+                        hideRequested = true
+                    }
+                    visible
+                }
+                !keyboardVisible && compose.onAllNodes(hasText(mode) and isEnabled()).fetchSemanticsNodes().size == 1
+            }
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            val state = pair.recipient.state.value
+            throw AssertionError("Reverse call did not become available. connection=" + state.connection +
+                ", selected=" + (state.selectedRoomId == pair.room) + ", verified=" + state.canSend +
+                ", focus=" + pinWindowReady() + ", keyboard=" + keyboardVisible +
+                ", " + pair.recipient.setupTestStatus(pair.room), timeout)
+        }
+        compose.onNodeWithText(mode).assertIsDisplayed().performClick()
+    }
 
     @Test fun screenOffBeforeConnectionKeepsVideoCallAudio() = runBlocking<Unit> {
         grant(Manifest.permission.POST_NOTIFICATIONS)
@@ -722,6 +803,8 @@ class MessengerIncomingCallTest {
     }
 
     private fun assertNoChatDetails(pair: CallPair, invite: MessengerCallInvite) {
+        compose.onNodeWithTag("pre_call_setup").assertDoesNotExist()
+        compose.onNodeWithTag("pre_call_editor").assertDoesNotExist()
         val title = pair.recipient.state.value.rooms.single { it.id == pair.room }.title
         val hidden = listOf(pair.callerId, pair.calleeId, pair.room, title, invite.secret, invite.callId)
         for (value in hidden.filter { it.isNotBlank() }) {
