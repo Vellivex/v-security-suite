@@ -11,6 +11,10 @@ import AVFoundation
         return coordinator.incoming ? "Incoming \(medium) call" : "Private \(medium) call"
     }
 
+    private var expanded: Bool {
+        coordinator.expandedVideo && coordinator.video && coordinator.stage == .connected && !coordinator.paused
+    }
+
     var body: some View {
         Group {
             if coordinator.visible {
@@ -30,7 +34,7 @@ import AVFoundation
                     }
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 16).padding(.vertical, 10)
+                .padding(.horizontal, expanded ? 0 : 16).padding(.vertical, expanded ? 0 : 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(red: 0.043, green: 0.075, blue: 0.118).ignoresSafeArea())
                 .tint(accent)
@@ -160,11 +164,25 @@ import AVFoundation
     }
 
     @ViewBuilder private var live: some View {
-        heading
+        if !expanded { heading }
         if let browser = coordinator.browser {
             CallSurface(browser: browser).id(ObjectIdentifier(browser))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .clipShape(RoundedRectangle(cornerRadius: expanded ? 0 : 18))
+                .overlay(alignment: .bottom) {
+                    if expanded {
+                        HStack {
+                            Button(action: coordinator.toggleVideoSize) {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .frame(width: 48, height: 48).background(.black.opacity(0.72), in: Circle())
+                            }.accessibilityLabel("Show call controls")
+                            Button(role: .destructive, action: coordinator.dismiss) {
+                                Image(systemName: "phone.down.fill")
+                                    .frame(width: 48, height: 48).background(.red, in: Circle())
+                            }.accessibilityLabel("End call")
+                        }.font(.title3).buttonStyle(.plain).foregroundStyle(.white).padding(.bottom, 8)
+                    }
+                }
                 .overlay {
                     if (!coordinator.video && coordinator.stage != .preview) ||
                        (coordinator.stage == .preview && !coordinator.previewCamera) {
@@ -179,7 +197,7 @@ import AVFoundation
         }
         if coordinator.stage == .preview {
             Button("Stop preview", action: { coordinator.endPreview() }).buttonStyle(.bordered)
-        } else {
+        } else if !expanded {
             if coordinator.paused { Button("Resume sound", action: coordinator.resumePlayback).buttonStyle(.bordered) }
             if coordinator.stage == .connected || coordinator.stage == .connecting { controls }
             Button(role: .destructive, action: coordinator.dismiss) {
@@ -193,6 +211,9 @@ import AVFoundation
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Button(coordinator.muted ? "Unmute" : "Mute", action: coordinator.mute)
+                if coordinator.video && coordinator.stage == .connected && !coordinator.paused {
+                    Button("Full screen", action: coordinator.toggleVideoSize)
+                }
                 if coordinator.video && !coordinator.choices.withoutCamera {
                     Button(coordinator.camera ? "Camera off" : "Camera on", action: coordinator.toggleCamera)
                         .disabled(!coordinator.camera && coordinator.stage != .connected)

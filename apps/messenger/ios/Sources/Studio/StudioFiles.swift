@@ -42,14 +42,30 @@ struct StudioInput: Transferable, Sendable {
     }
 
     private static func imported(_ source: URL, as kind: StudioKind) throws -> StudioInput {
+        guard source.isFileURL, source.host == nil || source.host == "" else { throw StudioError.input }
         let attributes = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard attributes.isRegularFile == true, attributes.isSymbolicLink != true,
               let size = attributes.fileSize, size > 0 else { throw StudioError.input }
         guard size <= sizeLimit else { throw StudioError.large }
         let dir = try StudioDirectory()
-        let ext = source.pathExtension
-        let dest = dir.file("input").appendingPathExtension(ext)
-        try FileManager.default.copyItem(at: source, to: dest)
+        let suffix = source.pathExtension.lowercased()
+        let known = ["jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "avif", "mp4", "mov", "m4v", "3gp"]
+        let dest = dir.file("input").appendingPathExtension(known.contains(suffix) ? suffix : "bin")
+        // Create protected storage first. Do not inherit source permissions or
+        // provider extended attributes. Bound the actual read independently.
+        try Data().write(to: dest, options: .completeFileProtection)
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let output = try FileHandle(forWritingTo: dest)
+        defer { try? output.close() }
+        var count = 0
+        while let bytes = try input.read(upToCount: 128 * 1024), !bytes.isEmpty {
+            try Task.checkCancellation()
+            count += bytes.count
+            guard count <= size else { throw StudioError.input }
+            try output.write(contentsOf: bytes)
+        }
+        guard count == size else { throw StudioError.input }
         try dir.protect(dest)
         return StudioInput(directory: dir, url: dest, kind: kind)
     }

@@ -53,6 +53,12 @@ final class VCipherTransferTests: XCTestCase {
 
     func testReverseOrderDuplicateAndMaximumSize() throws {
         let item = try VCipherTransfer(Self.envelope(count: 6000))
+        let inner = try VCipherTransfer.chatContent(item.text)
+        XCTAssertTrue(inner.count > 4_096 && inner.count <= VCipherTransfer.byteLimit)
+        let content = try JSONSerialization.jsonObject(with: inner) as? [String: String]
+        XCTAssertEqual(content?["body"], item.text)
+        XCTAssertEqual(content?["msgtype"], "m.text")
+        XCTAssertThrowsError(try VCipherTransfer.chatContent(String(repeating: "a", count: 5_000)))
         XCTAssertTrue(item.frames.count > 20)
         let reversed = Array(item.frames.reversed())
         var collector = VCipherTransfer.Collector()

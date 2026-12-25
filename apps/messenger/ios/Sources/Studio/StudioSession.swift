@@ -35,7 +35,7 @@ final class StudioSession: ObservableObject {
                 try Task.checkCancellation()
                 let frame = try await StudioRenderer.poster(source)
                 try Task.checkCancellation()
-                options = StudioOptions(voice: source.kind == .video ? videoVoice : .muted)
+                options = StudioOptions(voice: source.kind == .video && videoVoice != .original ? videoVoice : .muted)
                 input = source
                 poster = frame
             } catch { fail(error) }
@@ -60,6 +60,14 @@ final class StudioSession: ObservableObject {
         job = Task {
             let allowed = await AVAudioApplication.requestRecordPermission()
             guard !Task.isCancelled else { return }
+            // iOS may finish the initial permission callback just before restoring
+            // active state. An abandoned or background session cannot begin a take.
+            if allowed {
+                for _ in 0..<12 where UIApplication.shared.applicationState == .inactive {
+                    try? await Task.sleep(for: .milliseconds(75))
+                    guard !Task.isCancelled else { return }
+                }
+            }
             busy = false
             guard allowed, UIApplication.shared.applicationState == .active else {
                 fail(StudioError.microphone)
@@ -140,7 +148,8 @@ final class StudioSession: ObservableObject {
                 if candidate.kind == .photo {
                     photo = try StudioRenderer.sourcePhoto(candidate.url)
                 } else {
-                    let movie = AVPlayer(url: candidate.url)
+                    let asset = try StudioRenderer.restrictedAsset(candidate.url, movie: candidate.kind == .video)
+                    let movie = AVPlayer(playerItem: AVPlayerItem(asset: asset))
                     movie.allowsExternalPlayback = false
                     player = movie
                 }

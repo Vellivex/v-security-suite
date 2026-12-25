@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // CI-only Android WebRTC counterpart for CallMediaPeerTests. Start after
-// prepare.py has verified and staged Android assets in build/Resources.
+// prepare.py has staged Android assets and call_interop.py has tested
+// and saved both host codecs in build/interop.
 // CHROME_EXECUTABLE=... node apps/messenger/ios/Scripts/call_media_peer.mjs
 import assert from 'node:assert/strict';
 import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {connect} from 'node:net';
-import {randomBytes} from 'node:crypto';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {delimiter,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:net';
 import {createInterface} from 'node:readline';
@@ -30,12 +30,42 @@ const launch = () => chromium.launch({
     '--disable-component-update','--disable-sync','--no-first-run']
 });
 
+// Use the exact codecs compiled and checked by call_interop.py. Neither
+// Chromium page gets the invitation secret. Only the media keys enter JS.
+function codec(android) {
+  const bin = fileURLToPath(new URL('../build/interop/',import.meta.url));
+  const jars = ['android','json','stdlib'].map(name=>join(bin,'call-'+name+'.jar')).join(delimiter);
+  const cmd = android ? ['java','-classpath',jars,'com.vellivex.messenger.PeerKt'] : [join(bin,'call-swift')];
+  const proc = spawn(cmd[0],[...cmd.slice(1),'media'],{stdio:['pipe','pipe','ignore'],timeout:80000});
+  const replies = createInterface({input:proc.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
+  proc.on('error',()=>proc.stdout.destroy());
+  proc.stdin.on('error',()=>proc.stdout.destroy());
+  async function request(data) {
+    proc.stdin.write(JSON.stringify(data)+'\n');
+    const answer = await replies.next();
+    assert.ok(!answer.done,'Call signalling codec stopped');
+    return JSON.parse(answer.value);
+  }
+  async function processMessages(op,signals) {
+    const result=[];
+    for (const signal of signals) {
+      const reply=await request({[op]:signal});
+      assert.ok(typeof reply.result==='string');
+      result.push(reply.result);
+    }
+    return result;
+  }
+  return {start:request,open:signals=>processMessages('open',signals),
+    seal:signals=>processMessages('seal',signals),close:()=>proc.stdin.end()};
+}
+
 const browser = await launch();
 
 async function peer(socket) {
   socket.setTimeout(80_000,()=>socket.destroy());
   socket.on('error',()=>socket.destroy());
   const context = await browser.newContext({serviceWorkers:'block',permissions:['camera','microphone']});
+  let android;
   // Both script and index responses come from verified files in memory.
   // No remote resources, STUN, TURN or account credentials enter the page.
   try {
@@ -67,16 +97,18 @@ async function peer(socket) {
       const message = JSON.parse(line);
       if (message.op==='start') {
         assert.ok(!started && typeof message.caller==='boolean' && typeof message.video==='boolean');
-        assert.ok(Array.isArray(message.keys) && message.keys.length===2 &&
-          message.keys.every(k=>typeof k==='string' && /^[\w-]{43}$/.test(k)));
+        android=codec(true);
+        const {keys,invite}=await android.start(message);
+        assert.ok(Array.isArray(keys) && keys.length===2 &&
+          keys.every(k=>typeof k==='string' && /^[\w-]{43}$/.test(k)));
         started=true;
         await page.evaluate(({caller,video,keys})=> {
           window.callStart(caller,video,false,null,false,video,false,false,false,keys,'Original',false);
-        },message);
-        socket.write('{"ok":true}\n');
+        },{caller:message.caller,video:message.video,keys});
+        socket.write(JSON.stringify({ok:true,invite:message.caller?invite:undefined})+'\n');
       } else if (message.op==='exchange') {
         assert.ok(started && Array.isArray(message.signals) && message.signals.length<=3);
-        const packets = message.signals.map(text=>{
+        const packets = (await android.open(message.signals)).map(text=>{
           assert.ok(typeof text==='string' && text.length<=70_000);
           const event = JSON.parse(text);
           assert.ok(['offer','answer','accept'].includes(event.type));
@@ -88,6 +120,7 @@ async function peer(socket) {
           return {ok:!window.sample.failed,signals:window.sample.signals.splice(0),
             connected:window.sample.status==='connected',...received};
         },packets);
+        state.signals=await android.seal(state.signals);
         socket.write(JSON.stringify(state)+'\n');
       } else if (started && message.op==='finish') {
         await page.evaluate(()=>{window.callStop();window.vxDisposeSample();});
@@ -97,6 +130,7 @@ async function peer(socket) {
       } else { throw Error(); }
     }
   } finally {
+    android?.close();
     await context.close();
   }
 }
@@ -122,7 +156,7 @@ if (!selfTest) {
 
 // Optional preflight for development machines. Render the *actual* Swift page
 // and exercise its ScriptTransform API in a second browser process. This is
-// additional coverage, separate from the two iOS Simulator WKWebView tests.
+// additional coverage, separate from the iOS Simulator WKWebView tests.
 async function render() {
   const directory = await mkdtemp(join(tmpdir(),'vx-frames-'));
   try {
@@ -162,6 +196,8 @@ async function checkMedia() {
           if (kind==='status') state.status=value;
           if (kind==='failure'||kind==='cameraOff') state.failed=true;
           if (kind==='preview') state.preview=value;
+          if (kind==='voice') state.voice=value;
+          if (kind==='toggleVideo') state.toggled=true;
         }}}};
       });
       await call.goto('https://call.invalid/');
@@ -187,7 +223,7 @@ async function checkMedia() {
       await call.context().close();
     }
     console.log('PASS local-only camera blur and voice preview');
-    for (const [caller,video] of [[true,false],[false,true],[false,false],[true,true]]) {
+    for (const [caller,video,receiveOnly=false] of [[true,false],[false,true],[false,false],[true,true],[false,true,true]]) {
       const call = await page(), client = connect(server.address().port,'127.0.0.1');
       client.setTimeout(65_000,()=>client.destroy());
       const reader = createInterface({input:client,crlfDelay:Infinity})[Symbol.asyncIterator]();
@@ -199,36 +235,64 @@ async function checkMedia() {
         assert.ok(reply.ok,'Android peer stopped');
         return reply;
       }
+      const swift=codec(false);
       try {
-        const keys = [0,1].map(()=>randomBytes(32).toString('base64url'));
-        await invoke({op:'start',caller:!caller,video,keys:keys.slice().reverse()});
-        await call.evaluate(({caller,video,keys})=>{
-          window.callStart(caller,video,false,null,false,video,false,false,false,keys,video?'Lower':'Original',video);
-        },{caller,video,keys});
-        let signals=[], stable=0;
+        const outbound = caller ? await swift.start({caller,video}) : null;
+        const response = await invoke({op:'start',caller:!caller,video,invite:outbound?.invite});
+        const {keys} = outbound ?? await swift.start({caller,video,invite:response.invite});
+        await call.evaluate(({caller,video,keys,receiveOnly})=>{
+          const camera=video && !receiveOnly;
+          window.callStart(caller,video,false,null,false,camera,receiveOnly,false,false,keys,video?'Lower':'Original',camera);
+        },{caller,video,keys,receiveOnly});
+        let signals=[], stable=0, challenged=false, switching=false;
+        let before={local:0,remote:0,picture:0,sent:0};
         const deadline=Date.now()+55_000;
         while (Date.now()<deadline) {
           const local=await call.evaluate(async signals=>{
             for (const data of signals) window.callReceive(JSON.parse(data));
             return {...await window.vxSample(),connected:info.status==='connected',failed:info.failed,
-              signals:info.signals.splice(0)};
+              voice:info.voice,toggled:info.toggled,signals:info.signals.splice(0)};
           },signals);
           assert.ok(!local.failed,'Swift call page stopped');
-          const remote=await invoke({op:'exchange',signals:local.signals});
-          signals=remote.signals;
+          const remote=await invoke({op:'exchange',signals:await swift.seal(local.signals)});
+          signals=await swift.open(remote.signals);
           const sound=local.connected && remote.connected && local.audio && remote.audio;
-          const frames=!video || (local.frames>=3 && remote.frames>=3 && local.transformed);
-          if (sound && frames) {
-            if (++stable===3) break;
+          if (receiveOnly && sound) {
+            assert.equal(local.capturedVideo,false);
+            assert.equal(remote.frames,0);
+            if (!challenged) {
+              challenged=true;
+              // Verify the receive-only choice survives even a subsequent UI request.
+              await call.evaluate(()=>{window.callCamera(true);window.callSwitchCamera();window.callMask(true);});
+            }
+          }
+          const frames=!video || (local.frames>=3 && (receiveOnly || (remote.frames>=3 && local.transformed)));
+          if (sound && frames && !switching) {
+            switching=true;
+            await call.evaluate(video=>{
+              if (video) document.getElementById('picture').click();
+              window.callVoice('Bright');
+            },video);
+          }
+          if (sound && frames && local.voice==='Bright' && local.processedAudio) {
+            if (video) assert.ok(local.toggled,'Video did not signal the full-screen control');
+            if (local.packets>before.local && remote.packets>before.remote &&
+              (!video || (local.frames>before.picture && (receiveOnly || remote.frames>before.sent)))) {
+              before={local:local.packets,remote:remote.packets,picture:local.frames,sent:remote.frames};
+              if (++stable===3) break;
+            }
           } else { stable=0; }
           await new Promise(resolve=>setTimeout(resolve,220));
         }
         assert.equal(stable,3,'No bidirectional audio/video before timeout');
+        if (receiveOnly) assert.ok(challenged);
         await invoke({op:'finish'});
         await call.evaluate(()=>{window.vxClose();window.vxDisposeSample();});
-      } finally { client.destroy(); await call.context().close(); }
+      } finally { swift.close(); client.destroy(); await call.context().close(); }
     }
-    console.log('PASS Chromium ScriptTransform and Android streams, both roles for voice and protected video');
+    console.log('PASS Chromium ScriptTransform and Android streams with Swift and Kotlin encrypted signalling, both roles for voice and protected video');
+    console.log('PASS camera-free video answer stayed receive-only');
+    console.log('PASS voice change and full-screen control, continuing bidirectional packets and decoded frames');
   } finally {
     await mobile.close();
   }

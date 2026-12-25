@@ -26,6 +26,16 @@ struct VCipherTransfer: Sendable {
     let kind: Kind
     let frames: [String]
 
+    /// Keep the ordinary chat text cap. Only canonical, complete courier packages
+    /// can use the larger non-disappearing envelope accepted by Android.
+    static func chatContent(_ text: String) throws -> Data {
+        let checked = try VCipherTransfer(text)
+        let message = try JSONSerialization.data(withJSONObject: ["msgtype": "m.text", "body": checked.text],
+                                                 options: [.withoutEscapingSlashes])
+        guard message.count <= byteLimit else { throw Failure.invalid }
+        return message
+    }
+
     init(_ input: String) throws {
         guard (1...Self.byteLimit).contains(input.utf8.count) else { throw Failure.invalid }
         let trimmed = input.trimmingCharacters(in: CharacterSet(charactersIn: " \n\r\t"))

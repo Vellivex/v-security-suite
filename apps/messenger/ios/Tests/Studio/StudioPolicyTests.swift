@@ -38,4 +38,13 @@ final class StudioPolicyTests: XCTestCase {
         XCTAssertTrue(region.width > face.width)
         XCTAssertTrue(StudioOptions.bounds.contains(region))
     }
+
+    func testMediaContainerHeaderRejectsPlaylistsEmptyAndTruncatedImports() {
+        let header = Data([0, 0, 0, 24]) + Data("ftypisom".utf8)
+        XCTAssertTrue(StudioKind.isMovieContainer(header))
+        XCTAssertFalse(StudioKind.isMovieContainer(Data()))
+        XCTAssertFalse(StudioKind.isMovieContainer(header.dropLast()))
+        XCTAssertFalse(StudioKind.isMovieContainer(Data("#EXTM3U\ntrack.m4s".utf8)))
+        XCTAssertFalse(StudioKind.isMovieContainer(Data([0, 0, 0, 8]) + Data("ftypisom".utf8)))
+    }
 }

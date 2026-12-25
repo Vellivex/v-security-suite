@@ -21,6 +21,10 @@ private final class ProtectionFixtureVault: ProtectionTicketStoring, ProtectionS
     var incomplete = false
     var result = "pending"
     var status = "armed"
+    var offerReplacement: Any = false
+    var rejectCode = false
+    var markReplacement = true
+    var expireDuringStatus = false
     let vault = ProtectionFixtureVault()
 
     func build() -> DeviceProtection {
@@ -28,14 +32,32 @@ private final class ProtectionFixtureVault: ProtectionTicketStoring, ProtectionS
             Data(repeating: pin.utf8.first!, count: 32)
         }, cleanUp: {})
         protection.configureAccountActions(account: { self.user }, request: { method, path, data, authenticated in
-            let route = String(path.split(separator: "/").last ?? "")
+            let route = String(path.dropFirst("/_synapse/client/vellivex/erasure/".count))
             XCTAssertEqual(method, "POST")
             XCTAssertEqual(path, "/_synapse/client/vellivex/erasure/" + route)
-            XCTAssertEqual(authenticated, route != "execute")
+            XCTAssertEqual(authenticated, route != "execute" && route != "replace-v1/status")
             self.calls.append(route)
             let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String:String])
-            let reply: [String: String]
+            let reply: [String: Any]
             switch route {
+            case "replace-v1/request":
+                XCTAssertEqual(payload, ["email": "fixture@example.test"])
+                reply = ["challenge_id": "replacement-only"]
+            case "replace-v1/confirm":
+                XCTAssertEqual(Set(payload.keys), ["challenge_id", "code", "credential", "consent"])
+                XCTAssertEqual(payload["consent"], "retire_profile_keep_email_and_billing_v1")
+                XCTAssertEqual(payload["challenge_id"], "replacement-only")
+                XCTAssertEqual(payload["code"], "01234567")
+                XCTAssertEqual(payload["credential"], self.vault.saved?.credential)
+                XCTAssertEqual(self.vault.saved?.submitted, true)
+                if self.rejectCode { throw CallFailure.http(403) }
+                if self.loseConfirmation { throw ProtectionFailure.operation }
+                reply = self.markReplacement ? ["profile_replacement": 1, "state": self.result] : ["state": self.result]
+            case "replace-v1/status":
+                XCTAssertEqual(Set(payload.keys), ["credential"])
+                XCTAssertEqual(payload["credential"], self.vault.saved?.credential)
+                if self.offline { throw ProtectionFailure.operation }
+                reply = self.markReplacement ? ["profile_replacement": 1, "state": self.result] : ["state": self.result]
             case "request":
                 XCTAssertEqual(Set(payload.keys), ["action", "email"])
                 reply = ["challenge_id": "fixture-only"]
@@ -50,7 +72,10 @@ private final class ProtectionFixtureVault: ProtectionTicketStoring, ProtectionS
                 case "enroll": XCTAssertEqual(payload["credential"]?.count, 43); reply = ["state": "armed"]
                 default: throw ProtectionFailure.operation
                 }
-            case "status": reply = ["state": self.status]
+            case "status":
+                if self.expireDuringStatus { self.user = ("fixture", "simulated", false) }
+                reply = payload.isEmpty ? ["state": self.status, "replace_profile_v1": self.offerReplacement]
+                                        : ["state": self.status]
             case "execute":
                 XCTAssertEqual(Set(payload.keys), ["credential"])
                 XCTAssertEqual(payload["credential"], self.vault.saved?.credential)
@@ -65,7 +90,7 @@ private final class ProtectionFixtureVault: ProtectionTicketStoring, ProtectionS
     }
 
     func purge() throws {
-        XCTAssertEqual(vault.saved?.phase, .local)
+        XCTAssertTrue(vault.saved?.needsPurge == true)
         purges += 1
         user = nil
         if incomplete { throw ProtectionFailure.operation }
@@ -184,5 +209,109 @@ final class ProtectionAccountTests: XCTestCase {
         XCTAssertEqual(server.calls, ["request","confirm","execute"])
         XCTAssertEqual(server.purges, 2)
         XCTAssertEqual(device.mode, .open)
+    }
+
+    @MainActor func testSameEmailRequiresExplicitCapabilityAndNoEmergencyTicket() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        server.status = "unarmed"
+        for unsupported in [false, 1, "true"] as [Any] {
+            server.offerReplacement = unsupported
+            do { try await server.submit(.replace, on: device); XCTFail("Unconfirmed feature") } catch {}
+        }
+        server.offerReplacement = true
+        server.status = "armed"
+        do { try await server.submit(.replace, on: device); XCTFail("Existing emergency grant") } catch {}
+        XCTAssertNil(server.vault.saved)
+        XCTAssertEqual(server.calls, Array(repeating: "status", count: 4))
+        try await server.submit(.enroll, on: device)
+        server.status = "unarmed"
+        do { try await server.submit(.replace, on: device); XCTFail("Local emergency ticket") } catch {}
+        XCTAssertEqual(server.vault.saved?.phase, .armed)
+        XCTAssertEqual(server.purges, 0)
+        XCTAssertFalse(server.calls.contains("replace-v1/request"))
+    }
+
+    @MainActor func testReplacementUsesDistinctConsentAndSurvivesLostResponse() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        server.status = "unarmed"
+        server.offerReplacement = true
+        try await device.requestAccountCode(.replace, email: "fixture@example.test")
+        try await device.authorize(.differentAccount, pin: "123456")
+        do { try await device.submitAccountCode(.replace, code: "01234567", confirmed: true); XCTFail() } catch {}
+        try await device.authorize(.sameEmail, pin: "123456")
+        do { try await device.submitAccountCode(.replace, code: "01234567", confirmed: false); XCTFail() } catch {}
+        XCTAssertEqual(server.calls, ["status", "replace-v1/request"])
+        server.loseConfirmation = true
+        do { try await device.submitAccountCode(.replace, code: "01234567", confirmed: true); XCTFail() } catch {}
+        XCTAssertTrue(server.vault.saved?.submitted == true)
+        XCTAssertEqual(server.purges, 0)
+        server.user = ("other", "different", true)
+        await device.resumeAccountActions()
+        XCTAssertEqual(server.calls.last, "replace-v1/confirm")
+        server.user = ("fixture", "simulated", false)
+        let restarted = server.build()
+        await restarted.resumeAccountActions()
+        XCTAssertEqual(server.purges, 1)
+        XCTAssertEqual(server.vault.saved?.phase, .replacingPending)
+        XCTAssertEqual(server.vault.saved?.userID, "")
+        XCTAssertEqual(restarted.mode, .erasing)
+        server.result = "complete"
+        await restarted.resumeAccountActions()
+        XCTAssertNil(server.vault.saved)
+        XCTAssertTrue(restarted.isUnlocked)
+        XCTAssertEqual(server.calls, ["status", "replace-v1/request", "replace-v1/confirm", "replace-v1/status",
+                                      "replace-v1/status", "replace-v1/status"])
+    }
+
+    @MainActor func testReplacementRefusesUnmarkedStatusAndPermitsCorrectionAfterExplicitRefusal() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        server.status = "unarmed"
+        server.offerReplacement = true
+        server.rejectCode = true
+        do { try await server.submit(.replace, on: device); XCTFail() } catch {}
+        XCTAssertEqual(server.vault.saved?.submitted, false)
+        try device.cancelAccountRequest()
+        XCTAssertTrue(device.canSignOut)
+        server.rejectCode = false
+        server.markReplacement = false
+        server.result = "complete"
+        do { try await server.submit(.replace, on: device); XCTFail() } catch {}
+        await device.resumeAccountActions()
+        XCTAssertEqual(server.purges, 0)
+        XCTAssertTrue(server.vault.saved?.submitted == true)
+        server.markReplacement = true
+        await device.resumeAccountActions()
+        XCTAssertEqual(server.purges, 1)
+        XCTAssertTrue(device.canSignOut)
+        XCTAssertFalse(server.calls.contains("execute"))
+    }
+
+    @MainActor func testReplacementRechecksEntitlementBeforeIssuingOrConfirmingACode() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        server.status = "unarmed"
+        server.offerReplacement = true
+        server.expireDuringStatus = true
+        do { try await server.submit(.replace, on: device); XCTFail() } catch {}
+        XCTAssertEqual(server.calls, ["status"])
+        XCTAssertNil(server.vault.saved)
+        server.expireDuringStatus = false
+        server.user = ("fixture", "simulated", true)
+        try await device.requestAccountCode(.replace, email: "fixture@example.test")
+        try await device.authorize(.sameEmail, pin: "123456")
+        server.user = ("fixture", "simulated", false)
+        do { try await device.submitAccountCode(.replace, code: "01234567", confirmed: true); XCTFail() } catch {}
+        XCTAssertEqual(server.calls, ["status", "status", "replace-v1/request"])
+        XCTAssertFalse(server.vault.saved?.submitted == true)
+        XCTAssertEqual(server.purges, 0)
+        try device.cancelAccountRequest()
+        XCTAssertTrue(device.canSignOut)
     }
 }

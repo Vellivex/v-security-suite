@@ -64,10 +64,17 @@ final class MailboxTests: XCTestCase {
     func testTimedPayloadBoundsAndControlSeparation() throws {
         let owner = "@a:example.test"
         let at: Int64 = 1_800_000_000_000
-        for duration: Int64 in [30_000,300_000,3_600_000,28_800_000,86_400_000,604_800_000,2_419_200_000] {
+        for duration: Int64 in [1_000,30_000,37_000,300_000,3_600_000,28_800_000,86_400_000,604_800_000,2_419_200_000] {
             XCTAssertEqual(try VxSealedRoute.expiry(timed(duration), at: at, owner: owner), at + duration)
         }
-        XCTAssertThrowsError(try VxSealedRoute.expiry(timed(1), at: at, owner: owner))
+        for duration: Int64 in [-1,0,1,999,1_001,2_419_201_000] {
+            XCTAssertThrowsError(try VxSealedRoute.expiry(timed(duration), at: at, owner: owner))
+        }
+        var ambiguous = try vxObject(timed(30_000))
+        var fields = try XCTUnwrap(ambiguous[VxSealedRoute.timed] as? VXJSON)
+        fields["extra"] = "unexpected"
+        ambiguous[VxSealedRoute.timed] = fields
+        XCTAssertThrowsError(try VxSealedRoute.expiry(vxData(ambiguous),at:at,owner:owner))
         XCTAssertThrowsError(try VxSealedRoute.expiry(timed(30_000), at: Int64.max, owner: owner))
         for control in [VxSealedRoute.control, "com.vellivex.call", "com.vellivex.automatic.v1", "com.vellivex.group_call"] {
             let body = try vxData(["msgtype":"m.text","body":"private",control:"control"])
@@ -132,6 +139,40 @@ final class MailboxTests: XCTestCase {
         try a.sent(staged.id)
         XCTAssertNil(a.pending())
         XCTAssertThrowsError(try a.prepare(plain, checkpoint:note, reference:staged.reference, ratchet:&sender))
+    }
+
+    func testExpiredPendingTextReleasesTheComposerAndRemovesTheDeposit() throws {
+        let (box,_) = try connect()
+        let (sender,_) = try sessions()
+        var chat = try VxConversation(sender.pair)
+        chat.ratchet = sender
+        chat.box = box
+        let now = vxNow()
+        let body = try VxConversation.text("temporary",timer:37_000)
+        let deposit = try chat.box.prepare(body,checkpoint:note,reference:VxMailbox.reference(),ratchet:&chat.ratchet,now:now)
+        chat.pendingLine = VxLine(id:deposit.eventID,own:true,body:body,at:now,expires:deposit.expires)
+        XCTAssertFalse(chat.canSend)
+        XCTAssertFalse(chat.pendingExpired(now+36_999))
+        XCTAssertTrue(chat.pendingExpired(now+37_000))
+        chat.expire(now+37_000)
+        XCTAssertNil(chat.pendingLine)
+        XCTAssertTrue(chat.canSend)
+        // Rolling the clock back cannot make expired ciphertext reappear.
+        XCTAssertNil(chat.box.pending(now:now))
+    }
+
+    func testCustomSharedTimerCannotRollbackOrDisappear() throws {
+        let (sender,_) = try sessions()
+        var chat = try VxConversation(sender.pair)
+        chat.timers = ["$old":0,"$peer":37_000,"$off":0]
+        chat.timerTimestamps = ["$old":91,"$peer":92,"$off":93]
+        XCTAssertEqual(try chat.effectiveTimer(0,reference:"$peer"),37_000)
+        XCTAssertEqual(try chat.effectiveTimer(30_000,reference:"$peer"),30_000)
+        chat = try JSONDecoder().decode(VxConversation.self,from:JSONEncoder().encode(chat))
+        XCTAssertThrowsError(try chat.effectiveTimer(0,reference:"$old"))
+        XCTAssertThrowsError(try chat.effectiveTimer(0,reference:nil))
+        XCTAssertThrowsError(try chat.effectiveTimer(0,reference:"$unknown"))
+        XCTAssertEqual(try chat.effectiveTimer(0,reference:"$off"),0)
     }
 
     func testExpiredTimedMessageIsAcknowledgedWithoutDisplay() throws {

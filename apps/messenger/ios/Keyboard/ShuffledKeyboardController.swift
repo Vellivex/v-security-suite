@@ -59,6 +59,16 @@ final class ShuffledKeyboardController: UIInputViewController {
         render()
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // iOS can reuse this controller for the next app or input field.
+        // Restore the protected default without reading any document text.
+        numeric = false
+        uppercase = false
+        shuffled = true
+        render()
+    }
+
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         globe.isHidden = !needsInputModeSwitchKey

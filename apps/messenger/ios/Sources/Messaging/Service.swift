@@ -13,6 +13,9 @@ enum VxHTTP {
     static let sealed = service + "sealed/v1/"
     static let log = service + "transparency/v1/"
     static let host = "messenger.vellivex.com"
+    static func receiptOnly(_ path: String) -> Bool {
+        path == service+"erasure/execute" || path == service+"erasure/replace-v1/status"
+    }
     static func make(_ method: String, _ path: String, body: Data?, token: String?,
                      type: String = "application/json") throws -> URLRequest {
         guard path.hasPrefix(service) || path.hasPrefix("/_matrix/"), !path.contains(".."), !path.contains("\\"),
@@ -20,6 +23,12 @@ enum VxHTTP {
               let url = URL(string:"https://"+host+path), url.scheme == "https", url.host == host,
               url.user == nil, url.password == nil, url.port == nil,
               url.path.hasPrefix(service) || url.path.hasPrefix("/_matrix/") else { throw VxFailure.invalid }
+        if receiptOnly(path) {
+            guard method == "POST", token == nil, let body else { throw VxFailure.access }
+            let claim = try vxObject(body,limit:512)
+            guard claim.count == 1 else { throw VxFailure.invalid }
+            _ = try Data(sealed:vxText(claim,"credential"),size:32...32)
+        }
         let privateRoute = path.hasPrefix(sealed)
         if privateRoute {
             guard method == "POST", let body else { throw VxFailure.invalid }

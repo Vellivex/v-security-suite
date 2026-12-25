@@ -16,7 +16,8 @@ final class DeviceProtection: ObservableObject {
     var canSignOut: Bool {
         isUnlocked && !busy && !emergencyConfigured && accountActions?.canSignOut != false
     }
-    var serverClosing: Bool { accountActions?.ticket?.phase == .pending }
+    var serverClosing: Bool { accountActions?.ticket?.awaitingServer == true }
+    var replacingProfile: Bool { accountActions?.ticket?.replacing == true }
     private var serviceEmergency: Bool {
         record?.serverBound == true || accountActions?.hasAccount == true || accountActions?.ticket != nil
     }
@@ -303,6 +304,7 @@ extension DeviceProtection {
 
     func requestAccountCode(_ action: ProtectionServerAction, email: String) async throws {
         guard !busy, isUnlocked, isEnabled, action == .revoke || hardened,
+              action != .replace || !emergencyConfigured,
               let actions = accountActions else { throw ProtectionFailure.blocked }
         busy = true
         defer { busy = false; display() }
@@ -317,6 +319,7 @@ extension DeviceProtection {
 
     func submitAccountCode(_ action: ProtectionServerAction, code: String, confirmed: Bool) async throws {
         guard confirmed, !busy, let actions = accountActions, isUnlocked,
+              action != .replace || !emergencyConfigured,
               let grant = approval, grant.change == action.change, grant.revision == revision,
               ProcessInfo.processInfo.systemUptime < grant.expiry,
               action == .revoke || hardened else { throw ProtectionFailure.blocked }
@@ -360,11 +363,11 @@ extension DeviceProtection {
     private func drain(_ actions: ProtectionAccountActions, erase: ProtectionOperation) async throws {
         invalidate()
         display()
-        if actions.ticket?.phase == .local {
+        if actions.ticket?.needsPurge == true {
             cleanUp()
             try await actions.purge(erase)
         }
-        guard actions.ticket?.phase == .pending else { throw ProtectionFailure.operation }
+        guard actions.ticket?.awaitingServer == true else { throw ProtectionFailure.operation }
         // No deletion credential is removed alongside the local account.
         if record != nil { try persist(nil) }
         try await actions.execute()

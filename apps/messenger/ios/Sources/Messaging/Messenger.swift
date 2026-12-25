@@ -21,10 +21,15 @@ import Combine
     @Published private(set) var lockedOut = false
     @Published private(set) var delivering = false
     @Published private(set) var clock = vxNow()
+    @Published var pendingCall: VxForegroundInvite?
+    var previews = VxForegroundCalls()
     @Published var notice: String?
     @Published var paused: String?
     var ready: Bool { connected && matrix.recovery == .ready && matrix.synced && !matrix.authRejected }
-    var channelReady: Bool { ready && chat?.canSend == true && paused == nil && !lockedOut && active }
+    var channelReady: Bool {
+        guard ready, let link, matrix.isOpen(pair:link) else { return false }
+        return chat?.canSend == true && paused == nil && !lockedOut && active
+    }
     var entitlementCurrent: Bool { hardened && live?.expiry() != nil }
     private var live: VxSession?
     private var active = false
@@ -53,6 +58,7 @@ import Combine
     func start() {
         guard !started else { return }
         do {
+            try store.finishRemoval()
             live = try store.read()
             userID = live?.userID
             if let live {
@@ -63,9 +69,30 @@ import Combine
             started = true
         } catch { notice = VxFailure.storage.localizedDescription }
     }
+    private func clearInvites() {
+        pendingCall = nil
+        previews = VxForegroundCalls()
+    }
+    func savedRoom(_ id: String) throws -> VxConversation? {
+        try store.load(VxConversation.self,key:"room/"+id,session:current())
+    }
+    func takingIncoming(_ event: VxMatrixEvent) async throws {
+        guard !busy, !pumping, !delivering, !calls.visible, ready, !lockedOut,
+              !blocked.contains(event.sender), event.sender == event.pair.peer, event.pair.owner == userID,
+              let room = matrix.rooms.first(where: {
+                  $0.id == event.pair.roomID && $0.peer == event.sender && $0.trusted && !$0.invited
+              }) else { throw VxFailure.access }
+        _ = try current()
+        leave()
+        selected = room
+        capturedEvents = [event]
+        await sync()
+    }
     func visibility(_ visible: Bool) {
         if active == visible { return }
         active = visible
+        matrix.watchForeground(visible)
+        if !visible { clearInvites() }
         if visible {
             if let live { configureCalls(live) }
         } else {
@@ -167,15 +194,21 @@ import Combine
     }
     func request(_ method: String, _ path: String, _ body: Data?, _ authenticated: Bool, type: String = "application/json") async throws -> Data {
         guard authenticated else {
-            guard path == VxHTTP.service+"erasure/execute" else { throw VxFailure.access }
+            guard method == "POST", VxHTTP.receiptOnly(path) else { throw VxFailure.access }
             return try await VxHTTP.fetch(method,path,body)
         }
         let session = try current()
+        if path.hasPrefix(VxHTTP.service+"erasure/replace-v1/") {
+            guard method == "POST", ready, entitlementCurrent,
+                  [VxHTTP.service+"erasure/replace-v1/request",VxHTTP.service+"erasure/replace-v1/confirm"].contains(path)
+            else { throw VxFailure.access }
+        }
         let reply = try await VxHTTP.fetch(method,path,body,token:session.token,type:type)
         _ = try current(session.id)
         return reply
     }
     func reconnect() async throws {
+        clearInvites()
         calls.reset()
         leave()
         connected = false
@@ -186,10 +219,17 @@ import Combine
         let media = FileManager.default.temporaryDirectory.appendingPathComponent("Studio")
         if FileManager.default.fileExists(atPath:media.path) { try FileManager.default.removeItem(at:media) }
     }
-    func purge() async throws {
+    func purgeAccountData() async throws {
+        try await purge()
+        try OfflineVaultStore().erase()
+    }
+    private func purge() async throws {
+        clearInvites()
         guard let account = live ?? (try? store.read()) else {
             guard try store.read() == nil else { throw VxFailure.storage }
+            try store.finishRemoval()
             try clearMedia()
+            started = true
             return
         }
         scope = UUID()
@@ -213,8 +253,10 @@ import Combine
             throw VxFailure.storage
         }
         try clearMedia()
+        started = true
     }
     func logout() async throws {
+        clearInvites()
         guard let account = live else { return }
         calls.reset()
         leave()
@@ -229,7 +271,7 @@ import Combine
     func tick(_ unlocked: Bool) async {
         clock = vxNow()
         accessChanged()
-        if var c = chat, !pumping, c.receipts.contains(where:{ $0.expires <= clock }) {
+        if var c = chat, !pumping, !delivering, c.pendingExpired(clock) || c.receipts.contains(where:{ $0.expires <= clock }) {
             c.expire(clock)
             if let live {
                 do { try save(c,account:live) } catch { leave() }
@@ -293,14 +335,17 @@ import Combine
         try log.requireCurrent(target.peer,master:target.peerKey)
         return log
     }
+    func recordLogConflict() { conflict() }
     private func conflict() {
         cachedLog = nil
         lockedOut = true
+        clearInvites()
         if var account = live { account.conflict = true; try? update(account) }
         calls.reset()
     }
     func checkEpoch(_ epoch: UUID, _ account: VxSession) throws {
         guard epoch == selectedScope, !lockedOut, ready, selected != nil, !Task.isCancelled else { throw VxFailure.changed }
+        if let link, !matrix.isOpen(pair:link) { throw VxFailure.changed }
         _ = try current(account.id)
     }
     func leave() {
@@ -325,6 +370,7 @@ import Combine
         if block { list.insert(peer) } else { list.remove(peer) }
         try store.write(list,key:"blocked",session:account)
         blocked = list
+        if block { clearInvites() }
         if block && selected?.peer == peer { calls.reset(); leave(); configureCalls(account) }
     }
     private func save(_ state: VxConversation, account: VxSession) throws {
@@ -342,21 +388,28 @@ import Combine
     }
 
     private func configureCalls(_ account: VxSession) {
+        let accountID = account.id
         calls.configure(userID:account.userID,connection:CallConnection(
             request:{ [weak self] method,path,body in
-                guard let self, self.live?.id == account.id else { throw VxFailure.access }
+                guard let self, self.live?.id == accountID else { throw VxFailure.access }
                 return try await self.request(method,path,body,true)
             },verified:{ [weak self] room,peer in
-                guard let self, self.channelReady, let link = self.link, link.roomID == room, link.peer == peer,
-                      self.live?.id == account.id, self.chat?.verified == true else { return false }
+                guard let self, self.active, self.ready, !self.lockedOut, self.paused == nil, let link = self.link, link.roomID == room, link.peer == peer,
+                      self.live?.id == accountID, self.chat?.verified == true else { return false }
                 do {
                     let result = try await self.signedDirectory(link)
                     return self.chat?.pair == result && self.link == link
                 } catch { return false }
             },send:{ [weak self] room,content in
-                guard let self, self.live?.id == account.id else { throw VxFailure.access }
+                guard let self, self.live?.id == accountID else { throw VxFailure.access }
                 try await self.sendCall(room,content)
-            },hardened:{ [weak self] in self?.entitlementCurrent == true }))
+            },hardened:{ [weak self] in self?.entitlementCurrent == true },
+            localCheck:{ [weak self] room,peer in
+                guard let self, self.live?.id == accountID, self.active, self.ready, !self.lockedOut,
+                      let link = self.link, link.roomID == room, link.peer == peer, self.chat?.verified == true,
+                      self.chat?.pair.room == room, !self.blocked.contains(peer) else { return false }
+                return true
+            }))
     }
     func mediaTransport() throws -> (String,String,Data?,String) async throws -> Data {
         let epoch = selectedScope, account = try current()
@@ -373,15 +426,22 @@ import Combine
 extension VxMessenger {
     private func synchronize(_ account: VxSession, _ room: VxMatrixRoom, _ epoch: UUID) async throws {
         let target: VxMatrixPair
-        if let existing = link {
-            target = try await matrix.checkedPair(roomID:room.id)
-            guard existing == target else { throw VxFailure.changed }
-        } else { target = try await matrix.open(roomID:room.id) }
+        // A recovery or connectivity change can close the SDK timeline while
+        // the user is still viewing the room. Reattach before resuming mail.
+        let prior = link
+        let reopening = prior.map { !matrix.isOpen(pair:$0) } ?? true
+        if reopening { target = try await matrix.open(roomID:room.id) }
+        else { target = try await matrix.checkedPair(roomID:room.id) }
+        if let prior, prior != target { throw VxFailure.changed }
         try checkEpoch(epoch,account)
         guard target.peer == room.peer, !blocked.contains(target.peer) else { throw VxFailure.changed }
         var state: VxConversation
         let log = try await logFor(target)
         if let loaded = chat {
+            if reopening || paused != nil {
+                guard try await signedDirectory(target) == loaded.pair else { throw VxFailure.changed }
+                try checkEpoch(epoch,account)
+            }
             state = loaded
             if let note = state.box.peerCheckpoint { try log.compare(note) }
         } else {
@@ -500,8 +560,7 @@ extension VxMessenger {
     }
     func discardPending() throws {
         guard !delivering, !pumping, var state = chat else { throw VxFailure.busy }
-        if let item = state.box.pending() { state.box.discard(item.id) }
-        state.pendingLine = nil
+        state.discardPending()
         try save(state,account:current())
     }
     func retryDelivery() async throws { try await deliver() }
@@ -536,7 +595,8 @@ extension VxMessenger {
             guard let message = state.box.pending(), let line = state.pendingLine, message.eventID == line.id,
                   duration == 0 || line.expires - line.at <= duration else { throw VxFailure.changed }
             try log.compare(message.checkpoint)
-            guard try await matrix.checkedPair(roomID:target.roomID) == target else { throw VxFailure.changed }
+            guard try await matrix.checkedPair(roomID:target.roomID) == target,
+                  try await matrix.timerReference(roomID:target.roomID) == reference else { throw VxFailure.changed }
             try checkEpoch(epoch,account)
             guard vxNow() < message.validUntil else { throw VxFailure.expired }
             try await VxHTTP.deposit(message.body)

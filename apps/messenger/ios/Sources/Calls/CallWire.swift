@@ -7,7 +7,7 @@ import Crypto
 #endif
 
 enum CallFailure: Error, Equatable {
-    case invitation, identity, stale, sequence, signal, denied, unsupported, relay, media, busy
+    case invitation, identity, stale, sequence, signal, denied, unsupported, relay, media, busy, limit
     case http(Int)
 }
 

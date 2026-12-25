@@ -22,6 +22,14 @@ enum StudioError: Error, LocalizedError {
 enum StudioKind: Sendable {
     case photo, video, note
 
+    /// The editor and authenticated attachment viewer accept self-contained
+    /// ISO media containers only. A playlist must never be opened as a movie.
+    static func isMovieContainer(_ header: Data) -> Bool {
+        guard header.count >= 12 else { return false }
+        let size = header.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return size >= 16 && header.dropFirst(4).prefix(4).elementsEqual("ftyp".utf8)
+    }
+
     var mimeType: String {
         switch self {
         case .photo: return "image/jpeg"

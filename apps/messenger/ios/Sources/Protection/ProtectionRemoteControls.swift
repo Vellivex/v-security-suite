@@ -9,6 +9,11 @@ struct ProtectionRemoteControls: View {
     let editPIN: () -> Void
     @State private var active: ProtectionServerAction?
     @State private var failure: String?
+    @State private var offered = false
+
+    private var canStart: Bool {
+        hardened && protection.isEnabled && !protection.emergencyConfigured && actions.ticket == nil
+    }
 
     var body: some View {
         Section {
@@ -32,7 +37,7 @@ struct ProtectionRemoteControls: View {
             }
             if let failure { Text(failure).foregroundStyle(.orange) }
         } header: { Text("Emergency PIN") } footer: {
-            Text("Set App Lock first. Verify your email, then choose a separate PIN. While Hardened is active, that PIN immediately erases Messenger data on this iPhone and queues account closure. Closure can finish after expiry. Revoke access before signing out.")
+            Text("Set App Lock first. Verify your email, then choose a separate PIN. While Hardened is active, that PIN immediately erases Messenger data and any offline Vault on this iPhone, then queues account closure. Closure can finish after expiry. Revoke access before signing out.")
         }
         .disabled(protection.busy)
         .sheet(item: $active) { action in
@@ -40,11 +45,27 @@ struct ProtectionRemoteControls: View {
         }
         Section {
             Button("Use a different email", role: .destructive) { active = .close }
-                .disabled(!hardened || !protection.isEnabled || protection.busy || actions.ticket != nil)
+            Button("Keep email and Hardened", role: .destructive) { active = .replace }
+                .disabled(!offered)
         } header: { Text("Start fresh") } footer: {
-            Text(actions.ticket == nil
-                ? "Permanently close this account after email verification, your PIN and confirmation. Then sign in with another email. Keeping this email is unavailable."
-                : "Finish the outstanding request or revoke emergency access before starting fresh.")
+            if actions.ticket != nil || protection.emergencyConfigured {
+                Text("Finish the outstanding request or revoke emergency access before starting fresh.")
+            } else if !canStart {
+                Text("Enable App Lock and Hardened first.")
+            } else {
+                Text("A different email closes the old account and ends its subscription or complimentary access. Verify a new, unused email afterwards.")
+                Text(offered
+                     ? "Keep email replaces your profile and keeps billing and access. The service can link both profiles."
+                     : "This account has no confirmed access to profile replacement with the same email.")
+            }
+        }
+        .disabled(!canStart || protection.busy)
+        .task(id: canStart) {
+            offered = false
+            if canStart {
+                let available = await actions.canReplace()
+                if !Task.isCancelled && canStart { offered = available }
+            }
         }
     }
 }
@@ -68,7 +89,9 @@ private struct ProtectionRemoteEditor: View {
         case .revoke:
             return "Remove this phone’s emergency PIN and revoke its permission to close the account."
         case .close:
-            return "Closing your account is irreversible. This removes your local messages and call history and can prevent access on all devices. Messages saved by other people and backup copies can remain. You will need a different email to start again."
+            return "Closing your account is irreversible. This ends its subscription or complimentary access and clears messages, call history and any offline Vault on this phone. Recipients and backups may keep copies. Verify a different, unused email afterwards."
+        case .replace:
+            return "You will permanently lose the old profile. This clears messages, call history and any offline Vault on this phone. Recipients and backups may keep copies. Billing or complimentary access continues. The service can link both profiles. Verify the same email again, save a new recovery key and verify contacts."
         }
     }
 
@@ -100,7 +123,7 @@ private struct ProtectionRemoteEditor: View {
                             shuffled: protection.shuffledPINEnabled, blockedUntil: protection.retryAt, busy: protection.busy,
                             note: issue) { value in Task { await authorize(value) } }
                     case .confirm:
-                        Button(action.title, role: action == .close ? .destructive : nil) {
+                        Button(action.title, role: action.change.replacesAccount ? .destructive : nil) {
                             Task { await confirm() }
                         }.buttonStyle(.borderedProminent)
                     }

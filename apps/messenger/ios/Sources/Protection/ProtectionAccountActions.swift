@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
+import CoreFoundation
 
 typealias ProtectionAccount = (userID: String, deviceID: String, entitled: Bool)
 typealias ProtectionRequest = @MainActor (String, String, Data?, Bool) async throws -> Data
 
 enum ProtectionServerAction: String, Codable, Identifiable {
-    case enroll, revoke, close
+    case enroll, revoke, close, replace
     var id: String { rawValue }
     var change: ProtectionChange {
         switch self {
         case .enroll: return .emergency
         case .revoke: return .removeEmergency
         case .close: return .differentAccount
+        case .replace: return .sameEmail
         }
     }
     var title: String {
@@ -19,6 +21,7 @@ enum ProtectionServerAction: String, Codable, Identifiable {
         case .enroll: return "Enable account closure"
         case .revoke: return "Revoke emergency access"
         case .close: return "Close account and start fresh"
+        case .replace: return "Replace profile and keep email"
         }
     }
 }
@@ -26,7 +29,12 @@ enum ProtectionServerAction: String, Codable, Identifiable {
 /// Kept separately from account storage. No PIN, email address, one-time code,
 /// sign-in token or recovery key is written into the deletion journal.
 struct ProtectionTicket: Codable, Equatable {
-    enum Phase: String, Codable { case preparing, armed, local, pending }
+    // Keep replacement receipts in distinct phases. A replacement must never
+    // enter the billing cancellation or account closure endpoint, even on retry.
+    enum Phase: String, Codable { case preparing, armed, local, pending, replacingLocal, replacingPending }
+    var needsPurge: Bool { phase == .local || phase == .replacingLocal }
+    var awaitingServer: Bool { phase == .pending || phase == .replacingPending }
+    var replacing: Bool { action == .replace || phase == .replacingLocal || phase == .replacingPending }
     var phase: Phase
     var credential: String
     var userID = ""
@@ -39,13 +47,13 @@ struct ProtectionTicket: Codable, Equatable {
         guard credential.utf8.count == 43, credential.utf8.allSatisfy({
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
         }) else { throw ProtectionFailure.storage }
-        if phase == .pending {
+        if awaitingServer {
             guard userID.isEmpty, deviceID.isEmpty else { throw ProtectionFailure.storage }
         } else {
             guard !userID.isEmpty, !deviceID.isEmpty else { throw ProtectionFailure.storage }
         }
         if phase == .preparing {
-            guard action == .enroll || action == .close else { throw ProtectionFailure.storage }
+            guard action == .enroll || action == .close || action == .replace else { throw ProtectionFailure.storage }
         } else if phase == .armed {
             guard action == nil || action == .revoke else { throw ProtectionFailure.storage }
         } else {
@@ -72,7 +80,7 @@ final class ProtectionAccountActions {
     private(set) var failed = false
     private(set) var busy = false
     var hasAccount: Bool { account() != nil }
-    var closing: Bool { ticket?.phase == .local || ticket?.phase == .pending }
+    var closing: Bool { ticket?.needsPurge == true || ticket?.awaitingServer == true }
     var armed: Bool { ticket?.phase == .armed }
     var allowsEmergency: Bool {
         guard let ticket, let owner = account() else { return false }
@@ -122,12 +130,34 @@ final class ProtectionAccountActions {
     }
 
     private func post(_ route: String, _ body: [String: String]) async throws -> [String: Any] {
-        guard ["request", "confirm", "execute", "status"].contains(route) else { throw ProtectionFailure.operation }
+        guard ["request", "confirm", "execute", "status", "replace-v1/request", "replace-v1/confirm",
+               "replace-v1/status"].contains(route) else { throw ProtectionFailure.operation }
+        let authenticated = route != "execute" && route != "replace-v1/status"
         let data = try JSONSerialization.data(withJSONObject: body)
-        let reply = try await request("POST", "/_synapse/client/vellivex/erasure/" + route, data, route != "execute")
+        let reply = try await request("POST", "/_synapse/client/vellivex/erasure/" + route, data, authenticated)
         guard (2...4096).contains(reply.count),
               let object = try JSONSerialization.jsonObject(with: reply) as? [String: Any] else { throw ProtectionFailure.operation }
         return object
+    }
+
+    /// Consult the authenticated account each time. No email, confirmation
+    /// code, receipt or authority to retire a profile is sent by this check.
+    func canReplace() async -> Bool {
+        guard !busy, ticket == nil, let live = try? owner(.replace),
+              let reply = try? await post("status", [:]),
+              let current = try? owner(.replace), live.userID == current.userID, live.deviceID == current.deviceID,
+              ticket == nil, !busy, !Task.isCancelled, reply["state"] as? String == "unarmed",
+              let offered = reply["replace_profile_v1"] as? NSNumber,
+              CFGetTypeID(offered) == CFBooleanGetTypeID() else { return false }
+        return offered.boolValue
+    }
+
+    private func replacementState(_ reply: [String: Any]) throws -> String {
+        guard let marker = reply["profile_replacement"] as? NSNumber,
+              CFGetTypeID(marker) != CFBooleanGetTypeID(), marker == 1,
+              let state = reply["state"] as? String, state == "pending" || state == "complete"
+        else { throw ProtectionFailure.operation }
+        return state
     }
 
     func begin(_ action: ProtectionServerAction, email: String) async throws {
@@ -142,9 +172,19 @@ final class ProtectionAccountActions {
             guard !current.submitted, current.action == action || (current.phase == .armed && action == .revoke)
                 else { throw ProtectionFailure.blocked }
         } else if action == .revoke { throw ProtectionFailure.unavailable }
+        if action == .replace {
+            guard !busy, current == nil || current?.action == .replace else { throw ProtectionFailure.blocked }
+            if current == nil {
+                guard await canReplace(), !busy, ticket == current, let checked = try? owner(.replace),
+                      checked.userID == live.userID, checked.deviceID == live.deviceID else {
+                    throw ProtectionFailure.unavailable
+                }
+            }
+        }
         busy = true
         defer { busy = false }
-        let response = try await post("request", ["action": action.rawValue, "email": address])
+        let response = try await post(action == .replace ? "replace-v1/request" : "request",
+                                      action == .replace ? ["email": address] : ["action": action.rawValue, "email": address])
         let checked = try owner(action, checking: current)
         guard checked.userID == live.userID, checked.deviceID == live.deviceID, ticket == current,
               let challenge = response["challenge_id"] as? String, (1...256).contains(challenge.utf8.count)
@@ -182,20 +222,37 @@ final class ProtectionAccountActions {
         try save(draft)
         var body = ["action": action.rawValue, "challenge_id": id, "code": code]
         if action != .revoke { body["credential"] = draft.credential }
-        let response = try await post("confirm", body)
+        if action == .replace {
+            body.removeValue(forKey: "action")
+            body["consent"] = "retire_profile_keep_email_and_billing_v1"
+        }
+        let response: [String: Any]
+        do {
+            response = try await post(action == .replace ? "replace-v1/confirm" : "confirm", body)
+        } catch CallFailure.http(let status) where [400, 401, 403, 429].contains(status) {
+            // Explicit refusal leaves the challenge available for correction.
+            // A dropped reply or 5xx must retain its receipt for reconciliation.
+            guard ticket == draft else { throw ProtectionFailure.blocked }
+            draft.submitted = false
+            try save(draft)
+            throw ProtectionFailure.operation
+        }
         guard ticket == draft, let state = response["state"] as? String else { throw ProtectionFailure.operation }
+        if action == .replace { _ = try replacementState(response) }
         try accept(draft, action: action, state: state)
     }
 
     private func accept(_ draft: ProtectionTicket, action: ProtectionServerAction, state: String) throws {
         guard ticket == draft, draft.submitted, draft.action == action else { throw ProtectionFailure.blocked }
         if let live = account(), !same(live, draft) { throw ProtectionFailure.blocked }
-        let ticket = ProtectionTicket(phase: action == .close ? .local : .armed, credential: draft.credential,
+        let phase: ProtectionTicket.Phase = action == .replace ? .replacingLocal : (action == .close ? .local : .armed)
+        let ticket = ProtectionTicket(phase: phase, credential: draft.credential,
                                       userID: draft.userID, deviceID: draft.deviceID)
         switch (action, state) {
         case (.enroll, "armed"): try save(ticket)
         case (.revoke, "unarmed"): try save(nil)
-        case (.close, "pending"), (.close, "complete"): try save(ticket)
+        case (.close, "pending"), (.close, "complete"), (.replace, "pending"), (.replace, "complete"):
+            try save(ticket)
         default: throw ProtectionFailure.operation
         }
     }
@@ -206,7 +263,12 @@ final class ProtectionAccountActions {
         defer { busy = false }
         let body = ["credential": draft.credential]
         let state: String?
-        if action == .close {
+        if let live = account(), !same(live, draft) { throw ProtectionFailure.blocked }
+        if action == .replace {
+            // Read-only receipt lookup. No old session, consent or OTP is replayed.
+            let response = try await post("replace-v1/status", body)
+            state = try replacementState(response)
+        } else if action == .close {
             // This separate, fresh receipt is only for a user-confirmed close.
             // Never probe an armed emergency token with the destructive endpoint.
             do { state = try await post("execute", body)["state"] as? String }
@@ -237,7 +299,7 @@ final class ProtectionAccountActions {
     }
 
     func purge(_ operation: ProtectionOperation) async throws {
-        guard !busy, !failed, let value = ticket, value.phase == .local else { throw ProtectionFailure.blocked }
+        guard !busy, !failed, let value = ticket, value.needsPurge else { throw ProtectionFailure.blocked }
         busy = true
         defer { busy = false }
         if let live = account(), !same(live, value) { throw ProtectionFailure.blocked }
@@ -245,14 +307,15 @@ final class ProtectionAccountActions {
         // its in-memory session while leaving files which still need removal.
         try await operation()
         guard ticket == value, account() == nil else { throw ProtectionFailure.operation }
-        try save(ProtectionTicket(phase: .pending, credential: value.credential))
+        try save(ProtectionTicket(phase: value.replacing ? .replacingPending : .pending, credential: value.credential))
     }
 
     func execute() async throws {
-        guard !busy, !failed, let value = ticket, value.phase == .pending else { throw ProtectionFailure.blocked }
+        guard !busy, !failed, let value = ticket, value.awaitingServer, account() == nil else { throw ProtectionFailure.blocked }
         busy = true
         defer { busy = false }
-        let response = try await post("execute", ["credential": value.credential])
+        let response = try await post(value.replacing ? "replace-v1/status" : "execute", ["credential": value.credential])
+        if value.replacing { _ = try replacementState(response) }
         guard value == ticket else { throw ProtectionFailure.blocked }
         switch response["state"] as? String {
         case "complete": try save(nil)

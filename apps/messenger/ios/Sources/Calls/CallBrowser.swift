@@ -102,6 +102,7 @@ import WebKit
         case start = "callStart", receive = "callReceive", camera = "callCamera"
         case mute = "callMute", flip = "callSwitchCamera", voice = "callVoice"
         case mask = "callMask", playback = "callResumeAudio", preview = "vxPreview"
+        case checkAudio = "callCheckAudio", networkChanged = "callNetworkChanged"
     }
 
     func apply(_ command: Command, _ arguments: [Any] = []) async throws {

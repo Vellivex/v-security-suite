@@ -101,14 +101,11 @@ struct StudioAttachmentViewer: View {
                 } else {
                     // Treat authenticated content as untrusted media. Reject playlists,
                     // prohibit external references and never play a URL from the sender.
-                    if info.kind == .video || info.mime == "audio/mp4" {
-                        guard bytes.count >= 12, bytes[4..<8].elementsEqual("ftyp".utf8) else { throw VxFailure.invalid }
-                    } else {
+                    let container = info.kind == .video || info.mime == "audio/mp4"
+                    if !container {
                         guard bytes.starts(with: "ID3".utf8) || bytes.first == 0xff else { throw VxFailure.invalid }
                     }
-                    let source = AVURLAsset(url: file, options: [
-                        AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
-                    ])
+                    let source = try StudioRenderer.restrictedAsset(file, movie: container)
                     let playable = try await source.load(.isPlayable)
                     let video = try await source.loadTracks(withMediaType: .video)
                     let audio = try await source.loadTracks(withMediaType: .audio)

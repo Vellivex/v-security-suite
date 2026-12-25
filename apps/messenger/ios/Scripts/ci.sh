@@ -81,11 +81,11 @@ done
 xcodebuild "${options[@]}" test-without-building >build/test.log 2>&1 || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
-for name in testSwiftInitiatesAndroidReplies testAndroidInitiatesSwiftReplies testAndroidAttachmentInteroperability testDirectEncryptedExchange testGeneratedVoiceFromIPhoneToAndroid testProtectedVideoFromAndroidToIPhoneWithLocalEffects; do
+for name in testSwiftInitiatesAndroidReplies testAndroidInitiatesSwiftReplies testAndroidAttachmentInteroperability testDirectEncryptedExchange testGeneratedVoiceFromIPhoneToAndroid testProtectedVideoFromAndroidToIPhoneWithLocalEffects testGeneratedVoiceFromAndroidToIPhone testProtectedVideoFromIPhoneToAndroidWithLocalEffects testAnswerVideoWithoutCamera; do
     grep -E "$name.*passed" build/test.log || { echo "Missing coverage $name"; result=1; }
 done
 tail -10 build/media-peer.log | cut -c1-300
-test "$(grep -c 'PASS paired call test' build/media-peer.log)" -ge 2 || result=1
+test "$(grep -c 'PASS paired call test' build/media-peer.log)" -ge 5 || result=1
 xcrun simctl launch "$id" com.vellivex.messenger.iphone
 sleep 3
 xcrun simctl io "$id" screenshot build/first-run.png

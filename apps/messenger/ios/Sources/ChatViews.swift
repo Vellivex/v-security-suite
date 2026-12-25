@@ -9,8 +9,6 @@ import CoreImage.CIFilterBuiltins
     @State private var adding = false
     @State private var search = ""
     @State private var invite: VxMatrixRoom?
-    @State private var contact = ""
-    @State private var problem: String?
 
     private var visible: [VxMatrixRoom] {
         matrix.rooms.filter { item in
@@ -36,7 +34,7 @@ import CoreImage.CIFilterBuiltins
                             Image(systemName:"bubble.left.and.text.bubble.right").font(.system(size:42)).foregroundStyle(Brand.ice)
                             Text(search.isEmpty ? "Start a private chat" : "No matching chats").font(.title3.bold())
                             if search.isEmpty {
-                                Text("Use a friend’s Vellivex ID. To finish setup, both of you need to open the conversation.")
+                                Text("Use a friend’s username, link or Vellivex ID. To finish setup, both of you need to open the conversation.")
                                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                                 Button("New chat") { adding = true }.buttonStyle(VxPrimary())
                             }
@@ -79,7 +77,7 @@ import CoreImage.CIFilterBuiltins
             }
             .confirmationDialog("Join this encrypted chat?",isPresented:Binding(get:{invite != nil},set:{ if !$0 { invite = nil } }),
                                 titleVisibility:.visible,presenting:invite) { room in
-                Button("Join chat") { Task { await model.perform { try await matrix.join(roomID:room.id); try await matrix.refresh() } } }
+                Button("Join chat") { Task { await model.perform { guard !model.blocked.contains(room.peer) else { throw VxFailure.access }; try await matrix.join(roomID:room.id,expectedPeer:room.peer) } } }
                 Button("Block on this phone",role:.destructive) { Task { await model.perform { try model.setBlock(room.peer,true) } } }
             } message: { room in Text(room.peer) }
             .navigationDestination(isPresented:Binding(get:{model.selected != nil},set:{ show in if !show { model.leave() } })) {
@@ -88,37 +86,7 @@ import CoreImage.CIFilterBuiltins
                         .toolbar(.hidden,for:.tabBar)
                 }
             }
-            .sheet(isPresented:$adding) {
-                NavigationStack {
-                    Form {
-                        Section("Their Vellivex ID") {
-                            TextField("@vx_…",text:$contact).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            Text("Invite one contact using their exact ID or Vellivex ID link. Each of you needs a separate test account.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if let problem { Text(problem).foregroundStyle(.orange) }
-                        Button("Create encrypted chat") {
-                            let entered = contact.trimmingCharacters(in:.whitespacesAndNewlines)
-                            let prefix = "https://www.vellivex.com/invite#/"
-                            let peer = entered.hasPrefix(prefix) ? String(entered.dropFirst(prefix.count)) : entered
-                            Task {
-                                do {
-                                    guard VxMatrixRules.local(peer), !model.blocked.contains(peer) else { throw VxFailure.invalid }
-                                    _ = try await matrix.createDirect(peer:peer)
-                                    contact = ""
-                                    adding = false
-                                    try await matrix.refresh()
-                                } catch { problem = model.explain(error) }
-                            }
-                        }.disabled(contact.isEmpty || !matrix.synced)
-                        Section("Your contact ID") {
-                            Text(model.userID ?? "").font(.footnote.monospaced())
-                            Button("Copy for 30 seconds") { _ = ProtectionClipboard.copy(model.userID ?? "") }
-                        }
-                    }.navigationTitle("New chat")
-                    .toolbar { Button("Done") { adding = false } }
-                }.onDisappear { contact = ""; problem = nil }
-            }
+            .sheet(isPresented:$adding) { NewContactView(model:model,matrix:matrix) }
         }
     }
 }
@@ -188,7 +156,7 @@ private enum ComposerTool: String, Identifiable {
                 if StudioAttachment.recognizes(row.body) {
                     Button("Open encrypted media",systemImage:"photo.on.rectangle") { viewing = row }
                 } else if let text = row.text {
-                    if text.contains("VCMESSAGE2") || text.contains("PLCONTACT1") {
+                    if row.expires == .max && (try? VCipherTransfer(text)) != nil {
                         Button("View V Cipher package",systemImage:"qrcode") {
                             initialCipher = text
                             tool = .cipher
@@ -223,7 +191,12 @@ private enum ComposerTool: String, Identifiable {
                     Label(attachment.filename,systemImage:"paperclip").lineLimit(1)
                     Spacer()
                     Button("Cancel") { self.attachment = nil }
-                    Button("Send") { Task { await model.perform { try await model.sendAttachment(attachment); self.attachment = nil } } }
+                    Button("Send") {
+                        Task {
+                            await model.perform { try await model.sendAttachment(attachment); self.attachment = nil }
+                            if model.chat?.pendingLine != nil { self.attachment = nil }
+                        }
+                    }
                         .disabled(!model.channelReady || !model.hardened)
                 }
             } else {
@@ -231,7 +204,10 @@ private enum ComposerTool: String, Identifiable {
                 HStack(alignment:.bottom,spacing:9) {
                     Menu {
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
-                        if model.hardened {
+                        if model.hardened && timer != 0 {
+                            Text("Turn off the timer to share ordinary media or V Cipher messages.")
+                        }
+                        if model.hardened && timer == 0 {
                             Button("Voice and media studio",systemImage:"waveform") { tool = .studio }
                             Button("V Cipher",systemImage:"qrcode") { initialCipher = nil; tool = .cipher }
                         }
@@ -279,7 +255,7 @@ private enum ComposerTool: String, Identifiable {
             }
             Menu {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
-                NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }
+                NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }.disabled(!model.channelReady)
                 Button("Search chat",systemImage:"magnifyingglass") { searching.toggle(); search = "" }
                 Button("Sync now",systemImage:"arrow.clockwise") { Task { await model.sync() } }
                 Button("Block on this phone",systemImage:"hand.raised",role:.destructive) { confirmBlock = true }

@@ -200,9 +200,9 @@ struct VxMailbox: Codable, CustomStringConvertible {
         return queued
     }
 
-    mutating func discard(_ id: String) {
-        if queued?.id == id { queued = nil }
-    }
+    // An expired or superseded deposit is intentionally invisible to pending().
+    // Clearing the local copy must remove its stored ciphertext as well.
+    mutating func clearPending() { queued = nil }
 
     mutating func sent(_ id: String) throws {
         guard let queued, queued.id == id else { throw VxFailure.invalid }

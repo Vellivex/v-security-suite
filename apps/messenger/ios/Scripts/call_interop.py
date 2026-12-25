@@ -8,7 +8,7 @@ For a bare Kotlin compiler, pass --kotlinc /path/to/wrapper --stdlib-jar /path/t
 The wrapper must invoke org.jetbrains.kotlin.cli.jvm.K2JVMCompiler with its compiler dependencies.
 No credentials, server or call service needed. Any stderr contains test-only verdicts.
 """
-import argparse, hashlib, os, subprocess, tempfile
+import argparse, hashlib, os, shutil, subprocess, tempfile
 from pathlib import Path
 
 KOTLIN = r"""
@@ -32,7 +32,29 @@ private const val offer = "{\"type\":\"offer\",\"sdp\":\"v=0\\r\\n\"}"
 private fun packet() = requireNotNull(readLine())
 private fun reply(value: String) { println(value); System.out.flush() }
 
+// Called only by the generated-media harness on loopback. Process one call
+// per process, through the real Android invitation and signalling codecs.
+private fun mediaPeer() {
+    val start = JSONObject(packet())
+    val caller = start.getBoolean("caller")
+    val video = start.getBoolean("video")
+    val invite = if (caller) newMessengerCallInvite(room,android,ios,video)
+        else requireNotNull(parseMessengerCallInvite(JSONObject(start.getString("invite"))))
+    check(invite.video == video && invite.isCurrent(room, if(caller) android else ios, if(caller) ios else android))
+    val cipher = MessengerCallCipher(invite,android)
+    try {
+        reply(JSONObject().put("keys",invite.mediaKeys(caller)).put("invite",invite.toCallContent()).toString())
+        while (true) {
+            val request = JSONObject(readLine() ?: return)
+            val result = if (request.has("open")) cipher.open(request.getString("open"))
+                else cipher.seal(request.getString("seal"))
+            reply(JSONObject().put("result",result).toString())
+        }
+    } finally { cipher.close() }
+}
+
 fun main(args: Array<String>) {
+    if (args.singleOrNull() == "media") return mediaPeer()
     if (args.singleOrNull() == "vector") {
         fun field(start: Int, size: Int) = callEncoder.encodeToString(ByteArray(size) { (start + it).toByte() })
         val guest = MessengerCallInvite(field(0,16),room,android,ios,true,2_000_000_090_000L,field(16,32),field(48,32),field(80,32))
@@ -79,6 +101,35 @@ import Foundation
     static func check(_ value: Bool) throws { if !value { throw CallFailure.signal } }
     static func main() throws {
         let room = "!test:example.test", android = "@android:example.test", ios = "@iphone:example.test"
+        if CommandLine.arguments.last == "media" {
+            struct Start: Decodable { let caller, video: Bool; let invite: String? }
+            struct Message: Decodable { let open, seal: String? }
+            let start = try JSONDecoder().decode(Start.self, from: Data(try packet().utf8))
+            let invite: CallInvitation
+            if start.caller {
+                invite = try CallInvitation.make(roomID: room, caller: ios, callee: android, video: start.video)
+            } else {
+                invite = try CallInvitation.parse(content: Data((start.invite ?? "").utf8), roomID: room, sender: android, userID: ios)
+            }
+            try check(invite.video == start.video)
+            let cipher = try CallSignalCipher(invite, userID: ios)
+            defer { cipher.close() }
+            let ready: [String: Any] = ["keys": try invite.mediaKeys(for: ios), "invite": String(decoding: try invite.content(), as: UTF8.self)]
+            reply(String(decoding: try JSONSerialization.data(withJSONObject:ready), as: UTF8.self))
+            var sequence = 0
+            while let command = readLine() {
+                let request = try JSONDecoder().decode(Message.self, from: Data(command.utf8))
+                let result: String
+                if let encrypted = request.open {
+                    sequence += 1
+                    result = try cipher.open(encrypted,sequence:sequence)
+                } else if let clear = request.seal {
+                    result = try cipher.seal(clear)
+                } else { throw CallFailure.signal }
+                reply(String(decoding: try JSONEncoder().encode(["result":result]), as: UTF8.self))
+            }
+            return
+        }
         let answer = #"{"type":"answer","sdp":"v=0\r\n","allowRestart":true}"#
         let offer = #"{"type":"offer","sdp":"v=0\r\n"}"#
         let accept = #"{"type":"accept"}"#
@@ -158,5 +209,13 @@ def main():
                         if swift.poll() is None:swift.kill()
             finally:
                 if kotlin.poll() is None:kotlin.kill()
+        # Run the same binaries on the generated media's real SDP. No test
+        # credentials, generated packets or shared keys are written to disk.
+        media=ios.parents[2]/'build'/'interop'
+        media.mkdir(exist_ok=True,parents=True)
+        shutil.copy2(binary,media/'call-swift')
+        shutil.copy2(jar,media/'call-android.jar')
+        shutil.copy2(opts.json_jar,media/'call-json.jar')
+        if opts.stdlib_jar: shutil.copy2(opts.stdlib_jar,media/'call-stdlib.jar')
     print('PASS encrypted Android/Swift direct-call invitation, accept, offer, answer and replay rejection')
 if __name__=='__main__':main()

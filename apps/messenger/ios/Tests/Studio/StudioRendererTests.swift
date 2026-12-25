@@ -129,6 +129,15 @@ final class StudioRendererTests: XCTestCase {
         return StudioInput(directory: dir, url: url, kind: .video)
     }
 
+    func testVideoRejectsRemoteInputAndDisguisedPlaylistBeforePlayback() throws {
+        let url = try XCTUnwrap(URL(string: "https://fixture.test/clip.mp4"))
+        XCTAssertThrowsError(try StudioRenderer.restrictedAsset(url, movie: true))
+        let folder = try StudioDirectory()
+        let fake = folder.file("clip.mp4")
+        try Data("#EXTM3U\ntrack.m4s".utf8).write(to: fake)
+        XCTAssertThrowsError(try StudioRenderer.restrictedAsset(fake, movie: true))
+    }
+
     func testVideoMasksEverySampleAndNeverFallsBackToMissingAudio() async throws {
         let input = try await silentClip()
         do {

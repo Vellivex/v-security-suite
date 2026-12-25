@@ -38,10 +38,11 @@ enum CallPage {
         <style>
         html,body {margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b131e;color:white}
         #picture,#preview {position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+        #picture {touch-action:manipulation}
         #preview {transform:scaleX(-1)}
         </style></head><body>
         <audio id="remote" autoplay aria-label="Contact audio"></audio>
-        <video id="picture" muted autoplay playsinline aria-label="Contact video"></video>
+        <video id="picture" muted autoplay playsinline role="button" tabindex="0" aria-label="Contact video. Show or hide call controls"></video>
         <video id="local" hidden muted autoplay playsinline aria-label="Your camera"></video>
         <video id="preview" hidden muted autoplay playsinline aria-label="Local camera preview"></video>
         \(tag)</body></html>
@@ -97,8 +98,11 @@ enum CallPage {
         ready:()=>post('ready'), status:v=>post('status',v), send:v=>post('send',v),
         failure:v=>post('failure',v), voiceChanged:v=>post('voice',v),
         cameraUnavailable:()=>post('cameraOff'), playbackPaused:v=>post('paused',!!v),
-        canCaptureCamera:()=>!document.hidden, callActivity:()=>{}, toggleVideoControls:()=>{}
+        canCaptureCamera:()=>!document.hidden, callActivity:()=>{}, toggleVideoControls:()=>post('toggleVideo')
       });
+      // The native bars sit outside the page. Let the self-view travel
+      // across the full web view, including short landscape layouts.
+      document.addEventListener('DOMContentLoaded',()=>window.callPreviewInsets?.(0,0),{once:true});
       // Preview creates neither an RTCPeerConnection nor an invitation.
       // A fresh page is used for each preview and again for a real call.
       let closed=false, stream, chain, audio, recorder, url, timer;

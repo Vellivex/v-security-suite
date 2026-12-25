@@ -42,3 +42,13 @@ final class VxMatrixRoomObserver: RoomMessageLikeEventsListener, TimelineListene
 final class VxRecoveryObserver: EnableRecoveryProgressListener, @unchecked Sendable {
     func onUpdate(status: EnableRecoveryProgress) {}
 }
+
+final class VxForegroundListener: RoomMessageLikeEventsListener, @unchecked Sendable {
+    private let output: AsyncStream<RoomMessageLikeEvent>.Continuation
+    init(_ output: AsyncStream<RoomMessageLikeEvent>.Continuation) { self.output = output }
+    func onEvent(event: RoomMessageLikeEvent) {
+        if event.eventType == .roomMessage && event.contentJson.utf8.count < 45_000 {
+            output.yield(event)
+        }
+    }
+}

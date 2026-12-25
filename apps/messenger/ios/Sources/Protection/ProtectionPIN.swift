@@ -220,7 +220,10 @@ private struct ProtectionEditor: View {
 
     private var warning: String {
         switch change {
-        case .emergency: return "Entering this PIN instead of unlocking will immediately erase Messenger data on this iPhone without another prompt. You may lose messages permanently."
+        case .emergency:
+            return protection.accountActions?.armed == true
+                ? "This PIN immediately erases Messenger data and any offline Vault on this iPhone, then queues permanent account closure without another prompt. Billing or complimentary access ends. Backups and other people’s copies may remain."
+                : "This PIN immediately erases Messenger data and any offline Vault on this iPhone without another prompt. You may lose messages permanently."
         case .disable: return "This removes your normal and emergency PINs and turns off the shuffled keypad."
         case .differentAccount: return "This starts over with another account. You may lose local messages and keys. Keep any recovery key you still need."
         case .sameEmail: return "This replaces your current account. You may lose access to it permanently. The same email can link the accounts."

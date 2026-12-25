@@ -114,7 +114,7 @@ final class CallMediaPeerTests: XCTestCase {
       }});
       window.vxLocalOnly = () => !peer;
       window.vxSample = async () => {
-        if (!peer) return {audio:false,frames:0};
+        if (!peer) return {audio:false,frames:0,capturedVideo:tracks.some(t=>t.kind==='video')};
         const stats = [...(await peer.getStats()).values()].filter(row =>
           row.type==='inbound-rtp' && row.bytesReceived>0 && row.packetsReceived>2);
         const audio = stats.find(x => (x.kind||x.mediaType)==='audio');
@@ -123,8 +123,11 @@ final class CallMediaPeerTests: XCTestCase {
         const playing = !speaker.muted && !speaker.paused && speaker.currentTime>0 &&
           speaker.srcObject?.getAudioTracks().some(t=>t.readyState==='live' && !t.muted);
         return {
+          packets:audio?.packetsReceived || 0,
+          processedAudio:peer.getSenders().some(s=>s.track?.kind==='audio' && !tracks.includes(s.track)),
           audio:!!(playing && audio && (audio.totalAudioEnergy>0 ||
             (audio.totalAudioEnergy===undefined && audio.totalSamplesReceived>0))),
+          capturedVideo:tracks.some(t=>t.kind==='video'),
           transformed:peer.getSenders().filter(s=>s.track).length===2 &&
             peer.getSenders().filter(s=>s.track).every(s=>!tracks.includes(s.track)),
           frames:video && screen.videoWidth>0 && screen.currentTime>0 ? (video.framesDecoded||0) : 0
@@ -147,7 +150,19 @@ final class CallMediaPeerTests: XCTestCase {
         try await exchange(video: true, iPhoneCaller: false)
     }
 
-    @MainActor private func exchange(video: Bool, iPhoneCaller: Bool) async throws {
+    @MainActor func testGeneratedVoiceFromAndroidToIPhone() async throws {
+        try await exchange(video: false, iPhoneCaller: false)
+    }
+
+    @MainActor func testProtectedVideoFromIPhoneToAndroidWithLocalEffects() async throws {
+        try await exchange(video: true, iPhoneCaller: true)
+    }
+
+    @MainActor func testAnswerVideoWithoutCamera() async throws {
+        try await exchange(video: true, iPhoneCaller: false, receiveOnly: true)
+    }
+
+    @MainActor private func exchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool = false) async throws {
         let peer = try CallFixtureSocket()
         let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows).first(where: { $0.isKeyWindow }))
@@ -170,22 +185,38 @@ final class CallMediaPeerTests: XCTestCase {
         try await browser.waitUntilReady(preview: false)
         let installed = try await browser.view.evaluateJavaScript(Self.generator)
         XCTAssertEqual(installed as? Bool, true)
-        let caller = "@caller:fixture.test", callee = "@callee:fixture.test"
-        let invite = try CallInvitation.make(roomID: "!fixture:fixture.test", caller: caller, callee: callee, video: video)
-        let own = iPhoneCaller ? caller : callee, other = iPhoneCaller ? callee : caller
-        let start: [String: Any] = ["op":"start", "caller":!iPhoneCaller, "video":video, "keys":try invite.mediaKeys(for:other)]
-        _ = try peer.request(start)
-        try await browser.apply(.start, [iPhoneCaller,video,false,NSNull(),false,video,false,false,false,
-            try invite.mediaKeys(for:own), video ? "Lower" : "Original",video])
+        // The Android process constructs or validates an actual invitation.
+        // The in-process Swift endpoint sends and receives sealed SDP only.
+        let room = "!test:example.test", android = "@android:example.test", ios = "@iphone:example.test"
+        let invite: CallInvitation
+        if iPhoneCaller {
+            invite = try CallInvitation.make(roomID: room, caller: ios, callee: android, video: video)
+            let content = String(decoding: try invite.content(), as: UTF8.self)
+            _ = try peer.request(["op":"start", "caller":false, "video":video, "invite":content])
+        } else {
+            let response = try peer.request(["op":"start", "caller":true, "video":video])
+            let content = try XCTUnwrap(response["invite"] as? String)
+            invite = try CallInvitation.parse(content: Data(content.utf8), roomID: room, sender: android, userID: ios)
+        }
+        XCTAssertEqual(invite.video, video)
+        let cipher = try CallSignalCipher(invite, userID: ios)
+        defer { cipher.close() }
+        let camera = video && !receiveOnly
+        var sequence = 0, challenged = false
+        try await browser.apply(.start, [iPhoneCaller,video,false,NSNull(),false,camera,receiveOnly,false,false,
+            try invite.mediaKeys(for:ios), video ? "Lower" : "Original",camera])
         let deadline = ContinuousClock.now.advanced(by:.seconds(55))
         var stable = 0
+        var previousLocal = 0, previousRemote = 0, previousPicture = 0, previousSent = 0
         while .now < deadline {
             if failed { XCTFail("Protected iPhone media stopped"); return }
-            let outgoing = pending
+            let outgoing = try pending.map { try cipher.seal($0) }
             pending.removeAll()
             let result = try peer.request(["op":"exchange","signals":outgoing])
             guard let incoming = result["signals"] as? [String] else { throw CallFailure.signal }
-            for signal in incoming {
+            for encrypted in incoming {
+                sequence += 1
+                let signal = try cipher.open(encrypted, sequence: sequence)
                 guard let packet = try JSONSerialization.jsonObject(with: Data(signal.utf8)) as? [String: Any],
                       let kind = packet["type"] as? String, ["accept","offer","answer"].contains(kind)
                 else { throw CallFailure.signal }
@@ -194,10 +225,34 @@ final class CallMediaPeerTests: XCTestCase {
             let counters = try await browser.view.callAsyncJavaScript("return await window.vxSample()",
                 arguments:[:], in:nil, contentWorld:.page) as? [String: Any]
             let sound = result["audio"] as? Bool == true && counters?["audio"] as? Bool == true
-            let picture = !video || (counters?["transformed"] as? Bool == true && (result["frames"] as? Int ?? 0) >= 3 && (counters?["frames"] as? Int ?? 0) >= 3)
+            if !camera {
+                XCTAssertEqual(counters?["capturedVideo"] as? Bool, false)
+                XCTAssertEqual(result["frames"] as? Int, 0)
+                if receiveOnly && sound && !challenged {
+                    challenged = true
+                    try await browser.apply(.camera, [true])
+                    try await browser.apply(.flip, [])
+                    try await browser.apply(.mask, [true])
+                    continue
+                }
+            }
+            let sentVideo = counters?["transformed"] as? Bool == true && (result["frames"] as? Int ?? 0) >= 3
+            let picture = !video || ((receiveOnly || sentVideo) && (counters?["frames"] as? Int ?? 0) >= 3)
             if status == "connected" && result["connected"] as? Bool == true && sound && picture {
-                stable += 1
+                let local = counters?["packets"] as? Int ?? 0
+                let remote = result["packets"] as? Int ?? 0
+                let received = counters?["frames"] as? Int ?? 0
+                let sent = result["frames"] as? Int ?? 0
+                if local > previousLocal && remote > previousRemote &&
+                    (!video || received > previousPicture) && (!camera || sent > previousSent) {
+                    stable += 1
+                    previousLocal = local
+                    previousRemote = remote
+                    previousPicture = received
+                    previousSent = sent
+                }
                 if stable == 3 {
+                    if receiveOnly { XCTAssertTrue(challenged) }
                     _ = try peer.request(["op":"finish"])
                     return
                 }

@@ -30,6 +30,12 @@ enum VxSealedRoute {
     static let skew: Int64 = 300_000
     static let timed = "com.vellivex.timed_text"
 
+    // Android accepts a whole number of seconds, including custom timers.
+    // Composer presets are a UI choice, not a restriction on incoming text.
+    static func validTimer(_ duration: Int64) -> Bool {
+        (1_000...2_419_200_000).contains(duration) && duration % 1_000 == 0
+    }
+
     static func random(_ bits: SymmetricKeySize) -> String {
         SymmetricKey(size: bits).withUnsafeBytes { Data($0).sealedBase64URL }
     }
@@ -114,12 +120,12 @@ enum VxSealedRoute {
         }
         guard object["msgtype"] as? String == "m.text" else { throw VxFailure.unsupported }
         if object[timed] != nil {
-            guard let timer = object[timed] as? VXJSON,
+            guard let timer = object[timed] as? VXJSON, timer.count == 3,
                   try vxInt(timer["version"]) == 1, body == "Disappearing message · open in an updated Vellivex Messenger"
             else { throw VxFailure.invalid }
             try nonblank(vxText(timer, "text", limit: 4096))
             let duration = try vxInt(timer["duration_ms"])
-            guard [30_000, 300_000, 3_600_000, 28_800_000, 86_400_000, 604_800_000, 2_419_200_000].contains(duration),
+            guard validTimer(duration),
                   at <= Int64.max - duration else { throw VxFailure.invalid }
             return at + duration
         }

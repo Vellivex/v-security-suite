@@ -19,6 +19,10 @@ private class AndroidPeer {
     private fun message(input: JSONObject): JSONObject {
         val body = input.getString("text")
         require(body.isNotBlank() && body.encodeToByteArray().size <= 4_096)
+        if (input.has("duration")) {
+            val timer = requireNotNull(ChatExpiry.fromMillis(input.getString("duration").toLong()))
+            return timedTextContent(body, timer)
+        }
         return JSONObject().put("msgtype", "m.text").put("body", body)
     }
 
@@ -45,7 +49,7 @@ private class AndroidPeer {
         return result.put("bytes",encoder.encodeToString(parsed.media.file.decrypt(data)))
     }
 
-    private fun acceptMail(post: JSONObject, now: Long): String {
+    private fun acceptMail(post: JSONObject, now: Long, result: JSONObject): String {
         val box = conversation.sealedMailbox()
         val keys = box.provision()
         check(post.length() == 4 && post.getString("mailbox") == keys.getString("mailbox") &&
@@ -55,7 +59,14 @@ private class AndroidPeer {
         val existing = box.rows(now).map { it.id }.toSet()
         val ack = checkNotNull(box.receiveChecked(response,now,checkNotNull(box.poll()),"") { check(it == NOTE) })
         check(ack.getJSONArray("ids").getString(0) == post.getString("id"))
-        return box.rows(now).single { !it.own && it.id !in existing }.content.getString("body")
+        val row = box.rows(now).single { !it.own && it.id !in existing }
+        if (row.content.has(EXPIRY_FIELD)) {
+            val timed = checkNotNull(parseTimedText(row.content, row.at))
+            check(timed.expiresAt == row.expires)
+            result.put("duration", (row.expires - row.at).toString())
+            return timed.text
+        }
+        return row.content.getString("body")
     }
 
     fun command(input: JSONObject): JSONObject {
@@ -99,7 +110,7 @@ private class AndroidPeer {
                 result.put("packet",mail.body.toString())
                 box.sent(mail.id,now)
             }
-            "sealedReceive" -> result.put("text",acceptMail(JSONObject(input.getString("packet")),now))
+            "sealedReceive" -> result.put("text",acceptMail(JSONObject(input.getString("packet")),now,result))
             "reload" -> {
                 val state = conversation.save()
                 try { conversation = AutomaticConversation.open(conversation.pair,state) }

@@ -65,6 +65,37 @@ final class CallCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try turn([]))
     }
 
+    func testAnswerAndMediaSetupHaveIndependentBoundedClocks() throws {
+        let origin = ContinuousClock.now
+        let invite = try read()
+        var call = CallContinuity(invitation: invite, wall: now, now: origin)
+        let accepted = origin.advanced(by: .seconds(89))
+        try call.accept(wall: now + 89_000, now: accepted)
+        XCTAssertNil(call.timeout(wall: now + 91_000, now: accepted.advanced(by: .seconds(2))))
+        XCTAssertEqual(call.timeout(now: accepted.advanced(by: .seconds(40))), .media)
+        XCTAssertThrowsError(try call.accept(wall: now + 89_500, now: accepted))
+        XCTAssertTrue(call.shouldSample(now: accepted))
+        XCTAssertFalse(call.shouldSample(now: accepted.advanced(by: .seconds(3))))
+        XCTAssertTrue(call.shouldSample(now: accepted.advanced(by: .seconds(4))))
+        try call.media(connected: true, now: accepted.advanced(by: .seconds(35)))
+        let interrupted = accepted.advanced(by: .seconds(88))
+        try call.media(connected: false, now: interrupted)
+        try call.media(connected: false, now: interrupted.advanced(by: .seconds(24)))
+        XCTAssertEqual(call.timeout(now: interrupted.advanced(by: .seconds(25))), .media)
+        try call.media(connected: true, now: interrupted.advanced(by: .seconds(24)))
+        XCTAssertNil(call.timeout(now: origin.advanced(by: .seconds(3599))))
+        XCTAssertEqual(call.timeout(now: origin.advanced(by: .seconds(3600))), .limit)
+    }
+
+    func testAnswerDeadlineSurvivesWallClockChanges() throws {
+        let origin = ContinuousClock.now
+        var call = CallContinuity(invitation: try read(), wall: now, now: origin)
+        XCTAssertThrowsError(try call.accept(wall: now - 10_000, now: origin.advanced(by: .seconds(90))))
+        XCTAssertThrowsError(try call.accept(wall: now + 90_000, now: origin))
+        XCTAssertFalse(call.accepted)
+        XCTAssertThrowsError(try call.media(connected: true, now: origin))
+    }
+
     func testPrecallConsentMatrix() {
         var settings = CallChoices()
         XCTAssertNil(settings.route)
@@ -155,6 +186,58 @@ final class CallCompatibilityTests: XCTestCase {
         try await receiver.write("accept")
         XCTAssertEqual(broker.queue[0], [try XCTUnwrap(missed)])
         receiver.close(notify:false)
+    }
+
+    @MainActor func testPollRetryKeepsPositionAndImmediateAccountChecks() async throws {
+        let invite = try CallInvitation.make(roomID: room, caller: sender, callee: user, video: false)
+        let service = TestCallService()
+        let original = service.endpoint(false)
+        var checked = 0
+        var local = true
+        var cursors = [Int]()
+        let connection = CallConnection(request: { method, path, data in
+            let object = try XCTUnwrap(try JSONSerialization.jsonObject(with:XCTUnwrap(data)) as? [String:Any])
+            cursors.append(try XCTUnwrap(object["after"] as? Int))
+            if cursors.count == 1 { throw URLError(.networkConnectionLost) }
+            return try await original.request(method,path,data)
+        }, verified: { _,_ in checked += 1; return true }, send: original.send, hardened: original.hardened,
+        localCheck: { _,_ in local })
+        let channel = try CallRelay(invite, userID:user, connection:connection)
+        let result = try await channel.read()
+        XCTAssertFalse(result.ended)
+        XCTAssertTrue(result.signals.isEmpty)
+        XCTAssertEqual(cursors, [0,0])
+        XCTAssertEqual(checked, 1)
+        local = false
+        do { _ = try await channel.read(); XCTFail("Stale account was trusted") } catch CallFailure.identity {}
+        XCTAssertEqual(cursors,[0,0])
+        channel.close(notify:false)
+    }
+
+    @MainActor func testTurnRefreshRechecksContactAndNeverRetriesARefusal() async throws {
+        let invite = try CallInvitation.make(roomID: room, caller: sender, callee: user, video: true)
+        let service = TestCallService()
+        let origin = service.endpoint(true)
+        var checks = 0, requests = 0
+        let endpoint = CallConnection(request: { method, path, _ in
+            XCTAssertEqual(method, "GET")
+            XCTAssertEqual(path, "/_matrix/client/v3/voip/turnServer")
+            requests += 1
+            if requests == 1 { throw URLError(.timedOut) }
+            if requests >= 3 { throw CallFailure.http(403) }
+            let data: [String: Any] = ["uris":["turn:turn.vellivex.com:3478?transport=udp"],
+                "username":"\(CallInvitation.now/1000 + 300):fixture", "password":"synthetic-password", "ttl":300]
+            return try JSONSerialization.data(withJSONObject: data)
+        }, verified: { _,_ in checks += 1; return true }, send: origin.send, hardened: origin.hardened)
+        let channel = try CallRelay(invite, userID: sender, connection: endpoint)
+        defer { channel.close(notify: false) }
+        let turn = try await channel.turn(.relay)
+        XCTAssertNotNil(turn)
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(checks, 2)
+        do { _ = try await channel.turn(.relay); XCTFail("Refused relay grant") } catch CallFailure.http(403) {}
+        XCTAssertEqual(requests, 3)
+        XCTAssertNil(service.content)
     }
 
     @MainActor func testNoFallbackOrMediaInvitationAfterRelayRefusal() async throws {

@@ -9,17 +9,18 @@ import SwiftUI
     var body: some Scene {
         WindowGroup {
             ProtectionGate(protection:protection,hardened:messenger.hardened,
-                           eraseLocal:{ try await messenger.purge() },onCapture:{ messenger.calls.reset() }) {
+                           eraseLocal:{ try await messenger.purgeAccountData() },onCapture:{ messenger.calls.reset() }) {
                 MessengerHome(model:messenger,matrix:messenger.matrix,calls:messenger.calls,protection:protection)
                     .privacySensitive()
             }
             .tint(Brand.ice)
             .preferredColorScheme(.dark)
             .task {
+                messenger.observeInvitations()
                 messenger.start()
                 protection.configureAccountActions(account:{ messenger.accountForProtection },
                     request:{ try await messenger.request($0,$1,$2,$3) },
-                    eraseLocal:{ try await messenger.purge() })
+                    eraseLocal:{ try await messenger.purgeAccountData() })
                 if messenger.started { await protection.resumeAccountActions() }
                 messenger.visibility(protection.isUnlocked && scene == .active)
                 var checks = 0
@@ -81,6 +82,7 @@ extension View {
     @ObservedObject var matrix: VxMatrixTransport
     @ObservedObject var calls: CallCoordinator
     @ObservedObject var protection: DeviceProtection
+    @State private var tab = 0
 
     var body: some View {
         ZStack {
@@ -96,22 +98,51 @@ extension View {
                 } else if !model.connected || matrix.recovery != .ready || matrix.authRejected {
                     RecoveryScreen(model:model,matrix:matrix,protection:protection)
                 } else {
-                    TabView {
+                    TabView(selection:$tab) {
                         Inbox(model:model,matrix:matrix,protection:protection)
-                            .tabItem { Label("Chats",systemImage:"bubble.left.and.bubble.right") }
+                            .tag(0).tabItem { Label("Chats",systemImage:"bubble.left.and.bubble.right") }
                         DayScreen(model:model)
-                            .tabItem { Label("My day",systemImage:"checklist") }
+                            .tag(1).tabItem { Label("My day",systemImage:"checklist") }
                         HardenedScreen(model:model,protection:protection)
-                            .tabItem { Label("Hardened",systemImage:"shield.lefthalf.filled") }
+                            .tag(2).tabItem { Label("Hardened",systemImage:"shield.lefthalf.filled") }
                         AccountScreen(model:model,protection:protection)
-                            .tabItem { Label("Settings",systemImage:"gearshape") }
+                            .tag(3).tabItem { Label("Settings",systemImage:"gearshape") }
                     }
                 }
             }.allowsHitTesting(!calls.visible)
             if model.busy && !calls.visible {
                 ProgressView().tint(Brand.ice).padding(18).background(.ultraThinMaterial,in:Circle())
             }
+            if let item = model.pendingCall, !calls.visible, model.ready, !model.lockedOut,
+               !model.blocked.contains(item.peer), item.expires > model.clock, model.selected?.id != item.roomID {
+                VStack {
+                    HStack(spacing:12) {
+                        Image(systemName:item.video ? "video.fill" : "phone.fill").foregroundStyle(Brand.mint)
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(item.video ? "Incoming video call" : "Incoming voice call").font(.headline)
+                            Text(item.peer).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer(minLength:4)
+                        Button("Review") {
+                            tab = 0
+                            Task { await model.reviewPending(item) }
+                        }.buttonStyle(.borderedProminent).tint(Brand.indigo).disabled(model.busy || model.delivering)
+                        Button { model.pendingCall = nil } label: {
+                            Image(systemName:"xmark").frame(width:36,height:44)
+                        }.accessibilityLabel("Dismiss invitation")
+                    }
+                    .padding(14).background(Brand.panel,in:RoundedRectangle(cornerRadius:18))
+                    .shadow(radius:14).padding(.horizontal,12).privacySensitive()
+                    Spacer()
+                }
+            }
             CallOverlay(coordinator:calls)
+        }
+        .onChange(of:model.clock) { _,now in
+            if let item = model.pendingCall,
+               item.expires <= now || item.roomID == model.selected?.id || calls.visible || model.lockedOut {
+                model.pendingCall = nil
+            }
         }
         .alert("Messenger",isPresented:Binding(get:{ model.notice != nil && !calls.visible },set:{ if !$0 { model.notice = nil } })) {
             Button("OK") { model.notice = nil }

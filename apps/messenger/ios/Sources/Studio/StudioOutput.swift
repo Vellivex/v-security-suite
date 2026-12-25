@@ -36,9 +36,16 @@ struct StudioOutput: Sendable {
 struct StudioActivity: UIViewControllerRepresentable, Identifiable {
     let id = UUID()
     private let item: Any
+    private let retained: StudioRender?
 
-    init(transfer: VCipherTransfer) { item = transfer.text }
-    init(render: StudioRender) { item = render.url }
+    init(transfer: VCipherTransfer) {
+        item = transfer.text
+        retained = nil
+    }
+    init(render: StudioRender) {
+        item = render.url
+        retained = render
+    }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         UIActivityViewController(activityItems: [item], applicationActivities: nil)

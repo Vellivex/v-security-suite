@@ -9,10 +9,11 @@ import Crypto
 // Closures are bound by the app to one signed-in account and its HTTPS service.
 // Only the encrypted room transport sees the invitation, including its keys.
 struct CallConnection {
-    let request: (String, String, Data?) async throws -> Data
-    let verified: (String, String) async -> Bool
-    let send: (String, Data) async throws -> Void
-    let hardened: () -> Bool
+    let request: @MainActor (String, String, Data?) async throws -> Data
+    let verified: @MainActor (String, String) async -> Bool
+    let send: @MainActor (String, Data) async throws -> Void
+    let hardened: @MainActor () -> Bool
+    var localCheck: (@MainActor (String, String) -> Bool)? = nil
 }
 
 enum CallRoute: String, CaseIterable {
@@ -89,6 +90,8 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     private var priorPacket: String?
     private var sending = false
     private var polling = false
+    private var checkedAt: ContinuousClock.Instant?
+    private var peer: String { outgoing ? invite.callee : invite.caller }
 
     init(_ invite: CallInvitation, userID: String, connection: CallConnection) throws {
         self.invite = invite
@@ -101,13 +104,26 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     private func current() throws {
         try Task.checkCancellation()
         guard !closed else { throw CallFailure.stale }
+        if connection.localCheck?(invite.roomID, peer) == false { throw CallFailure.identity }
     }
 
-    func validate() async throws {
+    func validate(always: Bool = true) async throws {
         try current()
-        guard await connection.verified(invite.roomID, outgoing ? invite.callee : invite.caller)
-            else { throw CallFailure.identity }
+        let now = ContinuousClock.now
+        if !always, connection.localCheck != nil, let checkedAt, now < checkedAt.advanced(by:.seconds(12)) { return }
+        guard await connection.verified(invite.roomID, peer) else { throw CallFailure.identity }
         try current()
+        checkedAt = now
+    }
+
+    private static func temporary(_ error: Error) -> Bool {
+        switch error {
+        case CallFailure.http(502...504): return true
+        case let transport as URLError:
+            return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+                    .dnsLookupFailed, .notConnectedToInternet].contains(transport.code)
+        default: return false
+        }
     }
 
     private func post(_ route: String, _ extras: [String: Any] = [:]) async throws -> Data {
@@ -136,7 +152,16 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     func turn(_ route: CallRoute) async throws -> CallTurn? {
         guard route == .relay else { return nil }
         try await validate()
-        let data = try await connection.request("GET", "/_matrix/client/v3/voip/turnServer", nil)
+        let path = "/_matrix/client/v3/voip/turnServer"
+        let data: Data
+        do {
+            data = try await connection.request("GET", path, nil)
+        } catch {
+            guard Self.temporary(error) else { throw error }
+            try await Task.sleep(for: .milliseconds(300))
+            try await validate()
+            data = try await connection.request("GET", path, nil)
+        }
         try current()
         do { return try CallTurn(data) } catch { throw CallFailure.relay }
     }
@@ -150,10 +175,7 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
         do {
             _ = try await post("send", ["data": packet])
         } catch {
-            switch error {
-            case CallFailure.http(502...504), is URLError: break
-            default: throw error
-            }
+            guard Self.temporary(error) else { throw error }
             try await Task.sleep(for: .milliseconds(450))
             try await validate()
             _ = try await post("send", ["data": packet])
@@ -164,16 +186,12 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
         guard opened, !polling else { throw CallFailure.sequence }
         polling = true
         defer { polling = false }
-        try await validate()
+        try await validate(always: false)
         let replay = legacy && cursor > 0
         let request = ["after": replay ? cursor - 1 : cursor]
         let data: Data
         do {
-            do { data = try await post("poll", request) }
-            catch CallFailure.http(429) {
-                try await Task.sleep(for: .milliseconds(2200))
-                data = try await post("poll", request)
-            }
+            data = try await readCursor(request)
         } catch CallFailure.http(500) where !replay {
             // Older broker versions fail on an empty long poll. An HTTP error never accepts.
             guard cursor > 0 || invite.expires > CallInvitation.now else { throw CallFailure.stale }
@@ -195,6 +213,24 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
             cursor = event.seq
         }
         return Read(ended: false, signals: signals)
+    }
+
+    private func readCursor(_ request: [String: Int]) async throws -> Data {
+        var transientFailures = 0
+        var occupied = false
+        while true {
+            do { return try await post("poll", request) }
+            catch CallFailure.http(429) where !occupied {
+                // A final unanswered read may briefly hold the active poll slot.
+                occupied = true
+                try await Task.sleep(for: .milliseconds(2200))
+            } catch {
+                guard Self.temporary(error), transientFailures < 2 else { throw error }
+                transientFailures += 1
+                try await Task.sleep(for: .milliseconds(transientFailures == 1 ? 400 : 1000))
+            }
+            try await validate(always:false)
+        }
     }
 
     func close(notify: Bool) {

@@ -135,10 +135,18 @@ struct ProtectionGate<Content: View>: View {
                     case .erasing:
                         VStack(spacing: 18) {
                             ProtectionMark()
-                            if protection.busy { ProgressView(protection.serverClosing ? "Checking account closure" : "Removing local data") }
-                            else {
-                                Text(protection.serverClosing ? "Data removed on this iPhone. Connect to finish closing the account." : "Local removal is incomplete.")
-                                Button("Retry removal", role: .destructive) {
+                            if protection.busy {
+                                if protection.serverClosing {
+                                    ProgressView(protection.replacingProfile ? "Checking profile replacement" : "Checking account closure")
+                                } else { ProgressView("Removing local data") }
+                            } else {
+                                if protection.serverClosing {
+                                    Text(protection.replacingProfile
+                                         ? "Data removed on this iPhone. Connect to check profile replacement, then verify the same email."
+                                         : "Data removed on this iPhone. Connect to finish closing the account.")
+                                } else { Text("Local removal is incomplete.") }
+                                Button(protection.serverClosing ? "Check status" : "Retry removal",
+                                       role: protection.serverClosing ? nil : .destructive) {
                                     Task { await protection.retryRemoval(eraseLocal) }
                                 }.buttonStyle(.bordered)
                             }

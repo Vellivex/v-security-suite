@@ -30,7 +30,7 @@ PINS = {
 }
 
 # MessengerSealedPayload combines its wire helpers and the Android UI channel.
-# Keep wire functions verbatim. This fixture handles ordinary direct m.text
+# Keep wire functions verbatim. This fixture handles direct and timed m.text
 # and synthetic Studio file payloads only. Fail on excluded feature paths.
 SUPPORT = """
 package com.vellivex.messenger
@@ -137,6 +137,12 @@ def self_test(command):
                 check(sample not in message, "Plaintext packet")
                 reply = step(other, "sealedReceive" if sealed else "receive", packet=message)
                 check(reply["text"] == sample, "Wrong message")
+        for one, other, duration in [(a, b, "37000"), (b, a, "2419200000")]:
+            sample = "Temporary • " + duration + " 📬"
+            packet = step(one, "sealedSend", text=sample, duration=duration)["packet"]
+            check(sample not in packet, "Plaintext timed packet")
+            reply = step(other, "sealedReceive", packet=packet)
+            check(reply["text"] == sample and reply["duration"] == duration, "Timed message mismatch")
         for kind in ("photo", "video", "voice"):
             sample = base64.b64encode(bytes(range(251))).decode("ascii")
             sealed = step(a, "mediaSeal", kind=kind, bytes=sample)
@@ -146,7 +152,7 @@ def self_test(command):
         a.stdin.close()
         b.stdin.close()
         check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
-    print("PASS Android ratchet, sealed direct text, reloaded state and encrypted attachments")
+    print("PASS Android ratchet, sealed direct and timed text, reloaded state and encrypted attachments")
 
 
 def main():

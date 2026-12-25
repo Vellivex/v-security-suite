@@ -12,6 +12,12 @@ final class VxMatrixTransport: ObservableObject {
     @Published private(set) var synced = false
     @Published private(set) var authRejected = false
     var onMessage: ((VxMatrixEvent) -> Void)?
+    var onForegroundEvent: ((VxMatrixEvent) -> Void)?
+    var onInvitation: ((VxMatrixRoom) -> Void)?
+    private var pendingReview: UUID?
+    private var foreground = false
+    private var knownInvites: Set<String>?
+    private var watchers = [String: (token: UUID, handle: TaskHandle, task: Task<Void, Never>)]()
     var onSetup: ((String, String) -> Void)?
 
     // Only the simulator XCTest fixture can construct the isolated client.
@@ -147,8 +153,10 @@ final class VxMatrixTransport: ObservableObject {
                     self.rooms = []
                     self.recovery = .unavailable
                     self.closeRoom()
+                    self.stopWatching()
                 case .sync(let phase):
                     self.synced = phase == .running && !self.authRejected
+                    if !self.synced { self.stopWatching() }
                 case .device(let event):
                     await self.receiveSetup(event)
                 }
@@ -175,6 +183,8 @@ final class VxMatrixTransport: ObservableObject {
 
     func disconnect() async {
         generation = UUID()
+        stopWatching()
+        pendingReview = nil
         closeRoom()
         sessionWatch?.cancel()
         refreshWatch?.cancel()
@@ -288,6 +298,7 @@ final class VxMatrixTransport: ObservableObject {
             if recoveryBusy { return }
             if recovery != next { recovery = next }
             guard next == .ready else {
+                stopWatching()
                 if current != nil { closeRoom() }
                 if !rooms.isEmpty { rooms = [] }
                 return
@@ -305,8 +316,9 @@ final class VxMatrixTransport: ObservableObject {
                 closeRoom()
             }
             if rooms != fresh { rooms = fresh }
+            watchRooms(fresh, active: active)
         } catch {
-            if generation == id && !recoveryBusy && !authRejected { rooms = [] }
+            if generation == id && !recoveryBusy && !authRejected { rooms = []; stopWatching() }
             throw (error as? VxFailure) ?? VxFailure.offline
         }
     }
@@ -405,7 +417,7 @@ final class VxMatrixTransport: ObservableObject {
         try await refresh()
     }
 
-    func createDirect(peer: String) async throws -> String {
+    func createDirect(peer: String, approved: () -> Bool = { true }) async throws -> String {
         let id = generation
         let active = try requireReady()
         guard matchesHome(peer), peer != owner,
@@ -418,6 +430,7 @@ final class VxMatrixTransport: ObservableObject {
         }
         try check(id)
         _ = try requireReady()
+        guard !Task.isCancelled, approved() else { throw VxFailure.changed }
         let power = PowerLevels(usersDefault: nil, eventsDefault: nil, stateDefault: 100, ban: nil, kick: nil,
             redact: nil, invite: 100, notifications: nil, users: [:], events: [:])
         let request = CreateRoomParameters(name: nil, isEncrypted: true, isDirect: true, visibility: .private,
@@ -430,13 +443,13 @@ final class VxMatrixTransport: ObservableObject {
         return result
     }
 
-    func join(roomID: String) async throws {
+    func join(roomID: String, expectedPeer: String? = nil) async throws {
         let id = generation
         let active = try requireReady()
         guard VxMatrixRules.validRoom(roomID), let room = try active.getRoom(roomId: roomID) else { throw VxFailure.invalid }
         let ignored = Set(try await active.ignoredUsers())
         let invite = try await describe(room, client: active, ignored: ignored)
-        guard invite.invited, invite.id == roomID else { throw VxFailure.changed }
+        guard !Task.isCancelled, invite.invited, invite.id == roomID, expectedPeer == nil || (foreground && invite.peer == expectedPeer) else { throw VxFailure.changed }
         try check(id)
         _ = try requireReady()
         try await room.join()
@@ -587,5 +600,128 @@ extension VxMatrixTransport {
         try check(id)
         guard try await binding(roomID).pair == checked.pair else { throw VxFailure.changed }
         return reference
+    }
+}
+
+extension VxMatrixTransport {
+    func isOpen(pair: VxMatrixPair) -> Bool {
+        current == pair && messages != nil && timeline != nil && subscription.count == 2
+    }
+
+    /// The caller enables these subscriptions only while the unlocked scene
+    /// is visible. No background mode, notification permission or APNs needed.
+    func watchForeground(_ enabled: Bool) {
+        guard foreground != enabled else { return }
+        foreground = enabled
+        if !enabled { pendingReview = nil; stopWatching() }
+        else if let client, synced, recovery == .ready { watchRooms(rooms, active: client) }
+    }
+
+    private func stopWatching() {
+        let prior = watchers
+        watchers.removeAll()
+        for watch in prior.values {
+            watch.handle.cancel()
+            watch.task.cancel()
+        }
+        knownInvites = nil
+    }
+
+    private func watchRooms(_ list: [VxMatrixRoom], active: Client) {
+        guard foreground, !authRejected, synced, recovery == .ready else { stopWatching(); return }
+        let invitations = list.filter(\.invited)
+        let prior = knownInvites
+        knownInvites = Set(invitations.map(\.id))
+        if let prior, let fresh = invitations.first(where: { !prior.contains($0.id) }) {
+            onInvitation?(fresh)
+        }
+        let eligible = list.lazy.filter { !$0.invited && $0.trusted }.prefix(128)
+        let ids = Set(eligible.map(\.id))
+        for roomID in Array(watchers.keys) where !ids.contains(roomID) {
+            guard let watch = watchers.removeValue(forKey: roomID) else { continue }
+            watch.handle.cancel()
+            watch.task.cancel()
+        }
+        guard onForegroundEvent != nil else { return }
+        for item in eligible where watchers[item.id] == nil {
+            guard let room = try? active.getRoom(roomId: item.id) else { continue }
+            let (events, stream) = AsyncStream<RoomMessageLikeEvent>.makeStream(bufferingPolicy: .bufferingNewest(4))
+            let listener = VxForegroundListener(stream)
+            let handle = room.subscribeToMessageLikeEvents(eventType: .roomMessage, listener: listener)
+            let token = UUID()
+            let worker = Task { [weak self] in
+                for await event in events {
+                    guard let self, !Task.isCancelled else { break }
+                    await self.foregroundCandidate(event, roomID: item.id, token: token)
+                }
+            }
+            watchers[item.id] = (token, handle, worker)
+        }
+    }
+
+    private func foregroundCandidate(_ raw: RoomMessageLikeEvent, roomID: String, token: UUID) async {
+        guard foreground, current?.roomID != roomID, watchers[roomID]?.token == token,
+              raw.sender != owner, let stamp = Int64(exactly: raw.timestamp),
+              VxForegroundCalls.fresh(stamp: stamp, now: vxNow()),
+              let packet = try? VxPacket.parse(raw.contentJson), packet.kind == "data",
+              packet.recipient == owner, packet.sender == raw.sender,
+              let checked = try? await binding(roomID), checked.pair.peer == raw.sender,
+              foreground, watchers[roomID]?.token == token, current?.roomID != roomID,
+              VxMatrixRules.origin(raw.encryptionInfo, sender: raw.sender, first: checked.first, room: true),
+              let event = try? VxMatrixRules.message(pair: checked.pair, id: raw.eventId, sender: raw.sender,
+                                                     timestamp: raw.timestamp, content: raw.contentJson)
+        else { return }
+        onForegroundEvent?(event)
+    }
+
+    func cancelContactReview() { pendingReview = nil }
+
+    /// The review is bound to the active device and a single explicit choice.
+    /// The app resolves the name or opaque link only on the two button presses.
+    func reviewContact(_ input: String, allowed: (String) -> Bool, request: VxContactRequest) async throws -> VxContactReview {
+        let id = generation
+        let active = try requireReady()
+        guard endpoint == VxMatrixRules.home else { throw VxFailure.invalid }
+        pendingReview = nil
+        let target = try VxContactTarget.parse(input)
+        let peer = try await target.resolve(owner: owner, initial: true, request: request)
+        try check(id)
+        _ = try requireReady()
+        guard allowed(peer), !(try await active.ignoredUsers()).contains(peer) else { throw VxFailure.access }
+        try check(id)
+        _ = try requireReady()
+        guard !Task.isCancelled, foreground, allowed(peer), let device = try? active.deviceId() else { throw VxFailure.access }
+        let item = VxContactReview(peer: peer, existingRoom: rooms.first(where: { $0.peer == peer }),
+                                   owner: owner, device: device, generation: id, query: target)
+        pendingReview = item.id
+        return item
+    }
+
+    @discardableResult
+    func confirmContact(_ review: VxContactReview, allowed: (String) -> Bool,
+                        request: VxContactRequest) async throws -> String {
+        let id = generation
+        let active = try requireReady()
+        guard foreground, !Task.isCancelled, endpoint == VxMatrixRules.home, pendingReview == review.id, allowed(review.peer) else { throw VxFailure.changed }
+        pendingReview = nil
+        let device = try active.deviceId()
+        try review.validate(owner: owner, device: device, generation: id, peer: review.peer,
+                            existing: rooms.first(where: { $0.peer == review.peer }))
+        let peer = try await review.query.resolve(owner: owner, initial: false, request: request)
+        try check(id)
+        _ = try requireReady()
+        try review.validate(owner: owner, device: device, generation: id, peer: peer,
+                            existing: rooms.first(where: { $0.peer == peer }))
+        guard allowed(peer) else { throw VxFailure.access }
+        if let prior = review.existingRoom {
+            let ignored = Set(try await active.ignoredUsers())
+            guard let room = try active.getRoom(roomId: prior.id) else { throw VxFailure.changed }
+            let current = try await describe(room, client: active, ignored: ignored)
+            try check(id)
+            _ = try requireReady()
+            guard allowed(peer), current.peer == peer, current.invited == prior.invited else { throw VxFailure.changed }
+            return prior.id
+        }
+        return try await createDirect(peer: peer, approved: { allowed(peer) })
     }
 }

@@ -116,13 +116,34 @@ struct VxStore {
             authenticating:Data((session.id.uuidString+key).utf8)).combined else { throw VxFailure.storage }
         try box.write(to:file(key,session),options:[.atomic,.completeFileProtection])
     }
-    func erase(_ session: VxSession) throws {
-        if let actual = try read() {
-            guard actual.id == session.id else { throw VxFailure.changed }
+    // A UUID is sufficient to resume removal after a power loss. Never persist
+    // the keychain token, decryption keys or the account name in this marker.
+    private func removalMarker() throws -> URL {
+        let name = SHA256.hash(data:Data(service.utf8)).prefix(12).map { String(format:"%02x",$0) }.joined()
+        return try FileManager.default.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
+            .appendingPathComponent(".vx-retire-"+name)
+    }
+    func finishRemoval() throws {
+        let marker = try removalMarker()
+        guard FileManager.default.fileExists(atPath:marker.path) else { return }
+        guard let uuid = UUID(uuidString:try String(contentsOf:marker,encoding:.ascii)) else { throw VxFailure.storage }
+        if let account = try read() {
+            guard account.id == uuid else { throw VxFailure.changed }
             let status = SecItemDelete(query as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else { throw VxFailure.storage }
         }
-        let root = try directory(session)
-        try FileManager.default.removeItem(at:root)
+        let root = marker.deletingLastPathComponent().appendingPathComponent("Vellivex-"+uuid.uuidString,isDirectory:true)
+        if FileManager.default.fileExists(atPath:root.path) { try FileManager.default.removeItem(at:root) }
+        try FileManager.default.removeItem(at:marker)
+    }
+    func erase(_ session: VxSession) throws {
+        try finishRemoval()
+        if let actual = try read(), actual.id != session.id { throw VxFailure.changed }
+        var marker = try removalMarker()
+        try Data(session.id.uuidString.utf8).write(to:marker,options:[.atomic,.completeFileProtection])
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try marker.setResourceValues(values)
+        try finishRemoval()
     }
 }

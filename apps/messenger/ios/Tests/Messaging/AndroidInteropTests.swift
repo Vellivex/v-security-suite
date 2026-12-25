@@ -130,6 +130,43 @@ final class AndroidInteropTests: XCTestCase {
         let message = try XCTUnwrap(receipt.messages.first)
         XCTAssertEqual(try vxObject(message.content)["body"] as? String,b)
         XCTAssertEqual(try vxObject(receipt.ack)["ids"] as? [String],[try vxText(post,"id")])
+
+        // Exercise Android's custom durations, including one longer than Int32.max.
+        // A retry after reopening the local store must use the same ciphertext.
+        for duration: Int64 in [37_000, 2_419_200_000] {
+            let timed = try VxConversation.text(a,timer:duration)
+            let pending = try box.prepare(timed,checkpoint:note,reference:VxMailbox.reference(),ratchet:&ratchet)
+            XCTAssertEqual(pending.expires - pending.at,duration)
+            box = try JSONDecoder().decode(VxMailbox.self,from:JSONEncoder().encode(box))
+            ratchet = try JSONDecoder().decode(VxRatchet.self,from:JSONEncoder().encode(ratchet))
+            let copy = try XCTUnwrap(box.pending())
+            XCTAssertEqual(copy,pending)
+            let request = String(decoding:copy.body,as:UTF8.self)
+            XCTAssertFalse(request.contains(a))
+            let reply = try peer.call("sealedReceive",["packet":request])
+            XCTAssertEqual(reply["text"] as? String,a)
+            XCTAssertEqual(reply["duration"] as? String,String(duration))
+            try box.sent(copy.id)
+            XCTAssertEqual(try peer.call("reload")["sealed"] as? Bool,true)
+
+            let incoming = try peer.call("sealedSend",["text":b,"duration":String(duration)])
+            let payload = try vxObject(Data(vxText(incoming,"packet",limit:100_000).utf8))
+            let id = try vxText(payload,"id")
+            let batch = try vxData(["messages":[["id":id,"data":vxText(payload,"data",limit:100_000)]],
+                                    "more":false] as VXJSON)
+            let accepted = try XCTUnwrap(box.receive(batch,request:poll,ratchet:&ratchet) {
+                guard $0 == note else { throw VxFailure.changed }
+            })
+            let saved = try XCTUnwrap(accepted.messages.first)
+            XCTAssertEqual(saved.expires - saved.at,duration)
+            let line = VxLine(id:saved.eventID,own:false,body:saved.content,at:saved.at,expires:saved.expires)
+            XCTAssertEqual(line.text,b)
+            let repeated = try XCTUnwrap(box.receive(batch,request:poll,ratchet:&ratchet) { _ in
+                XCTFail("Duplicate message reprocessed")
+            })
+            XCTAssertTrue(repeated.messages.isEmpty)
+            XCTAssertEqual(try vxObject(repeated.ack)["ids"] as? [String],[id])
+        }
     }
 }
 #endif

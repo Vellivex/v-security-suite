@@ -22,6 +22,7 @@ struct VxConversation: Codable {
     var events = [String]()
     var timers = [String:Int64]()
     var lastTimer: String?
+    var timerTimestamps: [String:Int64]?
     var pendingLine: VxLine?
     var pendingAck: Data?
     var verified = false
@@ -36,28 +37,39 @@ struct VxConversation: Codable {
     static let timerFallback = "Disappearing message · open in an updated Vellivex Messenger"
 
     static func text(_ value: String, timer: Int64) throws -> Data {
+        if timer == 0 && value.utf8.count > 4096 { return try VCipherTransfer.chatContent(value) }
         guard !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty, value.utf8.count <= 4096 else { throw VxFailure.size }
         if timer == 0 { return try vxData(["msgtype":"m.text","body":value]) }
-        guard intervals.contains(timer) else { throw VxFailure.unsupported }
+        guard VxSealedRoute.validTimer(timer) else { throw VxFailure.unsupported }
         return try vxData(["msgtype":"m.text","body":timerFallback,
             VxSealedRoute.timed:["version":1,"text":value,"duration_ms":timer] as VXJSON] as VXJSON)
     }
     mutating func effectiveTimer(_ personal: Int64, reference: String?) throws -> Int64 {
+        guard personal == 0 || VxSealedRoute.validTimer(personal) else { throw VxFailure.unsupported }
         guard let reference else {
             guard lastTimer == nil && timers.isEmpty else { throw VxFailure.changed }
             return personal
         }
-        guard let shared = timers[reference], shared == 0 || Self.intervals.contains(shared) else { throw VxFailure.waiting }
+        guard let shared = timers[reference], shared == 0 || VxSealedRoute.validTimer(shared) else { throw VxFailure.waiting }
+        if let old = lastTimer, old != reference {
+            guard let before = timerTimestamps?[old], let after = timerTimestamps?[reference],
+                  after > before else { throw VxFailure.changed }
+        }
         lastTimer = reference
         return shared == 0 ? personal : (personal == 0 ? shared : min(shared,personal))
     }
 
+    func pendingExpired(_ now: Int64) -> Bool {
+        guard let line = pendingLine else { return false }
+        return line.expires <= now || (now > line.at && now - line.at >= VxSealedRoute.lifetime)
+    }
+    mutating func discardPending() {
+        box.clearPending()
+        pendingLine = nil
+    }
     mutating func expire(_ now: Int64) {
         receipts.removeAll { $0.expires <= now }
-        if let pendingLine, pendingLine.expires <= now || (now > pendingLine.at && now - pendingLine.at >= VxSealedRoute.lifetime) {
-            if let deposit = box.pending() { box.discard(deposit.id) }
-            self.pendingLine = nil
-        }
+        if pendingExpired(now) { discardPending() }
     }
     mutating func insert(_ item: VxLine, now: Int64) {
         guard item.expires > now, !receipts.contains(where:{ $0.id == item.id }) else { return }
@@ -86,8 +98,11 @@ struct VxConversation: Codable {
         if let timer = message[Self.timerField] as? VXJSON,
            timer["room"] as? String == pair.room, timer.count == 2,
            message["msgtype"] as? String == "m.notice", message["body"] as? String == "Conversation settings updated",
-           let duration = try? vxInt(timer["duration_ms"]), duration >= 0, timers.count < 1024 {
+           let duration = try? vxInt(timer["duration_ms"]), duration == 0 || VxSealedRoute.validTimer(duration),
+           event.timestamp > 0, timers.count < 1024 {
             timers[event.id] = duration
+            if timerTimestamps == nil { timerTimestamps = [:] }
+            timerTimestamps?[event.id] = event.timestamp
         }
         return nil
     }
@@ -119,7 +134,7 @@ struct VxConversation: Codable {
     }
     mutating func received(_ response: Data, request: Data, log: VxLog, now: Int64) throws {
         guard pendingAck == nil else { throw VxFailure.busy }
-        guard let receipt = try box.receive(response,request:request,roster:"",ratchet:&ratchet,verify:log.compare) else { return }
+        guard let receipt = try box.receive(response,request:request,roster:"",ratchet:&ratchet,now:now,verify:log.compare) else { return }
         for message in receipt.messages {
             let item = VxLine(id:message.eventID,own:false,body:message.content,at:message.at,expires:message.expires)
             insert(item,now:now)

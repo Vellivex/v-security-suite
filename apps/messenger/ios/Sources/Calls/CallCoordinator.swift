@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AVFoundation
 import SwiftUI
+#if canImport(Network)
+import Network
+#endif
 
 enum CallVoice: String, CaseIterable {
     case original = "Original", lower = "Lower", higher = "Higher", deep = "Deep", bright = "Bright"
@@ -31,6 +34,7 @@ struct CallChoices: Equatable {
     @Published private(set) var camera = false
     @Published private(set) var paused = false
     @Published private(set) var switchingVoice = false
+    @Published private(set) var expandedVideo = false
     @Published private(set) var previewCamera = false
     @Published var choices = CallChoices()
 
@@ -47,7 +51,11 @@ struct CallChoices: Equatable {
     private var sending: AsyncStream<String>.Continuation?
     private var recent = [String: Int64]()
     private var answered = false
-    private var connected = false
+    private var continuity: CallContinuity?
+    #if canImport(Network)
+    private var network: NWPathMonitor?
+    private var hasInitialPath = false
+    #endif
     private var reviewed = CallChoices()
 
     var hardened: Bool { connection?.hardened() == true }
@@ -108,23 +116,54 @@ struct CallChoices: Equatable {
     }
 
     private func active(_ id: UUID) -> Bool {
-        id == generation && open && acceptable(reviewed)
+        id == generation && open && acceptable(reviewed) &&
+            connection?.localCheck?(roomID, peerID) != false && continuity?.timeout() == nil
     }
 
     private func check(_ id: UUID) throws {
         try Task.checkCancellation()
+        if let failure = continuity?.timeout() { throw failure }
         guard active(id) else { throw CallFailure.denied }
     }
 
     private func setDeadline(_ invite: CallInvitation) {
         let id = generation
-        let ms = max(0, min(invite.expires - CallInvitation.now, CallInvitation.lifetime + 10_000))
+        continuity = CallContinuity(invitation: invite)
         deadline?.cancel()
         deadline = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }
-            guard let self, self.generation == id, !self.connected else { return }
-            self.finish(notify: self.answered, error: self.stage == .idle ? nil : CallFailure.stale)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                guard let self, self.generation == id else { return }
+                if let failure = self.continuity?.timeout() {
+                    self.finish(notify: self.answered, error: self.stage == .idle ? nil : failure)
+                    return
+                }
+                if self.answered && !self.active(id) {
+                    self.finish(notify: true, error: CallFailure.denied)
+                    return
+                }
+                if self.continuity?.shouldSample() == true { self.command(.checkAudio) }
+            }
         }
+    }
+
+    private func observeNetwork() {
+        #if canImport(Network)
+        let id = generation
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == id, self.answered else { return }
+                if self.hasInitialPath {
+                    // Pass no network or address information to the isolated call.
+                    self.command(.networkChanged)
+                }
+                self.hasInitialPath = true
+            }
+        }
+        network = monitor
+        monitor.start(queue: DispatchQueue(label: "com.vellivex.call.network"))
+        #endif
     }
 
     private func watch(_ channel: CallRelay) {
@@ -142,8 +181,15 @@ struct CallChoices: Equatable {
                     for signal in batch.signals {
                         guard self.answered, let browser = self.browser,
                               let body = try JSONSerialization.jsonObject(with: Data(signal.utf8)) as? [String: Any],
-                              let kind = body["type"] as? String, ["offer", "answer", "accept"].contains(kind)
+                              let kind = body["type"] as? String,
+                              channel.outgoing ? ["accept","answer"].contains(kind) : kind == "offer"
                         else { throw CallFailure.signal }
+                        if kind == "accept" || body["restart"] as? Bool == true {
+                            try await channel.validate()
+                            try self.check(id)
+                        }
+                        if kind == "accept" { try self.continuity?.accept() }
+                        guard self.continuity?.accepted == true else { throw CallFailure.sequence }
                         try await browser.apply(.receive, [body])
                         try self.check(id)
                     }
@@ -217,7 +263,9 @@ struct CallChoices: Equatable {
                 try await channel.validate()
                 try self.check(id)
                 guard channel.invite.expires > CallInvitation.now else { throw CallFailure.stale }
+                if self.incoming { try self.continuity?.accept() }
                 self.answered = true
+                self.observeNetwork()
                 self.camera = camera
                 self.stage = self.incoming ? .connecting : .ringing
                 self.status = self.incoming ? "Connecting…" : "Ringing…"
@@ -289,15 +337,16 @@ struct CallChoices: Equatable {
             guard answered, let text, let sending, text.utf8.count <= 70_000,
                   case .enqueued = sending.yield(text) else { finish(notify: true, error: CallFailure.signal); return }
         case "status" where answered:
+            do { try continuity?.media(connected: text == "connected") }
+            catch { finish(notify: true, error: error); return }
             if text == "connected" {
-                connected = true
-                deadline?.cancel()
                 stage = .connected
                 status = "Connected"
             } else {
                 stage = .connecting
                 status = text == "reconnecting" ? "Reconnecting…" : "Connecting…"
             }
+        case "toggleVideo": toggleVideoSize()
         case "paused": paused = value as? Bool == true
         case "cameraOff": camera = false
         case "voice":
@@ -320,6 +369,10 @@ struct CallChoices: Equatable {
         status = error.map { Self.reason($0) } ?? ""
     }
 
+    func toggleVideoSize() {
+        guard video, stage == .connected, !paused else { return }
+        expandedVideo.toggle()
+    }
     func mute() { muted.toggle(); command(.mute, [muted]) }
     func toggleCamera() {
         guard video && !reviewed.withoutCamera else { return }
@@ -367,11 +420,17 @@ struct CallChoices: Equatable {
         relay?.close(notify: notify)
         relay = nil
         answered = false
-        connected = false
+        continuity = nil
+        #if canImport(Network)
+        network?.cancel()
+        network = nil
+        hasInitialPath = false
+        #endif
         camera = false
         muted = false
         paused = false
         switchingVoice = false
+        expandedVideo = false
         choices = CallChoices()
         reviewed = CallChoices()
         peerID = ""
@@ -389,6 +448,7 @@ struct CallChoices: Equatable {
         case CallFailure.denied: return "Check camera and microphone access, Hardened and screen recording before trying again."
         case CallFailure.unsupported: return "Protected media is unavailable on this iPhone. A protected call is required."
         case CallFailure.relay: return "The private relay is unavailable or at capacity. No direct connection was attempted."
+        case CallFailure.limit: return "This call reached the one-hour limit."
         case CallFailure.media: return "The selected media could not be prepared or played. Check your connection and permissions."
         default: return "The call service could not complete this request. Please try again later."
         }

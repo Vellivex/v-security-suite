@@ -6,6 +6,26 @@ import UIKit
 import UniformTypeIdentifiers
 import Vision
 
+/// A successful exporter status alone does not prove the composition actually
+/// asked us to render a mask. Require completed filter callbacks before handoff.
+private final class StudioMaskAudit: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rendered = false
+    private var failed = false
+
+    func record(_ success: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if success { rendered = true } else { failed = true }
+    }
+
+    var applied: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rendered && !failed
+    }
+}
+
 /// The source URL cannot be used as a render result. Only this file can create one.
 struct StudioRender: Sendable {
     static let outputLimit = 12 * 1024 * 1024
@@ -25,7 +45,23 @@ struct StudioRender: Sendable {
 }
 
 enum StudioRenderer {
+    /// Imported files can be supplied by a third-party picker. Reuse the same
+    /// reference policy for their poster, export, and the final playback item.
+    static func restrictedAsset(_ url: URL, movie: Bool) throws -> AVURLAsset {
+        guard url.isFileURL, url.host == nil || url.host == "" else { throw StudioError.input }
+        if movie {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard let bytes = try file.read(upToCount: 12),
+                  StudioKind.isMovieContainer(bytes) else { throw StudioError.input }
+        }
+        return AVURLAsset(url: url, options: [
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+        ])
+    }
+
     static func sourcePhoto(_ url: URL) throws -> CGImage {
+        guard url.isFileURL else { throw StudioError.input }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -39,7 +75,7 @@ enum StudioRenderer {
 
     static func poster(_ input: StudioInput, time: Double = 0) async throws -> CGImage {
         if input.kind == .photo { return try sourcePhoto(input.url) }
-        let asset = AVURLAsset(url: input.url)
+        let asset = try restrictedAsset(input.url, movie: input.kind == .video)
         let duration = try await durationOf(asset)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -48,10 +84,13 @@ enum StudioRenderer {
         return try await generator.image(at: point).image
     }
 
-    static func applyMask(_ source: CIImage, options: StudioOptions) throws -> CIImage {
-        guard options.mask != .none else { return source }
-        let extent = source.extent
+    static func applyMask(_ input: CIImage, options: StudioOptions) throws -> CIImage {
+        guard options.mask != .none else { return input }
+        let extent = input.extent
         guard !extent.isEmpty, !extent.isInfinite else { throw StudioError.visual }
+        // An alpha-bearing image must not let any original pixels show through
+        // the blur when the masked areas are composited over the picture.
+        let source = input.composited(over: CIImage(color: CIColor.black).cropped(to: extent))
         var faces = [CGRect]()
         if options.mask == .faces {
             let request = VNDetectFaceRectanglesRequest()
@@ -129,7 +168,7 @@ enum StudioRenderer {
 
     private static func exportMedia(_ input: StudioInput, options: StudioOptions,
                                     directory: StudioDirectory, output: URL) async throws {
-        let asset = AVURLAsset(url: input.url)
+        let asset = try restrictedAsset(input.url, movie: input.kind == .video)
         let duration = try await durationOf(asset)
         let composition = AVMutableComposition()
         let isMovie = input.kind == .video
@@ -162,7 +201,7 @@ enum StudioRenderer {
                 let processed = directory.file("effect.caf")
                 try StudioAudio.shift(source: sourceURL, to: processed, preset: options.voice)
                 try directory.protect(processed)
-                let changed = AVURLAsset(url: processed)
+                let changed = try restrictedAsset(processed, movie: false)
                 guard let processedTrack = try await changed.loadTracks(withMediaType: .audio).first else {
                     throw StudioError.audio
                 }
@@ -171,21 +210,27 @@ enum StudioRenderer {
         }
 
         let filters: AVVideoComposition?
+        let audit = StudioMaskAudit()
         if isMovie, options.mask != .none {
             let context = CIContext(options: [.cacheIntermediates: false])
             filters = AVVideoComposition(asset: composition, applyingCIFiltersWithHandler: { request in
                 autoreleasepool {
                     do {
                         let frame = try applyMask(request.sourceImage, options: options)
+                        audit.record(true)
                         request.finish(with: frame, context: context)
-                    } catch { request.finish(with: StudioError.visual) }
+                    } catch {
+                        audit.record(false)
+                        request.finish(with: StudioError.visual)
+                    }
                 }
             })
         } else {
             filters = nil
         }
         try await export(composition, to: output, movie: isMovie, filters: filters)
-        let result = AVURLAsset(url: output)
+        guard filters == nil || audit.applied else { throw StudioError.visual }
+        let result = try restrictedAsset(output, movie: isMovie)
         _ = try await durationOf(result)
         let audioCount = try await result.loadTracks(withMediaType: .audio).count
         let videoCount = try await result.loadTracks(withMediaType: .video).count

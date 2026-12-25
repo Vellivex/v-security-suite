@@ -62,6 +62,9 @@ import SwiftUI
                         copied = ProtectionClipboard.copy(model.userID ?? "")
                     }
                     LabeledContent("This phone",value:model.deviceID)
+                    NavigationLink { ContactSettings(model:model) } label: {
+                        Label("Username and contact link",systemImage:"at")
+                    }
                 }
                 Section("Privacy") {
                     NavigationLink {
