@@ -90,12 +90,19 @@ final class CallMediaPeerTests: XCTestCase {
     private static let generator = #"""
     (() => {
       'use strict';
-      const NativePeer = window.RTCPeerConnection;
+      const NativePeer = window.RTCPeerConnection, fixtureNavigator = window.navigator;
       const contexts = [], timers = [], tracks = [], nodes = [];
       let peer, route, final;
+      // Return only test milestones and standard exception names, never messages.
+      let stage='setup', fault='none';
+      function failed(error) {
+        const known=['AbortError','InvalidStateError','NotAllowedError','NotFoundError','NotReadableError',
+          'NotSupportedError','OperationError','RangeError','SecurityError','TypeError','TimeoutError'];
+        fault=known.includes(error?.name)?error.name:'other';
+      }
       // One immutable choice per page. Allow no public TURN or STUN endpoint.
       window.vxSetRoute = relay => {
-        if (route!==undefined || peer) return false;
+        if (route!==undefined || peer || navigator!==fixtureNavigator || navigator.mediaDevices!==devices) return false;
         if (relay===null) { route=null; return true; }
         if (!Array.isArray(relay?.urls) || relay.urls.length!==1 || typeof relay.urls[0]!=='string') return false;
         const match=/^turn:127\.0\.0\.1:([1-9]\d{0,4})\?transport=udp$/.exec(relay.urls[0]);
@@ -115,15 +122,20 @@ final class CallMediaPeerTests: XCTestCase {
       // descriptions, browser messages, TURN credentials or ICE addresses.
       let candidate=false, iceError=false, paired=false, remoteAudio=false;
       window.vxDiagnostic = () => final ?? [
-        !!route, tracks.some(t=>t.kind==='audio'), contexts.some(c=>c.state==='running'), !!peer,
+        stage, fault, !!route, tracks.some(t=>t.kind==='audio'), contexts.some(c=>c.state==='running'), !!peer,
         !!peer?.getTransceivers().some(t=>t.sender.transform),
         !!peer?.getTransceivers().some(t=>t.receiver.transform),
         !!peer?.localDescription, candidate, iceError, !!peer?.remoteDescription, paired, remoteAudio
       ];
       window.RTCPeerConnection = class extends NativePeer {
         constructor(config) {
-          checkRoute(config);
-          super(config);
+          stage='config';
+          try {
+            checkRoute(config);
+            stage='construct';
+            super(config);
+          } catch (error) { failed(error); throw error; }
+          stage='peer';
           peer = this;
           final=undefined;
           this.addEventListener('icecandidate',e=>{if (e.candidate?.candidate) candidate=true;});
@@ -142,21 +154,40 @@ final class CallMediaPeerTests: XCTestCase {
           super.close();
         }
       };
-      Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async request => {
+      async function resume(ctx) {
+        let timer;
+        try {
+          await Promise.race([ctx.resume(),new Promise((_,reject)=>{
+            timer=setTimeout(()=>reject(new DOMException('','TimeoutError')),5000);
+          })]);
+          if (ctx.state!=='running') throw new DOMException('','InvalidStateError');
+        } finally { clearTimeout(timer); }
+      }
+      async function capture(request) {
+        stage='stream';
         const stream = new MediaStream();
         if (request.audio) {
-          const ctx = new AudioContext();
-          contexts.push(ctx);
-          const tone = ctx.createOscillator(), level = ctx.createGain(), output = ctx.createMediaStreamDestination();
+          const ctx = contexts[0];
+          if (ctx.state!=='running') { stage='resume'; await resume(ctx); }
+          stage='tone';
+          const tone = ctx.createOscillator(), level = ctx.createGain();
+          stage='destination';
+          const output = ctx.createMediaStreamDestination();
           tone.frequency.value = 490;
           level.gain.value = 0.045;
-          tone.connect(level).connect(output);
+          stage='connect';
+          tone.connect(level);
+          level.connect(output);
           nodes.push(tone,level,output);
           tone.start();
-          await ctx.resume();
-          stream.addTrack(output.stream.getAudioTracks()[0]);
+          stage='audio';
+          const track=output.stream.getAudioTracks()[0];
+          if (track?.readyState!=='live') throw new DOMException('','InvalidStateError');
+          stream.addTrack(track);
+          tracks.push(track);
         }
         if (request.video) {
+          stage='canvas';
           const canvas = document.createElement('canvas');
           canvas.width = 320; canvas.height = 240;
           const paint = canvas.getContext('2d');
@@ -169,10 +200,19 @@ final class CallMediaPeerTests: XCTestCase {
           };
           draw();
           timers.push(setInterval(draw,100));
-          stream.addTrack(canvas.captureStream(10).getVideoTracks()[0]);
+          const track=canvas.captureStream(10).getVideoTracks()[0];
+          stream.addTrack(track);
+          tracks.push(track);
         }
-        tracks.push(...stream.getTracks());
+        stage='acquired';
         return stream;
+      }
+      // Keep the same Navigator and synthetic capture function across worker
+      // startup, even if WebKit recreates its native MediaDevices wrapper.
+      // The fixture has no reference to native capture and no fallback to it.
+      const devices=Object.freeze({getUserMedia:async request=>{
+        try { return await capture(request); }
+        catch (error) { failed(error); throw error; }
       }});
       window.vxLocalOnly = () => !peer;
       window.vxSample = async () => {
@@ -200,7 +240,23 @@ final class CallMediaPeerTests: XCTestCase {
         tracks.forEach(t=>t.stop());
         contexts.forEach(c=>c.close());
       };
-      return true;
+      // Start a silent Web Audio graph during the browser evaluation. Do not
+      // rely on user activation surviving IPC, invitation and worker setup.
+      // Create tracks only when the protected call actually requests them.
+      return (async () => {
+        try {
+          stage='devices';
+          Object.defineProperty(fixtureNavigator,'mediaDevices',{value:devices,configurable:false});
+          if (navigator.mediaDevices!==devices) return false;
+          stage='context';
+          const ctx=new AudioContext({sampleRate:48000,latencyHint:'interactive'});
+          contexts.push(ctx);
+          stage='warmup';
+          await resume(ctx);
+          stage='ready';
+          return true;
+        } catch (error) { failed(error); return false; }
+      })();
     })()
     """#
 
@@ -260,9 +316,16 @@ final class CallMediaPeerTests: XCTestCase {
 
     @MainActor private func diagnostics(_ browser: CallBrowser) async -> String {
         let names = ["turn","mic","running","pc","sender","receiver","local","ice","iceError","remote","paired","speaker"]
-        guard let flags = (try? await browser.view.evaluateJavaScript("window.vxDiagnostic()")) as? [Bool],
-              flags.count == names.count else { return "probe=unavailable" }
-        return names.indices.map { names[$0] + (flags[$0] ? "=1" : "=0") }.joined(separator:" ")
+        let stages = ["setup","devices","context","warmup","ready","stream","resume","tone","destination",
+                      "connect","audio","canvas","acquired","config","construct","peer"]
+        let faults = ["none","AbortError","InvalidStateError","NotAllowedError","NotFoundError","NotReadableError",
+                      "NotSupportedError","OperationError","RangeError","SecurityError","TypeError","TimeoutError","other"]
+        guard let data = (try? await browser.view.evaluateJavaScript("window.vxDiagnostic()")) as? [Any],
+              data.count == names.count + 2, let stage = data[0] as? String, stages.contains(stage),
+              let fault = data[1] as? String, faults.contains(fault),
+              let flags = Array(data.dropFirst(2)) as? [Bool] else { return "probe=unavailable" }
+        return "stage=" + stage + " error=" + fault + " " +
+            names.indices.map { names[$0] + (flags[$0] ? "=1" : "=0") }.joined(separator:" ")
     }
 
     @MainActor private func hostWindow() async throws -> UIWindow {
@@ -301,8 +364,13 @@ final class CallMediaPeerTests: XCTestCase {
             XCTFail("Protected WebKit startup failed. " + summary)
             return
         }
-        let installed = try await browser.view.evaluateJavaScript(Self.generator)
-        guard installed as? Bool == true else { XCTFail("Generated media setup failed"); return }
+        let installed = try? await browser.view.callAsyncJavaScript("return await " + Self.generator,
+            arguments:[:], in:nil, contentWorld:.page)
+        guard installed as? Bool == true else {
+            let summary = await diagnostics(browser)
+            XCTFail("Generated media setup failed. " + summary)
+            return
+        }
         // Opening the loopback peer earlier needlessly burns its idle budget
         // while WebKit starts on slower runners.
         let peer = try CallFixtureSocket()
@@ -333,11 +401,12 @@ final class CallMediaPeerTests: XCTestCase {
             try invite.mediaKeys(for:ios), video ? "Lower" : "Original",camera])
         let deadline = ContinuousClock.now.advanced(by:.seconds(55))
         var stable = 0
+        var progress = "awaiting first sample"
         var previousLocal = 0, previousRemote = 0, previousPicture = 0, previousSent = 0
         while .now < deadline {
             if let failure {
                 let summary = await diagnostics(browser)
-                XCTFail("Protected iPhone media stopped. \(failure) received=\(sequence) \(summary)")
+                XCTFail("Protected iPhone media stopped. \(failure) received=\(sequence) \(summary) \(progress)")
                 return
             }
             let outgoing = try pending.map { try cipher.seal($0) }
@@ -347,7 +416,7 @@ final class CallMediaPeerTests: XCTestCase {
                 result = try await peer.request(["op":"exchange","signals":outgoing])
             } catch let stop as PeerMediaStopped {
                 let summary = await diagnostics(browser)
-                XCTFail("Android peer stopped. \(stop.reason) received=\(sequence) \(summary)")
+                XCTFail("Android peer stopped. \(stop.reason) received=\(sequence) \(summary) \(progress)")
                 return
             }
             guard let incoming = result["signals"] as? [String] else { throw CallFailure.signal }
@@ -362,6 +431,13 @@ final class CallMediaPeerTests: XCTestCase {
             let counters = try await browser.view.callAsyncJavaScript("return await window.vxSample()",
                 arguments:[:], in:nil, contentWorld:.page) as? [String: Any]
             let sound = result["audio"] as? Bool == true && counters?["audio"] as? Bool == true
+            // A timeout should distinguish a missing transport from failed playback.
+            // The summary contains booleans only, with iPhone first in each pair.
+            let flags = [status == "connected", result["connected"] as? Bool == true,
+                         (counters?["packets"] as? Int ?? 0) > 0, (result["packets"] as? Int ?? 0) > 0,
+                         counters?["audio"] as? Bool == true, result["audio"] as? Bool == true,
+                         (counters?["frames"] as? Int ?? 0) > 0, (result["frames"] as? Int ?? 0) > 0]
+            progress = "connected/packets/audio/video=" + flags.map { $0 ? "1" : "0" }.joined()
             if !camera {
                 XCTAssertEqual(counters?["capturedVideo"] as? Bool, false)
                 XCTAssertEqual(result["frames"] as? Int, 0)
@@ -397,7 +473,7 @@ final class CallMediaPeerTests: XCTestCase {
             try await Task.sleep(for:.milliseconds(220))
         }
         let summary = await diagnostics(browser)
-        XCTFail("No stable, bidirectional decoded \(video ? "audio and video" : "audio") before timeout. \(summary)")
+        XCTFail("No stable, bidirectional decoded \(video ? "audio and video" : "audio") before timeout. \(summary) \(progress)")
     }
 }
 #endif

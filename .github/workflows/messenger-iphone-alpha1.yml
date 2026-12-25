@@ -8,7 +8,7 @@ jobs:
   iphone:
     if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
     runs-on: macos-26-intel
-    timeout-minutes: 85
+    timeout-minutes: 90
     steps:
       - name: Fetch the public source without credentials
         shell: bash
@@ -32,7 +32,7 @@ jobs:
         run: bash apps/messenger/ios/Scripts/ci.sh peers
       - name: Run XCTest cross-platform exchanges and verify first launch
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 30
+        timeout-minutes: 38
         run: bash apps/messenger/ios/Scripts/ci.sh test
 
   device:

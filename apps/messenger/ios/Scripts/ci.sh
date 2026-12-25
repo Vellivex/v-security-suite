@@ -132,6 +132,33 @@ PYTHON
     fi
     exit "$result"
 fi
+# Launch the disposable server in isolation. Concurrent simulator boot, Synapse
+# imports and a browser launch can starve one another on small Intel runners.
+# Only retry a failed startup, before the XCTest process or its users exist.
+matrix_ready=0
+start_matrix() {
+    local pid
+    build/fixture-venv/bin/python -IB Scripts/matrix_fixture.py >build/fixture.log 2>&1 &
+    pid=$!
+    pids=("$pid")
+    for i in {1..200}; do
+        if grep -q '^READY' build/fixture.log && kill -0 "$pid" 2>/dev/null; then
+            matrix_ready=1
+            echo 'Disposable messaging server ready'
+            return 0
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 1
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    pids=()
+    grep -E '^Disposable Synapse ' build/fixture.log | cut -c1-120 || true
+    return 1
+}
+if [[ "$phase" == test ]]; then
+    start_matrix || echo 'Retrying disposable server startup after simulator boot'
+fi
 xcrun simctl list devices available
 # Select a small phone, with a second installed runtime for a stalled cold boot.
 # Never shut down a simulator the owner was using and never retry an assertion.
@@ -195,15 +222,16 @@ if [[ "$phase" == build ]]; then
     python3 Scripts/verify_product.py "$product" iPhoneSimulator
     exit 0
 fi
+if [[ "$matrix_ready" != 1 ]]; then
+    start_matrix || { echo 'Disposable server startup failed twice' >&2; exit 1; }
+fi
 local_relay
 python3 Scripts/interop.py serve >build/loopback.log 2>&1 &
 pids+=("$!")
 node Scripts/call_media_peer.mjs >build/media-peer.log 2>&1 &
 pids+=("$!")
-build/fixture-venv/bin/python -IB Scripts/matrix_fixture.py >build/fixture.log 2>&1 &
-pids+=("$!")
-# Keep browser media and Synapse off the host during simulator startup.
-logs=(build/turn.log build/loopback.log build/media-peer.log build/fixture.log)
+# Keep browser media and the JVM off the host during simulator startup.
+logs=(build/fixture.log build/turn.log build/loopback.log build/media-peer.log)
 for index in 0 1 2 3; do
     log=${logs[$index]}
     for i in {1..160}; do
@@ -219,7 +247,7 @@ done
 xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '
         /^Test Suite .* started|^Test Case .* (started|failed)|: error: |^[[:space:]]*Executed [0-9]+ tests/ {
-            print substr($0,1,360); fflush()
+            print substr($0,1,($0 ~ /CallMediaPeerTests.swift:.*: error: / ? 550 : 360)); fflush()
         }' || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi

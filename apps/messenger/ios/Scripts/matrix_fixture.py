@@ -96,7 +96,7 @@ def run(root, check):
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=root, env=env,
         )
         try:
-            deadline = time.monotonic() + 135
+            deadline = time.monotonic() + 180
             while not stopping and child.poll() is None and time.monotonic() < deadline:
                 try:
                     status, data = request("versions")
@@ -108,7 +108,9 @@ def run(root, check):
             else:
                 if stopping:
                     return
-                raise SystemExit("Disposable Synapse failed to become ready")
+                if child.poll() is not None:
+                    raise SystemExit(f"Disposable Synapse stopped before startup (exit {child.returncode})")
+                raise SystemExit("Disposable Synapse timed out during startup")
             if check:
                 smoke()
                 return
