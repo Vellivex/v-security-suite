@@ -23,10 +23,22 @@ import CoreImage.CIFilterBuiltins
                     HStack {
                         Image(systemName:matrix.synced ? "lock.shield" : "antenna.radiowaves.left.and.right.slash")
                             .foregroundStyle(matrix.synced ? Brand.mint : .orange)
-                        Text(matrix.synced ? "Encrypted direct chats" : "Waiting for connection")
+                        Text(matrix.synced ? "Encrypted chats" : "Waiting for connection")
                         Spacer()
                         if matrix.synced { Text("iPhone test").foregroundStyle(.secondary) }
                     }.font(.footnote.weight(.medium)).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                }
+                if search.isEmpty {
+                    Section {
+                        NavigationLink {
+                            PrivateGroupsHome(model:model)
+                                .toolbar(.hidden,for:.tabBar)
+                        } label: {
+                            Label("Private groups",systemImage:"person.3.fill").font(.headline)
+                                .foregroundStyle(Brand.ice).padding(.vertical,6)
+                        }.disabled(!model.ready || model.lockedOut || model.busy)
+                            .accessibilityIdentifier("private-groups")
+                    }.listRowBackground(Brand.panel)
                 }
                 if visible.isEmpty {
                     Section {
@@ -177,7 +189,7 @@ private enum ComposerTool: String, Identifiable {
                             initialCipher = text
                             tool = .cipher
                         }.disabled(!model.hardened)
-                    } else { Text(verbatim:text).font(.body) }
+                    } else { ProtectedMessageText(text: text).font(.body) }
                 } else { Label("Unsupported message",systemImage:"lock") }
                 HStack(spacing:6) {
                     Text(Date(timeIntervalSince1970:Double(row.at)/1000),style:.time)
@@ -194,6 +206,12 @@ private enum ComposerTool: String, Identifiable {
     }
     private var composer: some View {
         VStack(spacing:8) {
+            if model.chat?.groupFlight != nil {
+                Text("A private group delivery is pending. Open Private groups to resume.").font(.footnote)
+            }
+            if model.chat?.groupInbox?.isEmpty == false {
+                Label("Open Private groups to check new activity.",systemImage:"person.3").font(.footnote)
+            }
             if model.chat?.pendingLine != nil {
                 Text("Delivery unconfirmed. Retrying reuses the original encrypted packet.").font(.footnote)
                 HStack {

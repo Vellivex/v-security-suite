@@ -725,3 +725,50 @@ extension VxMatrixTransport {
         return try await createDirect(peer: peer, approved: { allowed(peer) })
     }
 }
+
+// Private conference access is scoped to the current authenticated SDK
+// generation. The local anchor never becomes the SFU room or proof identifier.
+extension VxMatrixTransport {
+    func conferenceDiscovery(owner user: String) async throws {
+        let id = generation, active = try requireReady()
+        guard endpoint == ConferenceWire.home, user == owner, let routes = try await active.discoverRtcTransports(),
+              routes.count == 1, case .liveKit(let url,let service) = routes[0],
+              url == ConferenceWire.sfu, service == nil else { throw VxFailure.unsupported }
+        try check(id)
+        _ = try requireReady()
+    }
+
+    func conferenceAnchor(_ review: PrivateCallReview, device: String) async throws -> ConferenceAnchor {
+        let id = generation, active = try requireReady()
+        let group = review.group
+        guard endpoint == ConferenceWire.home, review.owner == owner, try active.deviceId() == device,
+              let anchor = rooms.first(where: { contact in
+                  !contact.invited && contact.trusted && contact.peer != owner &&
+                  group.members.contains(contact.peer) && (owner == group.creator || contact.peer == group.creator)
+              }) else { throw VxFailure.access }
+        let checked = try await binding(anchor.id)
+        guard checked.pair.peer == anchor.peer else { throw VxFailure.changed }
+        try check(id)
+        return ConferenceAnchor(client:active,room:checked.room,pair:checked.pair,device:device) { [weak self] in
+            guard let self, self.generation == id, (try? self.requireReady()) != nil,
+                  self.rooms.contains(where: { $0.id == anchor.id && $0.peer == anchor.peer && !$0.invited && $0.trusted })
+            else { return false }
+            return true
+        }
+    }
+
+    func conferenceIdentity(_ peer: String, anchor: ConferenceAnchor) async throws -> VxMatrixPair {
+        guard anchor.current(), VxMatrixRules.local(peer), peer != owner else { throw VxFailure.access }
+        let active = try requireReady()
+        let encryption = active.encryption()
+        guard !(try await active.ignoredUsers()).contains(peer),
+              let me = try await encryption.userIdentity(userId:owner,fallbackToServer:false),
+              me.isVerified(), !me.hasVerificationViolation(), let mine = me.masterKey(), mine == anchor.pair.ownerKey,
+              let identity = try await encryption.userIdentity(userId:peer,fallbackToServer:true),
+              let other = identity.masterKey(), mine != other,
+              VxMatrixRules.acceptsIdentity(verified:identity.isVerified(),previous:identity.wasPreviouslyVerified(),
+                                          violation:identity.hasVerificationViolation(),master:other),
+              anchor.current() else { throw VxFailure.changed }
+        return VxMatrixPair(roomID:anchor.pair.roomID,owner:owner,peer:peer,ownerKey:mine,peerKey:other)
+    }
+}

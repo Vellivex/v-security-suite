@@ -122,6 +122,8 @@ struct ProtectionSettings: View {
     var startFresh: ProtectionOperation? = nil
     var replaceSameEmail: ProtectionOperation? = nil
     @State private var edit: ProtectionChange?
+    @AppStorage(ProtectionReadPreference.key) private var holdToRead = false
+    @State private var readError: String?
 
     init(protection: DeviceProtection, hardened: Bool, startFresh: ProtectionOperation? = nil,
          replaceSameEmail: ProtectionOperation? = nil) {
@@ -144,6 +146,27 @@ struct ProtectionSettings: View {
                 }
             } header: { Text("App Lock") } footer: {
                 Text("A Messenger PIN locks this app when you leave it. Keep it safe. Your account recovery key cannot unlock this PIN.")
+            }
+            Section {
+                Toggle("Hold to read", isOn: Binding(get: { holdToRead }, set: { enabled in
+                    do {
+                        try protection.setHoldToRead(enabled)
+                        readError = nil
+                    } catch { readError = "Couldn’t change this setting. Check Hardened access and try again." }
+                }))
+                .disabled(protection.busy || (!holdToRead && !protection.canEnableCover))
+                if let readError { Text(readError).foregroundStyle(.orange) }
+            } header: { Text("Message privacy") } footer: {
+                Text("Hold a message to reveal its text. Release to hide it. Names, drafts and items you open remain visible. Hardened is required to turn this on. It stays on for this iPhone until you switch it off.")
+            }
+            Section {
+                Button(protection.decoyConfigured ? "Change decoy PIN" : "Set a decoy PIN") { edit = .decoy }
+                    .disabled(!protection.isEnabled || !protection.canEnableCover)
+                if protection.decoyConfigured {
+                    Button("Remove decoy PIN", role: .destructive) { edit = .removeDecoy }
+                }
+            } header: { Text("Decoy PIN") } footer: {
+                Text("Use App Lock and Hardened to set a separate PIN. It opens read-only sample notes and keeps Messenger locked. Leave the notes to relock. The decoy still works after Hardened expires. It cannot hide that a decoy exists.")
             }
             Section {
                 Toggle("Shuffle PIN digits", isOn: Binding(get: { protection.shuffledPINEnabled },
@@ -212,7 +235,9 @@ private struct ProtectionEditor: View {
     private var title: String {
         switch step {
         case .current: return "Enter your normal PIN"
-        case .new: return change == .emergency ? "Choose an emergency PIN" : "Choose a new PIN"
+        case .new:
+            if change == .decoy { return "Choose a decoy PIN" }
+            return change == .emergency ? "Choose an emergency PIN" : "Choose a new PIN"
         case .again: return "Repeat the new PIN"
         case .review: return "Confirm change"
         }
@@ -224,7 +249,9 @@ private struct ProtectionEditor: View {
             return protection.accountActions?.armed == true
                 ? "This PIN immediately erases Messenger data and any offline Vault on this iPhone, then queues permanent account closure without another prompt. Billing or complimentary access ends. Backups and other people’s copies may remain."
                 : "This PIN immediately erases Messenger data and any offline Vault on this iPhone without another prompt. You may lose messages permanently."
-        case .disable: return "This removes your normal and emergency PINs and turns off the shuffled keypad."
+        case .decoy: return "This separate PIN will open only sample notes. Your regular PIN will still unlock Messenger. The decoy PIN cannot erase data."
+        case .removeDecoy: return "The decoy PIN will stop working. Your normal PIN will stay the same."
+        case .disable: return "This removes your normal, decoy and emergency PINs and turns off the shuffled keypad."
         case .differentAccount: return "This starts over with another account. You may lose local messages and keys. Keep any recovery key you still need."
         case .sameEmail: return "This replaces your current account. You may lose access to it permanently. The same email can link the accounts."
         case .removeEmergency: return "The emergency code will stop working."

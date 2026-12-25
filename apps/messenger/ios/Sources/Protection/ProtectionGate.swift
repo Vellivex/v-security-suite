@@ -114,6 +114,8 @@ struct ProtectionGate<Content: View>: View {
                 ZStack {
                     ProtectionStyle.ink.ignoresSafeArea()
                     switch protection.mode {
+                    case .decoy:
+                        ProtectionDecoyInbox(relock: protection.lock)
                     case .locked:
                         ProtectionUnlock(protection: protection, eraseLocal: eraseLocal)
                     case .capture:
@@ -159,6 +161,9 @@ struct ProtectionGate<Content: View>: View {
             }
         }
         .privacySensitive()
+        .onChange(of: protection.mode) { _, mode in
+            if mode == .locked || mode == .decoy { ProtectionNotices.clearAll() }
+        }
         .onChange(of: scene, initial: true) { _, phase in sync(active: phase == .active) }
         .onChange(of: hardened) { _, _ in sync(active: scene == .active) }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
@@ -176,6 +181,7 @@ struct ProtectionGate<Content: View>: View {
         let visible = active && UIApplication.shared.applicationState == .active
         let captured = UIScreen.main.isCaptured
         if !visible || captured { shield.hide() }
+        if !visible && protection.isEnabled { ProtectionClipboard.clearOwned() }
         if protection.update(active: visible, captured: captured, hardened: hardened) {
             ProtectionClipboard.clearOwned()
             onCapture()

@@ -31,7 +31,9 @@ private final class CallFixtureSocket: @unchecked Sendable {
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = UInt16(39742).bigEndian
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        var timeout = timeval(tv_sec: 20, tv_usec: 0)
+        // A fresh Android context and JVM may both cold-start while the
+        // simulator is busy. The exchange keeps its original media deadline.
+        var timeout = timeval(tv_sec: 65, tv_usec: 0)
         var yes: Int32 = 1
         _ = setsockopt(socketID,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
         _ = setsockopt(socketID,SOL_SOCKET,SO_SNDTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
@@ -63,6 +65,7 @@ private final class CallFixtureSocket: @unchecked Sendable {
         return reply
     }
 
+    // The serial queue owns the subsequent, shorter per-message timeout.
     private func exchange(_ data: Data) throws -> Data {
         try data.withUnsafeBytes { pointer in
             guard let start = pointer.baseAddress else { throw CallFailure.signal }
@@ -80,6 +83,9 @@ private final class CallFixtureSocket: @unchecked Sendable {
             bytes.append(contentsOf: buffer.prefix(size))
         }
         guard bytes.count <= 260_000, bytes.last == 10 else { throw CallFailure.signal }
+        var timeout = timeval(tv_sec:20,tv_usec:0)
+        _ = setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
+        _ = setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,socklen_t(MemoryLayout.size(ofValue:timeout)))
         return bytes
     }
 }

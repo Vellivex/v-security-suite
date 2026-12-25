@@ -112,10 +112,11 @@ enum VxDirectory {
         return bytes
     }
 
-    static func bind(owner: String, device: String, ownerKey: String, peer: String, peerKey: String, room: String, reply: Data) throws -> VxPair {
+    static func bind(owner: String, device: String, ownerKey: String, peer: String, peerKey: String, room: String, reply: Data,
+                     conference: Bool = false) throws -> VxPair {
         let root = try vxObject(reply), users = Set([owner,peer])
         guard root["failures"] == nil || (root["failures"] as? VXJSON)?.isEmpty == true,
-              room.hasPrefix("!"), users.count == 2 else { throw VxFailure.invalid }
+              conference ? (try? vxDecode(room,size:32)) != nil : room.hasPrefix("!"), users.count == 2 else { throw VxFailure.invalid }
         func record(_ name: String, _ user: String) throws -> VXJSON {
             guard let values = root[name] as? VXJSON, Set(values.keys) == users,
                   let value = values[user] as? VXJSON else { throw VxFailure.invalid }

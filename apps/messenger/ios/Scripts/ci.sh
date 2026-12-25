@@ -244,7 +244,7 @@ done
 for pid in "${pids[@]}"; do
     kill -0 "$pid" 2>/dev/null || { echo 'A test peer stopped before the exchange'; result=1; }
 done
-xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
+xcodebuild "${options[@]}" -only-testing:VellivexTests -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '
         /^Test Suite .* started|^Test Case .* (started|failed)|: error: |^[[:space:]]*Executed [0-9]+ tests/ {
             print substr($0,1,($0 ~ /CallMediaPeerTests.swift:.*: error: / ? 550 : 360)); fflush()
@@ -255,7 +255,6 @@ required=(
     testPersonalTimerPersistsAndOnlyTheShorterLimitApplies
     testTimedVoiceUsesRevocableMemoryWithoutAFileURL
     testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval
-    testEmptySignupAndLocalVault
     testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery
     testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened
     testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
@@ -264,11 +263,23 @@ required=(
     testAndroidInitiatesSwiftReplies
     testAndroidAttachmentInteroperability
     testAndroidViewOnceInteroperability
+    testAndroidPrivateRosterInteroperability
+    testAndroidPrivateRosterSealedDelivery
+    testSealedGroupQueueSurvivesReopenAndNeverLeaksIntoDirectChat
+    testRosterRevocationAndRejoinNeedFreshConsent
     testViewOnceRowsDropKeysOnSubmissionAndOpening
     testMarkersSurviveReopenAndAreExclusiveAndRoomScoped
     testVideoPlaysOnceAndRevokesMemoryOnCompletion
     testOnlyVerifiedPhotoCanReachProtectedLayer
     testDirectEncryptedExchange
+    testBundledConferenceBootsWithoutACall
+    testConnectedTimeExcludesRingingAndSurvivesReconnect
+    testDecoyNeverOpensAccountOrRunsEmergencyAndRelocksOnCapture
+    testHoldToReadIsLocalIndependentAndStaysOnAfterExpiry
+    testRosterHundredSeatsAndIndependentFanout
+    testRosterProtectionSurvivesInterruptionsAndStaysLocal
+    testConfirmedSeatsExchangeOnlyProtectedDeviceKeys
+    testStopWakesBlockedReaderAndDropsLateReply
     testGeneratedVoiceFromIPhoneToAndroid
     testProtectedVideoFromAndroidToIPhoneWithLocalEffects
     testGeneratedVoiceFromAndroidToIPhone
@@ -281,6 +292,13 @@ for name in "${required[@]}"; do
 done
 tail -10 build/media-peer.log | cut -c1-300
 test "$(grep -c 'PASS paired call test' build/media-peer.log)" -ge 5 || result=1
+# The UI runner must start its accessibility service on a quiet host.
+# Stop and reap every test peer before launching it. Never retry a test
+# assertion or continue a partial UI session on the same phone.
+cleanup
+pids=()
+relay_dir=
+unset MESSENGER_LOCAL_TURN_FIXTURE
 xcrun simctl install "$id" "$product"
 xcrun simctl launch "$id" com.vellivex.messenger.iphone
 sleep 3
@@ -288,4 +306,21 @@ xcrun simctl io "$id" screenshot build/first-run.png
 test -s build/first-run.png
 xcrun simctl terminate "$id" com.vellivex.messenger.iphone
 echo "First launch passed"
+run_interface() {
+    xcodebuild "${options[@]}" -only-testing:VellivexUITests -test-timeouts-enabled YES \
+        -default-test-execution-time-allowance 180 -maximum-test-execution-time-allowance 240 \
+        test-without-building >"$1" 2>&1
+}
+if ! run_interface build/interface.log; then
+    if grep -Fq 'Timed out waiting for AX loaded notification' build/interface.log &&
+            ! grep -Eq "^Test Case .* started" build/interface.log; then
+        echo "Accessibility service failed before the UI test started. Restarting the test runner once."
+        mv build/interface.log build/interface-startup.log
+        run_interface build/interface.log || result=1
+    else
+        result=1
+    fi
+fi
+grep -E 'error: |failed|Executed .* tests|TEST SUCCEEDED' build/interface.log | cut -c1-380 | tail -15 || true
+grep -E "testEmptySignupAndLocalVault.*passed" build/interface.log || { echo "Missing first-use UI coverage"; result=1; }
 exit "$result"

@@ -7,7 +7,7 @@ extension VxMessenger {
     func observeInvitations() {
         matrix.onInvitation = { [weak self] room in
             guard let self, self.ready, !self.lockedOut, !self.blocked.contains(room.peer),
-                  !self.calls.visible, self.notice == nil else { return }
+                  !self.calls.visible, !self.conference.busy, self.notice == nil else { return }
             self.notice = "A chat invitation is waiting in Chats."
         }
         matrix.onForegroundEvent = { [weak self] event in
@@ -16,7 +16,7 @@ extension VxMessenger {
     }
 
     private func mayShow(_ event: VxMatrixEvent) -> Bool {
-        ready && !lockedOut && !calls.visible && !blocked.contains(event.sender)
+        ready && !lockedOut && !calls.visible && !conference.busy && !blocked.contains(event.sender)
             && event.pair.owner == userID && event.pair.peer == event.sender
             && selected?.id != event.pair.roomID && VxForegroundCalls.fresh(stamp:event.timestamp,now:vxNow())
             && (pendingCall?.expires ?? 0) <= vxNow() && matrix.rooms.contains {
@@ -41,7 +41,7 @@ extension VxMessenger {
     }
 
     func reviewPending(_ item: VxForegroundInvite) async {
-        guard pendingCall?.id == item.id, item.expires > vxNow(), !calls.visible, !busy, !delivering else { return }
+        guard pendingCall?.id == item.id, item.expires > vxNow(), !calls.visible, !conference.busy, !busy, !delivering else { return }
         pendingCall = nil
         do { try await takingIncoming(item.event) }
         catch {

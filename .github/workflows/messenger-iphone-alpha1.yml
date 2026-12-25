@@ -8,7 +8,7 @@ jobs:
   iphone:
     if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
     runs-on: macos-26-intel
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Fetch the public source without credentials
         shell: bash
@@ -25,20 +25,20 @@ jobs:
         run: bash apps/messenger/ios/Scripts/ci.sh prepare
       - name: Compile Messenger, keyboard and iPhone tests
         id: simulator
-        timeout-minutes: 18
+        timeout-minutes: 23
         run: bash apps/messenger/ios/Scripts/ci.sh build
       - name: Check Android, Chromium and disposable server peers
-        timeout-minutes: 25
+        timeout-minutes: 32
         run: bash apps/messenger/ios/Scripts/ci.sh peers
       - name: Run XCTest cross-platform exchanges and verify first launch
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 38
+        timeout-minutes: 51
         run: bash apps/messenger/ios/Scripts/ci.sh test
 
   device:
     if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
     runs-on: macos-26-intel
-    timeout-minutes: 40
+    timeout-minutes: 70
     steps:
       - name: Fetch the public source without credentials
         shell: bash
@@ -56,3 +56,6 @@ jobs:
       - name: Verify the unsigned arm64 iPhone application
         timeout-minutes: 30
         run: bash apps/messenger/ios/Scripts/device.sh
+      - name: Verify the unsigned Xcode Personal Team project
+        timeout-minutes: 26
+        run: python3 -B apps/messenger/ios/Scripts/personal.py --prepared

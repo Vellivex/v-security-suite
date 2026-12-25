@@ -12,7 +12,15 @@ struct CallContinuity {
     private var acceptedAt: Instant?
     private var interruptedAt: Instant?
     private var lastAudioCheck: Instant?
-    private(set) var established = false
+    private var connectedAt: Instant?
+    var established: Bool { connectedAt != nil }
+
+    /// The connected timer excludes ringing and initial setup. A reconnect
+    /// does not restart it and changing the device clock cannot advance it.
+    func elapsed(now: Instant = .now) -> Int? {
+        guard let connectedAt, now >= connectedAt else { return nil }
+        return Int(connectedAt.duration(to: now).components.seconds)
+    }
     var accepted: Bool { acceptedAt != nil }
 
     init(invitation: CallInvitation, wall: Int64 = CallInvitation.now, now: Instant = .now) {
@@ -43,7 +51,7 @@ struct CallContinuity {
         guard accepted else { throw CallFailure.sequence }
         if let failure = timeout(now: now) { throw failure }
         if connected {
-            established = true
+            if connectedAt == nil { connectedAt = now }
             interruptedAt = nil
         } else if established && interruptedAt == nil {
             interruptedAt = now

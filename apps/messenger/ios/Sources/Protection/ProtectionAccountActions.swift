@@ -70,6 +70,13 @@ protocol ProtectionTicketStoring {
     func writeTicket(_ ticket: ProtectionTicket?) throws
 }
 
+/// Pins a local approval to the device and user whose signed receipt was
+/// current when the normal PIN was checked. Never persisted or sent.
+struct ProtectionFeatureOwner: Equatable {
+    fileprivate let user: String
+    fileprivate let device: String
+}
+
 @MainActor
 final class ProtectionAccountActions {
     private let store: ProtectionTicketStoring
@@ -80,6 +87,12 @@ final class ProtectionAccountActions {
     private(set) var failed = false
     private(set) var busy = false
     var hasAccount: Bool { account() != nil }
+    var featureOwner: ProtectionFeatureOwner? {
+        guard !failed, !busy, !closing, ticket?.submitted != true,
+              let live = account(), live.entitled, !live.userID.isEmpty, !live.deviceID.isEmpty else { return nil }
+        if let ticket, !same(live, ticket) { return nil }
+        return ProtectionFeatureOwner(user: live.userID, device: live.deviceID)
+    }
     var closing: Bool { ticket?.needsPurge == true || ticket?.awaitingServer == true }
     var armed: Bool { ticket?.phase == .armed }
     var allowsEmergency: Bool {

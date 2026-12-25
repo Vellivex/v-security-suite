@@ -5,6 +5,7 @@ import Combine
 @MainActor final class VxMessenger: ObservableObject {
     let matrix = VxMatrixTransport()
     let calls = CallCoordinator()
+    let conference = PrivateConferenceCoordinator()
     private let store = VxStore()
     @Published private(set) var userID: String?
     @Published private(set) var challenge: String?
@@ -42,6 +43,13 @@ import Combine
     private var lastAccess: Int64 = 0
     private var lastPoll: Int64 = 0
     private var dismissed = false
+    @Published private(set) var groupBook: VxRosterBook?
+    @Published private(set) var groupContacts = [VxMatrixRoom]()
+    @Published private(set) var groupSyncing = false
+    @Published private(set) var groupWarning: String?
+    private var groupPosition = 0
+    private var groupSession = UUID()
+    private var groupMutation = false
 
     init() {
         matrix.onMessage = { [weak self] event in
@@ -77,7 +85,7 @@ import Combine
         try store.load(VxConversation.self,key:"room/"+id,session:current())
     }
     func takingIncoming(_ event: VxMatrixEvent) async throws {
-        guard !busy, !pumping, !delivering, !calls.visible, ready, !lockedOut,
+        guard !busy, !pumping, !delivering, !calls.visible, !conference.busy, ready, !lockedOut,
               !blocked.contains(event.sender), event.sender == event.pair.peer, event.pair.owner == userID,
               let room = matrix.rooms.first(where: {
                   $0.id == event.pair.roomID && $0.peer == event.sender && $0.trusted && !$0.invited
@@ -92,10 +100,11 @@ import Combine
         if active == visible { return }
         active = visible
         matrix.watchForeground(visible)
-        if !visible { clearInvites() }
+        if !visible { clearInvites(); forgetGroups() }
         if visible {
             if let live { configureCalls(live) }
         } else {
+            conference.stop()
             calls.reset()
             leave()
             notice = nil
@@ -209,6 +218,7 @@ import Combine
     }
     func reconnect() async throws {
         clearInvites()
+        conference.stop()
         calls.reset()
         leave()
         connected = false
@@ -225,6 +235,7 @@ import Combine
     }
     private func purge() async throws {
         clearInvites()
+        forgetGroups()
         guard let account = live ?? (try? store.read()) else {
             guard try store.read() == nil else { throw VxFailure.storage }
             try store.finishRemoval()
@@ -233,6 +244,7 @@ import Combine
             return
         }
         scope = UUID()
+        conference.stop()
         calls.reset()
         leave()
         live = nil
@@ -258,6 +270,7 @@ import Combine
     func logout() async throws {
         clearInvites()
         guard let account = live else { return }
+        conference.stop()
         calls.reset()
         leave()
         var failed = false
@@ -294,7 +307,7 @@ import Combine
                     actual.recoveryConfirmed = true
                     try update(actual)
                 }
-            } catch { if matrix.authRejected { calls.reset(); leave() } }
+            } catch { if matrix.authRejected { conference.stop(); calls.reset(); leave() } }
         }
         if ready, selected != nil, !pumping, !delivering,
            (!capturedEvents.isEmpty || clock-lastPoll >= (chat?.canSend == true ? 4000 : 3000)) {
@@ -339,8 +352,10 @@ import Combine
     private func conflict() {
         cachedLog = nil
         lockedOut = true
+        forgetGroups()
         clearInvites()
         if var account = live { account.conflict = true; try? update(account) }
+        conference.stop()
         calls.reset()
     }
     func checkEpoch(_ epoch: UUID, _ account: VxSession) throws {
@@ -349,6 +364,7 @@ import Combine
         _ = try current(account.id)
     }
     func leave() {
+        groupSession = UUID()
         selectedScope = UUID()
         matrix.closeRoom()
         selected = nil
@@ -359,7 +375,7 @@ import Combine
         lastPoll = 0
     }
     func choose(_ room: VxMatrixRoom) async throws {
-        guard ready, !pumping, !blocked.contains(room.peer), !room.invited else { throw VxFailure.access }
+        guard ready, !pumping, !conference.busy, !blocked.contains(room.peer), !room.invited else { throw VxFailure.access }
         leave()
         selected = room
         await sync()
@@ -370,8 +386,9 @@ import Combine
         if block { list.insert(peer) } else { list.remove(peer) }
         try store.write(list,key:"blocked",session:account)
         blocked = list
+        forgetGroups()
         if block { clearInvites() }
-        if block && selected?.peer == peer { calls.reset(); leave(); configureCalls(account) }
+        if block && selected?.peer == peer { conference.stop(); calls.reset(); leave(); configureCalls(account) }
     }
     private func save(_ state: VxConversation, account: VxSession) throws {
         guard live?.id == account.id, state.pair.owner == account.userID, selected?.id == state.pair.room else { throw VxFailure.changed }
@@ -409,6 +426,12 @@ import Combine
                       let link = self.link, link.roomID == room, link.peer == peer, self.chat?.verified == true,
                       self.chat?.pair.room == room, !self.blocked.contains(peer) else { return false }
                 return true
+            },notifyEnd:{ [weak self] notice in
+                // Visibility may already be false. Only retire this account’s
+                // existing invitation. No new media, signalling or retries.
+                guard let self, let account = self.live, account.id == accountID,
+                      !self.matrix.authRejected else { return }
+                _ = try? await VxHTTP.fetch("POST",VxHTTP.service+"call/end",notice.body,token:account.token)
             }))
     }
     func mediaTransport() throws -> (String,String,Data?,String) async throws -> Data {
@@ -625,7 +648,7 @@ extension VxMessenger {
         } else { try await deliver(timer:timer,media:output,once:once) }
     }
     func discardPending() throws {
-        guard !delivering, !pumping, var state = chat else { throw VxFailure.busy }
+        guard !delivering, !pumping, var state = chat, state.groupFlight == nil else { throw VxFailure.busy }
         state.discardPending()
         try save(state,account:current())
     }
@@ -723,5 +746,336 @@ extension VxMessenger {
     func writeDay(_ data: Data) throws {
         guard data.count <= 4*1024*1024 else { throw VxFailure.size }
         try store.write(data,key:"my-day",session:current())
+    }
+}
+
+// A private group is local to the account. The server receives independent
+// deposits into established contact mailboxes, never the member list or title.
+extension VxMessenger {
+    var groups: [VxRoster] {
+        guard ready, active, !lockedOut, groupBook?.owner == userID else { return [] }
+        return groupBook?.groups(now:vxNow()) ?? []
+    }
+
+    func group(_ id: String) -> VxRoster? { groups.first { $0.id == id } }
+
+    private func forgetGroups() {
+        conference.stop()
+        groupSession = UUID()
+        groupBook = nil
+        groupContacts = []
+        groupPosition = 0
+        groupWarning = nil
+    }
+
+    private func groupAccount(_ epoch: UUID, _ expected: UUID? = nil) throws -> VxSession {
+        guard epoch == groupSession, !lockedOut, !Task.isCancelled, ready, selected == nil,
+              !pumping, !delivering, !calls.visible else { throw VxFailure.changed }
+        return try current(expected)
+    }
+
+    private func commitBook(_ draft: VxRosterBook, account: VxSession) throws {
+        guard active, !lockedOut, live?.id == account.id, draft.owner == account.userID else { throw VxFailure.changed }
+        if groupBook != draft {
+            try store.write(draft,key:"private-groups-v3",session:account)
+            groupBook = draft
+        }
+    }
+
+    private func groupRooms(_ account: VxSession) throws -> [VxMatrixRoom] {
+        let contacts = matrix.rooms.filter { $0.trusted && !$0.invited && !blocked.contains($0.peer) }
+        let unique = Dictionary(grouping:contacts,by: { $0.peer })
+        return try contacts.filter { room in
+            guard unique[room.peer]?.count == 1,
+                  let state = try savedRoom(room.id) else { return false }
+            return state.verified && state.pair.owner == account.userID && state.pair.room == room.id &&
+                state.pair.peer == room.peer && state.ratchet.ready && state.box.ready()
+        }
+    }
+
+    func loadGroups() throws {
+        let account = try groupAccount(groupSession)
+        var draft = try groupBook ?? store.load(VxRosterBook.self,key:"private-groups-v3",session:account)
+            ?? VxRosterBook(owner:account.userID)
+        guard draft.owner == account.userID else { throw VxFailure.changed }
+        try draft.applyBlocks(blocked)
+        try draft.prune()
+        try commitBook(draft,account:account)
+        let rooms = try groupRooms(account)
+        if groupContacts != rooms { groupContacts = rooms }
+    }
+
+    func changeGroups(_ change: (inout VxRosterBook) throws -> Void) throws {
+        guard !groupMutation else { throw VxFailure.busy }
+        let account = try groupAccount(groupSession)
+        guard var draft = groupBook else { throw VxFailure.waiting }
+        try change(&draft)
+        try commitBook(draft,account:account)
+    }
+
+    private func trustedGroupPair(_ room: VxMatrixRoom, account: VxSession, epoch: UUID) async throws -> VxMatrixPair {
+        let target = try await matrix.checkedPair(roomID:room.id)
+        guard room.peer == target.peer, account.userID == target.owner, !blocked.contains(room.peer),
+              let state = try savedRoom(room.id), state.verified, state.box.ready(),
+              try await signedDirectory(target) == state.pair else { throw VxFailure.changed }
+        let log = try await logFor(target)
+        if let note = state.box.peerCheckpoint { try log.compare(note) }
+        _ = try groupAccount(epoch,account.id)
+        return target
+    }
+
+    private func groupKeys(_ group: VxRoster, account: VxSession, epoch: UUID) async throws -> [String:String] {
+        var keys = [String:String]()
+        let contacts = try groupRooms(account)
+        for peer in group.members where peer != account.userID {
+            guard let room = contacts.first(where:{ $0.peer == peer }) else { throw VxFailure.waiting }
+            let pair = try await trustedGroupPair(room,account:account,epoch:epoch)
+            guard keys[account.userID] == nil || keys[account.userID] == pair.ownerKey else { throw VxFailure.changed }
+            keys[account.userID] = pair.ownerKey
+            keys[peer] = pair.peerKey
+        }
+        guard Set(keys.keys) == Set(group.members), Set(keys.values).count == keys.count,
+              self.group(group.id)?.revision == group.revision else { throw VxFailure.changed }
+        return keys
+    }
+
+    func postGroup(_ id: String, content: Data, expires: Int64, revision: Int64,
+                   requiresHardened: Bool = false) async throws {
+        // Allow an in-progress inbox poll to finish, then serialize the post.
+        let epoch = groupSession
+        for _ in 0..<200 where groupSyncing {
+            try await Task.sleep(for:.milliseconds(100))
+        }
+        let account = try groupAccount(epoch)
+        guard !groupSyncing, !groupMutation else { throw VxFailure.busy }
+        groupMutation = true
+        defer { groupMutation = false }
+        guard let item = group(id), item.revision == revision, item.canPost(account.userID) else { throw VxFailure.changed }
+        do {
+            let keys = try await groupKeys(item,account:account,epoch:epoch)
+            guard var draft = groupBook, self.group(id)?.revision == revision else { throw VxFailure.changed }
+            let result = try draft.checkKeys(id,revision:revision,keys:keys)
+            try commitBook(draft,account:account)
+            guard !result.different else { throw VxFailure.changed }
+            guard !requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
+            try draft.post(id,content:content,expires:expires,keys:keys,requiresHardened:requiresHardened)
+            try commitBook(draft,account:account)
+        } catch {
+            if case VxLog.Issue.conflict = error { conflict() }
+            throw error
+        }
+        // No retry of the logical message if a deposit cannot be confirmed.
+        // Only the durable delivery queue may continue from this point.
+        groupMutation = false
+        await refreshGroups(focus:id)
+    }
+
+    func groupMedia(_ id: String, revision: Int64, message: String? = nil) throws -> StudioTransport {
+        let epoch = groupSession, account = try groupAccount(epoch)
+        return { [weak self] method,path,body,type in
+            guard let self else { throw VxFailure.access }
+            @MainActor func check() throws {
+                _ = try self.groupAccount(epoch,account.id)
+                guard let item = self.group(id), item.revision == revision, item.status == .joined,
+                      !item.paused, !item.keyConflict else { throw VxFailure.changed }
+                if let message {
+                    guard method == "GET", path.hasPrefix("/_matrix/client/v1/media/download/"),
+                          item.messages.contains(where:{ $0.id == message && $0.expires > vxNow() }) else { throw VxFailure.expired }
+                } else {
+                    guard method == "POST", path == "/_matrix/media/v3/upload", item.canPost(account.userID)
+                    else { throw VxFailure.access }
+                }
+            }
+            try check()
+            let result = try await self.request(method,path,body,true,type:type)
+            try check()
+            return result
+        }
+    }
+
+    // Commit the updated direct ratchet and retained inbox before consuming it.
+    // Book replay protection covers a crash between the two encrypted writes.
+    private func pollGroups(_ room: VxMatrixRoom, epoch: UUID, account: VxSession) async throws -> VxMatrixPair {
+        let pair = try await trustedGroupPair(room,account:account,epoch:epoch)
+        let log = try await logFor(pair)
+        _ = try groupAccount(epoch,account.id)
+        guard var state = try savedRoom(room.id), state.verified, state.pair.peer == room.peer,
+              state.pair.owner == account.userID, state.pair.room == room.id else { throw VxFailure.changed }
+        let key = "room/"+room.id
+        func check() throws {
+            _ = try groupAccount(epoch,account.id)
+            guard !blocked.contains(room.peer), matrix.rooms.contains(where: {
+                $0.id == room.id && $0.peer == room.peer && $0.trusted && !$0.invited
+            }) else { throw VxFailure.changed }
+        }
+        func drain() async throws {
+            try check()
+            if state.groupInbox?.isEmpty == false {
+                guard var draft = groupBook else { throw VxFailure.storage }
+                try state.consumeGroupInbox(into:&draft,now:vxNow())
+                try commitBook(draft,account:account)
+                try store.write(state,key:key,session:account)
+            }
+            if let ack = state.pendingAck {
+                _ = try await request("POST",VxHTTP.sealed+"ack",ack,true)
+                try check()
+                state.pendingAck = nil
+                try store.write(state,key:key,session:account)
+            }
+        }
+        state.expire(vxNow())
+        try await drain()
+        for _ in 0..<4 {
+            guard let payload = try state.box.poll() else { throw VxFailure.waiting }
+            let response = try await request("POST",VxHTTP.sealed+"poll",payload,true)
+            try check()
+            try state.received(response,request:payload,log:log,now:vxNow())
+            try store.write(state,key:key,session:account)
+            try await drain()
+            if state.moreMail != true { break }
+        }
+        guard state.moreMail != true, let book = groupBook else { throw VxFailure.waiting }
+        try state.retireGroupFlight(queued:book.nextOutgoing(),now:vxNow())
+        try store.write(state,key:key,session:account)
+        return pair
+    }
+
+    private func submitGroup(_ delivery: VxRosterDelivery, pair: VxMatrixPair, epoch: UUID,
+                             account: VxSession) async throws {
+        let log = try await logFor(pair)
+        guard try await matrix.checkedPair(roomID:pair.roomID) == pair else { throw VxFailure.changed }
+        _ = try groupAccount(epoch,account.id)
+        guard let book = groupBook, book.current(delivery), let room = groupContacts.first(where:{
+            $0.id == pair.roomID && $0.peer == delivery.peer
+        }), var state = try savedRoom(room.id), state.verified, state.pair.room == room.id,
+              !blocked.contains(pair.peer) else { throw VxFailure.changed }
+        guard !delivery.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
+        let mail = try state.prepareGroup(delivery,book:book,checkpoint:log.checkpoint,now:vxNow())
+        try log.compare(mail.checkpoint)
+        try store.write(state,key:"room/"+room.id,session:account)
+        guard mail.validUntil > vxNow() else { throw VxFailure.expired }
+        guard !delivery.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
+        try await VxHTTP.deposit(mail.body)
+        _ = try groupAccount(epoch,account.id)
+        guard var final = groupBook else { throw VxFailure.changed }
+        _ = try final.delivered(delivery)
+        try commitBook(final,account:account)
+        try state.box.sent(mail.id)
+        state.groupFlight = nil
+        try store.write(state,key:"room/"+room.id,session:account)
+    }
+
+    func refreshGroups(focus: String? = nil) async {
+        guard !groupSyncing, !groupMutation, active, ready, selected == nil, !calls.visible else { return }
+        let epoch = groupSession
+        groupSyncing = true
+        defer { groupSyncing = false }
+        do {
+            let account = try groupAccount(epoch)
+            try loadGroups()
+            guard let initial = groupBook else { throw VxFailure.storage }
+            let peers = groupContacts
+            var targets = [String]()
+            func add(_ id: String) {
+                if id != account.userID && !targets.contains(id) { targets.append(id) }
+            }
+            if let focus, let detail = group(focus) { add(detail.creator) }
+            // Rotate even when the first destination is unreachable.
+            if !peers.isEmpty {
+                for offset in 0..<min(peers.count,4) { add(peers[(groupPosition+offset)%peers.count].peer) }
+                groupPosition = (groupPosition+4)%peers.count
+            }
+            for delivery in try initial.nextOutgoing() {
+                if let authority = delivery.authority { add(authority) }
+                add(delivery.peer)
+                if targets.count >= 12 { break }
+            }
+            var checked = [String:VxMatrixPair]()
+            var failed = false
+            for name in targets {
+                guard let room = peers.first(where:{ $0.peer == name }) else { failed = true; continue }
+                do { checked[name] = try await pollGroups(room,epoch:epoch,account:account) }
+                catch VxLog.Issue.conflict { throw VxLog.Issue.conflict }
+                catch { failed = true }
+                _ = try groupAccount(epoch,account.id)
+            }
+            guard var draft = groupBook else { throw VxFailure.storage }
+            for item in draft.groups() where item.status == .joined && !item.paused && !item.keyConflict {
+                var keys = [String:String]()
+                for member in item.members where member != account.userID {
+                    if let target = checked[member] { keys[member] = target.peerKey; keys[account.userID] = target.ownerKey }
+                }
+                if keys.count != item.members.count { keys = [:] }
+                _ = try draft.checkKeys(item.id,revision:item.revision,keys:keys)
+            }
+            try commitBook(draft,account:account)
+            var pendingAccess = false
+            for delivery in try draft.nextOutgoing() {
+                if delivery.requiresHardened && !entitlementCurrent { pendingAccess = true; continue }
+                guard let pair = checked[delivery.peer], groupBook?.current(delivery) == true,
+                      delivery.authority.map({ checked[$0] != nil || $0 == account.userID }) ?? true else { continue }
+                do { try await submitGroup(delivery,pair:pair,epoch:epoch,account:account) }
+                catch VxLog.Issue.conflict { throw VxLog.Issue.conflict }
+                catch { failed = true }
+                _ = try groupAccount(epoch,account.id)
+            }
+            groupWarning = pendingAccess ? "A protected send needs current Hardened access. Its copies stay queued until expiry." :
+                (failed ? "Some contacts need another check. Queued copies remain encrypted." : nil)
+        } catch {
+            guard epoch == groupSession, !Task.isCancelled else { return }
+            if case VxLog.Issue.conflict = error { conflict() }
+            groupWarning = explain(error)
+        }
+    }
+}
+
+// Only the devices in the authenticated ACTIVE snapshot are looked up.
+// Reuse the verified group keys and direct-chat continuity pin. The
+// conference ratchet itself stays in memory.
+extension VxMessenger {
+    func conferenceAllowed(_ owner: String) -> Bool {
+        active && ready && userID == owner && !lockedOut && !calls.visible && !Task.isCancelled
+    }
+
+    func checkConferenceService(_ owner: String) async throws {
+        guard conferenceAllowed(owner) else { throw VxFailure.access }
+        let caps = try await request("POST",ConferenceWire.capabilities,Data("{}".utf8),true)
+        try ConferenceWire.check(caps)
+        try await matrix.conferenceDiscovery(owner:owner)
+        guard conferenceAllowed(owner) else { throw VxFailure.access }
+    }
+
+    func checkConferenceGroup(_ review: PrivateCallReview) async throws -> [String:String] {
+        let epoch = groupSession
+        let account = try groupAccount(epoch)
+        guard review.valid(group(review.group.id)) else { throw VxFailure.changed }
+        let keys = try await groupKeys(review.group,account:account,epoch:epoch)
+        guard review.valid(group(review.group.id)), var draft = groupBook else { throw VxFailure.changed }
+        let result = try draft.checkKeys(review.group.id,revision:review.group.revision,keys:keys)
+        try commitBook(draft,account:account)
+        guard result.available, !result.different else { throw VxFailure.changed }
+        return keys
+    }
+
+    func conferenceDirectory(_ peer: ConferenceDevice, review: PrivateCallReview,
+                             anchor: ConferenceAnchor, keys: [String:String]) async throws -> VxPair {
+        let account = try current()
+        guard conferenceAllowed(review.owner), !account.conflict, peer.valid, !blocked.contains(peer.user),
+              review.group.members.contains(peer.user), review.valid(group(review.group.id)) else { throw VxFailure.changed }
+        let target = try await matrix.conferenceIdentity(peer.user,anchor:anchor)
+        guard target.ownerKey == keys[target.owner], target.peerKey == keys[target.peer] else { throw VxFailure.changed }
+        _ = try await logFor(target)
+        let data = try vxData(["device_keys":[target.owner:[String](),target.peer:[String]()],"timeout":10000] as VXJSON)
+        let directory = try await request("POST","/_matrix/client/v3/keys/query",data,true)
+        let result = try VxDirectory.bind(owner:target.owner,device:account.deviceID,ownerKey:target.ownerKey,
+            peer:target.peer,peerKey:target.peerKey,room:review.invitation.proofID,reply:directory,conference:true)
+        guard result.other == peer.id, try await matrix.conferenceIdentity(peer.user,anchor:anchor) == target,
+              conferenceAllowed(review.owner), !blocked.contains(peer.user), review.valid(group(review.group.id))
+        else { throw VxFailure.changed }
+        _ = try current(account.id)
+        let old = try store.load(String.self,key:"trust/"+target.peer,session:account)
+        guard old == nil || old == result.continuity else { throw VxFailure.changed }
+        if old == nil { try store.write(result.continuity,key:"trust/"+target.peer,session:account) }
+        return result
     }
 }

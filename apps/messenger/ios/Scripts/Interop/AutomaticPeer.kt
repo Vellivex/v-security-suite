@@ -5,7 +5,7 @@ import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
-// Synthetic direct conversation only. No accounts, network, disk state or credentials.
+// Synthetic direct and group conversations. No accounts, network, disk state or credentials.
 private const val ROOM = "!room:fixture.test"
 private const val A = "@alpha:fixture.test"
 private const val B = "@bravo:fixture.test"
@@ -15,6 +15,7 @@ private const val TAG = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 private class AndroidPeer {
     private lateinit var conversation: AutomaticConversation
     private var sequence = 0
+    private var roster = RosterPeer(B)
 
     private fun message(input: JSONObject): JSONObject {
         val body = input.getString("text")
@@ -84,6 +85,11 @@ private class AndroidPeer {
         val ack = checkNotNull(box.receiveChecked(response,now,checkNotNull(box.poll()),"") { check(it == NOTE) })
         check(ack.getJSONArray("ids").getString(0) == post.getString("id"))
         val row = box.rows(now).single { !it.own && it.id !in existing }
+        if (row.content.has(PRIVATE_ROSTER_FIELD)) {
+            roster.receive(conversation.pair.peer,row.content,now,result)
+            check(result.getBoolean("accepted") && result.getString("expires").toLong() == row.expires)
+            return ""
+        }
         if (row.content.has(EXPIRY_FIELD)) {
             val timed = checkNotNull(parseTimedText(row.content, row.at))
             check(timed.expiresAt == row.expires)
@@ -102,6 +108,7 @@ private class AndroidPeer {
             conversation.delivered(item)
         }
         when (input.getString("op")) {
+            "roster" -> return roster.command(input,result,now)
             "mediaSeal", "mediaOpen" -> return media(input,result,now)
             "start" -> {
                 val pair = when (input.getString("side")) {
@@ -109,6 +116,7 @@ private class AndroidPeer {
                     "b" -> ProtectedPair(B,A,ROOM,"B","A",TAG,TAG)
                     else -> error("Unknown fixture")
                 }
+                roster = RosterPeer(pair.owner)
                 conversation = AutomaticConversation.start(pair)
                 sequence = 0
                 emit(conversation.next(now))
@@ -128,9 +136,11 @@ private class AndroidPeer {
                 conversation.sealedMailbox().provision()
                 emit(conversation.sealedSetup(now,NOTE,""))
             }
-            "sealedSend" -> {
+            "sealedSend", "sealedRoster" -> {
                 val box = conversation.sealedMailbox()
-                val mail = box.prepare(message(input),now,NOTE,"",newSealedReference())
+                val content = if (input.getString("op") == "sealedRoster")
+                    roster.take(conversation.pair.peer,now) else message(input)
+                val mail = box.prepare(content,now,NOTE,"",newSealedReference())
                 result.put("packet",mail.body.toString())
                 box.sent(mail.id,now)
             }

@@ -27,6 +27,9 @@ final class DeviceProtection: ObservableObject {
     var shuffledTextEnabled: Bool { hardened && record?.shuffleTyping == true }
     var shuffledPINEnabled: Bool { hardened && record?.shufflePIN == true }
     var emergencyConfigured: Bool { record?.emergency != nil }
+    var decoyConfigured: Bool { record?.decoy != nil }
+    private var featureOwner: ProtectionFeatureOwner? { hardened ? accountActions?.featureOwner : nil }
+    var canEnableCover: Bool { isUnlocked && featureOwner != nil }
     var retryAt: TimeInterval { record?.retryAt ?? 0 }
 
     private let store: ProtectionStoring
@@ -37,8 +40,9 @@ final class DeviceProtection: ObservableObject {
     private var requiresReturn = false
     private var loaded = false
     private var authenticated = false
+    private var showingDecoy = false
     private var revision: UInt64 = 0
-    private var approval: (change: ProtectionChange, revision: UInt64, expiry: TimeInterval)?
+    private var approval: (change: ProtectionChange, revision: UInt64, expiry: TimeInterval, owner: ProtectionFeatureOwner?)?
 
     init(store: ProtectionStoring = ProtectionKeychain(),
          derive: @escaping @Sendable (String, Data) throws -> Data = { try ProtectionDerivation.token($0, salt: $1) },
@@ -54,6 +58,7 @@ final class DeviceProtection: ObservableObject {
         revision &+= 1
         approval = nil
         authenticated = false
+        showingDecoy = false
         error = nil
     }
 
@@ -63,7 +68,7 @@ final class DeviceProtection: ObservableObject {
         else if captured || requiresReturn { next = .capture }
         else if !loaded || accountActions?.failed == true { next = .unavailable }
         else if record?.removing == true || accountActions?.closing == true { next = .erasing }
-        else if record != nil && !authenticated { next = .locked }
+        else if record != nil && !authenticated { next = showingDecoy && decoyConfigured ? .decoy : .locked }
         else { next = .open }
         if mode != next { mode = next }
     }
@@ -115,6 +120,12 @@ final class DeviceProtection: ObservableObject {
         display()
     }
 
+    func setHoldToRead(_ enabled: Bool, defaults: UserDefaults = .standard) throws {
+        guard !busy, isUnlocked, !enabled || canEnableCover else { throw ProtectionFailure.unavailable }
+        defaults.set(enabled, forKey: ProtectionReadPreference.key)
+        guard defaults.bool(forKey: ProtectionReadPreference.key) == enabled else { throw ProtectionFailure.storage }
+    }
+
     func cancelChange() {
         approval = nil
         revision &+= 1
@@ -146,18 +157,20 @@ final class DeviceProtection: ObservableObject {
         return value
     }
 
-    private func verify(_ pin: String, permitEmergency: Bool) async throws -> ProtectionMatch {
+    private func verify(_ pin: String, onLockScreen: Bool) async throws -> ProtectionMatch {
         guard var value = record, value.wait(at: time()) == 0 else { throw ProtectionFailure.denied }
         let derived = try await token(pin, salt: value.salt, at: revision)
-        let permit = permitEmergency && hardened && (!serviceEmergency ||
+        let permit = onLockScreen && hardened && (!serviceEmergency ||
             (value.serverBound == true && accountActions?.allowsEmergency == true))
-        let match = value.match(derived, permitEmergency: permit)
+        let match = value.match(derived, permitEmergency: permit, permitDecoy: onLockScreen)
         if match == .rejected {
             value.reject(at: time())
             try persist(value)
             throw ProtectionFailure.denied
         }
-        if value.failures != 0 {
+        // The decoy is a cover screen only. It must not reset the retry
+        // budget protecting the real PIN.
+        if match != .decoy, value.failures != 0 {
             value.resetAttempts()
             try persist(value)
         }
@@ -171,9 +184,15 @@ final class DeviceProtection: ObservableObject {
         error = nil
         defer { busy = false }
         do {
-            switch try await verify(pin, permitEmergency: true) {
+            switch try await verify(pin, onLockScreen: true) {
             case .normal:
                 authenticated = true
+                display()
+            case .decoy:
+                // Keep the real session locked. Do not touch deletion tickets,
+                // call the account service or run the local removal callback.
+                invalidate()
+                showingDecoy = true
                 display()
             case .emergency:
                 guard hardened, var value = record else { return }
@@ -230,10 +249,13 @@ final class DeviceProtection: ObservableObject {
         busy = true
         defer { busy = false }
         approval = nil
+        let owner = change == .decoy ? featureOwner : nil
+        guard change != .decoy || owner != nil else { throw ProtectionFailure.unavailable }
         if change != .create {
-            guard try await verify(pin, permitEmergency: false) == .normal else { throw ProtectionFailure.denied }
+            guard try await verify(pin, onLockScreen: false) == .normal else { throw ProtectionFailure.denied }
         }
-        approval = (change, revision, ProcessInfo.processInfo.systemUptime + 90)
+        guard change != .decoy || owner == featureOwner else { throw ProtectionFailure.blocked }
+        approval = (change, revision, ProcessInfo.processInfo.systemUptime + 90, owner)
     }
 
     func apply(_ change: ProtectionChange, pin: String = "", confirmation: String = "",
@@ -257,7 +279,12 @@ final class DeviceProtection: ObservableObject {
             guard pin == confirmation else { throw ProtectionFailure.mismatch }
             let salt = try next?.salt ?? ProtectionDerivation.salt()
             let value = try await token(pin, salt: salt, at: grant.revision)
-            guard value != next?.normal && value != next?.emergency else { throw ProtectionFailure.duplicate }
+            guard value != next?.normal && value != next?.emergency && value != next?.decoy
+            else { throw ProtectionFailure.duplicate }
+            if change == .decoy {
+                guard let owner = grant.owner, owner == featureOwner else { throw ProtectionFailure.blocked }
+                next?.decoy = value
+            }
             if change == .create { next = ProtectionRecord(salt: salt, normal: value) }
             if change == .change { next?.normal = value }
             if change == .emergency {
@@ -268,6 +295,7 @@ final class DeviceProtection: ObservableObject {
         } else {
             switch change {
             case .disable: next = nil
+            case .removeDecoy: next?.decoy = nil
             case .removeEmergency: next?.emergency = nil; next?.serverBound = nil
             case .shufflePIN(let on): next?.shufflePIN = on
             case .shuffleTyping(let on): next?.shuffleTyping = on
@@ -277,6 +305,7 @@ final class DeviceProtection: ObservableObject {
                 do { try await replacement() }
                 catch { lock(); throw ProtectionFailure.operation }
                 next?.emergency = nil
+                next?.decoy = nil
                 next?.serverBound = nil
                 cleanUp()
             default: throw ProtectionFailure.unavailable
@@ -340,7 +369,7 @@ extension DeviceProtection {
     }
 
     func resumeAccountActions() async {
-        guard !busy, let actions = accountActions else { return }
+        guard mode != .decoy, !busy, let actions = accountActions else { return }
         actions.reload()
         guard !actions.failed else { display(); return }
         guard actions.closing || actions.ticket?.submitted == true ||

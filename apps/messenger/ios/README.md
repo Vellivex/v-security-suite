@@ -1,6 +1,6 @@
 # Vellivex Messenger for iPhone
 
-This source build tests one-to-one messaging, foreground calls and Hardened tools. This build supports view-once photos and videos. Group conversations and conference calling are outside this iPhone build. Use two disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+This development build includes direct chats, view-once photos and videos, version 3 private groups, foreground calls, experimental group calling and Hardened tools. Use disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
 
 ## Build on a Mac
 
@@ -13,7 +13,24 @@ open apps/messenger/ios/build/Vellivex.xcodeproj
 
 Preparation verifies the pinned archives, extracts the local Swift packages, builds the shared media resource and generates the project. Keep changes in the source files and project.yml. Both launchers use the same blue mark on a solid black background. The iPhone icon is generated from the Android launcher vector. The generated directory is temporary. A digest mismatch stops preparation. Review the upstream release before changing any expected digest.
 
-Choose the Vellivex scheme and a simulator in Xcode. For a personal iPhone, add an Apple Account in Xcode, select your own development team for both the app and the keyboard extension, then choose your connected iPhone. If the identifier is unavailable, change the project setting VELLIVEX_ID to a unique identifier in your local build. Keep the extension beneath the app's identifier. Never commit provisioning details. Personal signing is time-limited. See [Apple's account guidance](https://developer.apple.com/help/account/basics/about-your-developer-account).
+Choose the Vellivex scheme and a simulator in Xcode.
+
+## Free personal iPhone build
+
+On a Mac with Xcode 26, Python 3 and Node.js 22.2 or later, run the following from the repository root. You can run this directly without the simulator preparation step.
+
+```sh
+python3 -B apps/messenger/ios/Scripts/test_personal.py
+python3 -B apps/messenger/ios/Scripts/personal.py
+open apps/messenger/ios/build/VellivexPersonal.xcodeproj
+```
+
+The script prepares the pinned inputs, generates a separate project and builds the app and keyboard for a generic arm64 iPhone. It checks both identifiers, the keyboard’s restricted permissions, the app icon and the exact bundled resources. It never pairs a device, signs an app, asks for credentials or changes the standard bundle identifiers. Use `--prepared` only if you already ran `Scripts/prepare.py` on this revision. Keep `.local-signing/personal-id` on the Mac so rebuilding uses the same randomly generated identifiers. The generated project and local ID are excluded from version control.
+
+1. [Pair an unlocked iPhone with Xcode](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices) using a cable. Use an iPhone running iOS 17 or later that your installed Xcode version supports. Follow the phone’s prompts to trust the Mac and [enable Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device).
+2. Sign in only in Xcode under Settings → Apple Accounts. In the project editor, select each of **Vellivex** and **VellivexKeyboard** under Targets. Under Signing & Capabilities, keep automatic signing enabled and choose the same **Personal Team** for both. Keep the generated identifiers. You may need to choose the team again after regenerating the project.
+3. Select the **Vellivex** scheme and the paired iPhone, then choose Product → Run. Apple handles signing on the Mac. Repeat for a second test phone if needed. Keep credentials, signing data, personal identifiers and build logs off chat and out of source control.
+4. [Apple’s Personal Team limits](https://developer.apple.com/help/account/basics/about-your-developer-account) include three registered devices, three installed apps per device and ten App IDs. The provisioning profiles expire after seven days. Rebuild and reinstall through Xcode with the same team and identifiers. This is a local development install with no distribution or background ringing.
 
 ## Automated checks
 
@@ -25,10 +42,18 @@ Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs J
 2. Start with an exact username or fresh contact link. Check the displayed ID before confirming. Accept the invitation on the second phone. Open the chat on both, compare contact codes in person and confirm on each. Check that a revoked link no longer finds the contact.
 3. Send different messages both ways. Repeat after closing and reopening each app. Test an expiring message, a pending send while offline and reconnection. Send ordinary and disappearing photos, voice notes and clips both ways. Check expiry during download and paused playback. A shorter shared timer takes priority. Check that there are no duplicate messages or silent changes of delivery method.
 4. Turn off shared and personal timers and send a view-once photo and video in both directions. Check that dismissing the prompt before opening preserves the view, and that leaving the open photo or finishing the video consumes it. Try reopening after a restart. The server must approve the single use. If interrupted after approval, a view may be lost. The sender can retain the original.
-5. Call from each phone in turn. Check the earpiece, speaker, mute, hang-up and call timer. Repeat with video, front and rear cameras, full screen and a camera-free answer. Check the received picture and voice on the other phone. A route choice or preview by itself must never start a call.
-6. On a test account already entitled to Hardened, preview a voice effect and masked media. Check the received version, change effects mid-call, lock the phone and test capture protection. Check the offline keyboard and Vault with synthetic content. Never test emergency deletion on a real account.
+5. Call from each phone in turn. Check the earpiece, speaker, mute, hang-up and call timer. Repeat with video, front and rear cameras, full screen and a camera-free answer. Disconnect an active headset and check that the call ends without routing private audio to the speaker. Check the received picture and voice on the other phone. A route choice or preview by itself must never start a call.
+6. On a test account already entitled to Hardened, preview a voice effect and masked media. Check the received version, change effects mid-call, lock the phone and test capture protection. Enable Hold to read and check that direct and group text disappears on release. Set a decoy PIN and enter it after locking. Relock, use the normal PIN and check the original inbox is intact. Check the offline keyboard and Vault with synthetic content. Never test emergency deletion on a real account.
 7. Check a declined permission, a rejected invitation, an offline contact and a lost connection. Record only the build IDs, OS versions, direction, route, pass or failure, and a short description without account details.
+
+## Three-phone checks
+
+1. Use three test accounts across both platforms. Establish a direct chat and confirm the contact code in person for each pair. Keep the private groups view open to exchange pending copies.
+2. Create a new group and invite the other two contacts. Check that both must accept. Check all three membership lists, then send messages, replies, reactions and a timed attachment from each phone. Take one phone offline and verify delivery after reconnecting. Test a protected attachment queued across a restart.
+3. Make one participant read-only, then remove them. Check they cannot send or read later posts. Invite them again and verify they must accept a fresh invitation. Confirm that blocking a member pauses delivery.
+4. With the existing test service available and within its calling allowance, try a short group voice call and a group video call in each direction. Confirm the participant list, the received audio and video, local mute, permission denial and departure. Verify a membership change or a phone lock ends the affected session. Use short synthetic examples to conserve relay capacity.
+5. Record results separately for each direction. Automated group checks cover message delivery, call invitations, the conference page and protected key exchange. They do not establish live multi-phone media quality or capacity.
 
 ## Limits
 
-Calls and chat invitations are reviewed inside the open app. This build does not promise background ringing. The iPhone messaging path is for direct conversations. Group calling and private group parity remain separate work. Contact keys and the signed log are checked locally. There is no claim of independent auditing. Screenshots and external cameras can still capture content. Server-dependent account actions require the matching service capability.
+Open Messenger to review calls and chat invitations. Background ringing is unavailable in this development build. Private groups need current clients and verified direct contacts. Older version 2 groups are unsupported. Group media does not include view-once or offline QR messages. Group calling still needs end-to-end physical testing. Manual video masks stay in place across frames. Contact keys and the signed log are checked locally. There is no claim of independent auditing. Screenshots and external cameras can still capture content. Server-dependent account actions require the matching service capability.

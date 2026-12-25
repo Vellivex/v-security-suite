@@ -14,6 +14,16 @@ struct CallConnection {
     let send: @MainActor (String, Data) async throws -> Void
     let hardened: @MainActor () -> Bool
     var localCheck: (@MainActor (String, String) -> Bool)? = nil
+    var notifyEnd: (@MainActor (CallEndNotice) async -> Void)? = nil
+}
+
+/// The one request permitted for teardown after the foreground session ends.
+/// This file alone can construct it, from the validated invitation ID.
+struct CallEndNotice {
+    let body: Data
+    fileprivate init(_ invite: CallInvitation) throws {
+        body = try JSONSerialization.data(withJSONObject: ["id": invite.id])
+    }
 }
 
 enum CallRoute: String, CaseIterable {
@@ -238,9 +248,13 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
         closed = true
         cipher.close()
         priorPacket = nil
-        guard notify, opened, let body = try? JSONSerialization.data(withJSONObject: ["id": invite.id]) else { return }
+        guard notify, opened, let notice = try? CallEndNotice(invite) else { return }
         Task { [connection] in
-            _ = try? await connection.request("POST", "/_synapse/client/vellivex/call/end", body)
+            if let finish = connection.notifyEnd {
+                await finish(notice)
+            } else {
+                _ = try? await connection.request("POST", "/_synapse/client/vellivex/call/end", notice.body)
+            }
         }
     }
 }

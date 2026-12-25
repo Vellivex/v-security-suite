@@ -106,6 +106,11 @@ enum VxSealedRoute {
         guard at > 0, at <= Int64.max - lifetime - skew, let body = object["body"] as? String else {
             throw VxFailure.invalid
         }
+        // The private group envelope travels only in a verified direct
+        // mailbox. Its own absolute expiry stays inside the sealed packet.
+        if object[VxRosterBook.field] != nil {
+            return try VxRosterBook.expiry(data,now:at)
+        }
         // Invitations and authenticated room controls require the parent event.
         let excluded: Set<String> = [
             control, mode, "com.vellivex.automatic.v1", "com.vellivex.protected.v1",

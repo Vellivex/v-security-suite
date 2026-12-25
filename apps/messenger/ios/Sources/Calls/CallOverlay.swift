@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
 import AVFoundation
+import UIKit
+import Combine
 
 @MainActor struct CallOverlay: View {
     @ObservedObject var coordinator: CallCoordinator
@@ -51,13 +53,34 @@ import AVFoundation
             if phase == .active { access = .current }
             if phase == .background || (phase == .inactive && coordinator.browser != nil) { coordinator.interrupt() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+        .onChange(of: coordinator.stage) { previous, current in
+            if scene == .active, coordinator.incoming, previous == .idle, current == .review {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)) { note in
             guard coordinator.browser != nil,
                   let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
             coordinator.interrupt()
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { note in
+            guard coordinator.browser != nil else { return }
+            if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+               AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
+                // Stop if headphones disappear rather than continue over the speaker.
+                coordinator.interrupt()
+            } else {
+                coordinator.refreshAudio()
+            }
+        }
+        .onReceive(Publishers.MergeMany([
+            UIApplication.willResignActiveNotification,
+            AVAudioSession.mediaServicesWereLostNotification,
+            AVAudioSession.mediaServicesWereResetNotification
+        ].map { NotificationCenter.default.publisher(for: $0) }).receive(on: DispatchQueue.main)) { _ in
             if coordinator.browser != nil { coordinator.interrupt() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
@@ -72,6 +95,16 @@ import AVFoundation
             Text(verbatim: coordinator.peerID).font(.title3.bold()).lineLimit(2).minimumScaleFactor(0.8)
             if !coordinator.status.isEmpty {
                 Text(coordinator.status).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            if let seconds = coordinator.elapsedSeconds {
+                HStack {
+                    Text(verbatim: String(format: "%02d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
+                    Text(coordinator.audio.output.rawValue)
+                }.font(.subheadline.weight(.medium))
+                if coordinator.audio.unchanged {
+                    Text("iPhone could not confirm the change. Check your audio output.")
+                        .font(.footnote).multilineTextAlignment(.center)
+                }
             }
         }
     }
@@ -223,6 +256,10 @@ import AVFoundation
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Button(coordinator.muted ? "Unmute" : "Mute", action: coordinator.mute)
+                if coordinator.audio.output.builtIn {
+                    Button(coordinator.audio.output == .speaker ? "Use earpiece" : "Use speaker",
+                           action: coordinator.toggleSpeaker).disabled(coordinator.stage != .connected)
+                }
                 if coordinator.video && coordinator.stage == .connected && !coordinator.paused {
                     Button("Full screen", action: coordinator.toggleVideoSize)
                 }

@@ -36,12 +36,12 @@ function codec(android) {
   const bin = fileURLToPath(new URL('../build/interop/',import.meta.url));
   const jars = ['android','json','stdlib'].map(name=>join(bin,'call-'+name+'.jar')).join(delimiter);
   const cmd = android ? ['java','-classpath',jars,'com.vellivex.messenger.PeerKt'] : [join(bin,'call-swift')];
-  const proc = spawn(cmd[0],[...cmd.slice(1),'media'],{stdio:['pipe','pipe','ignore'],timeout:80000});
+  const proc = spawn(cmd[0],[...cmd.slice(1),'media'],{stdio:['pipe','pipe','ignore'],timeout:100_000});
   const replies = createInterface({input:proc.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
   proc.on('error',()=>proc.stdout.destroy());
   proc.stdin.on('error',()=>proc.stdout.destroy());
   async function request(data) {
-    const timer = setTimeout(()=>proc.kill('SIGKILL'),15_000);
+    const timer = setTimeout(()=>proc.kill('SIGKILL'),typeof data.caller==='boolean' ? 25_000 : 15_000);
     try {
       proc.stdin.write(JSON.stringify(data)+'\n');
       const answer = await replies.next();
@@ -89,11 +89,13 @@ async function localRelays() {
   }
 }
 const [androidRelay,iosRelay]=await localRelays();
+const startup=setTimeout(()=>{console.error('Media peer startup timed out');process.exit(1);},130_000);
 const browser = await launch();
 
 async function peer(socket) {
   socket.setTimeout(80_000,()=>socket.destroy());
   socket.on('error',()=>socket.destroy());
+  socket.phase='context';
   const context = await browser.newContext({serviceWorkers:'block',permissions:['camera','microphone']});
   let android;
   // Both script and index responses come from verified files in memory.
@@ -122,19 +124,24 @@ async function peer(socket) {
         playbackPaused(){}, callActivity(){}, voiceChanged(){}, toggleVideoControls(){}
       };
     });
-    await page.goto('https://call.invalid/',{timeout:10_000});
+    socket.phase='page';
+    await page.goto('https://call.invalid/',{timeout:25_000});
+    socket.phase='generator';
     assert.ok(await page.evaluate(()=>window.sample?.ready));
     assert.ok(await page.evaluate(generator));
+    socket.phase='request';
     for await (const line of createInterface({input:socket,crlfDelay:Infinity})) {
       assert.ok(line.length<=260_000 && ++count<=315);
       const message = JSON.parse(line);
       if (message.op==='start') {
         assert.ok(!started && typeof message.caller==='boolean' && typeof message.video==='boolean');
+        socket.phase='codec';
         android=codec(true);
         const {keys,invite}=await android.start(message);
         assert.ok(Array.isArray(keys) && keys.length===2 &&
           keys.every(k=>typeof k==='string' && /^[\w-]{43}$/.test(k)));
         started=true;
+        socket.phase='start';
         await page.evaluate(({caller,video,keys,relay})=> {
           if (!window.vxSetRoute(relay)) throw Error();
           window.callStart(caller,video,false,relay,!!relay,video,false,false,false,keys,'Original',false);
@@ -142,12 +149,14 @@ async function peer(socket) {
         socket.write(JSON.stringify({ok:true,invite:message.caller?invite:undefined,relay:iosRelay??undefined})+'\n');
       } else if (message.op==='exchange') {
         assert.ok(started && Array.isArray(message.signals) && message.signals.length<=3);
+        socket.phase='open';
         const packets = (await android.open(message.signals)).map(text=>{
           assert.ok(typeof text==='string' && text.length<=70_000);
           const event = JSON.parse(text);
           assert.ok(['offer','answer','accept'].includes(event.type));
           return event;
         });
+        socket.phase='sample';
         const state = await page.evaluate(async events=>{
           for (const packet of events) window.callReceive(packet);
           const received = await window.vxSample();
@@ -155,9 +164,11 @@ async function peer(socket) {
             connected:window.sample.status==='connected',...received};
         },packets);
         if (!state.ok) console.error('Android media stopped. '+state.reason);
+        socket.phase='seal';
         state.signals=await android.seal(state.signals);
         socket.write(JSON.stringify(state)+'\n');
       } else if (started && message.op==='finish') {
+        socket.phase='finish';
         await page.evaluate(()=>{window.callStop();window.vxDisposeSample();});
         socket.end('{"ok":true}\n');
         console.log('PASS paired call test');
@@ -174,12 +185,32 @@ const liveSockets = new Set();
 const server = createServer(socket=>{
   liveSockets.add(socket);
   socket.once('close',()=>liveSockets.delete(socket));
-  peer(socket).catch(()=>{socket.end('{"ok":false}\n');console.error('Synthetic media exchange failed');});
+  peer(socket).catch(()=>{
+    socket.end('{"ok":false}\n');
+    console.error('Synthetic media exchange failed at '+(socket.phase||'socket'));
+  });
 });
 server.maxConnections=2;
 const selfTest = process.argv[2] === '--self-test';
 await new Promise((resolve,reject) =>
   server.once('error',reject).listen(selfTest ? 0 : 39742,'127.0.0.1',resolve));
+// Prime the actual browser, Kotlin process, page and socket path before
+// XCTest. Discard this invitation and close the context without a media
+// exchange. Each measured call still creates a fresh peer and keys.
+async function warmup() {
+  const socket=connect(server.address().port,'127.0.0.1');
+  socket.setTimeout(75_000,()=>socket.destroy());
+  try {
+    const lines=createInterface({input:socket,crlfDelay:Infinity});
+    socket.write(JSON.stringify({op:'start',caller:true,video:false})+'\n');
+    const reply=await lines[Symbol.asyncIterator]().next();
+    if (reply.done || JSON.parse(reply.value).ok!==true) throw Error();
+    socket.end();
+  } finally { socket.destroy(); }
+}
+try { await warmup(); }
+catch { console.error('Disposable media preflight failed');process.exit(1); }
+clearTimeout(startup);
 if (!selfTest) {
   console.log('READY');
   for (const event of ['SIGTERM','SIGINT']) process.on(event,async()=>{
