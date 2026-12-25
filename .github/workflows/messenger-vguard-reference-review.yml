@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - docs/messenger-alpha57-download
+      - docs/messenger-alpha58-download
 permissions: {}
 jobs:
   review:

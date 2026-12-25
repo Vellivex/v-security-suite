@@ -6,15 +6,23 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 57 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha57/Vellivex-Messenger-0.1.0-alpha57-universal.apk)**
+**[Download Vellivex Messenger Alpha 58 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha58/Vellivex-Messenger-0.1.0-alpha58-universal.apk)**
 
 **[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 57. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 58. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 56. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 57. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Maximum Protection for Hardened
+
+Set a regular PIN in **Your profile → App Lock**. With current Hardened access, open **Your profile → Hardened tools → Device protection → VGuard → Set up Maximum Protection**. Review the restrictions before confirming. Read the status above your inbox. Use **Review** to retry a paused check or turn the mode off with the regular PIN.
+
+This optional mode limits sending to verified direct text and private notes. Direct calls require a relay. Group sending, attachments, rich previews, forwarding and scheduled backups are restricted. While unlocked, Messenger checks its existing server for other linked devices about every four minutes. An extra phone, a failed check, a stopped firewall or expired access can pause new messages and calls. A device list can be incomplete. Verify your contacts separately.
+
+Choose apps to block separately in **App firewall**. Confirm the list carefully. Blocking may replace your current VPN and interrupt other apps. It covers only the selected apps in this Android profile. New apps can connect. Recheck after a restart or VPN interruption. On GrapheneOS also review each app's Network permission in system settings.
 
 ### Scan your phone with VGuard
 
@@ -163,11 +171,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 57](https://github.com/Vellivex/v-security-suite/blob/d4a368efccbf5a22c5c176bc3e7af430ed6347bc/apps/messenger/docs/alpha57-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/d4a368efccbf5a22c5c176bc3e7af430ed6347bc/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/d4a368efccbf5a22c5c176bc3e7af430ed6347bc/apps/messenger) · [Previous release, Alpha 56](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha56)
+[Android guide for Alpha 58](https://github.com/Vellivex/v-security-suite/blob/9eae2842f5aee06411700c6b2f06050d12173dde/apps/messenger/docs/alpha58-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/9eae2842f5aee06411700c6b2f06050d12173dde/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/9eae2842f5aee06411700c6b2f06050d12173dde/apps/messenger) · [Previous release, Alpha 57](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha57)
 
-**APK size** 155,517,513 bytes
+**APK size** 155,566,665 bytes
 
-**APK SHA-256** `2c51a8ad066bfa380c5d26d6e9ef1203be0b4ac27ff1345cc9acb0e56135ae9a`
+**APK SHA-256** `3b1fd67b3d854ff36869cea5c146452fdd1ad8c334f930cf7c0c159212dbc998`
 
 ## Other tools
 
