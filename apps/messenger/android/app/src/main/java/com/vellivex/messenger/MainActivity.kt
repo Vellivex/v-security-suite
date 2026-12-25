@@ -582,7 +582,11 @@ class MainActivity : FragmentActivity() {
                         onUninstall = { offerUninstall(automatic = false) }, message = erasureMessage,
                         onFinish = if (erasurePhase == ErasurePhase.Completed && coordinator.ticket.isVoluntaryClosure()) ({
                             lifecycleScope.launch {
-                                withContext(Dispatchers.IO) { coordinator.ticket.dismissCompleted() }
+                                try {
+                                    withContext(Dispatchers.IO) { coordinator.ticket.dismissCompleted() }
+                                } catch (_: MessengerFailure) {
+                                    erasureMessage = "Messenger could not return to sign-in. Keep it installed and tap Done again."
+                                }
                                 readErasurePhase()
                             }
                         }) else null)

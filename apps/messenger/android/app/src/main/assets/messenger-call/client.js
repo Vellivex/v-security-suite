@@ -16,8 +16,16 @@
   function outgoingCamera(raw) {
     if (!maskEnabled) return raw;
     try {
-      maskedCamera = window.VellivexCameraMask(raw,rear,() => pauseVideo());
-      return maskedCamera.track;
+      const version = cameraChange;
+      const next = window.VellivexCameraMask(raw,rear,() => pauseVideo());
+      const safe = next?.track;
+      if (closed || !cameraWanted || cameraChange !== version || !safe || safe === raw ||
+          safe.kind !== 'video' || safe.readyState !== 'live') {
+        next?.close?.();
+        throw Error();
+      }
+      maskedCamera = next;
+      return safe;
     } catch (error) {
       raw.stop();
       throw error;
@@ -45,13 +53,16 @@
         next = await window.VellivexVoiceChain(microphone,choice,true,() => fail('voice'));
       }
       const sending = choice === 'Original' ? microphone : next.track;
-      if (closed || sending.readyState !== 'live') throw Error();
+      if (closed || !sending || sending.kind !== 'audio' || sending.readyState !== 'live' ||
+          (choice !== 'Original' && sending === microphone)) throw Error();
       if (switching) await soundSender.replaceTrack(sending);
       if (closed) throw Error();
       if (old !== sending) {
         stream.removeTrack(old);
         stream.addTrack(sending);
       }
+      const outputs = stream.getAudioTracks();
+      if (outputs.length !== 1 || outputs[0] !== sending) throw Error();
       effect?.close();
       effect = next;
       chosenVoice = choice;
@@ -265,7 +276,7 @@
     stream = acquired;
     microphone = stream.getAudioTracks()[0];
     if (chosenVoice !== 'Original') {
-      if (!microphone) return fail('voice');
+      if (!microphone || stream.getAudioTracks().length !== 1) return fail('voice');
       microphone.onended = () => fail('voice');
       await selectVoice(chosenVoice,false);
     } else if (microphone) microphone.enabled = !voiceMuted;
@@ -280,6 +291,8 @@
         const safe = outgoingCamera(raw);
         stream.removeTrack(raw);
         stream.addTrack(safe);
+        const outputs = stream.getVideoTracks();
+        if (outputs.length !== 1 || outputs[0] !== safe) throw Error();
       } catch { pauseVideo(); }
     }
     local.srcObject = acquired;
@@ -354,7 +367,19 @@
     }
     pc.oniceconnectionstatechange = checkConnection;
     pc.onconnectionstatechange = checkConnection;
-    for (const track of stream.getTracks()) {
+    // Re-check the actual sender inputs, including a rebuilt transport after a network change.
+    const publications = stream.getTracks();
+    if (chosenVoice !== 'Original' && (!effect || publications.filter(t => t.kind === 'audio').length !== 1 ||
+        publications.some(t => t.kind === 'audio' && (t !== effect.track || t === microphone || t.readyState !== 'live')))) {
+      fail('voice');
+      throw Error();
+    }
+    if (maskEnabled && publications.some(t => t.kind === 'video' &&
+        (t !== maskedCamera?.track || t.readyState !== 'live'))) {
+      fail('media');
+      throw Error();
+    }
+    for (const track of publications) {
       if (track.kind === 'video') watchCamera(track);
       else if (!effect) track.onended = () => fail('media');
       const sender = pc.addTrack(track, stream);
@@ -831,8 +856,9 @@
     if (closed || ready) return;
     ready = true; caller = outgoing; video = withVideo; useStun = allowStun === true;
     if (!['Original','Lower','Higher','Deep','Bright'].includes(voice)) return fail('voice');
+    if (typeof maskAtStart !== 'boolean' || maskAtStart && (!withVideo || answerWithoutCamera)) return fail('media');
     chosenVoice = voice;
-    maskEnabled = maskAtStart === true;
+    maskEnabled = maskAtStart;
     frameKeys = keys;
     relayOnly = requireRelay === true;
     mediaRelay = useStun || relayOnly ? relay : undefined;

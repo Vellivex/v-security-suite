@@ -132,6 +132,75 @@ test('backgrounding releases the camera, including a pending restart, while audi
 
 // Simulate the Android grant separately from WebView command delivery. The
 // renderer can receive the foreground transition after capture has resolved.
+// Check the first attached tracks, including a broken or incomplete processor.
+// A camera failure may preserve protected audio, never the input camera.
+for (const fault of ['none','original-mic','original-camera','extra-mic','bad-mask','failed-camera','delayed-voice']) {
+  test('pre-call selection filters before publication: '+fault, async()=>{
+    const track=kind=>({kind,readyState:'live',enabled:true,stop(){this.readyState='ended';}});
+    const mic=track('audio'), camera=track('video'), safeMic=track('audio'), safeCamera=track('video');
+    const tracks=[mic,camera];
+    if(fault==='extra-mic')tracks.push(track('audio'));
+    const stream={
+      getTracks:()=>tracks.slice(),
+      getAudioTracks:()=>tracks.filter(t=>t.kind==='audio'),
+      getVideoTracks:()=>tracks.filter(t=>t.kind==='video'),
+      addTrack:t=>tracks.push(t),removeTrack:t=>{const i=tracks.indexOf(t);if(i>=0)tracks.splice(i,1);}
+    };
+    const submissions=[],failed=[];
+    let captures=0,release;
+    class Peer {
+      addTrack(t){submissions.push(t); return {track:t, async replaceTrack(next){if(next)submissions.push(next);this.track=next;}};}
+      addTransceiver(){return {sender:{replaceTrack:async next=>{if(next)submissions.push(next);}}};}
+      async createOffer(){return {type:'offer',sdp:'a=fingerprint:sha-256 synthetic\\r\\na=candidate:1\\r\\n'};}
+      async setLocalDescription(value){this.localDescription=value;this.iceGatheringState='complete';}
+      close(){}
+    }
+    const window={VellivexMedia:fixtureMedia,RTCPeerConnection:Peer,addEventListener(){},
+      MessengerCall:{ready(){},send(){},status(){},cameraUnavailable(){},failure(reason){failed.push(reason);}},
+      async VellivexVoiceChain(input,voice){
+        assert.equal(voice,'Deep');assert.equal(input,mic);assert.equal(input.enabled,false);
+        if(fault==='delayed-voice')await new Promise(resolve=>{release=resolve;});
+        return {track:fault==='original-mic'?mic:safeMic,mute(value){safeMic.enabled=!value;},close(){safeMic.stop();}};
+      },
+      VellivexCameraMask(input,rear,onError){
+        assert.equal(input,camera);
+        if(fault==='failed-camera')onError();
+        return {track:fault==='original-camera'?camera:safeCamera,close(){camera.stop();safeCamera.stop();}};
+      }
+    };
+    const navigator={mediaDevices:{async getUserMedia(){captures++; return stream;}}};
+    vm.runInNewContext(script,{window,navigator,RTCPeerConnection:Peer,document:{getElementById:()=>({})},setTimeout,clearTimeout});
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    try {
+      window.callStart(true,true,false,null,false,true,false,false,false,null,'Deep',fault==='bad-mask'?'true':true);
+      await tick();
+      assert.equal(captures,0);
+      window.callReceive({type:'accept'});
+      await tick();
+      if(fault==='delayed-voice'){
+        assert.deepEqual(submissions,[]);
+        window.callStop();
+        release();
+        await tick();
+        assert.equal(safeMic.readyState,'ended');
+      }
+      assert.ok(submissions.every(t=>t===safeMic||t===safeCamera));
+      if(fault==='none'){
+        assert.equal(submissions.length,2);
+        assert.ok(submissions.includes(safeMic)&&submissions.includes(safeCamera));
+        assert.equal(mic.enabled,false);
+        assert.deepEqual(failed,[]);
+      }else if(['original-camera','failed-camera'].includes(fault)){
+        assert.deepEqual(submissions,[safeMic]);
+        assert.equal(camera.readyState,'ended');
+      }else {
+        assert.deepEqual(submissions,[]);
+        if(fault!=='delayed-voice')assert.equal(failed.length,1);
+      }
+    }finally{window.callStop();}
+  });
+}
+
 function sleepingEndpoint() {
   const captures=[], sent=[], failures=[], published=[], listeners={};
   let allowed=true, pending, created=0;

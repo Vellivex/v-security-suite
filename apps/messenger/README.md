@@ -1,5 +1,7 @@
 # Vellivex Messenger Android alpha
 
+**Alpha 54 adds call setup and improves Start fresh recovery.** The [Android test guide](docs/alpha54-android.md) explains private previews, protected media and the server-controlled same-email pilot.
+
 **Alpha 53 introduces Vellivex Life.** See the [Android test guide](docs/alpha53-android.md) for the organiser, games, business tools, optional source checks and known limits.
 
 **Alpha 46 starts encryption automatically.** Use one signed-in phone per account and update all test phones. See the [Android test guide](docs/alpha46-android.md) for setup, the waiting queue, call protection and current limits.

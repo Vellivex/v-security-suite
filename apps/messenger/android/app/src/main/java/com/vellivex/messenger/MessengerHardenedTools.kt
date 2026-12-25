@@ -84,6 +84,15 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
         busy = true
         scope.launch {
             try {
+                // A lost confirmation can leave this phone with a revoked session and an
+                // expired offline receipt. Reconcile before requiring renewed access.
+                val emergency = (context.applicationContext as? MessengerApplication)?.emergency
+                if (emergency != null && withContext(Dispatchers.IO) {
+                        emergency.ticket.reconcileProfileReplacement(userId)
+                    }) {
+                    emergency.resumePending()
+                    return@launch
+                }
                 val state = withContext(Dispatchers.IO) { access.refresh(userId) }
                 subscription = state
                 status = when (state.state) {

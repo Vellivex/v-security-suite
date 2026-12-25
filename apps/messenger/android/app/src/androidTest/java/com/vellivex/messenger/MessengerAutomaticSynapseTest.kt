@@ -132,6 +132,9 @@ class MessengerAutomaticSynapseTest {
                 val contact = directRoom(owner,reader)
                 assertTrue(owner.openRoom(contact))
                 awaitAutomaticContact(owner,contact)
+                // Synapse charges room creation, setup events and posts against the same
+                // limit. Leave a refill interval after each new direct conversation.
+                delay(5_200)
             }
             val group = checkNotNull(owner.createGroup("Read only $run",readers.map { checkNotNull(it.state.value.userId) }))
             withTimeout(60_000) { owner.state.first { view -> view.rooms.any { it.id == group && it.members.size == 3 } } }
@@ -156,8 +159,21 @@ class MessengerAutomaticSynapseTest {
                 view.selectedRoom?.members?.count { it.membership == MessengerMembership.Joined } == 3
             } }
             awaitAutomaticContact(owner,group)
+            val ready = RestrictedAnnouncementReadiness(actor, group,
+                clients.map { checkNotNull(it.state.value.userId) }.toSet())
+            val settled = kotlinx.coroutines.withTimeoutOrNull(90_000L) {
+                do {
+                    delay(5_200)
+                    owner.refreshRooms()
+                    val state = owner.state.value
+                    assertNull("Unexpected verification while settling the group", state.verification)
+                } while (!ready.observe(state, owner.timerRefreshPending(group)))
+                true
+            }
+            check(settled == true) { "Restricted group did not settle. " + owner.setupTestStatus(group) }
+            // A failed send may already have committed. Never retry this announcement.
             val body = "Protected announcement $run"
-            assertTrue(owner.sendMessage(body))
+            check(owner.sendMessage(body)) { "Restricted send failed. " + owner.setupTestStatus(group) }
             for (reader in readers) {
                 expectProtected(reader,actor,body)
                 assertFalse(reader.state.value.canSend)

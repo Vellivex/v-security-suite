@@ -85,6 +85,10 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
     LaunchedEffect(selected) {
         if (selected != null) perform { checkReady ->
             if (replacing) {
+                if (withContext(Dispatchers.IO) { journal.reconcileProfileReplacement(owner) }) {
+                    emergency.resumePending()
+                    return@perform
+                }
                 if (emergency.phase() != ErasurePhase.Off)
                     throw MessengerFailure("Finish or turn off emergency deletion before replacing your profile.")
                 replacementAvailable = withContext(Dispatchers.IO) { journal.profileReplacementAvailable(owner) }
@@ -126,6 +130,7 @@ internal fun MessengerStartFresh(owner: String, access: MessengerHardenedAccess,
                     Text("Replacing this profile permanently signs out all devices and clears Messenger on this phone. Chats, groups, private links and old keys do not transfer.")
                     Text("Your billing or free access stays with the same email. The service can link both profiles. This does not cancel a subscription.")
                     Text("After confirmation, verify this email again and set up fresh keys. Contacts need to verify your new identity.")
+                    Text("Wait at least one minute between codes. If you recently signed in, the hourly limit can delay your next sign-in. Daily and monthly limits also apply.")
                 } else {
                     Text("Closing this account signs out every device, clears Messenger on this phone and ends this account’s subscription or free Hardened access. You cannot undo this or reuse this email.")
                     Text("When closure is confirmed, verify a new, unused email and set up fresh keys. A new account is subject to availability. Using an existing account’s email signs you into that account.")

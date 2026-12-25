@@ -27,7 +27,11 @@ internal fun conferenceWebViewSupported() = supportsHardenedWebProfiles() &&
 internal const val CONFERENCE_VOICE_UNAVAILABLE =
     "Your chosen voice or camera protection is unavailable or has changed. Check voice and camera settings before joining."
 
-internal data class ConferenceMedia(val voice: MessengerVoiceEffect, val masked: Boolean) {
+internal data class ConferenceMedia(val voice: MessengerVoiceEffect, val masked: Boolean,
+    val baseline: CallMediaChoice? = null) {
+    fun allowed(context: Context, owner: String, video: Boolean): Boolean =
+        if (baseline == null) conferenceMedia(context, owner, video) == this
+        else reviewedCallMediaAllowed(context, owner, video, video, CallMediaChoice(voice, masked), baseline)
     val protectedCapture get() = masked || voice != MessengerVoiceEffect.Original
     fun notice(video: Boolean): String {
         val camera = if (!video) "" else if (masked) " · Full picture blurred" else " · Unmasked camera"
@@ -139,7 +143,7 @@ internal class MessengerConferencePage(
                 override fun onPermissionRequest(request: PermissionRequest) {
                     val valid = "${request.origin.scheme}://${request.origin.encodedAuthority}" == CONFERENCE_ORIGIN &&
                         (browser.url?.startsWith("$CONFERENCE_ENTRY#?") == true) && !retired && icePolicyReady && available() &&
-                        captureReady && !captureFailed && conferenceMedia(context,session.ownId,video) == reviewed
+                        captureReady && !captureFailed && reviewed.allowed(context,session.ownId,video)
                     val resources = request.resources
                     if (valid && resources.isNotEmpty() && resources.all {
                             it == PermissionRequest.RESOURCE_AUDIO_CAPTURE || video && it == PermissionRequest.RESOURCE_VIDEO_CAPTURE

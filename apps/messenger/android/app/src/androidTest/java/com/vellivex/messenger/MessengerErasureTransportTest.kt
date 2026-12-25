@@ -286,6 +286,142 @@ class MessengerErasureTransportTest {
         assertTrue(sessions.exists())
     }
 
+    @Test fun replacementRequiresCapabilityAndCurrentHardenedAccessAtSubmission() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        val client = journal()
+        assertFalse(client.profileReplacementAvailable(user))
+        assertThrows(MessengerFailure::class.java) { client.requestProfileReplacement(user, mailbox) }
+        probe.replacementEnabled = true
+        assertTrue(lock.disable(normal))
+        assertThrows(MessengerFailure::class.java) { client.requestProfileReplacement(user, mailbox) }
+        assertTrue(lock.enroll(normal))
+        val challenge = client.requestProfileReplacement(user, mailbox)
+        assertFalse(journal().reconcileProfileReplacement(user))
+        assertEquals(0, probe.receiptChecks)
+        assertThrows(MessengerFailure::class.java) { client.confirmVoluntaryClosure(user, challenge, "12345678") }
+        now += 3600
+        assertThrows(MessengerFailure::class.java) { client.confirmProfileReplacement(user, challenge, "12345678") }
+        assertEquals(0, probe.replacementConfirms)
+        assertEquals("", probe.confirmedAction)
+        assertEquals(ErasurePhase.Off, journal().phase())
+        assertTrue(queued.isEmpty())
+        assertTrue(sessions.exists())
+    }
+
+    @Test fun replacementRetainsOnlyItsReceiptThenRequiresNewProfileEntitlement() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        val original = receipt()
+        probe.replacementEnabled = true
+        val challenge = journal().requestProfileReplacement(user, mailbox)
+        probe.replacementStatus = 202
+        journal().confirmProfileReplacement(user, challenge, "12345678")
+        assertEquals(1, probe.replacementConfirms)
+        assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
+        assertTrue(journal().isProfileReplacement())
+        val ticket = ErasureTicketFile(context, namespace).read()
+        assertTrue(ticket.deviceId.isEmpty() && ticket.userId.isEmpty() && ticket.challenge.isEmpty())
+        sessions.clear()
+        assertTrue(lock.clearAfterEmergencyHandoff())
+        journal().localPurgeCompleted()
+        assertFalse(journal().submitPending())
+        assertEquals(ErasurePhase.PendingServer, journal().phase())
+        assertThrows(MessengerFailure::class.java) { journal().dismissCompleted() }
+        assertEquals(ErasurePhase.PendingServer, journal().phase())
+        probe.replacementStatus = 200
+        assertTrue(journal().submitPending())
+        assertEquals(ErasurePhase.Completed, journal().phase())
+        assertTrue(journal().isProfileReplacement() && journal().isVoluntaryClosure())
+        assertTrue(ErasureTicketFile(context, namespace).read().credential.isEmpty())
+        assertEquals(0, probe.submissions)
+        assertEquals(2, probe.receiptChecks)
+        journal().dismissCompleted()
+        journal().dismissCompleted()
+        assertEquals(ErasurePhase.Off, journal().phase())
+        val fresh = "@fresh:example.test"
+        signIn(probe.url, device = "FRESH", entitled = false, id = fresh)
+        assertNull(access().validUntil(fresh))
+        assertFalse(access().accept(fresh, original))
+        assertTrue(access().accept(fresh, receipt(fresh)))
+        assertEquals(now + 3600, access().validUntil(fresh))
+    }
+
+    @Test fun missingReplyRecoversBeforeEligibilityAfterSessionRevocationAndExpiry() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        probe.replacementEnabled = true
+        val challenge = journal().requestProfileReplacement(user, mailbox)
+        probe.loseReply = true
+        probe.replacementStatus = 403
+        assertThrows(MessengerFailure::class.java) { journal().confirmProfileReplacement(user, challenge, "12345678") }
+        assertEquals(listOf(true), closureChecks)
+        assertFalse(journal().checkSubmittedClosure(0))
+        now += 3600
+        probe.rejectBearer = true
+        assertThrows(MessengerFailure::class.java) { journal().profileReplacementAvailable(user) }
+        assertNull(access().validUntil(user))
+        assertEquals(ErasurePhase.Off, journal().phase())
+        probe.replacementStatus = 200
+        val requestsBefore = probe.authorizedRequests
+        assertTrue(journal().reconcileProfileReplacement(user))
+        assertEquals(requestsBefore, probe.authorizedRequests)
+        assertEquals(1, probe.replacementConfirms)
+        assertEquals(3, probe.receiptChecks)
+        assertEquals(0, probe.submissions)
+        assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
+        assertEquals(listOf(ErasurePhase.LocalPurgeRequired), queued)
+    }
+
+    @Test fun missingReceiptGetsBoundedReadOnlyRechecksAndCannotPurge() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        probe.replacementEnabled = true
+        val challenge = journal().requestProfileReplacement(user, mailbox)
+        assertThrows(MessengerFailure::class.java) { journal().confirmProfileReplacement(user, challenge, "00000000") }
+        assertFalse(journal().checkSubmittedClosure(0))
+        assertFalse(journal().checkSubmittedClosure(1))
+        assertTrue(journal().checkSubmittedClosure(2))
+        assertEquals(1, probe.replacementConfirms)
+        assertEquals(4, probe.receiptChecks)
+        assertEquals(ErasurePhase.Off, journal().phase())
+        assertTrue(queued.isEmpty())
+        assertTrue(sessions.exists())
+    }
+
+    @Test fun backgroundPollRecoversDelayedCommitWithoutReplayingConsent() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        probe.replacementEnabled = true
+        val challenge = journal().requestProfileReplacement(user, mailbox)
+        probe.loseReply = true
+        probe.replacementStatus = 403
+        assertThrows(MessengerFailure::class.java) { journal().confirmProfileReplacement(user, challenge, "12345678") }
+        assertFalse(journal().checkSubmittedClosure(0))
+        now += 3600
+        probe.rejectBearer = true
+        probe.replacementStatus = 202
+        assertTrue(journal().checkSubmittedClosure(1))
+        assertEquals(ErasurePhase.LocalPurgeRequired, journal().phase())
+        assertTrue(journal().isProfileReplacement())
+        assertEquals(1, probe.replacementConfirms)
+        assertEquals(0, probe.submissions)
+    }
+
+    @Test fun wrongOperationMarkerOrAnotherDeviceCannotAdoptReplacement() = ErasureProbe().use { probe ->
+        signIn(probe.url)
+        probe.replacementEnabled = true
+        val challenge = journal().requestProfileReplacement(user, mailbox)
+        probe.replacementMarker = 0
+        assertThrows(MessengerFailure::class.java) { journal().confirmProfileReplacement(user, challenge, "12345678") }
+        assertEquals(ErasurePhase.Off, journal().phase())
+        assertTrue(queued.isEmpty())
+        probe.replacementMarker = 1
+        signIn(probe.url, device = "LINKED")
+        assertFalse(journal().reconcileProfileReplacement(user))
+        assertTrue(journal().checkSubmittedClosure(0))
+        assertEquals(ErasurePhase.Off, journal().phase())
+        assertTrue(queued.isEmpty())
+        assertTrue(sessions.exists())
+        assertEquals(1, probe.replacementConfirms)
+        assertEquals(0, probe.submissions)
+    }
+
     @Test fun expiredOfflineReceiptAndChangedAccountCannotActivateStoredPin() = ErasureProbe().use { probe ->
         signIn(probe.url)
         val client = journal()
@@ -330,6 +466,14 @@ private class ErasureProbe : AutoCloseable {
     @Volatile var executeStatus = 200
     @Volatile var submissions = 0
     @Volatile var loseReply = false
+    @Volatile var replacementEnabled = false
+    @Volatile var replacementStatus = 200
+    @Volatile var replacementMarker = 1
+    @Volatile var replacementConfirms = 0
+    @Volatile var receiptChecks = 0
+    @Volatile var rejectBearer = false
+    @Volatile var authorizedRequests = 0
+    private var replacementReceipt = ""
     init {
         executor.submit {
             try {
@@ -350,7 +494,9 @@ private class ErasureProbe : AutoCloseable {
                     val body = JSONObject(String(chars))
                     var status = 200
                     val reply = JSONObject()
-                    if (route != "execute" && headers["authorization"] != "Bearer synthetic-session-only") status = 403
+                    if (headers.containsKey("authorization")) authorizedRequests++
+                    if (route !in setOf("execute", "replace-v1/status") &&
+                        (rejectBearer || headers["authorization"] != "Bearer synthetic-session-only")) status = 403
                     else if (request.startsWith("POST /_synapse/client/vellivex/hardened/status ")) reply.put("state", hardenedState)
                     else when (route) {
                         "request" -> reply.put("challenge_id", "fixture-${body.getString("action")}")
@@ -371,6 +517,35 @@ private class ErasureProbe : AutoCloseable {
                         "status" -> reply.put("state", if (credential.isNotEmpty() &&
                             (!body.has("credential") || body.optString("credential") == credential)) "armed" else "unarmed")
                             .put("upload_erasure_preview", uploadPreview)
+                            .put("replace_profile_v1", replacementEnabled)
+                        "replace-v1/request" -> {
+                            if (!replacementEnabled || body.length() != 1 ||
+                                body.optString("email") != "tester@example.test") status = 403
+                            else reply.put("challenge_id", "fixture-replace")
+                        }
+                        "replace-v1/confirm" -> {
+                            replacementConfirms++
+                            val receipt = body.optString("credential")
+                            if (!replacementEnabled || body.length() != 4 ||
+                                body.optString("consent") != "retire_profile_keep_email_and_billing_v1" ||
+                                body.optString("challenge_id") != "fixture-replace" || body.optString("code") != "12345678" ||
+                                !receipt.matches(Regex("[A-Za-z0-9_-]{43}"))) status = 403
+                            else {
+                                replacementReceipt = receipt
+                                status = if (loseReply) 503 else replacementStatus
+                                loseReply = false
+                                reply.put("profile_replacement", replacementMarker)
+                                    .put("state", if (status == 200) "complete" else "pending")
+                            }
+                        }
+                        "replace-v1/status" -> {
+                            receiptChecks++
+                            status = if (body.length() == 1 && replacementReceipt.isNotEmpty() &&
+                                body.optString("credential") == replacementReceipt &&
+                                !headers.containsKey("authorization")) replacementStatus else 403
+                            reply.put("profile_replacement", replacementMarker)
+                                .put("state", if (status == 200) "complete" else "pending")
+                        }
                         "execute" -> {
                             submissions++
                             status = if (body.length() == 1 && body.optString("credential") == credential &&

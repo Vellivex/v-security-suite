@@ -26,7 +26,7 @@ def private_file(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def configure(state: Path, port: int, group_calls=False, conference=None, ultra_erasure_accounts=()) -> Path:
+def configure(state: Path, port: int, group_calls=False, conference=None, ultra_erasure_accounts=(), profile_fixture=False) -> Path:
     private_file(state / "otp-secret")
     private_file(state / "identity-secret")
     config = {
@@ -69,6 +69,8 @@ def configure(state: Path, port: int, group_calls=False, conference=None, ultra_
             },
         }, {"module": "vellivex_group_capacity.MessengerGroupCapacity", "config": {}}],
     }
+    if profile_fixture:
+        config["modules"][0]["config"]["profile_replacement_test_accounts"] = ["rotate@example.test"]
     if conference:
         config["experimental_features"] = {"msc4143_enabled": True}
         config["matrix_rtc"] = {"transports": [{"type": "livekit", "url": conference["sfu_url"]}]}
@@ -132,6 +134,8 @@ def main():
     parser.add_argument("--conference-config", type=Path, help="Isolated local MatrixRTC SFU configuration")
     parser.add_argument("--ultra-erasure-test-account", action="append", default=[], metavar="EMAIL",
                         help="Enable the upload erasure preview for a disposable @example.test account")
+    parser.add_argument("--profile-device-fixture", action="store_true",
+                        help="Allow only rotate@example.test to replace a profile in a new local fixture")
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state_dir.resolve()
@@ -139,7 +143,10 @@ def main():
     if state.stat().st_mode & 0o077:
         raise SystemExit("The local state directory must have mode 0700")
     conference = json.loads(args.conference_config.read_text()) if args.conference_config else None
-    config_path = configure(state, args.port, args.group_call_pilot, conference, args.ultra_erasure_test_account)
+    if args.profile_device_fixture and (any(state.iterdir()) or conference or args.group_call_pilot):
+        raise SystemExit("Profile checks require a dedicated empty local fixture")
+    config_path = configure(state, args.port, args.group_call_pilot, conference,
+                            args.ultra_erasure_test_account, args.profile_device_fixture)
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent))
     if (state / "email.sqlite").exists():
         subprocess.run([sys.executable, "-m", "vellivex_restore", "--config-path", str(config_path)],
