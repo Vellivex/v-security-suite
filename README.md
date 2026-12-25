@@ -2,7 +2,162 @@
 
 Open-source phone privacy tools, with an experimental small beta before a wider launch.
 
-**Status: early evaluation software, not independently audited. Do not use sensitive data.**
+**Use fictional data. This test release still needs an independent security review.**
+
+## Vellivex Messenger for Android
+
+**[Download Vellivex Messenger Alpha 55 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha55/Vellivex-Messenger-0.1.0-alpha55-universal.apk)**
+
+**[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
+
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 55. You need Android 8 or later on ARM64 or x86-64.
+
+Back up first and stay signed in. Choose Update over Alpha 54. Stop if Android asks you to uninstall Messenger or clear its data.
+
+Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Check who you are talking to
+
+Open **Contact checks** to see who still needs review. A chat can be encrypted before you know who owns the keys. Use **Verify contact** and compare codes outside the chat. Scan the other phone’s QR code or open and compare all four lines. If a code changes unexpectedly, stop and ask the person in private. Saving a matching code is a separate step. An independent witness is still needed for the key log.
+
+### Choose a route for a private call
+
+A direct connection may show the other person your IP address. Select **Use relay for this call** on the call card before starting or answering. The relay sees your IP address. If the relay is unavailable, a relay-only call will fail. To cover quick answers from notifications, save the relay requirement under **Calls**. Calling has shared capacity limits.
+
+### Try the screen and notification controls
+
+If Android 15 or later reports Messenger visible in a recording, the app covers private screens and ends active calls. Stop recording, return to Messenger and unlock it if prompted. Try this only with made-up data. An absence of alerts cannot establish that a device is safe.
+
+Messenger asks Android to keep message and Life notifications on this phone, which may affect smartwatches. Optional message previews expire within five minutes. Keep them turned off to avoid disclosing content to other apps with notification access. Clipboard cleanup depends on Android allowing access. No setting can guarantee anonymity or protect a compromised phone.
+
+### Check your voice and camera before you call
+
+Open a verified chat and choose voice or video. To preview an incoming call, unlock Messenger first. The preview stays on your phone. It won’t place or answer the call.
+
+1. Choose **Preview voice effects** or **Preview voice and blur** in Hardened. Tap **Record 3 seconds**, put on headphones and choose **Play sample**. Switch effects and play the same sample again.
+2. On video, choose **Full blur** and **Preview camera** to check the whole picture, including your background. You can also preview your usual voice or camera with a free account.
+3. Tap **Use for this call**, then start, join or answer. Your usual settings stay the same. Cancel to discard the changes. Closing the preview discards the sample.
+
+Test with a second phone. Check the first sound and picture and try reconnecting. Voices and surroundings may still be recognisable. Leave the camera off for sensitive scenes.
+
+### Open Vellivex Life
+
+Use **Vellivex Life** above the inbox or in its menu. Choose **Customise** to pick your dashboard sections. Hiding a section keeps the data on your phone.
+
+Try a recipe in **My Day** with one ingredient per line. Leave a blank line before the instructions, then choose **Review shopping list**. Set a reminder, keep a diary, track goals or plan a birthday. Notifications need Android permission and can arrive late. Memories saves a reduced copy of a photo.
+
+Use **Money** for budgets, expenses and shared costs. **Business** keeps customers, quotes, invoices, prices and appointments. Payment records cannot transfer money or confirm a payment. Keep another copy of anything important. Signing out or losing the phone can lose private entries. Exports and original photos can survive deletion.
+
+### Try a shared plan or game
+
+Open **Together** in a verified chat. Review who can read your list, event or challenge before sending. Shared activities are messages. Your chat timer and missing history can affect the results. **Game room** includes daily challenges, group tournaments and trophies. The app offers 23 games. Scores are self-reported.
+
+Choose **Find & follow up** to look for questions or **Share carefully** to review personal details and remove tracking parameters from links. These on-device suggestions can miss things. Check the draft before sending.
+
+### Read World Alerts
+
+With Hardened, choose **Check sources now** or opt in to periodic checks. GOV.UK and UN News can see the timing and IP address of direct requests. A match can cover a past event or a policy discussion. Keep official emergency alerts on. The reader cannot confirm an attack or personal danger.
+
+**Start fresh** with the same email remains disabled on the public service. Moving to a different address permanently closes the old account. Never practise on an account you need.
+
+### Lock Messenger in one tap
+
+Turn on App Lock in your profile. The Vellivex mark appears below the PIN field. Tap the padlock in Messages or a chat to hide your conversations, end active media and pause call and message alerts until you enter your regular PIN. Sync may continue. Under Hardened, open Lock & cover to set immediate relock. Some Android prompts can then interrupt a recording or file selection.
+
+### Try a decoy PIN
+
+With Hardened, set a separate PIN that opens read-only sample notes. Leaving the notes relocks Messenger. The decoy cannot open or erase real chats. Someone could recognise this feature. It stays set after expiry until you remove it or disable App Lock.
+
+### Hold a message to read it
+
+Switch on Hold to read in the privacy dashboard. Press and hold to reveal a supported message and release to hide it. Inbox and notification previews stay hidden and quick replies are disabled. Names, drafts and opened media can still be visible. This protection stays on until you turn it off.
+
+### Review phone access
+
+Open Check screen and phone access for Android shortcuts. Android 15 and newer may report whether Messenger is visible in a recording. Secure windows help against ordinary screenshots and screen recordings. These checks can miss spyware, privileged services and external cameras.
+
+### Check what you share
+
+Messenger removes embedded camera and location data from supported photos. Check filenames, backgrounds and reflections. Other files can retain metadata. Messenger tries to clear its own last clipboard copy after 30 seconds. Android can delay or block this, and other apps may have saved a copy.
+
+### Change your voice
+
+Choose Original, Lower, Higher, Deep or Bright separately for voice notes, recorded videos, voice calls and video calls. Preview recordings and check the result on a second phone. Your speech can still identify you.
+
+### Follow a moving object
+
+Blur or cover part of a photo. For clips, try face detection or select an area on the first frame to follow it. Direct and three-person calls can start with the entire picture covered. You can adjust the mask during the call. Larger conferences keep the selected effect and whole-picture blur. A mask can miss a face or follow a different object. Watch the whole export or turn the camera off for sensitive scenes.
+
+### Test account controls safely
+
+Only use a spare account. Using a different email with Start fresh permanently closes the old account and ends its access, including any complimentary upgrade. You need your regular PIN, confirmation and an email code. Sign in again with a different unused email. Reusing the same email is unavailable on the public service. The emergency PIN stops working when Hardened access expires. Keep Messenger installed and reconnect to finish a pending closure. Copies on other devices and in backups can remain.
+
+### Verify a contact
+
+Update every member for automatic sealed delivery. Older contacts can leave messages waiting. The service can see timing, addresses and destinations. Compare contact codes directly. Vellivex operates the key log without an independent witness. V Cipher can transfer encrypted QR frames to a separate offline phone.
+
+### Try Vellivex Keyboard Alpha 1
+
+The free standalone Android keyboard requests no permissions. Follow the setup screen and select Secure to shuffle the layout. A receiving app can still see typed text. It cannot replace the phone lock screen.
+
+**[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
+
+Keyboard SHA-256 eb7c2ffced67961f3e30db4baaedacf310787a53196549e8486633bfc3cce62f
+
+### Keep inbox choices on your phone
+
+New pins, archived chats and manual read or unread marks stay on your phone by default until sign-out. Open Inbox privacy to sync future changes. Earlier synced choices stay on the server. Each chat has separate settings for typing and read receipts.
+
+### Recognise a returning code
+
+Your phone keeps up to eight previous fingerprints of the two account keys in encrypted storage. If an older code returns, check the accounts on both phones. Ask what changed and compare the entire code in person before accepting it. Either person changing keys can change the code.
+
+### Review a group pause
+
+If group members report conflicting keys or roles for the same membership revision, this phone pauses sharing and calls in that group. Check identities and roles with the creator. A later matching message alone cannot lift the pause. A member can cause a pause deliberately.
+
+### What the server can see
+
+The service can still identify senders during setup or when older apps send regular messages. It can also observe account connections, IP addresses, timing and approximate sizes. Phone checks depend on the evidence each phone receives. They cannot detect every inconsistent response and there is no independently audited key directory.
+
+### Try a new private group
+
+1. Invite two direct contacts through **New conversation → New group**. Each person reviews the invitation and decides whether to join. A group can include up to 100 people, counting the creator and pending invitations.
+2. Each pair needs an accepted encrypted direct chat. Open Members and use Connect or Review chat to set up any missing conversations. Both people should open Messenger. Start with three phones. A group of 100 can require 4,950 direct chats.
+3. Take the creator’s phone offline. Send a fictional message between the other phones and check it arrives. A pending delivery does not confirm receipt.
+4. Use Reply or react in a new group, or type @ and choose a member to mark them in the conversation. For your next posts, tap Custom to choose five seconds to 28 days. The default is 28 days. Local history holds up to 250 posts per group and can discard older items sooner. People can save copies.
+
+In Members, the creator can choose Group link and QR code. Anyone with the link can read the creator’s account ID. A contact can request an invitation through an encrypted direct chat. The creator reviews each request and the invitee decides whether to join.
+
+In a new group, the creator can appoint admins. Admins can ask the creator’s phone to restrict or remove ordinary members. Wait for phones to acknowledge changes. Offline members may still send to the previous list. Removing someone cannot recall earlier copies. If the creator loses the local group record, you may need to start again.
+
+### Encryption and history
+
+New encrypted sessions use hybrid post-quantum setup through libsignal. Files and live media use symmetric encryption. Earlier messages keep their original protection.
+
+In new groups of at least three, Members shows how many other phones have reported matching account keys and roles in eligible encrypted posts. Missing results are inconclusive. A match cannot establish someone’s identity. The optional key log has no independent witness yet. If you see a warning, pause and compare contact codes through another trusted channel.
+
+The app pads short messages before encryption to reduce the precision of size information. The service still sees direct account connections, timing, IP addresses, approximate sizes and file requests. The call service sees active callers. These connections can reveal relationships even with no explicit group list.
+
+After unlocking App Lock, restore a backup and choose Show in verified chats. To save the archive code on this phone, choose Remember in the inbox and confirm. Future App Lock unlocks can reopen eligible copies after account, contact and archive checks. Anyone who unlocks Messenger may see them. Choose Forget code to turn this off and keep your original code separately.
+
+Restored messages remain labelled and read-only. A backup cannot restore private group membership, live encryption sessions or expired messages.
+
+### Test voice and video
+
+Update each phone to use the Stockholm relay after January. From February through 30 April 2027 the limits are 1 GiB a month for the relay and a separate 384 MiB a month for one conference room of up to 20 callers. Everyone shares these limits. Calls can stop earlier if the allowance or hosting credit runs out.
+
+Keep Messenger open on an unlocked phone for group calls. Use a current Android System WebView and allow microphone access. Direct calls can reveal your IP address to the other caller. **Always relay private calls** requires an available relay.
+
+Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
+
+[Android guide for Alpha 55](https://github.com/Vellivex/v-security-suite/blob/6bdf99673e920360065f503d9a9845edc757a614/apps/messenger/docs/alpha55-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/6bdf99673e920360065f503d9a9845edc757a614/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/6bdf99673e920360065f503d9a9845edc757a614/apps/messenger) · [Previous release, Alpha 54](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha54)
+
+**APK size** 155,328,890 bytes
+
+**APK SHA-256** `c2a8f478231d99e8d915560abba2583b37b7e281a8356e19285900b4f9b1a9c5`
+
+## Other tools
 
 | Tool | Build | What it does | Current limit |
 | --- | --- | --- | --- |

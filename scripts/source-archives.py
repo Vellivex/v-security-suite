@@ -93,8 +93,10 @@ def source_candidate(path):
     if lower.startswith('.env') or lower == 'local.properties' or suffix in private_suffixes or private_name.search(lower):
         raise RuntimeError(f'Private/runtime input is forbidden: {name}')
     kotlin = name.startswith((messenger_android, messenger_ui_driver)) and suffix in {'.kt', '.kts'}
+    apple = name.startswith(messenger_root + 'ios/') and suffix == '.swift'
+    interop = name.startswith(messenger_root + 'ios/Scripts/Interop/') and suffix == '.kt'
     if not (
-        suffix in source_suffixes or kotlin or name in messenger_text_files or name == gradle_wrapper
+        suffix in source_suffixes or kotlin or apple or interop or name in messenger_text_files or name == gradle_wrapper
         or name in reaction_gifs or name in top_files or name in public_hooks or path.name == '.gitignore'
     ):
         raise RuntimeError(f'Unapproved source file type: {name}')
