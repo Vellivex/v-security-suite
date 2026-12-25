@@ -47,6 +47,37 @@ class IdentityGuardTests(unittest.TestCase):
         self.git("add", filename)
         self.git("commit", "-qm", "Update public project", env=env)
 
+    def test_chunk_overlap_and_changed_policy(self):
+        for prefix in ("x" * 590, "x" * 176 + "in", "in" * 285, "x" * 1799):
+            text = prefix + OTHER + "in" * 400
+            self.assertIn("other-project", checker.matched_categories(text))
+        value = "AnotherFictionalIdentifier"
+        self.assertFalse(checker.matched_categories(value))
+        compact = checker.normalize(value)
+        digest = hashlib.sha256(compact.encode()).hexdigest()
+        checker.RULE_INDEX.setdefault(len(compact), {})[digest] = "test-only"
+        self.assertEqual(checker.matched_categories(value), {"test-only"})
+        del checker.RULE_INDEX[len(compact)][digest]
+        self.assertFalse(checker.matched_categories(value))
+
+    def test_line_windows_match_independent_scans(self):
+        sample = ("x" * 593 + OTHER + "\r\n" + "unrelated\nsample\nproject\n" +
+                  "samp&#108;e\nPerson\nIdentity\n" + "unrelated\n\n\n\nsampleproject")
+        expected, seen = [], set()
+        lines = sample.splitlines()
+        for offset in range(len(lines)):
+            window = checker.normalize("\n".join(lines[offset : offset + 4]))
+            for length, rules in checker.RULE_INDEX.items():
+                for i in range(len(window) - length + 1):
+                    name = rules.get(hashlib.sha256(window[i:i+length].encode()).hexdigest())
+                    key = (name, offset // 4)
+                    if name and key not in seen:
+                        expected.append((offset + 1, name))
+                        seen.add(key)
+        self.assertTrue(expected)
+        actual = checker.find_text(sample, "fixture", "test")
+        self.assertCountEqual(expected, [(row["line_start"], row["category"]) for row in actual])
+
     def test_clean_project_passes_expected_metadata(self):
         self.commit()
         self.assertTrue(checker.inspect(self.root, require_head_identity=True, check_local_identity=True)["passed"])
