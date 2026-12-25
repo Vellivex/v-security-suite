@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@android:color/black" />
+    <foreground>
+        <vector android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <!-- Centre the existing mark inside every launcher's 66 dp safe circle. -->
+            <group android:pivotX="32" android:pivotY="33" android:translateX="22" android:translateY="21"
+                android:scaleX="0.94" android:scaleY="0.94">
+                <path android:fillColor="#A5E5ED" android:pathData="M6,10h12l14,32 14,-32h12L38,56H26zM25,10h14l-7,16z" />
+            </group>
+        </vector>
+    </foreground>
+</adaptive-icon>

@@ -46,7 +46,8 @@
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="Vellivex"
-        android:icon="@drawable/ic_vellivex"
+        android:icon="@mipmap/ic_vellivex_launcher"
+        android:roundIcon="@mipmap/ic_vellivex_launcher"
         android:theme="@style/Theme.Vellivex"
         android:usesCleartextTraffic="false"
         android:supportsRtl="true">

@@ -15,7 +15,7 @@ internal enum class HardenedTool(val title: String, val host: String? = null, va
     CipherScanner("V Cipher · live QR scanner", SITE, "/apps/cipher/relay"),
     Vault("VVault · passphrase text encryption"),
     Relay("VRelay · share VVault ciphertext"),
-    Guard("VGuard · Android app network controls"),
+    Guard("VGuard · scan this phone and manage the firewall"),
     Mail("VMail · disposable inbox", SITE, "/apps/mail"),
     Number("VNumber · public SMS inboxes", SITE, "/apps/sms"),
     Call("Vellivex Call", BROKER, "/call.html"),

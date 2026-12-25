@@ -194,7 +194,7 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
         val back = { fileState?.clear(); fileNotice = ""; selected = null }
         BackHandler(onBack = back)
         when (tool) {
-            HardenedTool.Guard -> MessengerGuardPanel(userId, back)
+            HardenedTool.Guard -> VGuardScreen(userId, back)
             HardenedTool.Vault, HardenedTool.Relay ->
                 key(tool) {
                     MessengerVaultRelayPanel(userId, relay = tool == HardenedTool.Relay, onBack = back,
@@ -274,6 +274,9 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
                         }
                     }
 
+                    if (expiry != null) HardenedSection("Device protection") {
+                        HardenedToolButton(HardenedTool.Guard) { if (canUse()) selected = HardenedTool.Guard }
+                    }
                     if (expiry != null) HardenedSection("World Alerts") {
                         WorldAlertsPanel(userId)
                     }
@@ -290,7 +293,7 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
                     }
                     if (expiry != null) {
                         HardenedSection("On this phone") {
-                            for (entry in HardenedTool.entries.filter { it.host == null })
+                            for (entry in HardenedTool.entries.filter { it.host == null && it != HardenedTool.Guard })
                                 HardenedToolButton(entry) { if (canUse()) selected = entry }
                         }
                         HardenedSection {
@@ -361,8 +364,8 @@ internal fun HardenedGuide(onClose: () -> Unit) {
             Text("Keep private keys on a separate offline phone. Messenger carries encrypted packages and public contact cards. Compare fingerprints before sharing.")
             Text("VVault and VRelay · one phone", style = MaterialTheme.typography.titleMedium)
             Text("VVault encrypts text using a passphrase. Share it separately and keep it safe. VRelay checks the package format. It cannot verify the sender or recover a lost passphrase.")
-            Text("VGuard · network controls", style = MaterialTheme.typography.titleMedium)
-            Text("Choose which apps to block on this phone. VGuard uses Android’s VPN slot and can replace an existing VPN. It does not hide your IP address.")
+            Text("VGuard · phone and network", style = MaterialTheme.typography.titleMedium)
+            Text("Scan the current Android profile for known monitoring app indicators, sensitive access and network warnings. Some checks are unavailable. VGuard cannot prove this device is clean. The separate app firewall can replace a VPN and does not hide your IP address.")
             Text("Optional emergency PIN", style = MaterialTheme.typography.titleMedium)
             Text("Set up emergency deletion under Profile → App Lock. Entering the separate PIN immediately starts clearing Messenger on this phone and queues account closure. It requires current Hardened access, even offline. Keep Messenger installed until closure is confirmed. Other people’s copies and earlier backups can remain.")
             Text("Start fresh", style = MaterialTheme.typography.titleMedium)

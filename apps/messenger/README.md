@@ -1,5 +1,7 @@
 # Vellivex Messenger Android alpha
 
+**Alpha 56 adds on-device VGuard checks to Hardened.** [Check one Android profile and the active network](docs/alpha56-android.md), review possible stalkerware indicators and open the optional app firewall. No scan can guarantee that a phone is free of spyware.
+
 **Alpha 55 adds contact review, one-call relay controls and screen protection.** See the [Android test guide](docs/alpha55-android.md) for a two-phone walkthrough and limits on recording, alerts and clipboard cleanup.
 
 **Alpha 54 adds call setup and improves Start fresh recovery.** The [Android test guide](docs/alpha54-android.md) explains private previews, protected media and the server-controlled same-email pilot.

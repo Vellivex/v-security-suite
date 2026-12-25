@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import hashlib
 import html
 import json
@@ -45,15 +46,39 @@ def normalize(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text)
 
 
+@functools.lru_cache(maxsize=120_000)
+def _scan(fragment: str, rules: tuple) -> frozenset[str]:
+    """Reuse identical input and policy during a single process only."""
+    matches = set()
+    raw = fragment.encode("ascii")  # normalize() keeps only ASCII letters and digits
+    for length, entries in rules:
+        digests = dict(entries)
+        for start in range(len(raw) - length + 1):
+            category = digests.get(hashlib.sha256(raw[start : start + length]).hexdigest())
+            if category is not None:
+                matches.add(category)
+    return frozenset(matches)
+
+
+def _categories(compact: str) -> set[str]:
+    rules = tuple((length, tuple(entries.items())) for length, entries in RULE_INDEX.items())
+    overlap = max(RULE_INDEX, default=1) - 1
+    found: set[str] = set()
+    # Use a common anchor to reuse unchanged stretches across Git revisions.
+    # Every start position has at least the longest rule's worth of lookahead,
+    # including when an edit or the chunk boundary falls inside a match.
+    start = 0
+    while start < len(compact):
+        stop = compact.find("in", start + 180, start + 600)
+        if stop < 0:
+            stop = min(start + 600, len(compact))
+        found.update(_scan(compact[start : stop + overlap], rules))
+        start = stop
+    return found
+
+
 def matched_categories(text: str) -> set[str]:
-    compact = normalize(text)
-    matches: set[str] = set()
-    for length, digests in RULE_INDEX.items():
-        for start in range(len(compact) - length + 1):
-            digest = hashlib.sha256(compact[start : start + length].encode()).hexdigest()
-            if digest in digests:
-                matches.add(digests[digest])
-    return matches
+    return _categories(normalize(text))
 
 
 def display_path(path: str) -> str:
@@ -82,8 +107,16 @@ def find_text(text: str, location: str, source: str) -> list[dict]:
     # must still be detected. An exact line is not claimed for those groups.
     lines = text.splitlines()
     seen: set[tuple[str, int]] = set()
+    # Four-line windows normally overlap by three lines. A clean scan of
+    # the concatenated normalised lines covers every exact substring. If
+    # normalising the window as a unit differs, always scan it independently.
+    parts = [normalize(line) for line in lines]
+    full_matches = _categories("".join(parts))
     for index in range(len(lines)):
-        for category in matched_categories("\n".join(lines[index : index + 4])):
+        window = normalize("\n".join(lines[index : index + 4]))
+        if not full_matches and window == "".join(parts[index : index + 4]):
+            continue
+        for category in _categories(window):
             key = (category, index // 4)
             if key not in seen:
                 seen.add(key)
