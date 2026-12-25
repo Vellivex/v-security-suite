@@ -93,7 +93,8 @@ final class CallMediaPeerTests: XCTestCase {
         seen.has('capture'), tracks.length>0, seen.has('construct'), !!peer,
         seen.has('audio'), seen.has('video'), seen.has('sendTransform'),
         seen.has('receiveTransform'), seen.has('local'), seen.has('remote'),
-        seen.has('candidate'), seen.has('pair'), seen.has('track')
+        seen.has('candidate'), seen.has('pair'), seen.has('track'), fixtureReady(),
+        seen.has('sendKey'), seen.has('receiveKey')
       ];
       window.Worker = new Proxy(window.Worker, {construct(target,args) {
         const worker = Reflect.construct(target,args);
@@ -102,7 +103,11 @@ final class CallMediaPeerTests: XCTestCase {
         worker.addEventListener('messageerror', () => seen.add('workerMessageError'));
         worker.addEventListener('message', event => {
           if (event.data?.kind === 'initAck') seen.add('initAck');
-          if (event.data?.kind === 'enable') seen.add('enable');
+          if (event.data?.kind === 'enable') {
+            seen.add('enable');
+            if (event.data.data?.participantIdentity === 'send') seen.add('sendKey');
+            if (event.data.data?.participantIdentity === 'receive') seen.add('receiveKey');
+          }
           if (event.data?.kind === 'error') seen.add('keyError');
         });
         return worker;
@@ -136,7 +141,11 @@ final class CallMediaPeerTests: XCTestCase {
           super.setConfiguration(config);
         }
       };
-      Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async request => {
+      // Retain the actual MediaDevices wrapper for this page across worker
+      // setup. A newly materialised WebKit wrapper could otherwise lose a
+      // test-only override and request a real microphone from the simulator.
+      const owner = navigator, devices = owner.mediaDevices;
+      const sample = async request => {
         seen.add('capture');
         const stream = new MediaStream();
         if (request.audio) {
@@ -168,8 +177,12 @@ final class CallMediaPeerTests: XCTestCase {
         }
         tracks.push(...stream.getTracks());
         return stream;
-      }});
-      window.vxLocalOnly = () => !peer;
+      };
+      Object.defineProperty(devices,'getUserMedia',{value:sample});
+      Object.defineProperty(owner,'mediaDevices',{value:devices});
+      const fixtureReady = () => navigator===owner && navigator.mediaDevices===devices &&
+        devices.getUserMedia===sample;
+      window.vxLocalOnly = () => fixtureReady() && !peer;
       window.vxSample = async () => {
         if (!peer) return {audio:false,frames:0,capturedVideo:tracks.some(t=>t.kind==='video')};
         const stats = [...(await peer.getStats()).values()].filter(row =>
@@ -195,7 +208,7 @@ final class CallMediaPeerTests: XCTestCase {
         tracks.forEach(t=>t.stop());
         contexts.forEach(c=>c.close());
       };
-      return true;
+      return fixtureReady();
     })()
     """#
 
@@ -254,9 +267,8 @@ final class CallMediaPeerTests: XCTestCase {
     }
 
     @MainActor private func progress(_ browser: CallBrowser) async -> String {
-        let labels = ["worker","init","enabled","workerError","messageError","keyError","capture","tracks",
-                      "construct","peer","audio","video","sendTransform","receiveTransform",
-                      "local","remote","candidate","pair","track"]
+        let labels = ["wk","in","en","wkErr","msgErr","keyErr","cap","src",
+                      "new","pc","a","v","tx","rx","loc","rem","ice","pair","track","fixture","keyTx","keyRx"]
         guard let output = try? await browser.view.evaluateJavaScript("window.vxProgress()"),
               let flags = output as? [Bool], flags.count == labels.count else { return browser.startupState }
         return "seen=" + labels.indices.filter { flags[$0] }.map { labels[$0] }.joined(separator: ",")
@@ -391,7 +403,8 @@ final class CallMediaPeerTests: XCTestCase {
             } else { stable = 0 }
             try await Task.sleep(for:.milliseconds(220))
         }
-        XCTFail("No stable, bidirectional decoded \(video ? "audio and video" : "audio") before timeout")
+        let stages = await progress(browser)
+        XCTFail("No stable, bidirectional decoded \(video ? "audio and video" : "audio") before timeout " + stages)
     }
 }
 #endif

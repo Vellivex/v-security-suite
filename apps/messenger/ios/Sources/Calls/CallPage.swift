@@ -64,7 +64,25 @@ enum CallPage {
         try replace("[source],", "{type:'text/javascript", with: #"""
         [source + '\nif (typeof self.onrtctransform !== "function") throw Error();\n'],
         """#)
-        try replace("new WeakSet()", ";", with: "new WeakMap()")
+        // Hold the exact WebKit RTP wrappers across awaits and remote SDP
+        // application. Releasing a wrapper can lose its WeakMap entry while
+        // its native endpoint still owns the transform. Never adopt a transform
+        // we did not install. Both setup errors and normal shutdown call close().
+        try replace("new WeakSet()", ";", with: "new Map()")
+        try replace("worker?.terminate();", "try {\n      worker = new Worker", with: """
+          endpoints.clear();
+          materials.length = 0;
+          try { worker?.terminate(); } finally { URL.revokeObjectURL(url); }
+        }
+        function fatal() {
+          if (closed) return;
+          try { close(); } finally { failed(); }
+        }
+        """)
+        // Allow cold WebKit workers to finish setting both media keys.
+        // No capture is requested before both acknowledgements. The native
+        // media setup deadline still bounds the entire negotiation.
+        try replace("setTimeout(fault, 6000)", ";", with: "setTimeout(fault, 15000)")
         try replace("function endpoint(", "function attach(pc)", with: """
         function endpoint(rtp, kind, video) {
           if (endpoints.has(rtp)) {
