@@ -11,8 +11,10 @@ struct StudioOutput: Sendable {
     let filename: String
     let mimeType: String
     let durationMillis: Int?
+    let requiresHardened: Bool
 
     init(transfer: VCipherTransfer) {
+        requiresHardened = true
         data = Data(transfer.text.utf8)
         filename = "v-cipher.txt"
         mimeType = "text/plain"
@@ -20,6 +22,15 @@ struct StudioOutput: Sendable {
     }
 
     init(render: StudioRender) throws {
+        try self.init(copy: render, hardened: true)
+    }
+
+    init(standard: StandardMediaRender) throws {
+        try self.init(copy: standard.derivative, hardened: false)
+    }
+
+    private init(copy render: StudioRender, hardened: Bool) throws {
+        requiresHardened = hardened
         let bytes = try Data(contentsOf: render.url)
         guard !bytes.isEmpty, bytes.count <= StudioRender.outputLimit else { throw StudioError.output }
         data = bytes

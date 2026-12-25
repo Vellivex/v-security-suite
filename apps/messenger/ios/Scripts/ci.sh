@@ -51,12 +51,14 @@ options=(-project build/Vellivex.xcodeproj -scheme Vellivex -derivedDataPath bui
     -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -skipPackageUpdates -jobs 3)
 echo "Building iPhone app, keyboard and tests"
 result=0
+product=build/Derived/Build/Products/Debug-iphonesimulator/Vellivex.app
 xcodebuild "${options[@]}" build-for-testing >build/compile.log 2>&1 || result=1
 if ((result)); then
     grep -Ei 'error:|failed|undefined symbol|Exception|unable to' build/compile.log | cut -c1-510 | awk '!seen[$0]++' | head -100 || true
     tail -16 build/compile.log | cut -c1-520
 else
     echo "Build for testing passed"
+    python3 Scripts/verify_product.py "$product" iPhoneSimulator || result=1
 fi
 wait "$interop" || result=1
 tail -16 build/interop.log
@@ -67,7 +69,7 @@ pids=()
 if [[ -n "${CI:-}" && -d ../../../node_modules/playwright ]]; then
     node Scripts/call_media_peer.mjs --self-test || result=1
 fi
-if ! grep -q 'BUILD SUCCEEDED\|TEST BUILD SUCCEEDED' build/compile.log && ((result)) && ! test -d build/Derived/Build/Products/Debug-iphonesimulator/Vellivex.app; then exit 1; fi
+if ! grep -Eq 'BUILD SUCCEEDED|TEST BUILD SUCCEEDED' build/compile.log || ! test -d "$product"; then exit 1; fi
 python3 Scripts/interop.py serve >build/loopback.log 2>&1 &
 pids+=("$!")
 node Scripts/call_media_peer.mjs >build/media-peer.log 2>&1 &
@@ -81,15 +83,17 @@ done
 xcodebuild "${options[@]}" test-without-building >build/test.log 2>&1 || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
-for name in testSwiftInitiatesAndroidReplies testAndroidInitiatesSwiftReplies testAndroidAttachmentInteroperability testDirectEncryptedExchange testGeneratedVoiceFromIPhoneToAndroid testProtectedVideoFromAndroidToIPhoneWithLocalEffects testGeneratedVoiceFromAndroidToIPhone testProtectedVideoFromIPhoneToAndroidWithLocalEffects testAnswerVideoWithoutCamera; do
+for name in testEmptySignupAndLocalVault testContactCheckAndReconfirmationAreSeparate testSwiftInitiatesAndroidReplies testAndroidInitiatesSwiftReplies testAndroidAttachmentInteroperability testDirectEncryptedExchange testGeneratedVoiceFromIPhoneToAndroid testProtectedVideoFromAndroidToIPhoneWithLocalEffects testGeneratedVoiceFromAndroidToIPhone testProtectedVideoFromIPhoneToAndroidWithLocalEffects testAnswerVideoWithoutCamera; do
     grep -E "$name.*passed" build/test.log || { echo "Missing coverage $name"; result=1; }
 done
 tail -10 build/media-peer.log | cut -c1-300
 test "$(grep -c 'PASS paired call test' build/media-peer.log)" -ge 5 || result=1
+xcrun simctl install "$id" "$product"
 xcrun simctl launch "$id" com.vellivex.messenger.iphone
 sleep 3
 xcrun simctl io "$id" screenshot build/first-run.png
 test -s build/first-run.png
 xcrun simctl terminate "$id" com.vellivex.messenger.iphone
 echo "First launch passed"
+bash Scripts/device.sh || result=1
 exit "$result"

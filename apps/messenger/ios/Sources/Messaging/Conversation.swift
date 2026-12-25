@@ -24,6 +24,8 @@ struct VxConversation: Codable {
     var lastTimer: String?
     var timerTimestamps: [String:Int64]?
     var pendingLine: VxLine?
+    // Keep the access flag only in the local pending state, outside the wire format.
+    var pendingHardened: Bool?
     var pendingAck: Data?
     var verified = false
 
@@ -59,6 +61,13 @@ struct VxConversation: Codable {
         return shared == 0 ? personal : (personal == 0 ? shared : min(shared,personal))
     }
 
+    func checkPendingAccess(_ entitled: Bool) throws {
+        guard let line = pendingLine else { throw VxFailure.waiting }
+        // Prior builds allowed only Hardened attachments. Preserve that restriction.
+        let restricted = pendingHardened ?? (StudioAttachment.recognizes(line.body)
+            || (line.text.flatMap { try? VCipherTransfer.chatContent($0) } != nil))
+        guard !restricted || entitled else { throw VxFailure.receipt }
+    }
     func pendingExpired(_ now: Int64) -> Bool {
         guard let line = pendingLine else { return false }
         return line.expires <= now || (now > line.at && now - line.at >= VxSealedRoute.lifetime)
@@ -66,6 +75,7 @@ struct VxConversation: Codable {
     mutating func discardPending() {
         box.clearPending()
         pendingLine = nil
+        pendingHardened = nil
     }
     mutating func expire(_ now: Int64) {
         receipts.removeAll { $0.expires <= now }
@@ -127,9 +137,10 @@ struct VxConversation: Codable {
         }
         ratchet.delivered(item)
     }
-    mutating func queue(_ content: Data, log: VxLog) throws {
+    mutating func queue(_ content: Data, checkpoint: String, requiresHardened: Bool) throws {
         guard canSend else { throw VxFailure.waiting }
-        let message = try box.prepare(content,checkpoint:log.checkpoint,reference:VxMailbox.reference(),roster:"",ratchet:&ratchet)
+        let message = try box.prepare(content,checkpoint:checkpoint,reference:VxMailbox.reference(),roster:"",ratchet:&ratchet)
+        pendingHardened = requiresHardened
         pendingLine = VxLine(id:message.eventID,own:true,body:content,at:message.at,expires:message.expires)
     }
     mutating func received(_ response: Data, request: Data, log: VxLog, now: Int64) throws {
@@ -146,5 +157,6 @@ struct VxConversation: Codable {
         try box.sent(item.id)
         insert(line,now:at)
         pendingLine = nil
+        pendingHardened = nil
     }
 }

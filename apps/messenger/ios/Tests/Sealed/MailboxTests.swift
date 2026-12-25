@@ -141,6 +141,34 @@ final class MailboxTests: XCTestCase {
         XCTAssertThrowsError(try a.prepare(plain, checkpoint:note, reference:staged.reference, ratchet:&sender))
     }
 
+    func testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery() throws {
+        for hardened in [false, true] {
+            let (sender, _) = try sessions()
+            var chat = try VxConversation(sender.pair)
+            chat.ratchet = sender
+            chat.box = try connect().0
+            let body = try VxConversation.text("synthetic courier", timer:0)
+            try chat.queue(body, checkpoint:note, requiresHardened:hardened)
+            chat = try JSONDecoder().decode(VxConversation.self, from:JSONEncoder().encode(chat))
+            let original = try XCTUnwrap(chat.box.pending())
+            if hardened {
+                XCTAssertThrowsError(try chat.checkPendingAccess(false))
+                XCTAssertEqual(chat.box.pending(),original)
+            } else {
+                XCTAssertNoThrow(try chat.checkPendingAccess(false))
+            }
+            XCTAssertNoThrow(try chat.checkPendingAccess(true))
+            var discarded = chat
+            discarded.discardPending()
+            XCTAssertNil(discarded.pendingHardened)
+            XCTAssertNil(discarded.pendingLine)
+            try chat.submitted(original,at:vxNow())
+            XCTAssertNil(chat.pendingHardened)
+            XCTAssertNil(chat.pendingLine)
+            XCTAssertThrowsError(try chat.checkPendingAccess(true))
+        }
+    }
+
     func testExpiredPendingTextReleasesTheComposerAndRemovesTheDeposit() throws {
         let (box,_) = try connect()
         let (sender,_) = try sessions()

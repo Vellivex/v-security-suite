@@ -92,7 +92,7 @@ import CoreImage.CIFilterBuiltins
 }
 
 private enum ComposerTool: String, Identifiable {
-    case studio, cipher, compare
+    case studio, cipher, compare, standardMedia
     var id: String { rawValue }
 }
 @MainActor private struct ConversationScreen: View {
@@ -197,15 +197,19 @@ private enum ComposerTool: String, Identifiable {
                             if model.chat?.pendingLine != nil { self.attachment = nil }
                         }
                     }
-                        .disabled(!model.channelReady || !model.hardened)
+                        .disabled(!model.channelReady || timer != 0 || (attachment.requiresHardened && !model.entitlementCurrent))
                 }
             } else {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
                 HStack(alignment:.bottom,spacing:9) {
                     Menu {
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
-                        if model.hardened && timer != 0 {
+                        if timer != 0 {
                             Text("Turn off the timer to share ordinary media or V Cipher messages.")
+                        }
+                        if timer == 0 {
+                            Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
+                                .disabled(!model.channelReady)
                         }
                         if model.hardened && timer == 0 {
                             Button("Voice and media studio",systemImage:"waveform") { tool = .studio }
@@ -281,6 +285,8 @@ private enum ComposerTool: String, Identifiable {
             NavigationStack {
                 Group {
                     switch item {
+                    case .standardMedia:
+                        if model.calls.stage == .idle { StandardMediaView(onUse:use) }
                     case .studio:
                         if model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
                     case .cipher:
@@ -311,7 +317,13 @@ private enum ComposerTool: String, Identifiable {
             Button("Discard local copy",role:.destructive) { Task { await model.perform { try model.discardPending() } } }
         }
         .onChange(of:model.calls.visible) { _,live in if live { tool = nil; viewing = nil } }
-        .onChange(of:model.hardened) { _,enabled in if !enabled { tool = nil; attachment = nil; initialCipher = nil } }
+        .onChange(of:model.hardened) { _,enabled in
+            if !enabled {
+                if tool == .studio || tool == .cipher { tool = nil }
+                if attachment?.requiresHardened == true { attachment = nil }
+                initialCipher = nil
+            }
+        }
     }
 }
 

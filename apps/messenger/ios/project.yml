@@ -109,15 +109,29 @@ targets:
         BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
       - target: Vellivex
+  VellivexUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [../UITests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(VELLIVEX_ID).uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Vellivex
+    dependencies:
+      - target: Vellivex
 schemes:
   Vellivex:
     build:
       targets:
         Vellivex: all
         VellivexTests: [test]
+        VellivexUITests: [test]
     test:
       config: Debug
       gatherCoverageData: false
       targets:
         - name: VellivexTests
+          parallelizable: false
+        - name: VellivexUITests
           parallelizable: false

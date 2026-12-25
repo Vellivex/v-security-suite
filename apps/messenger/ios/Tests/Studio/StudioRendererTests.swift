@@ -47,6 +47,7 @@ final class StudioRendererTests: XCTestCase {
         let options = StudioOptions(mask: .area, treatment: .cover, regions: [topLeft])
         let result = try await StudioRenderer.render(input, options: options)
         let output = try StudioOutput(render: result)
+        XCTAssertTrue(output.requiresHardened)
         XCTAssertEqual(output.filename, "photo.jpg")
         XCTAssertEqual(output.mimeType, "image/jpeg")
         XCTAssertNotEqual(input.url, result.url)
@@ -90,6 +91,7 @@ final class StudioRendererTests: XCTestCase {
         XCTAssertThrowsError(try StudioAudio.shift(source: input.url, to: input.directory.file("a.caf"), preset: .original))
         let result = try await StudioRenderer.render(input, options: StudioOptions(voice: .deep))
         let output = try StudioOutput(render: result)
+        XCTAssertTrue(output.requiresHardened)
         XCTAssertEqual(output.filename, "voice.m4a")
         XCTAssertEqual(output.mimeType, "audio/mp4")
         XCTAssertGreaterThan(try XCTUnwrap(output.durationMillis), 900)
@@ -138,6 +140,64 @@ final class StudioRendererTests: XCTestCase {
         XCTAssertThrowsError(try StudioRenderer.restrictedAsset(fake, movie: true))
     }
 
+    func testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened() async throws {
+        let input = try Self.photo()
+        let standard = try await StudioRenderer.standardCopy(input)
+        let output = try StudioOutput(standard: standard)
+        XCTAssertFalse(output.requiresHardened)
+        XCTAssertFalse(standard.hasAudio)
+        XCTAssertEqual(output.filename, "photo.jpg")
+        XCTAssertNotEqual(standard.derivative.url, input.url)
+        XCTAssertNotEqual(try Data(contentsOf: input.url), output.data)
+        let image = CIImage(cgImage: try StudioRenderer.sourcePhoto(standard.derivative.url))
+        XCTAssertGreaterThan(Self.red(image, x: 32, y: 100), 240)
+        let jpeg = try XCTUnwrap(CGImageSourceCreateWithData(output.data as CFData, nil))
+        let metadata = CGImageSourceCopyPropertiesAtIndex(jpeg, 0, nil) as? [CFString: Any]
+        XCTAssertNil(metadata?[kCGImagePropertyGPSDictionary])
+        let original = try Self.tone()
+        let voice = try await StudioRenderer.standardCopy(original)
+        let message = try StudioOutput(standard: voice)
+        XCTAssertFalse(message.requiresHardened)
+        XCTAssertTrue(voice.hasAudio)
+        XCTAssertEqual(message.filename, "voice.m4a")
+        XCTAssertGreaterThan(try XCTUnwrap(message.durationMillis), 900)
+        XCTAssertNotEqual(voice.derivative.url, original.url)
+        let source = try AVAudioFile(forReading: voice.derivative.url)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: 48_000))
+        try source.read(into: buffer)
+        let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+        let quarter = Int(source.processingFormat.sampleRate / 4)
+        guard quarter > 0, Int(buffer.frameLength) > 3 * quarter else { return XCTFail("Missing voice samples") }
+        let crossings = (quarter..<(3 * quarter)).filter { samples[$0 - 1] < 0 && samples[$0] >= 0 }.count
+        XCTAssertTrue((212...228).contains(crossings))
+        do {
+            _ = try await StudioRenderer.render(original, options: StudioOptions(voice: .original))
+            XCTFail("A natural voice note entered the Hardened render path")
+        } catch StudioError.settings {}
+        let card = try VCipherTransfer(VCipherTransferTests.envelope())
+        XCTAssertTrue(StudioOutput(transfer: card).requiresHardened)
+    }
+
+    func testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback() async throws {
+        let input = try await silentClip()
+        let standard = try await StudioRenderer.standardCopy(input)
+        let message = try StudioOutput(standard: standard)
+        XCTAssertFalse(message.requiresHardened)
+        XCTAssertFalse(standard.hasAudio)
+        XCTAssertEqual(message.mimeType, "video/mp4")
+        XCTAssertNotEqual(input.url, standard.derivative.url)
+        let asset = try StudioRenderer.restrictedAsset(standard.derivative.url, movie: true)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertTrue(audio.isEmpty)
+        let generator = AVAssetImageGenerator(asset: asset)
+        let image = try await generator.image(at: .zero).image
+        XCTAssertGreaterThan(Self.red(CIImage(cgImage: image), x: 50, y: 50), 240)
+        do {
+            _ = try await StudioRenderer.render(input, options: StudioOptions(mask: .none, voice: .original))
+            XCTFail("A standard clip entered the Hardened render path")
+        } catch StudioError.settings {}
+    }
+
     func testVideoMasksEverySampleAndNeverFallsBackToMissingAudio() async throws {
         let input = try await silentClip()
         do {
@@ -147,6 +207,7 @@ final class StudioRendererTests: XCTestCase {
         let original = try await StudioRenderer.poster(input)
         XCTAssertGreaterThan(Self.red(CIImage(cgImage: original), x: 50, y: 50), 240)
         let result = try await StudioRenderer.render(input, options: StudioOptions(mask: .whole, treatment: .cover, voice: .muted))
+        XCTAssertTrue(try StudioOutput(render: result).requiresHardened)
         let asset = AVURLAsset(url: result.url)
         let audio = try await asset.loadTracks(withMediaType: .audio)
         XCTAssertTrue(audio.isEmpty)

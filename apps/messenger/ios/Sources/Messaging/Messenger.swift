@@ -549,13 +549,14 @@ extension VxMessenger {
         throw VxFailure.busy
     }
     func sendText(_ text: String, timer: Int64 = 0) async throws {
+        guard text.utf8.count <= 4096 else { throw VxFailure.size }
         try await deliver(text:text,timer:timer)
     }
     func sendAttachment(_ output: StudioOutput) async throws {
-        guard entitlementCurrent, calls.stage == .idle else { throw VxFailure.receipt }
+        guard calls.stage == .idle, !output.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
         if output.mimeType == "text/plain" {
-            guard let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
-            try await sendText(text)
+            guard output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
+            try await deliver(text:text, courier:true)
         } else { try await deliver(media:output) }
     }
     func discardPending() throws {
@@ -564,7 +565,7 @@ extension VxMessenger {
         try save(state,account:current())
     }
     func retryDelivery() async throws { try await deliver() }
-    private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil) async throws {
+    private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false) async throws {
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -581,15 +582,19 @@ extension VxMessenger {
                 guard state.canSend else { throw VxFailure.waiting }
                 let content: Data
                 if let text {
-                    content = try VxConversation.text(text,timer:duration)
+                    if courier {
+                        guard duration == 0, calls.stage == .idle, entitlementCurrent else { throw VxFailure.receipt }
+                        content = try VCipherTransfer.chatContent(text)
+                    } else { content = try VxConversation.text(text,timer:duration) }
                 } else if let media {
-                    guard duration == 0, entitlementCurrent else { throw VxFailure.unsupported }
+                    guard duration == 0, calls.stage == .idle, !media.requiresHardened || entitlementCurrent else { throw VxFailure.unsupported }
                     content = try await StudioAttachment.upload(media,server:VxHTTP.host,transport:mediaTransport())
-                    guard entitlementCurrent, try await matrix.timerReference(roomID:target.roomID) == reference,
-                          try await signedDirectory(target) == state.pair else { throw VxFailure.changed }
+                    guard try await matrix.timerReference(roomID:target.roomID) == reference,
+                          try await signedDirectory(target) == state.pair, calls.stage == .idle,
+                          !media.requiresHardened || entitlementCurrent else { throw VxFailure.changed }
                 } else { throw VxFailure.invalid }
                 try checkEpoch(epoch,account)
-                try state.queue(content,log:log)
+                try state.queue(content,checkpoint:log.checkpoint,requiresHardened:courier || media?.requiresHardened == true)
                 try save(state,account:account)
             }
             guard let message = state.box.pending(), let line = state.pendingLine, message.eventID == line.id,
@@ -598,6 +603,7 @@ extension VxMessenger {
             guard try await matrix.checkedPair(roomID:target.roomID) == target,
                   try await matrix.timerReference(roomID:target.roomID) == reference else { throw VxFailure.changed }
             try checkEpoch(epoch,account)
+            try state.checkPendingAccess(entitlementCurrent)
             guard vxNow() < message.validUntil else { throw VxFailure.expired }
             try await VxHTTP.deposit(message.body)
             try checkEpoch(epoch,account)

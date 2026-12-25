@@ -44,6 +44,18 @@ struct StudioRender: Sendable {
     }
 }
 
+/// Only the standard composer creates one of these. The Hardened path has no
+/// conversion from a failed mask or voice effect to a standard attachment.
+struct StandardMediaRender: Sendable {
+    let derivative: StudioRender
+    let hasAudio: Bool
+
+    fileprivate init(kind: StudioKind, directory: StudioDirectory, hasAudio: Bool) throws {
+        derivative = try StudioRender(kind: kind, directory: directory)
+        self.hasAudio = hasAudio
+    }
+}
+
 enum StudioRenderer {
     /// Imported files can be supplied by a third-party picker. Reuse the same
     /// reference policy for their poster, export, and the final playback item.
@@ -134,18 +146,65 @@ enum StudioRenderer {
         case .photo:
             let source = CIImage(cgImage: try sourcePhoto(input.url))
             let masked = try applyMask(source, options: options)
-            guard let rendered = CIContext().createCGImage(masked, from: masked.extent),
-                  let destination = CGImageDestinationCreateWithURL(output as CFURL,
-                                    UTType.jpeg.identifier as CFString, 1, nil) else { throw StudioError.visual }
-            // Fresh pixel encoding without copying the source's EXIF, name or location.
-            CGImageDestinationAddImage(destination, rendered,
-                                       [kCGImageDestinationLossyCompressionQuality: 0.91] as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { throw StudioError.visual }
+            try writePhoto(masked, to: output)
         case .note, .video:
             try await exportMedia(input, options: options, directory: directory, output: output)
         }
         try Task.checkCancellation()
         return try StudioRender(kind: input.kind, directory: directory)
+    }
+
+    private static func writePhoto(_ masked: CIImage, to output: URL) throws {
+        guard let rendered = CIContext().createCGImage(masked, from: masked.extent),
+              let destination = CGImageDestinationCreateWithURL(output as CFURL,
+                                UTType.jpeg.identifier as CFString, 1, nil) else { throw StudioError.visual }
+        // Fresh pixel encoding without copying the source's EXIF, name or location.
+        CGImageDestinationAddImage(destination, rendered,
+                                   [kCGImageDestinationLossyCompressionQuality: 0.91] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw StudioError.visual }
+    }
+
+    /// A separate, explicit choice in chat. Export only fresh photo pixels or
+    /// one video and one audio track, never the source file or metadata tracks.
+    static func standardCopy(_ input: StudioInput) async throws -> StandardMediaRender {
+        try Task.checkCancellation()
+        let dir = try StudioDirectory()
+        let output = dir.file(input.kind.filename)
+        var hasAudio = false
+        if input.kind == .photo {
+            let image = CIImage(cgImage: try sourcePhoto(input.url))
+            let opaque = image.composited(over: CIImage(color: CIColor.black).cropped(to: image.extent))
+            try writePhoto(opaque, to: output)
+        } else {
+            let movie = input.kind == .video
+            let asset = try restrictedAsset(input.url, movie: movie)
+            let duration = try await durationOf(asset)
+            let composition = AVMutableComposition()
+            var start = CMTime.zero
+            if movie {
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw StudioError.input }
+                let size = try await track.load(.naturalSize)
+                guard size.width > 0, size.height > 0, max(size.width, size.height) <= 4_096 else { throw StudioError.large }
+                start = try await track.load(.timeRange).start
+                let copy = try await insert(track, into: composition, type: .video, duration: duration)
+                copy.preferredTransform = try await track.load(.preferredTransform)
+            }
+            if let audio = try await asset.loadTracks(withMediaType: .audio).first {
+                let range = try await audio.load(.timeRange)
+                let offset = CMTimeMaximum(.zero, CMTimeSubtract(range.start, start))
+                try await insert(audio, into: composition, type: .audio, duration: duration, at: offset)
+                hasAudio = true
+            } else if !movie { throw StudioError.input }
+            try await export(composition, to: output, movie: movie)
+            let assetCopy = try restrictedAsset(output, movie: movie)
+            _ = try await durationOf(assetCopy)
+            let sound = try await assetCopy.loadTracks(withMediaType: .audio)
+            let pictures = try await assetCopy.loadTracks(withMediaType: .video)
+            guard sound.count == (hasAudio ? 1 : 0), pictures.count == (movie ? 1 : 0),
+                  try await assetCopy.load(.isPlayable) else { throw StudioError.output }
+        }
+        try Task.checkCancellation()
+        return try StandardMediaRender(kind: input.kind, directory: dir, hasAudio: hasAudio)
     }
 
     private static func durationOf(_ asset: AVAsset) async throws -> CMTime {

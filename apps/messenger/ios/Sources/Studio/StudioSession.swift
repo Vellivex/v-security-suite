@@ -26,6 +26,12 @@ final class StudioSession: ObservableObject {
     private var priorAudio: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
 
     func load(_ item: PhotosPickerItem, videoVoice: StudioVoice) {
+        loadSource(item, editorVoice: videoVoice)
+    }
+
+    func importStandard(_ item: PhotosPickerItem) { loadSource(item, editorVoice: nil) }
+
+    private func loadSource(_ item: PhotosPickerItem, editorVoice: StudioVoice?) {
         reset()
         busy = true
         job = Task {
@@ -33,11 +39,13 @@ final class StudioSession: ObservableObject {
             do {
                 guard let source = try await item.loadTransferable(type: StudioInput.self) else { throw StudioError.input }
                 try Task.checkCancellation()
-                let frame = try await StudioRenderer.poster(source)
-                try Task.checkCancellation()
-                options = StudioOptions(voice: source.kind == .video && videoVoice != .original ? videoVoice : .muted)
+                if let videoVoice = editorVoice {
+                    let frame = try await StudioRenderer.poster(source)
+                    try Task.checkCancellation()
+                    options = StudioOptions(voice: source.kind == .video && videoVoice != .original ? videoVoice : .muted)
+                    poster = frame
+                }
                 input = source
-                poster = frame
             } catch { fail(error) }
         }
     }
@@ -54,7 +62,11 @@ final class StudioSession: ObservableObject {
         }
     }
 
-    func record(preset: StudioVoice) {
+    func record(preset: StudioVoice) { recordSource(editorVoice: preset) }
+
+    func recordStandard() { recordSource(editorVoice: nil) }
+
+    private func recordSource(editorVoice: StudioVoice?) {
         reset()
         busy = true
         job = Task {
@@ -92,7 +104,9 @@ final class StudioSession: ObservableObject {
                 take = StudioInput(directory: dir, url: file, kind: .note)
                 try dir.protect(file)
                 recording = true
-                options = StudioOptions(voice: preset.cents == nil ? .lower : preset)
+                if let preset = editorVoice {
+                    options = StudioOptions(voice: preset.cents == nil ? .lower : preset)
+                }
                 while !Task.isCancelled, recording {
                     try await Task.sleep(for: .milliseconds(200))
                     if !capture.isRecording {
