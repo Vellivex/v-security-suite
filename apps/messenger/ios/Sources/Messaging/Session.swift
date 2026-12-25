@@ -13,6 +13,8 @@ struct VxSession: Codable {
     var lastCheck: Int64?
     var logCheckpoint: String?
     var conflict = false
+    // Only a preference to hold operations. Never grants access.
+    var maximumProtection: Bool?
     init(_ response: Data) throws {
         let body = try vxObject(response,limit:16_384)
         userID = try vxText(body,"user_id",limit:255)

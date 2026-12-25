@@ -145,11 +145,21 @@ enum VGuardPhone {
     }
 
     private static func proxy(_ path: VGuardRoute, nonce: String, list: VGuardCatalogue?) -> ProxySnapshot {
-        guard case .connected = path, let url = URL(string: VxMatrixRules.home),
+        guard case .connected = path else { return ProxySnapshot(setting: .unknown) }
+        return preferredProxy(nonce: nonce, list: list)
+    }
+
+    private static func preferredProxy(nonce: String, list: VGuardCatalogue?) -> ProxySnapshot {
+        guard let url = URL(string: VxMatrixRules.home),
               let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
               let rules = CFNetworkCopyProxiesForURL(url as CFURL, settings)
                 .takeRetainedValue() as? [[String: Any]] else { return ProxySnapshot(setting: .unknown) }
         return inspect(rules, nonce: nonce, list: list)
+    }
+
+    // Recheck local proxy selection immediately before a protected operation.
+    static func directNow() -> Bool {
+        preferredProxy(nonce: UUID().uuidString, list: nil).setting == .direct
     }
 
     private enum Signal: Sendable {
@@ -161,6 +171,7 @@ enum VGuardPhone {
     /// Every read requires a current signed grant. A new scan or departure
     /// cancels both observation and periodic sampling, including on lock.
     static func observe(scope expected: VGuardScope, model: VxMessenger, protection: DeviceProtection,
+                        routeOnly: Bool = false,
                         catalogue: @MainActor () -> VGuardCatalogue? = { nil },
                         receive: @MainActor (VGuardEvent) -> Bool) async {
         guard !Task.isCancelled, scope(model, protection) == expected else { return }
@@ -184,7 +195,7 @@ enum VGuardPhone {
                 sink.yield(.notices(previews(settings)))
             }
         }
-        notices()
+        if !routeOnly { notices() }
         let nonce = UUID().uuidString
         var last: String?
         for await event in events {
@@ -196,10 +207,12 @@ enum VGuardPhone {
                 guard receive(.previews(preview)) else { return }
                 continue
             case .resample:
-                let values = VGuardAccess(microphone: permission(.audio), camera: permission(.video),
-                                          photos: photoAccess(), history: history(model))
-                guard receive(.access(values)) else { return }
-                notices()
+                if !routeOnly {
+                    let values = VGuardAccess(microphone: permission(.audio), camera: permission(.video),
+                                              photos: photoAccess(), history: history(model))
+                    guard receive(.access(values)) else { return }
+                    notices()
+                }
                 path = route(monitor.currentPath)
             }
             guard !Task.isCancelled, scope(model, protection) == expected else { return }

@@ -46,6 +46,7 @@ struct VGuardScreen: View {
                             }.buttonStyle(VxPrimary()).accessibilityIdentifier("vguard-scan")
                         }.padding(.vertical, 8)
                     }.listRowBackground(Brand.panel)
+                    VGuardMaximumControls(model: model, protection: protection)
                     if let report, report.scope == access {
                         summary(report)
                     }

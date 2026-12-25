@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import Foundation
+
+/// A foreground permission to open an already verified, sealed conversation.
+/// No destination, IP, contact or traffic log. Loss of proof always stops a new
+/// operation. A changed interface also closes the current conversation.
+struct VGuardMaximum {
+    enum Status: Equatable {
+        case standard, unavailable, checking, offline, dns, proxy, unknown, stale, text
+        var explanation: String {
+            switch self {
+            case .standard: return "Standard Messenger settings"
+            case .unavailable: return "Chats paused. Check Hardened access, App Lock and your connection."
+            case .checking: return "Chats paused while checking this connection."
+            case .offline: return "Chats paused. No route is available."
+            case .dns: return "Chats paused. DNS is unavailable."
+            case .proxy: return "Chats paused. iOS reports a proxy for Messenger."
+            case .unknown: return "Chats paused. The current route or proxy could not be checked."
+            case .stale: return "Chats paused. Waiting for a fresh network check."
+            case .text: return "Text only · Previously verified contacts"
+            }
+        }
+    }
+
+    enum Action: CaseIterable {
+        case text, call, attachment, retry, confirmContact, profileChange, newChat, contactLookup, accountReplacement
+    }
+
+    private let grant: VGuardScope
+    let run = UUID()
+    private var reading: (path: VGuardRoute, proxy: VGuardProxy, time: TimeInterval)?
+    init(grant: VGuardScope) { self.grant = grant }
+
+    @discardableResult
+    mutating func update(path: VGuardRoute, proxy: VGuardProxy, time: TimeInterval,
+                         run: UUID, scope: VGuardScope?) -> Bool {
+        guard run == self.run, grant == scope, time.isFinite, time >= 0 else { return false }
+        let changed = reading.map { $0.path != path || $0.proxy != proxy ||
+            time < $0.time || time - $0.time > 18 } ?? false
+        reading = (path, proxy, time)
+        return changed
+    }
+
+    func status(scope: VGuardScope?, time: TimeInterval) -> Status {
+        guard grant == scope else { return .unavailable }
+        guard let reading else { return .checking }
+        guard time.isFinite, time >= reading.time, time - reading.time <= 18 else { return .stale }
+        switch reading.path {
+        case .offline: return .offline
+        case .unknown: return .unknown
+        case .connected(_, false): return .dns
+        case .connected(_, true):
+            switch reading.proxy {
+            case .direct: return .text
+            case .configured: return .proxy
+            case .unknown: return .unknown
+            }
+        }
+    }
+
+    static func allows(_ action: Action, mode: Status, previouslyCompared: Bool,
+                       trustedRoom: Bool, conflict: Bool) -> Bool {
+        guard mode != .standard else { return true } // existing Messenger checks still apply
+        return mode == .text && action == .text && previouslyCompared && trustedRoom && !conflict
+    }
+
+    static func canDisplay(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 4_096
+    }
+
+    static func mayEnable(scope: VGuardScope?, expected: VGuardScope?, pin: Bool,
+                          conflict: Bool, idle: Bool, replacement: Bool) -> Bool {
+        expected != nil && scope == expected && pin && !conflict && idle && !replacement
+    }
+}

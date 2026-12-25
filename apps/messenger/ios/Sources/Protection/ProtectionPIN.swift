@@ -138,7 +138,8 @@ struct ProtectionSettings: View {
                     Button("Lock now") { ProtectionClipboard.clearOwned(); protection.lock() }
                     Button("Change PIN") { edit = .change }
                     Button("Turn off App Lock", role: .destructive) { edit = .disable }
-                        .disabled(protection.accountActions?.ticket != nil)
+                        .disabled(protection.accountActions?.ticket != nil || protection.maximumRequested())
+                    if protection.maximumRequested() { Text("Return to standard settings in VGuard before disabling App Lock.") }
                 } else {
                     Button("Set a Messenger PIN") { edit = .create }
                 }

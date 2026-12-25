@@ -15,6 +15,16 @@ The network section follows changes to the iOS route, DNS availability and proxy
 
 iOS prevents this app from examining private data in other apps and system files. VGuard cannot certify that an iPhone is free from spyware. For additional checks, use [Apple Safety Check](https://support.apple.com/en-gb/guide/personal-safety/ips8f999254d/web) and [review configuration profiles](https://support.apple.com/en-gb/guide/personal-safety/ips327569a75/web). Verify who controls a profile before making changes.
 
+## Maximum Protection
+
+Set a normal Messenger PIN and compare contact codes first. In VGuard choose **Enable Maximum Protection** and enter your normal PIN. Both enabling and returning to standard settings require that PIN. Incorrect attempts share the persistent App Lock limits. The emergency code works only on the lock screen.
+
+The preference stays in this signed-in account’s device-only Keychain entry. VGuard rechecks the signed Hardened grant, account, device, foreground and lock state. A missing grant leaves chats paused. To release the hold after expiry, use **Hardened → Return to standard settings**. This cannot grant access to the scanner.
+
+Maximum Protection limits Messenger to existing trusted, previously compared text chats. Delivery still checks the signed directory, room, device keys and signing log. Media, retries, calls, invitations, contact links, new chats, contact changes, My day, V Cipher, disabling App Lock and Start fresh are held. Attachments already received remain stored until their regular deletion. Opening an attachment and fetching its media are blocked. Encrypted sync, account checks, sign-out and emergency controls remain available.
+
+While Messenger is open and unlocked the mode watches the route and resamples local proxy rules about every ten seconds. An unknown path, unavailable DNS, configured or unknown proxy, or sample older than eighteen seconds pauses chats. A change of network type closes the conversation and clears its draft. This cannot recall requests already sent, identify networks with the same interface type or block other apps. Direct proxy selection cannot prove the absence of interception or establish that a VPN is active.
+
 ## What happens during a scan
 
 On a supported iPhone, a temporary Secure Enclave key signs a fresh local challenge. VGuard verifies that signature and discards the key. The check does not ask for authentication. A successful hardware operation cannot establish system integrity, prove the absence of a jailbreak or attest a remote service. The simulator reports this operation as unavailable.
@@ -41,7 +51,7 @@ For suspected targeted surveillance, use a separate trusted device to seek profe
 
 ## Acceptance checks
 
-Use disposable accounts and fictional content. Run the existing iPhone build and test workflow. After preparing the project and building the tests on a Mac, run `bash apps/messenger/ios/Scripts/ci.sh vguard` from the repository root to run all 20 VGuard tests independently of other services. The full test phase also runs the VGuard suites alongside the signed pass and interoperability tests. A skipped or missing VGuard case fails its phase. For physical acceptance, record only the device model, OS, build, actions and outcomes.
+Use disposable accounts and fictional content. Run the existing iPhone build and test workflow. After preparing the project and building the tests on a Mac, run `bash apps/messenger/ios/Scripts/ci.sh vguard` from the repository root to run all 31 VGuard tests independently of other services. The full test phase also runs the VGuard suites alongside the signed pass and interoperability tests. A skipped or missing VGuard case fails its phase. For physical acceptance, record only the device model, OS, build, actions and outcomes.
 
 1. Check signed-out, offline Vault, signed-in free and expired access. Each must have no VGuard entry. Use a current signed Hardened account and open the scan.
 2. Scan after declining Messenger camera or microphone access. The row should reflect the decision. Confirm that no permission is requested and no recording starts. Review selected and full photo access separately on a test phone.
@@ -54,3 +64,6 @@ Use disposable accounts and fictional content. Run the existing iPhone build and
 9. On a physical test iPhone, check hardware signing without a prompt. Compare the unavailable simulator result. No test outcome should imply a clean device. Recheck with VoiceOver and large text while the change banner is visible.
 
 These checks use signed public indicators and synthetic examples. They do not establish detection rates against live spyware or constitute independent forensic validation.
+
+8. Use disposable trusted and unverified contacts. Enable Maximum Protection with a normal PIN. Reject incorrect PINs and the emergency code in settings. Reopen only the previously compared chat. Confirm text exchange and held media, calls, links, invitations, retries, account replacement and App Lock removal.
+9. Change between Wi-Fi and mobile data. Verify the conversation closes. With a controlled test proxy, check that chats pause and return only after its removal and a fresh reading. Change to an expired test grant. Confirm the scanner is hidden, chat remains paused, and a normal PIN can release the hold. Sign out, then verify a new account has no inherited preference.

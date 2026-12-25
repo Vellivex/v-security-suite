@@ -117,6 +117,7 @@ if [[ "$phase" == vguard ]]; then
     }
     xcodebuild "${options[@]}" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 120 \
+        -only-testing:VellivexTests/VGuardMaximumTests -only-testing:VellivexTests/VGuardMaximumDeviceTests \
         -only-testing:VellivexTests/VGuardCatalogueTests -only-testing:VellivexTests/VGuardWatchTests \
         -only-testing:VellivexTests/VGuardPhoneTests -only-testing:VellivexTests/VGuardReportTests \
         test-without-building 2>&1 | tee build/vguard.log | awk '

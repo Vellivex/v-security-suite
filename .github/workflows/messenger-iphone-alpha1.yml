@@ -27,7 +27,7 @@ jobs:
         id: simulator
         timeout-minutes: 18
         run: bash apps/messenger/ios/Scripts/ci.sh build
-      - name: Run twenty VGuard checks without service fixtures
+      - name: Run all VGuard checks without service fixtures
         timeout-minutes: 24
         run: bash apps/messenger/ios/Scripts/ci.sh vguard
       - name: Check Android, Chromium and disposable server peers

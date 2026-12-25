@@ -6,6 +6,21 @@ import re
 import sys
 
 EXPECTED = {
+    "VGuardMaximumDeviceTests": {
+        "testMaximumOnlyNormalPINAndNoCapture",
+        "testMaximumBlocksLockRemovalAndAccountReplacement",
+        "testMaximumRejectsUnstartedMessengerWithSyntheticGrant",
+        "testMaximumPreferencePersistsWithoutGrantingAccess",
+    },
+    "VGuardMaximumTests": {
+        "testMaximumRequiresGrantPINNoConflictIdleAndNoAccountChange",
+        "testMaximumDeniesAllExceptComparedTrustedText",
+        "testMaximumRejectsStaleSessionDeviceRenewalAndLateCallbacks",
+        "testMaximumBlocksUnknownDNSProxyAndOffline",
+        "testMaximumStaleOrInvalidMonotonicSamplesHoldText",
+        "testMaximumDetectsInterfaceProxyAndSamplingBreaks",
+        "testMaximumOnlyShowsBoundedPlainText",
+    },
     "VGuardCatalogueTests": {
         "testVGuardSignedBundleAndExactDomains",
         "testVGuardRejectsURLsAddressesWildcardsAndOversizedHostnames",

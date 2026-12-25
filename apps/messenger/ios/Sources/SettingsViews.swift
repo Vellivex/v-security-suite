@@ -30,19 +30,23 @@ import SwiftUI
                         Text("Check iPhone settings, Messenger access and your network. Some checks need your help.")
                     }
                 }
+                if model.maximumRequested && !model.entitlementCurrent {
+                    // A lapsed account can only release a hold, never start a scan.
+                    VGuardMaximumControls(model: model, protection: protection)
+                }
                 Section("Media") {
                     NavigationLink {
-                        if model.hardened && model.calls.stage == .idle { HardenedStudioView() }
+                        if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView() }
                     } label: { Label("Voice and media studio",systemImage:"waveform.badge.mic") }
-                        .disabled(!model.hardened)
+                        .disabled(model.maximumRequested || !model.hardened)
                     Text("Change your voice in notes and videos. Choose a mask before sharing a photo or video. Start from a chat to send the result.")
                     Text("For calls, select a voice and camera treatment on the review screen before you ring or answer. Effects can still leave you recognisable.")
                 }
                 Section("Offline messages") {
                     NavigationLink {
-                        if model.hardened { VCipherView() }
+                        if !model.maximumRequested && model.hardened { VCipherView() }
                     } label: { Label("V Cipher courier",systemImage:"qrcode") }
-                        .disabled(!model.hardened)
+                        .disabled(model.maximumRequested || !model.hardened)
                     Text("Use a separate offline phone for Vault. Choose Open offline Vault before signing in on that phone. Keep the keys and original text there.")
                 }
                 Section("On this iPhone") {
@@ -74,7 +78,7 @@ import SwiftUI
                     LabeledContent("This phone",value:model.deviceID)
                     NavigationLink { ContactSettings(model:model) } label: {
                         Label("Username and contact link",systemImage:"at")
-                    }
+                    }.disabled(model.maximumRequested)
                 }
                 Section("Privacy") {
                     NavigationLink {

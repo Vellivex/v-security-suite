@@ -13,6 +13,19 @@ final class DeviceProtection: ObservableObject {
     @Published private(set) var hardened = false
     @Published private var record: ProtectionRecord?
     @Published private(set) var accountActions: ProtectionAccountActions?
+    // Set by the host for the current local session, never stored as an entitlement.
+    var maximumRequested: @MainActor () -> Bool = { false }
+
+    func recheckMaximumPIN(_ pin: String) async throws {
+        guard isUnlocked, isEnabled, !busy, !captured else { throw ProtectionFailure.unavailable }
+        busy = true
+        defer { busy = false }
+        approval = nil
+        let version = revision
+        guard try await verify(pin, permitEmergency: false) == .normal, version == revision,
+              isUnlocked, isEnabled, !Task.isCancelled else { throw ProtectionFailure.denied }
+    }
+
     var canSignOut: Bool {
         isUnlocked && !busy && !emergencyConfigured && accountActions?.canSignOut != false
     }
@@ -243,6 +256,9 @@ final class DeviceProtection: ObservableObject {
               !change.needsHardened || hardened else { throw ProtectionFailure.blocked }
         approval = nil
         guard confirmed else { throw ProtectionFailure.blocked }
+        if maximumRequested() && (change == .disable || change.replacesAccount) {
+            throw ProtectionFailure.blocked
+        }
         if change == .emergency && serviceEmergency && accountActions?.allowsEmergency != true {
             throw ProtectionFailure.unavailable
         }
@@ -303,7 +319,8 @@ extension DeviceProtection {
     }
 
     func requestAccountCode(_ action: ProtectionServerAction, email: String) async throws {
-        guard !busy, isUnlocked, isEnabled, action == .revoke || hardened,
+        guard !(maximumRequested() && action.change.replacesAccount),
+              !busy, isUnlocked, isEnabled, action == .revoke || hardened,
               action != .replace || !emergencyConfigured,
               let actions = accountActions else { throw ProtectionFailure.blocked }
         busy = true
@@ -318,7 +335,8 @@ extension DeviceProtection {
     }
 
     func submitAccountCode(_ action: ProtectionServerAction, code: String, confirmed: Bool) async throws {
-        guard confirmed, !busy, let actions = accountActions, isUnlocked,
+        guard !(maximumRequested() && action.change.replacesAccount),
+              confirmed, !busy, let actions = accountActions, isUnlocked,
               action != .replace || !emergencyConfigured,
               let grant = approval, grant.change == action.change, grant.revision == revision,
               ProcessInfo.processInfo.systemUptime < grant.expiry,

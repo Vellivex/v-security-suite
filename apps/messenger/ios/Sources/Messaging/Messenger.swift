@@ -27,14 +27,17 @@ import Combine
     @Published var paused: String?
     var ready: Bool { connected && matrix.recovery == .ready && matrix.synced && !matrix.authRejected }
     var channelReady: Bool {
-        guard ready, let link, matrix.isOpen(pair:link) else { return false }
+        guard (!maximumRequested || maximumReady), ready, let link, matrix.isOpen(pair:link) else { return false }
         return chat?.canSend == true && paused == nil && !lockedOut && active
     }
     var entitlementCurrent: Bool { hardened && live?.expiry() != nil }
     // Explicit opt-in belongs only to this signed-in session and grant.
     @Published var vguardUpdatesFor: VGuardScope?
     private var live: VxSession?
-    private var active = false
+    @Published private var active = false
+    @Published private(set) var maximumRequested = false
+    @Published private var maximumNetwork: VGuardMaximum?
+    private weak var maximumDevice: DeviceProtection?
     private var scope = UUID()
     private var selectedScope = UUID()
     private var pumping = false
@@ -79,6 +82,7 @@ import Combine
         try store.load(VxConversation.self,key:"room/"+id,session:current())
     }
     func takingIncoming(_ event: VxMatrixEvent) async throws {
+        guard permits(.call) else { throw VxFailure.access }
         guard !busy, !pumping, !delivering, !calls.visible, ready, !lockedOut,
               !blocked.contains(event.sender), event.sender == event.pair.peer, event.pair.owner == userID,
               let room = matrix.rooms.first(where: {
@@ -94,7 +98,7 @@ import Combine
         if active == visible { return }
         active = visible
         matrix.watchForeground(visible)
-        if !visible { clearInvites() }
+        if !visible { clearInvites(); maximumNetwork = nil }
         if visible {
             if let live { configureCalls(live) }
         } else {
@@ -134,9 +138,115 @@ import Combine
     }
     private func accessChanged() {
         let end = live?.expiry()
+        let wanted = live?.maximumProtection == true
+        if wanted != maximumRequested || (wanted && (end != expiry || (lockedOut && (selected != nil || maximumNetwork != nil)))) {
+            maximumRequested = wanted
+            maximumNetwork = nil
+            clearInvites()
+            calls.reset()
+            leave()
+            if !wanted, active, let live { configureCalls(live) }
+        }
         if expiry != end { vguardUpdatesFor = nil; expiry = end }
         if hardened != (end != nil) { hardened = end != nil }
     }
+    func bindMaximum(_ protection: DeviceProtection) {
+        maximumDevice = protection
+        protection.maximumRequested = { [weak self] in self?.maximumRequested == true }
+    }
+
+    func maximumScope(_ protection: DeviceProtection) -> VGuardScope? {
+        guard maximumRequested, active, protection === maximumDevice,
+              protection.isEnabled, !lockedOut else { return nil }
+        return VGuardPhone.scope(self, protection)
+    }
+
+    var maximumStatus: VGuardMaximum.Status {
+        guard maximumRequested else { return .standard }
+        guard let device = maximumDevice, let grant = maximumScope(device) else { return .unavailable }
+        return maximumNetwork?.status(scope: grant, time: ProcessInfo.processInfo.systemUptime) ?? .checking
+    }
+
+    var maximumReady: Bool { maximumStatus == .text }
+
+    private var maximumIdle: Bool {
+        active && !busy && !delivering && !pumping && selected == nil && calls.stage == .idle
+    }
+
+    func mayEnableMaximum(_ protection: DeviceProtection) -> Bool {
+        let grant = VGuardPhone.scope(self, protection)
+        return !maximumRequested && protection === maximumDevice &&
+            VGuardMaximum.mayEnable(scope: grant, expected: grant, pin: protection.isEnabled,
+                conflict: lockedOut, idle: maximumIdle, replacement: protection.accountActions?.ticket != nil)
+    }
+
+    func changeMaximum(_ enable: Bool, expected: VGuardScope?,
+                       protection: DeviceProtection, pin: String) async throws {
+        func permitted() -> Bool {
+            guard maximumIdle, protection === maximumDevice, enable != maximumRequested else { return false }
+            if !enable { return true } // PIN release must remain possible even after expiry.
+            return mayEnableMaximum(protection) && VGuardPhone.scope(self, protection) == expected
+        }
+        guard let id = live?.id, permitted() else { throw VxFailure.access }
+        try await protection.recheckMaximumPIN(pin)
+        guard !Task.isCancelled, var session = live, session.id == id,
+              permitted() else { throw VxFailure.changed }
+        session.maximumProtection = enable
+        try update(session)
+    }
+
+    func watchMaximum(_ expected: VGuardScope?, protection: DeviceProtection) async {
+        guard !Task.isCancelled, expected == maximumScope(protection) else { return }
+        guard let expected else {
+            maximumNetwork = nil
+            if maximumRequested && selected != nil { leave() }
+            return
+        }
+        let fresh = VGuardMaximum(grant: expected)
+        maximumNetwork = fresh
+        defer {
+            if maximumNetwork?.run == fresh.run {
+                maximumNetwork = nil
+                if maximumRequested && selected != nil { leave() }
+            }
+        }
+        await VGuardPhone.observe(scope: expected, model: self, protection: protection, routeOnly: true) { event in
+            guard var check = self.maximumNetwork, check.run == fresh.run,
+                  self.maximumScope(protection) == expected else { return false }
+            if case .route(let path, let proxy) = event {
+                let changed = check.update(path: path, proxy: proxy, time: ProcessInfo.processInfo.systemUptime,
+                                           run: fresh.run, scope: expected)
+                self.maximumNetwork = check
+                if self.selected != nil && (changed || !self.maximumReady) {
+                    self.leave()
+                    self.notice = "Connection changed. Maximum Protection closed this chat. Check the connection before reopening."
+                }
+            }
+            return true
+        }
+    }
+
+    func permits(_ action: VGuardMaximum.Action) -> Bool {
+        VGuardMaximum.allows(action, mode: maximumStatus, previouslyCompared: chat?.verified == true,
+                             trustedRoom: selected?.trusted == true, conflict: lockedOut)
+    }
+
+    // Check the live grant, latest path, proxy and exact saved comparison before
+    // opening, resuming or delivering, independently of the visible controls.
+    private func requireMaximum(_ room: VxMatrixRoom, _ state: VxConversation?) throws {
+        guard maximumRequested else { return }
+        let compared = state?.verified == true && state?.pair.owner == userID &&
+            state?.pair.peer == room.peer && state?.pair.room == room.id
+        let trusted = room.trusted && !room.invited && !blocked.contains(room.peer) &&
+            matrix.rooms.contains { $0.id == room.id && $0.peer == room.peer && $0.trusted && !$0.invited }
+        guard VGuardMaximum.allows(.text, mode: maximumStatus, previouslyCompared: compared,
+                                   trustedRoom: trusted, conflict: lockedOut),
+              VGuardPhone.directNow() else {
+            if selected != nil { leave() }
+            throw VxFailure.access
+        }
+    }
+
     func begin(_ email: String) async throws {
         guard live == nil, try store.read() == nil else { throw VxFailure.access }
         let token = scope
@@ -200,7 +310,11 @@ import Combine
             return try await VxHTTP.fetch(method,path,body)
         }
         let session = try current()
+        if path.hasPrefix(VxContactTarget.service) {
+            guard permits(.contactLookup), permits(.profileChange) else { throw VxFailure.access }
+        }
         if path.hasPrefix(VxHTTP.service+"erasure/replace-v1/") {
+            guard permits(.accountReplacement) else { throw VxFailure.access }
             guard method == "POST", ready, entitlementCurrent,
                   [VxHTTP.service+"erasure/replace-v1/request",VxHTTP.service+"erasure/replace-v1/confirm"].contains(path)
             else { throw VxFailure.access }
@@ -274,6 +388,7 @@ import Combine
     func tick(_ unlocked: Bool) async {
         clock = vxNow()
         accessChanged()
+        if maximumRequested && selected != nil && !maximumReady { leave() }
         if var c = chat, !pumping, !delivering, c.pendingExpired(clock) || c.receipts.contains(where:{ $0.expires <= clock }) {
             c.expire(clock)
             if let live {
@@ -350,6 +465,10 @@ import Combine
     func checkEpoch(_ epoch: UUID, _ account: VxSession) throws {
         guard epoch == selectedScope, !lockedOut, ready, selected != nil, !Task.isCancelled else { throw VxFailure.changed }
         if let link, !matrix.isOpen(pair:link) { throw VxFailure.changed }
+        if maximumRequested, let room = selected {
+            if let chat { try requireMaximum(room, chat) }
+            else { try requireMaximum(room, try savedRoom(room.id)) }
+        }
         _ = try current(account.id)
     }
     func leave() {
@@ -364,6 +483,7 @@ import Combine
     }
     func choose(_ room: VxMatrixRoom) async throws {
         guard ready, !pumping, !blocked.contains(room.peer), !room.invited else { throw VxFailure.access }
+        if maximumRequested { try requireMaximum(room, try savedRoom(room.id)) }
         leave()
         selected = room
         await sync()
@@ -383,6 +503,7 @@ import Combine
         chat = state
     }
     func confirm(_ reviewed: VxMatrixPair) async throws {
+        guard permits(.confirmContact) else { throw VxFailure.access }
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -413,6 +534,7 @@ import Combine
     }
 
     private func configureCalls(_ account: VxSession) {
+        guard !maximumRequested else { calls.reset(); return }
         let accountID = account.id
         calls.configure(userID:account.userID,connection:CallConnection(
             request:{ [weak self] method,path,body in
@@ -439,6 +561,7 @@ import Combine
             }))
     }
     func mediaTransport() throws -> (String,String,Data?,String) async throws -> Data {
+        guard permits(.attachment) else { throw VxFailure.access }
         let epoch = selectedScope, account = try current()
         guard let selectedPair = chat?.pair, chat?.verified == true, paused == nil,
               link?.roomID == selectedPair.room else { throw VxFailure.changed }
@@ -458,6 +581,7 @@ import Combine
 }
 extension VxMessenger {
     private func synchronize(_ account: VxSession, _ room: VxMatrixRoom, _ epoch: UUID) async throws {
+        if maximumRequested { try checkEpoch(epoch, account) }
         let target: VxMatrixPair
         // A recovery or connectivity change can close the SDK timeline while
         // the user is still viewing the room. Reattach before resuming mail.
@@ -484,7 +608,11 @@ extension VxMessenger {
                 guard saved.pair == checked else { throw VxFailure.changed }
                 if let note = saved.box.peerCheckpoint { try log.compare(note) }
                 state = saved
-            } else { state = try VxConversation(checked) }
+            } else {
+                guard permits(.newChat) else { throw VxFailure.access }
+                state = try VxConversation(checked)
+            }
+            try requireMaximum(room, state)
             state.expire(vxNow())
             try save(state,account:account)
             link = target
@@ -516,7 +644,7 @@ extension VxMessenger {
             }
             try save(candidate,account:account)
             state = candidate
-            if let invite, state.verified {
+            if !maximumRequested, let invite, state.verified {
                 _ = calls.offer(content:invite,roomID:room.id,sender:event.sender)
             }
         }
@@ -598,6 +726,7 @@ extension VxMessenger {
         try await deliver(text:text,timer:timer)
     }
     private func onceTransport() throws -> StudioTransport {
+        guard permits(.attachment) else { throw VxFailure.access }
         let epoch = selectedScope, account = try current()
         let media = try mediaTransport()
         return { [weak self] method,path,body,type in
@@ -615,6 +744,7 @@ extension VxMessenger {
         }
     }
     func openOnce(_ row: VxLine, roomID: String) async throws -> (bytes: Data, mime: String) {
+        guard permits(.attachment) else { throw VxFailure.access }
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -654,6 +784,7 @@ extension VxMessenger {
         }
     }
     func sendAttachment(_ output: StudioOutput, timer: Int64, once: Bool = false) async throws {
+        guard permits(.attachment) else { throw VxFailure.access }
         guard calls.stage == .idle, !output.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
         if output.mimeType == "text/plain" {
             guard !once, timer == 0, output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
@@ -665,8 +796,12 @@ extension VxMessenger {
         state.discardPending()
         try save(state,account:current())
     }
-    func retryDelivery() async throws { try await deliver() }
+    func retryDelivery() async throws {
+        guard permits(.retry) else { throw VxFailure.access }
+        try await deliver()
+    }
     private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false, once: Bool = false) async throws {
+        guard !maximumRequested || (permits(.text) && text != nil && media == nil && !once && !courier) else { throw VxFailure.access }
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -729,6 +864,7 @@ extension VxMessenger {
         }
     }
     private func sendCall(_ room: String, _ content: Data) async throws {
+        guard permits(.call) else { throw VxFailure.access }
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
