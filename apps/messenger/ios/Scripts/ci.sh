@@ -29,13 +29,35 @@ if [[ "$phase" == peers || "$phase" == test ]]; then
     export PATH="$JAVA_HOME/bin:$PATH"
     java -version
 fi
+# Disposable test credentials never enter project, build or release assets.
+unset MESSENGER_LOCAL_TURN_FIXTURE
+relay_dir=
 pids=()
 cleanup() {
-    if [[ "${#pids[@]}" -eq 0 ]]; then return; fi
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    if [[ "${#pids[@]}" -gt 0 ]]; then
+        for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+        for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    fi
+    if [[ -n "$relay_dir" ]]; then
+        rm -f "$relay_dir/peer.json"
+        rmdir "$relay_dir" || true
+    fi
 }
 trap cleanup EXIT
+local_relay() {
+    relay_dir=$(mktemp -d "${TMPDIR:-/tmp}/vellivex-rtc.XXXXXXXX")
+    export MESSENGER_LOCAL_TURN_FIXTURE="$relay_dir/peer.json"
+    ./build/turn-peer >build/turn.log 2>&1 &
+    local pid=$!
+    pids+=("$pid")
+    for retry in {1..20}; do
+        if grep -q '^READY' build/turn.log && [[ -s "$MESSENGER_LOCAL_TURN_FIXTURE" ]]; then return 0; fi
+        if ! kill -0 "$pid" 2>/dev/null; then break; fi
+        sleep 1
+    done
+    echo "The local-only media relay did not start." >&2
+    return 1
+}
 prepare_matrix() {
     local py
     py=$(command -v python3.12 || true)
@@ -51,6 +73,14 @@ prepare_matrix() {
 }
 if [[ "$phase" == peers ]]; then
     result=0
+    (
+        cd Scripts/TurnFixture
+        go mod download
+        go mod verify
+        go build -mod=readonly -buildvcs=false -trimpath -p 2 -o ../../build/turn-peer .
+    ) >build/relay-build.log 2>&1 &
+    relay_build=$!
+    pids+=("$relay_build")
     prepare_matrix >build/synapse-install.log 2>&1 &
     installer=$!
     pids+=("$installer")
@@ -63,6 +93,7 @@ if [[ "$phase" == peers ]]; then
     ) >build/playwright.log 2>&1 &
     npm_pid=$!
     pids+=("$npm_pid")
+    wait "$relay_build" || { tail -12 build/relay-build.log | cut -c1-250; result=1; }
     wait "$interop" || result=1
     grep -E 'UnsupportedClassVersion|Exception in thread|Java [0-9]+ required|UnsatisfiedLinkError|^PASS |^Verifying ' build/interop.log | cut -c1-280 || true
     tail -22 build/interop.log | cut -c1-350
@@ -73,6 +104,8 @@ if [[ "$phase" == peers ]]; then
     pids=()
     if [[ -n "${CI:-}" ]]; then
         test -d ../../../node_modules/playwright || exit 1
+        node Scripts/call_media_peer.mjs --self-test || result=1
+        local_relay
         node Scripts/call_media_peer.mjs --self-test || result=1
     fi
     exit "$result"
@@ -140,6 +173,7 @@ if [[ "$phase" == build ]]; then
     python3 Scripts/verify_product.py "$product" iPhoneSimulator
     exit 0
 fi
+local_relay
 python3 Scripts/interop.py serve >build/loopback.log 2>&1 &
 pids+=("$!")
 node Scripts/call_media_peer.mjs >build/media-peer.log 2>&1 &
@@ -147,8 +181,8 @@ pids+=("$!")
 build/fixture-venv/bin/python -IB Scripts/matrix_fixture.py >build/fixture.log 2>&1 &
 pids+=("$!")
 # Keep browser media and Synapse off the host during simulator startup.
-logs=(build/loopback.log build/media-peer.log build/fixture.log)
-for index in 0 1 2; do
+logs=(build/turn.log build/loopback.log build/media-peer.log build/fixture.log)
+for index in 0 1 2 3; do
     log=${logs[$index]}
     for i in {1..160}; do
         if grep -q '^READY' "$log"; then break; fi

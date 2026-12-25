@@ -152,6 +152,13 @@ final class StudioOnceTests: XCTestCase {
         XCTAssertThrowsError(try reopened.contains(room:"",event:id))
         try FileManager.default.removeItem(at:store.directory)
         XCTAssertThrowsError(try reopened.contains(room:room,event:id))
+        XCTAssertThrowsError(try reopened.consume(room:room,event:id))
+        let unrelated = try receipts()
+        try FileManager.default.createSymbolicLink(at:store.directory,withDestinationURL:unrelated.directory)
+        defer { try? FileManager.default.removeItem(at:store.directory) }
+        XCTAssertThrowsError(try reopened.contains(room:room,event:id))
+        XCTAssertThrowsError(try reopened.consume(room:room,event:id))
+        XCTAssertFalse(try unrelated.contains(room:room,event:id))
     }
 
     @MainActor func testAndroidRecipientClaimAndNoSecondOpen() async throws {

@@ -8,7 +8,7 @@ import {readFile,mkdtemp,writeFile,rm} from 'node:fs/promises';
 import {execFileSync,spawn} from 'node:child_process';
 import {connect} from 'node:net';
 import {tmpdir} from 'node:os';
-import {delimiter,join} from 'node:path';
+import {delimiter,join,isAbsolute} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:net';
 import {createInterface} from 'node:readline';
@@ -64,6 +64,31 @@ function codec(android) {
     seal:signals=>processMessages('seal',signals),close:()=>proc.stdin.end()};
 }
 
+// A simulator without host-candidate mDNS needs a real local ICE route.
+// Only accept the two distinct, short-lived credentials from the disposable
+// loopback fixture. Never log its contents or silently fall back to direct.
+async function localRelays() {
+  const path=process.env.MESSENGER_LOCAL_TURN_FIXTURE;
+  if (path===undefined) return [null,null];
+  try {
+    if (!isAbsolute(path)) throw Error();
+    const pair=JSON.parse(await readFile(path,'utf8'));
+    if (!Array.isArray(pair) || pair.length!==2) throw Error();
+    const clean=pair.map(({urls,username,credential})=>{
+      if (!Array.isArray(urls) || urls.length!==1 || typeof urls[0]!=='string') throw Error();
+      const match=/^turn:127\.0\.0\.1:([1-9]\d{0,4})\?transport=udp$/.exec(urls[0]);
+      if (!match || Number(match[1])>65535 || typeof username!=='string' ||
+          !/^\d{10}:[\da-f]{16}$/.test(username) || Number(username.split(':')[0])<=Date.now()/1000 ||
+          typeof credential!=='string' || !/^[A-Za-z0-9+/]{27}=$/.test(credential)) throw Error();
+      return {urls,username,credential};
+    });
+    if (clean[0].urls[0]!==clean[1].urls[0] || clean[0].username===clean[1].username) throw Error();
+    return clean;
+  } catch {
+    throw Error('Invalid disposable loopback TURN fixture');
+  }
+}
+const [androidRelay,iosRelay]=await localRelays();
 const browser = await launch();
 
 async function peer(socket) {
@@ -72,7 +97,7 @@ async function peer(socket) {
   const context = await browser.newContext({serviceWorkers:'block',permissions:['camera','microphone']});
   let android;
   // Both script and index responses come from verified files in memory.
-  // No remote resources, STUN, TURN or account credentials enter the page.
+  // No external ICE services, remote resources or real account credentials.
   try {
     await context.route('**/*',async route => {
       const url = new URL(route.request().url());
@@ -88,8 +113,11 @@ async function peer(socket) {
         ready(){ window.sample.ready=true; },
         send(value){ window.sample.signals.push(value); },
         status(value){ window.sample.status=value; },
-        failure(){ window.sample.failed=true; },
-        cameraUnavailable(){ window.sample.failed=true; },
+        failure(reason){
+          const known=['network','route','protection','voice','media','negotiation'];
+          window.sample.failed=known.includes(reason)?reason:'other';
+        },
+        cameraUnavailable(){ window.sample.failed='cameraOff'; },
         canCaptureCamera(){ return true; },
         playbackPaused(){}, callActivity(){}, voiceChanged(){}, toggleVideoControls(){}
       };
@@ -107,10 +135,11 @@ async function peer(socket) {
         assert.ok(Array.isArray(keys) && keys.length===2 &&
           keys.every(k=>typeof k==='string' && /^[\w-]{43}$/.test(k)));
         started=true;
-        await page.evaluate(({caller,video,keys})=> {
-          window.callStart(caller,video,false,null,false,video,false,false,false,keys,'Original',false);
-        },{caller:message.caller,video:message.video,keys});
-        socket.write(JSON.stringify({ok:true,invite:message.caller?invite:undefined})+'\n');
+        await page.evaluate(({caller,video,keys,relay})=> {
+          if (!window.vxSetRoute(relay)) throw Error();
+          window.callStart(caller,video,false,relay,!!relay,video,false,false,false,keys,'Original',false);
+        },{caller:message.caller,video:message.video,keys,relay:androidRelay});
+        socket.write(JSON.stringify({ok:true,invite:message.caller?invite:undefined,relay:iosRelay??undefined})+'\n');
       } else if (message.op==='exchange') {
         assert.ok(started && Array.isArray(message.signals) && message.signals.length<=3);
         const packets = (await android.open(message.signals)).map(text=>{
@@ -122,9 +151,10 @@ async function peer(socket) {
         const state = await page.evaluate(async events=>{
           for (const packet of events) window.callReceive(packet);
           const received = await window.vxSample();
-          return {ok:!window.sample.failed,signals:window.sample.signals.splice(0),
+          return {ok:!window.sample.failed,reason:window.sample.failed||undefined,signals:window.sample.signals.splice(0),
             connected:window.sample.status==='connected',...received};
         },packets);
+        if (!state.ok) console.error('Android media stopped. '+state.reason);
         state.signals=await android.seal(state.signals);
         socket.write(JSON.stringify(state)+'\n');
       } else if (started && message.op==='finish') {
@@ -258,10 +288,11 @@ async function checkMedia() {
         const outbound = caller ? await swift.start({caller,video}) : null;
         const response = await invoke({op:'start',caller:!caller,video,invite:outbound?.invite});
         const {keys} = outbound ?? await swift.start({caller,video,invite:response.invite});
-        await call.evaluate(({caller,video,keys,receiveOnly})=>{
+        await call.evaluate(({caller,video,keys,receiveOnly,relay})=>{
+          if (!window.vxSetRoute(relay)) throw Error();
           const camera=video && !receiveOnly;
-          window.callStart(caller,video,false,null,false,camera,receiveOnly,false,false,keys,video?'Lower':'Original',camera);
-        },{caller,video,keys,receiveOnly});
+          window.callStart(caller,video,false,relay,!!relay,camera,receiveOnly,false,false,keys,video?'Lower':'Original',camera);
+        },{caller,video,keys,receiveOnly,relay:response.relay??null});
         let signals=[], stable=0, challenged=false, switching=false;
         let before={local:0,remote:0,picture:0,sent:0};
         const deadline=Date.now()+55_000;

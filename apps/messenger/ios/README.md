@@ -4,7 +4,7 @@ This source build tests one-to-one messaging, foreground calls and Hardened tool
 
 ## Build on a Mac
 
-Use Xcode 26 with an installed iPhone Simulator runtime, command-line tools, Python 3, Node.js 22.2 or newer and Git. From the repository root run the following commands.
+Use Xcode 26 with an installed iPhone Simulator runtime, command-line tools, Python 3, Node.js 22.2 or newer and Git. The full test suite also uses Java 21 and Go 1.24 or newer. Go builds a disposable relay restricted to the local machine. It is excluded from the app. From the repository root run the following commands.
 
 ```sh
 python3 apps/messenger/ios/Scripts/prepare.py

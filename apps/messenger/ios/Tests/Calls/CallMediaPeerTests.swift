@@ -9,6 +9,15 @@ import XCTest
 
 // Xcode test target only. The app never requests permission for a synthetic
 // stream. The dedicated peer accepts generated tracks on loopback only.
+private struct PeerMediaStopped: Error {
+    let reason: String
+    init(_ value: Any?) {
+        let code = value as? String ?? ""
+        let known = ["network","route","protection","voice","media","negotiation","background","preview","cameraOff"]
+        reason = known.contains(code) ? code : "other"
+    }
+}
+
 private final class CallFixtureSocket: @unchecked Sendable {
     // The descriptor is immutable and only the serial queue reads and writes.
     // A slow JVM startup must not stall UIKit or WebKit's message handlers.
@@ -49,8 +58,8 @@ private final class CallFixtureSocket: @unchecked Sendable {
             }
         }
         try Task.checkCancellation()
-        guard let reply = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-              reply["ok"] as? Bool == true else { throw CallFailure.media }
+        guard let reply = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw CallFailure.media }
+        guard reply["ok"] as? Bool == true else { throw PeerMediaStopped(reply["reason"]) }
         return reply
     }
 
@@ -83,16 +92,54 @@ final class CallMediaPeerTests: XCTestCase {
       'use strict';
       const NativePeer = window.RTCPeerConnection;
       const contexts = [], timers = [], tracks = [], nodes = [];
-      let peer;
+      let peer, route, final;
+      // One immutable choice per page. Allow no public TURN or STUN endpoint.
+      window.vxSetRoute = relay => {
+        if (route!==undefined || peer) return false;
+        if (relay===null) { route=null; return true; }
+        if (!Array.isArray(relay?.urls) || relay.urls.length!==1 || typeof relay.urls[0]!=='string') return false;
+        const match=/^turn:127\.0\.0\.1:([1-9]\d{0,4})\?transport=udp$/.exec(relay.urls[0]);
+        if (!match || Number(match[1])>65535 || typeof relay.username!=='string' || !relay.username ||
+            typeof relay.credential!=='string' || !relay.credential) return false;
+        route=relay.urls[0];
+        return true;
+      };
+      function checkRoute(config) {
+        const servers=config.iceServers;
+        if (route===undefined || !Array.isArray(servers) ||
+            config.iceTransportPolicy!==(route?'relay':'all') || servers.length!==(route?1:0)) throw Error();
+        if (route && (!Array.isArray(servers[0].urls) || servers[0].urls.length!==1 ||
+            servers[0].urls[0]!==route || servers[0].url!==undefined)) throw Error();
+      }
+      // Snapshot milestones before callStop closes the peer. Never return
+      // descriptions, browser messages, TURN credentials or ICE addresses.
+      let candidate=false, iceError=false, paired=false, remoteAudio=false;
+      window.vxDiagnostic = () => final ?? [
+        !!route, tracks.some(t=>t.kind==='audio'), contexts.some(c=>c.state==='running'), !!peer,
+        !!peer?.getTransceivers().some(t=>t.sender.transform),
+        !!peer?.getTransceivers().some(t=>t.receiver.transform),
+        !!peer?.localDescription, candidate, iceError, !!peer?.remoteDescription, paired, remoteAudio
+      ];
       window.RTCPeerConnection = class extends NativePeer {
         constructor(config) {
-          if (!Array.isArray(config.iceServers) || config.iceServers.length || config.iceTransportPolicy !== 'all') throw Error();
+          checkRoute(config);
           super(config);
           peer = this;
+          final=undefined;
+          this.addEventListener('icecandidate',e=>{if (e.candidate?.candidate) candidate=true;});
+          this.addEventListener('icecandidateerror',()=>{iceError=true;});
+          this.addEventListener('iceconnectionstatechange',()=>{
+            if (['connected','completed'].includes(this.iceConnectionState)) paired=true;
+          });
+          this.addEventListener('track',e=>{if (e.track.kind==='audio') remoteAudio=true;});
         }
         setConfiguration(config) {
-          if (config.iceServers?.length) throw Error();
+          checkRoute(config);
           super.setConfiguration(config);
+        }
+        close() {
+          try { final=window.vxDiagnostic(); } catch {}
+          super.close();
         }
       };
       Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async request => {
@@ -211,6 +258,13 @@ final class CallMediaPeerTests: XCTestCase {
         return state + " missing=" + (missing.isEmpty ? "none" : missing.joined(separator: ","))
     }
 
+    @MainActor private func diagnostics(_ browser: CallBrowser) async -> String {
+        let names = ["turn","mic","running","pc","sender","receiver","local","ice","iceError","remote","paired","speaker"]
+        guard let flags = (try? await browser.view.evaluateJavaScript("window.vxDiagnostic()")) as? [Bool],
+              flags.count == names.count else { return "probe=unavailable" }
+        return names.indices.map { names[$0] + (flags[$0] ? "=1" : "=0") }.joined(separator:" ")
+    }
+
     @MainActor private func hostWindow() async throws -> UIWindow {
         for _ in 0..<300 {
             if UIApplication.shared.applicationState == .active,
@@ -223,12 +277,13 @@ final class CallMediaPeerTests: XCTestCase {
 
     @MainActor private func exchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool = false) async throws {
         let window = try await hostWindow()
-        var pending = [String](), failed = false, status = "waiting"
+        var pending = [String](), failure: String?, status = "waiting"
         let browser = try CallBrowser(microphone: false, camera: false, authorized: { true }) { kind, value in
             switch kind {
             case "send":
-                if let message = value as? String { pending.append(message) } else { failed = true }
-            case "failure", "cameraOff": failed = true
+                if let message = value as? String { pending.append(message) } else { failure = "signal" }
+            case "cameraOff": failure = "cameraOff"
+            case "failure": failure = PeerMediaStopped(value).reason
             case "status": status = value as? String ?? ""
             default: break
             }
@@ -255,12 +310,13 @@ final class CallMediaPeerTests: XCTestCase {
         // The in-process Swift endpoint sends and receives sealed SDP only.
         let room = "!test:example.test", android = "@android:example.test", ios = "@iphone:example.test"
         let invite: CallInvitation
+        let response: [String: Any]
         if iPhoneCaller {
             invite = try CallInvitation.make(roomID: room, caller: ios, callee: android, video: video)
             let content = String(decoding: try invite.content(), as: UTF8.self)
-            _ = try await peer.request(["op":"start", "caller":false, "video":video, "invite":content])
+            response = try await peer.request(["op":"start", "caller":false, "video":video, "invite":content])
         } else {
-            let response = try await peer.request(["op":"start", "caller":true, "video":video])
+            response = try await peer.request(["op":"start", "caller":true, "video":video])
             let content = try XCTUnwrap(response["invite"] as? String)
             invite = try CallInvitation.parse(content: Data(content.utf8), roomID: room, sender: android, userID: ios)
         }
@@ -269,16 +325,31 @@ final class CallMediaPeerTests: XCTestCase {
         defer { cipher.close() }
         let camera = video && !receiveOnly
         var sequence = 0, challenged = false
-        try await browser.apply(.start, [iPhoneCaller,video,false,NSNull(),false,camera,receiveOnly,false,false,
+        let relay: Any = response["relay"] ?? NSNull()
+        let allowed = try await browser.view.callAsyncJavaScript("return window.vxSetRoute(relay)",
+            arguments:["relay":relay], in:nil, contentWorld:.page)
+        guard allowed as? Bool == true else { XCTFail("Invalid local media fixture"); return }
+        try await browser.apply(.start, [iPhoneCaller,video,false,relay,response["relay"] != nil,camera,receiveOnly,false,false,
             try invite.mediaKeys(for:ios), video ? "Lower" : "Original",camera])
         let deadline = ContinuousClock.now.advanced(by:.seconds(55))
         var stable = 0
         var previousLocal = 0, previousRemote = 0, previousPicture = 0, previousSent = 0
         while .now < deadline {
-            if failed { XCTFail("Protected iPhone media stopped"); return }
+            if let failure {
+                let summary = await diagnostics(browser)
+                XCTFail("Protected iPhone media stopped. \(failure) received=\(sequence) \(summary)")
+                return
+            }
             let outgoing = try pending.map { try cipher.seal($0) }
             pending.removeAll()
-            let result = try await peer.request(["op":"exchange","signals":outgoing])
+            let result: [String: Any]
+            do {
+                result = try await peer.request(["op":"exchange","signals":outgoing])
+            } catch let stop as PeerMediaStopped {
+                let summary = await diagnostics(browser)
+                XCTFail("Android peer stopped. \(stop.reason) received=\(sequence) \(summary)")
+                return
+            }
             guard let incoming = result["signals"] as? [String] else { throw CallFailure.signal }
             for encrypted in incoming {
                 sequence += 1
@@ -325,7 +396,8 @@ final class CallMediaPeerTests: XCTestCase {
             } else { stable = 0 }
             try await Task.sleep(for:.milliseconds(220))
         }
-        XCTFail("No stable, bidirectional decoded \(video ? "audio and video" : "audio") before timeout")
+        let summary = await diagnostics(browser)
+        XCTFail("No stable, bidirectional decoded \(video ? "audio and video" : "audio") before timeout. \(summary)")
     }
 }
 #endif
