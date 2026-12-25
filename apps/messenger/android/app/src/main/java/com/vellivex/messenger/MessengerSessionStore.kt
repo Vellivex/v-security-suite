@@ -206,6 +206,41 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         check(value.sameSettings(loadInboxMarks(storeId)))
     }
 
+    fun worldState(storeId: String): WorldState =
+        readRecord(storeId, "world", WorldState::decode) ?: WorldState()
+
+    fun saveWorld(storeId: String, state: WorldState) {
+        check(File(directory, storeId).isDirectory)
+        writeRecord(storeId, "world", state.encode())
+        check(worldState(storeId) == state)
+    }
+
+    fun lifeModules(storeId: String): LifeOptions =
+        readRecord(storeId, "life") { LifeOptions.decode(it) } ?: LifeOptions()
+
+    fun saveLife(storeId: String, options: LifeOptions) {
+        check(File(directory, storeId).isDirectory)
+        writeRecord(storeId, "life", options.encode())
+        check(lifeModules(storeId) == options)
+    }
+
+    internal fun loadOffice(storeId: String): OfficeBook =
+        readRecord(storeId, "office") { OfficeBook.decode(it) } ?: OfficeBook()
+
+    internal fun saveOffice(storeId: String, book: OfficeBook) {
+        check(File(directory, storeId).isDirectory)
+        writeRecord(storeId, "office", book.encode())
+        check(loadOffice(storeId) == book)
+    }
+
+    fun loadDay(storeId: String): DayBook =
+        readRecord(storeId, "my-day") { DayBook.decode(it) } ?: DayBook()
+
+    fun saveDay(storeId: String, value: DayBook) {
+        writeRecord(storeId, "my-day", value.encode())
+        check(loadDay(storeId) == value)
+    }
+
     fun loadInbox(storeId: String): PersonalInbox =
         readRecord(storeId, "inbox45") { PersonalInbox.parse(it) } ?: PersonalInbox()
 
@@ -327,6 +362,11 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
     fun clear() {
         synchronized(automaticReceiptLock) {
             SealedArchive.revoke(namespace)
+            if (namespace == "default") {
+                runCatching { dismissDayNotifications(app) }
+                runCatching { retireOfficeAlerts(app) }
+                runCatching { retireWorldAlerts(app) }
+            }
             record.delete()
             keyStore.deleteEntry(keyAlias)
             check(!directory.exists() || directory.deleteRecursively())

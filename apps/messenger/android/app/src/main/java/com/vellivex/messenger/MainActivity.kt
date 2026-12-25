@@ -280,6 +280,9 @@ class MainActivity : FragmentActivity() {
         notifications?.cancel(MessengerBackgroundSyncService.INCOMING_MESSAGE_NOTIFICATION_ID)
         notifications?.cancel(MessengerCallNotifications.ID)
         notifications?.cancel(MessengerGroupCallNotifications.ID)
+        dismissDayNotifications(this)
+        dismissOfficeNotifications(this)
+        dismissWorldNotifications(this)
         runCatching { MessengerPrivateClipboard.clearOwned(this) }
     }
 
@@ -963,7 +966,7 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         if (signOut) AlertDialog(onDismissRequest = { signOut = false },
             title = { Text("Sign out of this phone?") },
             text = { Text(if (canUseMessages)
-                "Signing out removes the session and keys from this phone. Keep your saved recovery key. $RECOVERED_HISTORY_NOTE To update Messenger, stay signed in and install the update over this app to keep these keys."
+                "Signing out removes My Day, its reminders, the session and keys from this phone. Keep your saved recovery key. $RECOVERED_HISTORY_NOTE To update Messenger, stay signed in and install the update over this app to keep these keys."
                 else "Signing out removes the session and encryption keys from this phone. Set up recovery first if you still have access to your keys here, and keep the saved key. $RECOVERED_HISTORY_NOTE") },
             confirmButton = { TextButton(onClick = {
                 textDrafts?.clear()
@@ -1269,6 +1272,22 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     if (showInboxPrivacy && inbox != null && inbox.owner == state.userId) {
         InboxPrivacyDialog(inbox) { showInboxPrivacy = false }
     }
+    var showLife by remember(inbox, searchSession, state.userId, state.verification) { mutableStateOf(false) }
+    var showMyDay by remember(inbox, searchSession, state.userId, state.verification) { mutableStateOf(false) }
+    val canOpenMyDay = inbox != null && inbox.owner == state.userId && state.recovery == MessengerRecovery.Ready &&
+        state.verification == null
+    if (showLife && canOpenMyDay && inbox != null) {
+        MessengerLife(inbox, state, open) { showLife = false }
+    }
+    var memories by remember(inbox, state.userId) { mutableStateOf(false) }
+    if (canOpenMyDay && inbox != null) DayMemoryReturn(inbox) {
+        showLife = false
+        memories = true
+        showMyDay = true
+    }
+    if (showMyDay && canOpenMyDay && inbox != null)
+        MyDayDialog(inbox, state, open, close = { showMyDay = false; memories = false },
+            section = if (memories) DaySection.Memories else DaySection.All)
     var accountTimerOpen by remember(state.userId) { mutableStateOf(false) }
     if (accountTimerOpen && inbox != null && inbox.owner == state.userId) {
         AccountTextTimerDialog(inbox.repository, inbox.owner) { accountTimerOpen = false }
@@ -1382,6 +1401,13 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                         options = false
                         selection.ids = emptySet()
                     })
+                    if (canOpenMyDay) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Vellivex Life") },
+                        leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxBlue) },
+                        onClick = { options = false; showLife = true })
+                    if (canOpenMyDay) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("My Day") }, onClick = {
+                        options = false
+                        showMyDay = true
+                    })
                     if (inbox != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Note to Self") },
                         leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = {
                         options = false
@@ -1424,6 +1450,8 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
                 }
             }
         }
+        if (canOpenMyDay && !selection.active && search == null && !short)
+            LifeLauncher(open = { showLife = true }, day = { showMyDay = true })
         if (inbox != null && !selection.active && search == null) RestoredInboxStatus(inbox)
         if (inbox?.previewWritePending == true && inbox.failure)
             Text("Previews hidden for now. Could not save this setting.", color = VxCoral,
@@ -1564,6 +1592,11 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val draft = editor.text
     var showFormatting by remember(editor) { mutableStateOf(false) }
     var showSchedule by remember(editor) { mutableStateOf(false) }
+    var hideGameActions by rememberGamesHidden()
+    var planMessage by remember(editor, state.userId, state.verification) { mutableStateOf<String?>(null) }
+    var together by remember(editor, room?.members, room?.contactKeyChanged, state.verification?.userId) {
+        mutableStateOf<TogetherSession?>(null)
+    }
     var showPoll by remember(state.selectedRoomId) { mutableStateOf(false) }
     var showMembers by remember(state.selectedRoomId) { mutableStateOf(false) }
     var confirmExit by remember(state.selectedRoomId, state.selectedRoom?.membership) { mutableStateOf<MessengerMembership?>(null) }
@@ -1710,7 +1743,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val localReader = rememberLocalTextReader(state)
     var readingAttempt by remember(account, roomId) { mutableIntStateOf(0) }
     val activity = chatActivityStatus(activityRepository, state, list, sharing ?: ChatSharing(),
-        !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
+        together == null && !localReader.active && jump == null && LocalChatArchive.current?.opening == null && LocalChatArchive.current?.requestedChat == null &&
             LocalChatArchive.current?.unlocked?.pending == null && !showContactCode && !showSealed && !showSealedStatus && locationAudience == null && !privacyOpen && !showPoll && !options && !searching && !showMembers && !muteSettings && !showTimer && !showDefaultTimer && !showIncomingTimer && !showSharedTimer &&
             !coloursOpen && !shareProfile && !privateContact && safetyTarget == null && !showPins && !showSchedule && !showFormatting && confirmExit == null && editId == null && forwardId == null && media?.openedId == null, lastEditAt, readingAttempt)
     val archiveAccess = LocalChatArchive.current
@@ -1762,6 +1795,90 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         if (privateContact && room.canUsePrivateContact()) PrivateContactDialog(inbox, room) { privateContact = false }
         if (coloursOpen) ChatColours(inbox, room.id) { coloursOpen = false }
         if (shareProfile && room.peerId != null && state.canSend) ShareProfileDialog(inbox, room) { shareProfile = false }
+    }
+    val canUseTogether = state.canSend && account != null && room != null && !room.selfNotes &&
+        !room.contactKeyChanged && state.verification == null && !localReader.active &&
+        media?.openedId == null && media?.shares?.routed == null && packageDraft == null &&
+        sharedPage == null && replyTo == null && messengerTransferName(draft) == null
+    val covered = LocalHoldToRead.current
+    val activityMessages = if (covered) emptyList() else state.messages
+    val threads = remember(canUseTogether, activityMessages) {
+        if (canUseTogether) togetherThreads(activityMessages) else emptyList()
+    }
+    val sharedDays = remember(canUseTogether, activityMessages) {
+        if (canUseTogether) sharedDays(activityMessages) else emptyList()
+    }
+    fun startTogether(thread: TogetherThread? = null, day: SharedDay? = null, arcadeKey: String? = null,
+                      route: TogetherPage? = null) {
+        if (canUseTogether && !state.busy && editor.text == draft)
+            together = TogetherSession(editor.revision, draft).also {
+                if (thread != null) it.open(thread)
+                if (day != null) it.openDay(day)
+                if (arcadeKey != null && !hideGameActions && !covered) {
+                    it.arcadeKey = arcadeKey
+                    it.page = TogetherPage.Arcade
+                } else if (route != null && (route != TogetherPage.Arcade || !hideGameActions)) it.page = route
+            }
+    }
+    val lifeRoute = inbox?.lifeRoute
+    LaunchedEffect(lifeRoute, editor, state.busy, canUseTogether) {
+        if (inbox != null && lifeRoute != null && !state.busy) {
+            if (lifeRoute.room != roomId || lifeRoute.store != inbox.repository.historyStoreId(inbox.owner) ||
+                android.os.SystemClock.elapsedRealtime() > lifeRoute.until) inbox.lifeRoute = null
+            else if (canUseTogether) {
+                inbox.lifeRoute = null
+                startTogether(route = lifeRoute.page)
+            }
+        }
+    }
+    val sourceForDay = if (inbox == null || covered || !canUseTogether || planMessage == null) null
+        else activityMessages.firstOrNull { it.id == planMessage && it.canBecomeDayItem() }
+    if (sourceForDay != null && inbox != null)
+        key(sourceForDay.id, sourceForDay.text) { MessageToDay(inbox, state, sourceForDay) { planMessage = null } }
+    else if (planMessage != null) SideEffect { planMessage = null }
+    val dayRoute = inbox?.dayRoute
+    LaunchedEffect(dayRoute, editor, state.busy) {
+        if (inbox != null && dayRoute != null && !state.busy) {
+            inbox.dayRoute = null
+            if (dayRoute.room == roomId && dayRoute.store == inbox.repository.historyStoreId(inbox.owner) &&
+                android.os.SystemClock.elapsedRealtime() <= dayRoute.until && canUseTogether) {
+                together = TogetherSession(editor.revision, draft).apply {
+                    dayPick = dayRoute.id
+                    page = TogetherPage.MyDay
+                }
+            }
+        }
+    }
+    if (!canUseTogether && together != null) SideEffect { together = null }
+    if (canUseTogether) together?.let { active ->
+        val ready = editor.revision === active.revision && editor.text == active.original &&
+            !state.busy && media?.transferring != true && effectiveTimer != null && session == drafts?.generation
+        TogetherDialog(active, threads, activityMessages, ready, effectiveTimer?.duration != null,
+            days = sharedDays, destination = room?.title.orEmpty(),
+            earlier = if (account != null && room?.inboxReadable(account, state.verification?.userId) == true)
+                actions?.earlierSearch else null, busy = state.busy,
+            showGames = !hideGameActions, toggleGames = { hideGameActions = !hideGameActions },
+            mute = if (room != null) ({ together = null; muteSettings = true }) else null,
+            privacy = if (activityRepository != null && sharing != null) ({ together = null; privacyOpen = true }) else null,
+            close = { together = null }, jump = { event ->
+                val position = state.messages.indexOfFirst { it.id == event && it.togetherVisible() }
+                together = null
+                if (position >= 0) {
+                    searchAnchor = event to latestMessage?.id
+                    goToPinnedMessage(position)
+                }
+            }, place = { text ->
+                if (ready && active === together && active.revision === editor.revision && editor.text == active.original &&
+                    session == drafts?.generation && (active.replaces || editor.text.isEmpty()) &&
+                    text.isNotBlank() && text.encodeToByteArray().size <= 4096 && messengerTransferName(text) == null &&
+                    (arcadePost(text) == null || (!hideGameActions &&
+                        arcadeReviewIssue(text, activityMessages.filter { it.togetherVisible() }) == null)) &&
+                    (effectiveTimer?.duration == null || !isLifeActivity(text))) {
+                    editor.text = text
+                    lastEditAt = 0L
+                    together = null
+                }
+            })
     }
     val pattern = if (inbox?.value?.wallpapers?.get(roomId) == null) Modifier.conversationBackdrop() else Modifier
     val display = androidx.compose.ui.platform.LocalConfiguration.current
@@ -1842,6 +1959,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 IconButton(onClick = { options = true }) { Icon(Icons.Outlined.MoreVert, "Conversation options") }
                 DropdownMenu(expanded = options, onDismissRequest = { options = false },
                     shape = RoundedCornerShape(20.dp), containerColor = VxRaised) {
+                    if (canUseTogether) DropdownMenuItem(colors = vxMenuItemColors(),
+                        text = { Text("Together · play & plan") },
+                        leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) },
+                        enabled = !state.busy, onClick = { options = false; startTogether() })
                     if (actions != null) {
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
                             leadingIcon = { Icon(Icons.Outlined.Star, null, tint = Accent) },
@@ -2085,6 +2206,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 }
                             }
                             val attachment = msg.attachment
+                            val dayCard = if (canUseTogether && !searching && "\nVP1 " in msg.text && msg.togetherVisible())
+                                sharedDays.firstOrNull { msg.id in it.events } else null
+                            val activityCard = if (canUseTogether && !searching && "\nVX1 " in msg.text &&
+                                msg.togetherVisible()) threads.firstOrNull { it.contains(msg.id) } else null
                             val transfer = remember(msg.text, attachment) { if (attachment == null) messengerTransferName(msg.text) else null }
                             if (msg.waitingForRead) {
                                 WaitingTimedText(msg.id, readingAttempt, group = room?.isGroup == true) { readingAttempt++ }
@@ -2121,6 +2246,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                             } else if (transfer != null) {
                                 Text(if (LocalHoldToRead.current) "Private package" else transfer, fontWeight = FontWeight.SemiBold)
                                 TextButton(onClick = { openPackage(msg.text) }) { Text("Open in Hardened tools") }
+                            } else if (!covered && !hideGameActions && canUseTogether && !searching &&
+                                msg.togetherVisible() && "\nVA1 " in msg.text && arcadePost(msg.text) != null) {
+                                StyledChatText(msg.text.substringBeforeLast("\nVA1 "), formatted = false)
+                                TextButton(onClick = { startTogether(arcadeKey = arcadePost(msg.text)?.key) }) { Text("Open game room") }
+                            } else if (dayCard != null) {
+                                DayBubble(dayCard, msg.text) { startTogether(day = dayCard) }
+                            } else if (activityCard != null && !(hideGameActions && activityCard.card.kind.game)) {
+                                TogetherBubble(activityCard, msg.text) { startTogether(activityCard) }
                             } else StyledChatText(msg.text)
                             if (attachment == null && transfer == null && msg.location == null && msg.poll == null &&
                                 !LocalHoldToRead.current && !msg.callRecord && msg.expiresAt == null && !msg.text.contains("||")) MessengerSiteCard(msg.text, msg.sitePreview)
@@ -2157,6 +2290,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                                 val safety = activityRepository != null && !state.busy &&
                                     msg.delivery in setOf(MessengerDelivery.Received, MessengerDelivery.Sent)
                                 if (canAct || safety) MessageActionsMenu(msg, reply = beginReply,
+                                    plan = if (inbox != null && !covered && canUseTogether && msg.canBecomeDayItem())
+                                        ({ planMessage = msg.id }) else null,
                                     active = canAct, safety = if (safety) ({ safetyTarget = SafetyTarget(msg.id) }) else null,
                                     react = { emoji, active -> actions?.react?.invoke(msg.id, emoji, active) },
                                     edit = { editId = msg.id }, forward = { forwardId = msg.id },
@@ -2234,6 +2369,10 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                 }
             }
             val link = remember(draft) { localSiteUri(draft) }
+            val timedActivity = remember(draft, effectiveTimer) { effectiveTimer?.duration != null && isLifeActivity(draft) }
+            val staleMove = remember(draft, activityMessages) { arcadeReviewIssue(draft, activityMessages) }
+            if (staleMove != null) Text(staleMove, color = VxMuted)
+            if (timedActivity) Text("Activities need ordinary messages. Your timer is still on.", color = VxMuted)
             var preview by remember(account, roomId, draft, replyTo, effectiveTimer, room?.members, state.connection, room?.sharedTimerUnavailable) {
                 mutableStateOf<SitePreview?>(null)
             }
@@ -2253,6 +2392,8 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         contentColor = Accent)) {
                     Icon(Icons.Outlined.Add, "Attach media or file", Modifier.size(25.dp))
                 }
+                if (canUseTogether && !compact && !short && draft.isEmpty())
+                    TogetherShortcut(!state.busy && media?.transferring != true, !hideGameActions) { startTogether() }
                 val draftPackage = remember(draft) { messengerTransferName(draft) }
                 if (draftPackage != null) Column(Modifier.weight(1f)) {
                     Text(draftPackage, fontWeight = FontWeight.SemiBold)
@@ -2300,7 +2441,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     else if (target == null && card != null && account != null && room != null && activityRepository != null)
                         chatScope.launch { if (activityRepository.sendWithPreview(account, room, text, card)) accepted() }
                     else if (target == null) send(text, accepted) else actions?.reply?.invoke(target, text, accepted)
-                }, enabled = draft.isNotBlank() && !state.busy && (draftPackage != null || effectiveTimer != null) &&
+                }, enabled = draft.isNotBlank() && !timedActivity && staleMove == null && !state.busy && (draftPackage != null || effectiveTimer != null) &&
                     ((replyTo == null && (draftPackage != null || effectiveTimer?.duration == null)) ||
                         state.connection == MessengerConnection.Synced),
                     colors = IconButtonDefaults.filledIconButtonColors(containerColor = Accent, contentColor = Ink,

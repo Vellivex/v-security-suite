@@ -74,8 +74,8 @@ android {
         applicationId = "com.vellivex.messenger"
         minSdk = 26
         targetSdk = 36
-        versionCode = 52
-        versionName = "0.1.0-alpha52"
+        versionCode = 53
+        versionName = "0.1.0-alpha53"
         if (universalApk.get()) {
             ndk { abiFilters += setOf("arm64-v8a", "x86_64") }
         }

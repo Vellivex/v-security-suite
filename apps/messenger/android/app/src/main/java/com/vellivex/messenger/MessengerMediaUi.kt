@@ -99,6 +99,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
     var recording by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf<MessengerMediaDraft?>(null) }
     var approvedVideo by remember { mutableStateOf<ApprovedVideo?>(null) }
+    var reduced by remember { mutableStateOf<Pair<MessengerMediaDraft, Int>?>(null) }
     var clipSelection by remember { mutableStateOf<ClipSelection?>(null) }
     var keptSound by remember { mutableStateOf(false) }
     var photosTarget by remember { mutableStateOf<PhotoSelection?>(null) }
@@ -129,6 +130,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
         clipSelection = null
         approvedVideo = null
         keptSound = false
+        reduced = null
         draft?.bytes?.fill(0); draft = null; caption = ""; sendOnce = false; mediaChoice = null; timerUnavailable = false
     }
     fun clearPreview() { previewBytes?.fill(0); previewBytes = null; opened = null }
@@ -482,6 +484,7 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
             } else MessengerPhotoEditor(pending, save = { edited ->
                 check(current() && edited !== pending)
                 pending.bytes.fill(0)
+                reduced = null
                 draft = edited
                 editing = false
             }, close = { editing = false })
@@ -651,6 +654,34 @@ internal fun messengerChatMedia(state: MessengerState, repo: MatrixRepository, p
                 if (info.kind == MessengerAttachmentKind.Image) {
                     OutlinedButton(enabled = progress == null, onClick = { editing = true }) { Text("Edit photo or blur faces") }
                     Text("Location and camera tags removed. Check the filename and image for identifying details.", style = MaterialTheme.typography.bodySmall)
+                    if (pending.mime == "image/jpeg") {
+                        val saved = reduced?.takeIf { it.first === pending }?.second
+                        if (saved != null) Text("Data saver · " + dataAmount(saved.toLong()) + " saved. Check this copy before sending.")
+                        else {
+                            Text("Data saver replaces this draft with a smaller JPEG. Your original file stays on your device.",
+                                style = MaterialTheme.typography.bodySmall)
+                            OutlinedButton(enabled = progress == null && !state.busy, onClick = {
+                                if (draft === pending) task("Preparing a smaller copy…") {
+                                    var smaller: ByteArray? = null
+                                    try {
+                                        withContext(Dispatchers.Default) { smaller = smallerChatPhoto(pending.bytes) }
+                                        val current = repo.state.value
+                                        if (draft !== pending || current.selectedRoomId != room || owner != current.userId ||
+                                            !current.canSend || lifecycle.currentState != Lifecycle.State.RESUMED) return@task
+                                        val jpeg = smaller
+                                        if (jpeg == null) notice = "This photo is already compact. Your draft is unchanged."
+                                        else {
+                                            val copy = MessengerMediaDraft("Photo.jpg", "image/jpeg", jpeg)
+                                            reduced = copy to (pending.bytes.size - jpeg.size)
+                                            draft = copy
+                                            smaller = null
+                                            pending.bytes.fill(0)
+                                        }
+                                    } finally { smaller?.fill(0) }
+                                }
+                            }) { Text("Data saver") }
+                        }
+                    }
                 }
                 if (info.kind == MessengerAttachmentKind.Video) {
                     VideoMaskButton(owner, progress == null) {

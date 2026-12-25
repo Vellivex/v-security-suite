@@ -11,7 +11,7 @@ messenger_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 suite=${MESSENGER_INTEGRATION_SUITE:-all}
 case "$suite" in
   all) ;;
-  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|private-roster|hardened|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
+  attachments|attachments-extra|attachment-lifecycle|attachment-photo|attachment-folder|attachment-component|leave-hint|call-voice|call-video|call-background|call-card|call-card-denied|call-lock-opt-in|call-setup-sleep|call-lock-compact|call-lock-tall|everyday-groups|private-roster|hardened|life|nearby|standard-ui|standard-accounts|standard-upgrade|conference-capacity)
     if [[ $# != 1 ]]; then
       echo 'Focused suites require a source-built debug app and instrumentation.' >&2
       exit 2
@@ -441,6 +441,14 @@ run_incoming_call() {
   return "$result"
 }
 
+run_life_tests() {
+  local failed=0 class
+  for class in MessengerLifeDeviceTest MessengerTogetherUiTest MessengerDayPlannerUiTest MessengerOfficeDeviceTest MessengerOfficeUiTest MessengerArcadeDeviceTest; do
+    run_instrumentation "$class" || failed=1
+  done
+  return "$failed"
+}
+
 run_hardened_tests() {
   run_instrumentation MessengerSecureKeyboardTest || return 1
   run_instrumentation MessengerPrivacyDeviceTest || return 1
@@ -554,6 +562,9 @@ DISPLAY
     start_synapse groups --group-call-pilot
     run_instrumentation MessengerGroupSynapseTest -e messengerMailboxKey "$mailbox_key" || results=1
     exit "$results" ;;
+  life)
+    run_life_tests
+    exit ;;
   hardened)
     run_hardened_tests
     exit ;;
@@ -671,6 +682,7 @@ if [[ $# == 1 ]]; then
   run_instrumentation MessengerCipherRelayTest || overall_status=1
   run_instrumentation MessengerNotificationPreferencesTest || overall_status=1
   run_hardened_tests || overall_status=1
+  run_life_tests || overall_status=1
   run_instrumentation MessengerCallWebViewTest || overall_status=1
   run_instrumentation MessengerConferenceTest || overall_status=1
   run_instrumentation MessengerGroupUiTest || overall_status=1
