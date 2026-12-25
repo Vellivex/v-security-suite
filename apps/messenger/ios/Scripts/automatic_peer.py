@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Android/JVM counterpart for the iPhone simulator. No service, account or network.
+Use build once, then run (JSON-lines stdio, one fresh JVM per conversation)
+or self-test (two independent Android peers, both conversation roles).
+Supply --stdlib-jar, --signal-jar and --json-jar for each action, --kotlinc
+for build. Prefer a Kotlin 2.2.x compiler matching the Android toolchain.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ANDROID = HERE.parents[1] / "android/app/src/main/java/com/vellivex/messenger"
+FULL = ["MessengerAutomatic", "MessengerProtected", "MessengerSealedMailbox",
+        "MatrixUserId", "MessengerPacketPrivacy"]
+DRIVER = HERE / "Interop/AutomaticPeer.kt"
+MAIN = "com.vellivex.messenger.AutomaticPeerKt"
+PINS = {
+    "stdlib": {"f31cc53f105a7e48c093683bbd5437561d1233920513774b470805641bedbc09",
+               "6558a3d233da56a20934b32159f9db5f86ed5816ef098f78a2c223dc6abb79dd"},
+    "signal": {"00dfa25701212d82dae1e9f42341a856190d9316e36433124dcacedfe28854e8"},
+    "json": {"3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796"},
+}
+
+# MessengerSealedPayload combines its wire helpers and the Android UI channel.
+# Keep wire functions verbatim. The only payload permitted in this fixture is
+# direct, ordinary m.text. Fail immediately for routes outside that profile.
+SUPPORT = """
+package com.vellivex.messenger
+import java.util.UUID
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal class MessengerRoom(val peerId: String?)
+private class ExcludedFeature(val expiresAt: Long?)
+private fun isProtectedMediaContent(content: JSONObject): Boolean {
+    check(content.length() == 2 && content.opt("msgtype") == "m.text" && content.get("body") is String)
+    return false
+}
+private fun privateRosterExpiry(content: JSONObject, at: Long): Long = error("No groups")
+private fun parseProtectedMedia(content: JSONObject, at: Long, server: String, now: Long): ExcludedFeature? = error("No media")
+private fun parseTimedCard(content: JSONObject, at: Long, now: Long): ExcludedFeature? = error("No timers")
+private fun messengerTransferName(text: String): String? = error("No manual mailbox")
+private fun privateCopyTextAllowed(text: String): Boolean = error("No group posts")
+private object MessengerLocation { fun parse(text: String): String? = error("No locations") }
+"""
+
+
+def helpers():
+    def part(file, start, end):
+        text = (ANDROID / ("Messenger" + file + ".kt")).read_text(encoding="utf8")
+        if text.count(start) != 1 or text.count(end) != 1:
+            raise SystemExit("Review Android helper boundaries in " + file)
+        return text[text.index(start):text.index(end, text.index(start))]
+
+    result = [SUPPORT,
+              part("ChatFeatures", "internal data class ChatExpiry(", "// A choice holding"),
+              part("ChatFeatures", "internal const val EXPIRY_FIELD =", "internal fun MessengerState.withoutExpiredTexts"),
+              part("PrivateGroups", "internal const val PRIVATE_THREAD_FIELD =", "internal class PrivateThreadRow("),
+              part("AutomaticTransport", "internal fun JSONObject.automaticEnvelope()", "internal fun MessengerRoom.automaticPeers"),
+              part("AutomaticTransport", "internal fun automaticExpiry(", "internal class AutomaticChannels("),
+              part("SealedPayload", "internal fun sealedPayloadAllowed(", "// A short-lived view used only")]
+    for file, field in [
+        ("AutomaticGroup", "AUTOMATIC_GROUP_FIELD"), ("AutomaticNotes", "AUTOMATIC_NOTE_FIELD"),
+        ("AutomaticTransport", "CONTROL_FIELD"), ("CallProtocol", "CALL_INVITE_KEY"),
+        ("ViewOnce", "VIEW_ONCE_FIELD"), ("PrivateRoster", "PRIVATE_ROSTER_FIELD"),
+        ("DeviceDelivery", "DEVICE_DELIVERY_FIELD"), ("GroupCallProtocol", "GROUP_CALL_FIELD"),
+        ("GroupProfile", "GROUP_PROFILE_FIELD"), ("GroupProfile", "GROUP_LABEL_FIELD"),
+        ("SharedTimer", "SHARED_TIMER_FIELD"), ("Models", "GROUP_MAX_MEMBERS"),
+    ]:
+        text = (ANDROID / ("Messenger" + file + ".kt")).read_text(encoding="utf8")
+        line, = [line for line in text.splitlines() if "const val " + field + " =" in line]
+        result.append(line)
+    return "\n".join(result) + "\n"
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def self_test(command):
+    def step(p, op, **params):
+        p.stdin.write(json.dumps(dict(op=op, **params)) + "\n")
+        p.stdin.flush()
+        value = json.loads(p.stdout.readline())
+        check(value["ok"], "Android peer failed at " + op)
+        return value
+
+    def peer():
+        return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, encoding="utf-8")
+
+    with peer() as a, peer() as b:
+        left, right = step(a, "start", side="a"), step(b, "start", side="b")
+        check("packet" not in step(b, "receive", packet=left["packet"]), "Unexpected start")
+        start = step(a, "receive", packet=right["packet"])
+        ack = step(b, "receive", packet=start["packet"])
+        check(ack["ready"] and step(a, "receive", packet=ack["packet"])["ready"], "Missing session")
+        for sealed in (False, True):
+            if sealed:
+                for one, other in [(a, b), (b, a)]:
+                    intro = step(one, "setup")
+                    step(other, "receive", packet=intro["packet"])
+            for one, other, label in [(a, b, "first"), (b, a, "second")]:
+                check(step(one, "reload")["sealed"] == sealed, "Sender state")
+                check(step(other, "reload")["sealed"] == sealed, "Recipient state")
+                sample = "Synthetic • " + label + " / test 📬"
+                message = step(one, "sealedSend" if sealed else "send", text=sample)["packet"]
+                check(sample not in message, "Plaintext packet")
+                reply = step(other, "sealedReceive" if sealed else "receive", packet=message)
+                check(reply["text"] == sample, "Wrong message")
+        a.stdin.close()
+        b.stdin.close()
+        check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
+    print("PASS Android ratchet and sealed direct text, both roles with reloaded state")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["build", "run", "self-test"])
+    parser.add_argument("--kotlinc", default="kotlinc")
+    parser.add_argument("--out", type=Path, default=HERE.parent / "build/interop")
+    for key in PINS:
+        parser.add_argument("--" + key + "-jar", type=Path, required=True)
+    args = parser.parse_args()
+    directory = args.out.resolve()
+    jar = directory / "android-peer.jar"
+    fingerprint = directory / "peer.sha256"
+    deps = []
+    for field, hashes in PINS.items():
+        path = getattr(args, field + "_jar").resolve(strict=True)
+        check(os.pathsep not in str(path) and sha(path) in hashes, "Unrecognised " + field + " dependency")
+        deps.append(str(path))
+    check(os.pathsep not in str(jar), "Invalid build path")
+    full = [ANDROID / (name + ".kt") for name in FULL] + [DRIVER]
+    support = helpers()
+    source = hashlib.sha256((support + "".join(map(sha, full))).encode()).hexdigest()
+    if args.action == "build":
+        compiler = shutil.which(args.kotlinc)
+        check(compiler, "Install kotlinc or specify --kotlinc")
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as temp:
+            helper = Path(temp) / "DirectHelpers.kt"
+            helper.write_text(support, encoding="utf8")
+            product = Path(temp) / jar.name
+            subprocess.run([compiler, "-no-stdlib", "-no-reflect", "-jvm-target", "17",
+                            "-classpath", os.pathsep.join(deps), "-d", product, *full, helper], check=True)
+            os.replace(product, jar)
+            fingerprint.write_text(source + "\n" + sha(jar) + "\n", encoding="ascii")
+        return
+    check(fingerprint.read_text(encoding="ascii").splitlines() == [source, sha(jar)], "Rebuild Android peer")
+    java = shutil.which("java")
+    check(java, "JDK 17 required")
+    command = [java, "-Dfile.encoding=UTF-8", "-cp", os.pathsep.join([str(jar), *deps]), MAIN]
+    if args.action == "run":
+        os.execv(java, command)
+    self_test(command)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+name: Vellivex iPhone simulator
+on:
+  push:
+    branches: ['test/messenger-iphone-alpha1-r*']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  iphone:
+    if: github.repository == 'Vellivex/v-security-suite' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: Fetch the public source without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build Messenger and the offline keyboard, run XCTest and launch
+        run: bash apps/messenger/ios/Scripts/ci.sh

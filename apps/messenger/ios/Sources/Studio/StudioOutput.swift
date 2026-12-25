@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import Foundation
+import SwiftUI
+import UIKit
+
+/// Only an exported derivative, or the already-validated public courier payload.
+/// The receiving composer still needs an explicit destination and send action.
+struct StudioOutput: Sendable {
+    let data: Data
+    let filename: String
+    let mimeType: String
+
+    init(transfer: VCipherTransfer) {
+        data = Data(transfer.text.utf8)
+        filename = "v-cipher.txt"
+        mimeType = "text/plain"
+    }
+
+    init(render: StudioRender) throws {
+        let bytes = try Data(contentsOf: render.url)
+        guard !bytes.isEmpty, bytes.count <= StudioRender.outputLimit else { throw StudioError.output }
+        data = bytes
+        filename = render.url.lastPathComponent
+        mimeType = render.kind.mimeType
+    }
+}
+
+struct StudioActivity: UIViewControllerRepresentable, Identifiable {
+    let id = UUID()
+    private let item: Any
+
+    init(transfer: VCipherTransfer) { item = transfer.text }
+    init(render: StudioRender) { item = render.url }
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [item], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
