@@ -20,6 +20,16 @@ import SwiftUI
                             .buttonStyle(.bordered).disabled(model.busy)
                     }.padding(.vertical,10)
                 }.listRowBackground(Brand.panel)
+                if model.entitlementCurrent {
+                    Section("VGuard") {
+                        NavigationLink {
+                            VGuardScreen(model: model, protection: protection)
+                        } label: {
+                            Label("Device and connection checks", systemImage: "shield.lefthalf.filled")
+                        }.accessibilityIdentifier("vguard-entry")
+                        Text("Check iPhone settings, Messenger access and your network. Some checks need your help.")
+                    }
+                }
                 Section("Media") {
                     NavigationLink {
                         if model.hardened && model.calls.stage == .idle { HardenedStudioView() }
