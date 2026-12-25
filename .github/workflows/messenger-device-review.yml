@@ -1,0 +1,238 @@
+name: Messenger targeted Android device regression checks
+on:
+  push:
+    branches:
+    - test/messenger-security-56-device-review
+permissions:
+  actions: read
+  contents: read
+env:
+  BASE: 694f007837f323d48af8d3ea59f97b8990484975
+  SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
+  CHECK_SHA: ${{ github.sha }}
+jobs:
+  device:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    name: Android 15 / ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+        - conference-capacity
+    steps:
+    - name: Check exact public source, reviewed changes and Vellivex identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        git init --quiet .
+        git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
+        git checkout --quiet --detach FETCH_HEAD
+        test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
+        test "$(git rev-parse "$BASE^{tree}")" = 40b395fa7a9b9e768a2ac5f67fcbd232a3eee1aa
+        for commit in "$CHECK_SHA" "$BASE"; do
+          test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
+        done
+        diff -u <(printf '%s\n' .github/workflows/messenger-device-review.yml scripts/source-manifest.json) <(git diff --no-renames --name-only "$BASE" HEAD)
+        python3 - <<'PYTHON'
+        import os,json,subprocess
+        p = "scripts/source-manifest.json"
+        old = json.loads(subprocess.check_output(["git","show",os.environ["BASE"]+":"+p]))
+        assert sorted(set(old+[".github/workflows/messenger-device-review.yml"])) == json.load(open(p))
+        PYTHON
+        git diff --check "$BASE" HEAD
+        bash -n apps/messenger/scripts/run-android-integration.sh
+    - name: Resolve only the approved SDK build on this repository
+      id: sdk
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        api="repos/$GITHUB_REPOSITORY/actions"
+        run=$(gh api "$api/workflows/messenger-android.yml/runs?head_sha=$SDK_SOURCE&event=push" --jq '.workflow_runs[] | select(.head_branch == "qa/messenger-alpha30-sdk" and .conclusion == "success") | .id')
+        [[ "$run" == 50848667153 ]]
+        artifact=$(gh api "$api/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired == false and (.name|test("^messenger-matrix-sdk-[0-9]+$")))] | max_by(.id) | .id')
+        [[ "$artifact" == 17459767374 ]]
+        echo "run=$run" >> "$GITHUB_OUTPUT"
+        echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+    - name: Download the SDK from the independently verified Matrix SDK build
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.sdk.outputs.run }}
+        artifact-ids: ${{ steps.sdk.outputs.artifact }}
+        path: ${{ runner.temp }}/messenger-sdk
+        merge-multiple: true
+        digest-mismatch: error
+    - name: Verify frozen Matrix AAR and configure the Google Cloud Maven Central mirror
+      shell: bash
+      run: |
+        set -euo pipefail
+        bundle="$RUNNER_TEMP/messenger-sdk"
+        test "$(git rev-parse HEAD)" = "$CHECK_SHA"
+        test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
+        test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
+        (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+        mkdir -p "$HOME/.gradle/init.d"
+        cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
+        beforeSettings { settings ->
+            settings.pluginManagement.repositories.maven {
+                name = 'GoogleMavenCentralMirror'
+                url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+            }
+        }
+        settingsEvaluated { settings ->
+            [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
+                repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                    if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
+                        repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+                    }
+                }
+            }
+        }
+        GROOVY
+    - name: Prepare an isolated Android emulator
+      timeout-minutes: 20
+      shell: bash
+      env:
+        CASE_NAME: ${{ matrix.suite }}
+      run: |
+        set -euo pipefail
+        test -c /dev/kvm
+        if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+        fi
+        case "$CASE_NAME" in
+          standard-accounts|all|call-*|everyday-groups|conference-capacity|attachments-extra|hardened)
+            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+            test -s "$ubuntu_sources"
+            apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+              -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+            # Bound package downloads before boot. Retry setup only, never the Android assertions.
+            if ! sudo timeout --kill-after=30s 240s apt-get "${apt_sources[@]}" update -qq; then
+              sudo timeout --kill-after=30s 240s apt-get "${apt_sources[@]}" update -qq
+            fi
+            packages=(libpulse0 pulseaudio pulseaudio-utils)
+            if [[ $CASE_NAME == all || $CASE_NAME == call-background ]]; then packages+=(tesseract-ocr); fi
+            if [[ $CASE_NAME == all || $CASE_NAME == attachments-extra || $CASE_NAME == conference-capacity ]]; then packages+=(ffmpeg); fi
+            sudo apt-get "${apt_sources[@]}" install -y --no-install-recommends "${packages[@]}" ;;
+        esac
+    - name: Install pinned SFU in runner temp for the Android conference
+      if: matrix.suite == 'conference-capacity'
+      shell: bash
+      run: |
+        set -euo pipefail
+        archive="$RUNNER_TEMP/conference-sfu.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz
+        echo "1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  $archive" | sha256sum -c -
+        mkdir "$RUNNER_TEMP/conference-sfu"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/conference-sfu"
+        test -x "$RUNNER_TEMP/conference-sfu/livekit-server"
+        echo "LIVEKIT_SERVER=$RUNNER_TEMP/conference-sfu/livekit-server" >> "$GITHUB_ENV"
+        image='docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0'
+        fixture=$(docker create "$image")
+        trap 'docker rm "$fixture" >/dev/null' EXIT
+        docker cp "$fixture:/usr/bin/caddy" "$RUNNER_TEMP/conference-sfu/caddy"
+        test -x "$RUNNER_TEMP/conference-sfu/caddy"
+        "$RUNNER_TEMP/conference-sfu/caddy" version
+        echo "CADDY_BIN=$RUNNER_TEMP/conference-sfu/caddy" >> "$GITHUB_ENV"
+    - name: Verify the Android feature with synthetic accounts
+      id: instrument
+      shell: bash
+      env:
+        CASE_NAME: ${{ matrix.suite }}
+        ORG_GRADLE_PROJECT_matrixSdkAar: ${{ runner.temp }}/messenger-sdk/vellivex-matrix-sdk.aar
+        ORG_GRADLE_PROJECT_messengerProductionServerUrl: https://messenger.vellivex.com
+      run: |
+        set -euo pipefail
+        export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
+        export PATH="$JAVA_HOME/bin:$PATH"
+        export MESSENGER_INTEGRATION_SUITE="$CASE_NAME"
+        if [[ $CASE_NAME == conference-capacity ]]; then export MESSENGER_VOLATILE_CONFERENCE=true; fi
+        # Retry only Android SDK setup if a downloaded emulator archive is unusable.
+        ready=false
+        for delay in 0 10 25; do
+          sleep "$delay"
+          if "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'emulator' 'platform-tools' 'system-images;android-35;default;x86_64' &&
+            "$ANDROID_HOME/emulator/emulator" -accel-check; then
+            ready=true
+            break
+          fi
+        done
+        test "$ready" = true
+        runner=apps/messenger/scripts/run-android-integration.sh
+        evidence="$RUNNER_TEMP/messenger-evidence"
+        bash "$runner" "$evidence"
+    - name: Summarize executed Android test classes
+      if: ${{ !cancelled() && steps.instrument.outcome != 'skipped' }}
+      shell: bash
+      run: |
+        shopt -s nullglob
+        for report in "$RUNNER_TEMP"/messenger-evidence/*.log; do
+          result=$(grep -E '^OK \([1-9][0-9]* tests?\)$' "$report" | tail -1 || true)
+          printf '%s %s\n' "$(basename "$report" .log)" "${result:-No passing instrumentation result}" >> "$GITHUB_STEP_SUMMARY"
+        done
+    - name: Require group capacity and the embedded conference widget on Android
+      if: matrix.suite == 'all' || matrix.suite == 'standard-ui'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for suite in MessengerGroupUiTest MessengerConferenceTest; do
+          grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$suite.log"
+        done
+    - name: Check new contact and VGuard test coverage
+      env:
+        SUITE: ${{ matrix.suite }}
+      run: |
+        set -eu
+        case "$SUITE" in
+          standard-accounts) report=MessengerAutomaticSynapseTest ;;
+          hardened) report=VGuardScreenTest ;;
+          *) exit 0 ;;
+        esac
+        grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$report.log"
+    - name: Confirm recovery, upgrade and locked-call checks were executed
+      shell: bash
+      env:
+        CASE_NAME: ${{ matrix.suite }}
+      run: |
+        set -euo pipefail
+        case "$CASE_NAME" in
+          private-roster)
+            reports=(MessengerPrivateRosterSynapseTest) ;;
+          all)
+            grep -Fxq 'OK (4 tests)' "$RUNNER_TEMP/messenger-evidence/MessengerCallWebViewTest.log"
+            reports=(MessengerCallWebViewTest MessengerAttachmentGalleryTest) ;;
+          attachments)
+            reports=(MessengerAppLockFlowTest MessengerAttachmentGalleryTest 'MessengerLockedMediaOpenTest#grantedGalleryPhotoReachesSecondAccountWithOnePinUnlock' 'MessengerLockedMediaOpenTest#selectedFolderStaysInTheUnlockedChatAndHomeRelocks') ;;
+          attachment-component)
+            reports=(MessengerVideoCompressionTest) ;;
+          everyday-groups)
+            reports=(MessengerAutomaticDeviceTest MessengerAutomaticHistoryDeviceTest MessengerProtectedMediaDeviceTest MessengerAutomaticGroupDeviceTest MessengerContactDirectorySynapseTest MessengerHostCallSynapseTest MessengerGroupSynapseTest) ;;
+          standard-visual)
+            reports=(MessengerAppLockFlowTest visual-320 visual-390) ;;
+          standard-ui)
+            reports=(visual-320 visual-390 MessengerAppLockStoreTest MessengerRestoredChatControlsTest MessengerOpeningTextUiTest MessengerContactDirectoryUiTest MessengerContactCodeReviewTest MessengerQuietHoursUiTest MessengerInboxSelectionTest MessengerTextDraftUiTest MessengerSwipeReplyTest MessengerScheduledStorageTest MessengerHistoryScheduleTest MessengerAppLockFlowTest MessengerNotificationPreferencesTest MessengerSavedSessionTest) ;;
+          life)
+            grep -Fxq 'Linked profile retired and replacement isolated' "$RUNNER_TEMP/messenger-evidence/MessengerProfileLinked.log"
+            reports=(MessengerScreenGuardUiTest MessengerCallPrivacyUiTest MessengerIdentityReviewUiTest MessengerProfileLifecycleTest MessengerFixtureReadinessTest MessengerPreCallUiTest MessengerErasureTransportTest MessengerLifeDeviceTest MessengerTogetherUiTest MessengerDayPlannerUiTest MessengerOfficeDeviceTest MessengerOfficeUiTest MessengerArcadeDeviceTest) ;;
+          hardened)
+            reports=(VGuardScreenTest MessengerVideoCompressionTest MessengerSecureKeyboardTest MessengerPrivacyDeviceTest KeyboardPrivacyTest MessengerVaultInteropTest VaultFirstPass MessengerVaultUiTest) ;;
+          standard-accounts)
+            reports=(MessengerSealedArchiveDeviceTest MessengerSealedSynapseTest MessengerAutomaticSynapseTest MessengerLocalSynapseTest MessengerPersonalInboxTest MessengerIncomingTimerTest MessengerHistoryIntegrationTest MessengerLinkedDevicesTest MessengerDeviceDeliverySynapseTest MessengerSharedTimerSynapseTest) ;;
+          standard-upgrade*)
+            reports=(MessengerOnboardingFlowTest MessengerOnboardingRestartTest) ;;
+          call-lock-opt-in)
+            reports=("MessengerIncomingCallTest#notificationAnswerWithOptInKeepsMessengerLocked") ;;
+          call-setup-sleep)
+            reports=("MessengerIncomingCallTest#screenOffBeforeConnectionKeepsVideoCallAudio") ;;
+          call-lock-compact|call-lock-tall)
+            reports=("MessengerIncomingCallTest#notificationAnswerWaitsForPinAndDeclineEndsTheCall" call-card call-card-denied
+              "MessengerNotificationPreferencesTest#lockedCallActionsArePrivateAndAnExternalIntentCannotAnswer") ;;
+          *) exit 0 ;;
+        esac
+        for report in "${reports[@]}"; do
+          grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$report.log"
+        done
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-security-56-device-review'

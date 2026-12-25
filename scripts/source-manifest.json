@@ -39,6 +39,7 @@
   ".github/workflows/messenger-app-to-app.yml",
   ".github/workflows/messenger-arm64-apk.yml",
   ".github/workflows/messenger-call-media.yml",
+  ".github/workflows/messenger-device-review.yml",
   ".github/workflows/messenger-group-call-pilot.yml",
   ".github/workflows/messenger-iphone-alpha1.yml",
   ".github/workflows/messenger-live-app-to-app.yml",
