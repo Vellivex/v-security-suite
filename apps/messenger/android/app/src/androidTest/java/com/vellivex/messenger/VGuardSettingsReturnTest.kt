@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package com.vellivex.messenger
+
+import android.accessibilityservice.AccessibilityService
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
+import androidx.compose.runtime.*
+import androidx.compose.material3.Text
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.LifecycleResumeEffect
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+// Two real system activity trips on a disposable emulator. The host uses a synthetic
+// entitlement and locked flag. Separate tests cover the signed receipt and real PIN.
+@RunWith(AndroidJUnit4::class)
+class VGuardSettingsReturnTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun twoRealSettingsTripsThenOneReturnGate() {
+        org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("maximumFixture") == "isolated")
+        check(BuildConfig.DEBUG && Build.HARDWARE in setOf("ranchu","goldfish"))
+        val screen = InstrumentationRegistry.getInstrumentation()
+        val ui = screen.uiAutomation
+        var left = CountDownLatch(1)
+        var locked by mutableStateOf(false)
+        lateinit var review: VGuardSettingsReview
+        val pages = listOf(Settings.ACTION_ACCESSIBILITY_SETTINGS, Settings.ACTION_WIFI_SETTINGS)
+        val start = checkNotNull(VGuardSettingsSteps.start(pages.map {
+            VGuardFinding("fixture", "hidden test", VGuardStatus.REVIEW, "redacted", it)
+        }, pages.first()))
+        compose.setContent { VxTheme {
+            val activity = LocalActivity.current as ComponentActivity
+            review = remember(activity) {
+                VGuardSettingsReview(activity) { VGuardVisitGrant(it, "local", Long.MAX_VALUE) }
+            }
+            var active by remember { mutableStateOf(false) }
+            LifecycleResumeEffect(Unit) {
+                review.resume()
+                active = true
+                onPauseOrDispose {
+                    active = false
+                    locked = true
+                    review.paused()
+                    left.countDown()
+                }
+            }
+            val trip = review.visit
+            if (trip != null && (!locked || trip.visibleBeforeUnlock())) review.Render(trip,active,locked)
+            else Text(if (locked) "Regular PIN gate" else "Starting test")
+        } }
+        fun backFromSettings(label: String) {
+            assertTrue("Settings did not open", left.await(15,TimeUnit.SECONDS))
+            val end = android.os.SystemClock.elapsedRealtime() + 15000L
+            var shown = false
+            while (android.os.SystemClock.elapsedRealtime() < end) {
+                val name = ui.rootInActiveWindow?.packageName?.toString()
+                if (name != null && name != screen.targetContext.packageName && name.contains("settings")) {
+                    shown = true
+                    break
+                }
+                android.os.SystemClock.sleep(100)
+            }
+            assertTrue("System Settings never became visible", shown)
+            ui.waitForIdle(300L, 6000L)
+            assertTrue(ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            compose.waitUntil(20000L) {
+                compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Regular PIN gate").assertDoesNotExist()
+            compose.onNodeWithText("hidden test").assertDoesNotExist()
+        }
+        compose.runOnIdle { assertTrue(review.start("owner",start)) }
+        backFromSettings("1 of 2 opened")
+        compose.runOnIdle { left = CountDownLatch(1) }
+        compose.onNodeWithText("Open Wi-Fi").performScrollTo().performClick()
+        backFromSettings("2 of 2 opened")
+        compose.onNodeWithText("Unlock & return to VGuard").performScrollTo().performClick()
+        compose.onNodeWithText("Regular PIN gate").assertExists()
+        compose.runOnIdle {
+            assertTrue(locked)
+            assertEquals(VGuardVisitPage.Return, review.visit?.page)
+        }
+    }
+}

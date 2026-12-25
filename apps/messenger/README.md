@@ -1,5 +1,7 @@
 # Vellivex Messenger Android alpha
 
+**Alpha 59 keeps Messenger locked while you review multiple Android settings.** [Continue through the checklist](docs/alpha59-android.md) without entering the PIN for each page.
+
 **Alpha 58 adds optional Maximum Protection for Hardened.** [Set up verified direct messaging](docs/alpha58-android.md), review other linked devices and manage the separate app firewall.
 
 **Alpha 57 adds a foreground watch, signed indicator updates and offline domain checks.** See [VGuard in Messenger Hardened](docs/alpha57-android.md) for key protection, changes in access, coverage limits and optional update privacy.
