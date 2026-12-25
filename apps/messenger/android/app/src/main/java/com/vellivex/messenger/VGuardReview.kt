@@ -19,10 +19,11 @@ internal data class VGuardFinding(
     override fun toString() = "VGuardFinding($id, $status)"
 }
 
-/** Discard on leaving the unlocked screen. Only coarse network settings are compared. */
+/** Session-local comparison data is discarded on leaving the unlocked screen. */
 internal data class VGuardReport(
     val findings: List<VGuardFinding>,
     internal val connection: VGuardConnection? = null,
+    internal val snapshot: VGuardSnapshot? = null,
 ) {
     override fun toString() = "VGuardReport(${findings.size} checks)"
 }
@@ -39,7 +40,12 @@ internal data class VGuardConnection(
     val wifi: VGuardWifi? = null,
     val dns: VGuardDns? = null,
     val proxy: Boolean? = null,
-)
+    val routeTag: VGuardTag? = null,
+    val dnsTag: VGuardTag? = null,
+    val proxyTag: VGuardTag? = null,
+) {
+    override fun toString() = "VGuardConnection"
+}
 
 internal data class VGuardAccessService(val appId: String, val abilities: Set<String>)
 
@@ -84,8 +90,7 @@ internal object VGuardReview {
             add(VGuardFinding("overlays", "Display over other apps", VGuardStatus.UNKNOWN,
                 "Android does not show VGuard every overlay grant. Check which apps can draw over other screens.",
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
-            add(VGuardFinding("integrity", "System integrity", VGuardStatus.UNKNOWN,
-                "A local scan cannot verify the running system. On supported Pixels, including GrapheneOS, use Auditor with a trusted second device to check verified boot."))
+            add(VGuardFinding("integrity", "System integrity", VGuardStatus.UNKNOWN, VGuardIntegrity.auditorGuide))
         }
         return VGuardReport(findings, facts.connection)
     }
@@ -234,8 +239,8 @@ internal object VGuardReview {
         add("dns", "Private DNS", Settings.ACTION_WIRELESS_SETTINGS,
             if (now?.dns == null) VGuardStatus.UNKNOWN else VGuardStatus.INFO,
             when (now?.dns) {
-                VGuardDns.NAMED -> "Android reports a named Private DNS provider. Confirm it in Settings. Only the mode is compared."
-                VGuardDns.AUTOMATIC -> "Android reports automatic Private DNS active. Only the mode is compared."
+                VGuardDns.NAMED -> "Android reports a named Private DNS provider. Confirm it in Settings."
+                VGuardDns.AUTOMATIC -> "Android reports automatic Private DNS active. Your provider can vary with the network."
                 VGuardDns.INACTIVE -> "Android does not report Private DNS active on this route. A VPN or app can handle DNS separately."
                 null -> "Android did not supply the Private DNS mode for this route."
             }, old?.dns != null && now?.dns != null && old.dns != now.dns)

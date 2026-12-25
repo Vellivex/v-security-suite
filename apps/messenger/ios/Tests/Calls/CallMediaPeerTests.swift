@@ -292,9 +292,40 @@ final class CallMediaPeerTests: XCTestCase {
     }
 
     @MainActor private func exchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool = false) async throws {
+        // Never send exception text, envelopes or device details to CI.
+        // A missing loopback fixture must still be a skip outside CI.
+        var stage = "foreground"
+        do {
+            try await runExchange(video: video, iPhoneCaller: iPhoneCaller, receiveOnly: receiveOnly) { stage = $0 }
+        } catch {
+            if stage == "open fixture" { throw error }
+            let category: String
+            if let cause = error as? CallFailure {
+                switch cause {
+                case .signal: category = "signal"
+                case .media: category = "media"
+                case .stale: category = "stale"
+                case .sequence: category = "sequence"
+                case .denied: category = "denied"
+                default: category = "call"
+                }
+            } else if error is CancellationError {
+                category = "cancelled"
+            } else if let web = error as? WKError {
+                category = "WebKit " + String(web.code.rawValue)
+            } else {
+                category = "other"
+            }
+            XCTFail("Paired exchange failed during " + stage + " (" + category + ")")
+        }
+    }
+
+    @MainActor private func runExchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool,
+                                        stage: (String) -> Void) async throws {
         let window = try await hostWindow()
         var pending = [String](), failure: String?, status = "waiting"
         let reasons = ["media","negotiation","network","protection","voice","route","background","preview"]
+        stage("create web view")
         let browser = try CallBrowser(microphone: false, camera: false, authorized: { true }) { kind, value in
             switch kind {
             case "send":
@@ -320,29 +351,37 @@ final class CallMediaPeerTests: XCTestCase {
             XCTFail("Protected WebKit startup failed. " + summary)
             return
         }
+        stage("install generator")
         let installed = try await browser.view.evaluateJavaScript(Self.generator)
         guard installed as? Bool == true else { XCTFail("Generated media setup failed"); return }
         // Opening the loopback peer earlier needlessly burns its idle budget
         // while WebKit starts on slower runners.
+        stage("open fixture")
         let peer = try CallFixtureSocket()
         // The Android process constructs or validates an actual invitation.
         // The in-process Swift endpoint sends and receives sealed SDP only.
         let room = "!test:example.test", android = "@android:example.test", ios = "@iphone:example.test"
+        stage("invitation")
         let invite: CallInvitation
         if iPhoneCaller {
             invite = try CallInvitation.make(roomID: room, caller: ios, callee: android, video: video)
             let content = String(decoding: try invite.content(), as: UTF8.self)
+            stage("start counterpart")
             _ = try await peer.request(["op":"start", "caller":false, "video":video, "invite":content])
         } else {
+            stage("start counterpart")
             let response = try await peer.request(["op":"start", "caller":true, "video":video])
+            stage("parse invitation")
             let content = try XCTUnwrap(response["invite"] as? String)
             invite = try CallInvitation.parse(content: Data(content.utf8), roomID: room, sender: android, userID: ios)
         }
         XCTAssertEqual(invite.video, video)
+        stage("prepare exchange")
         let cipher = try CallSignalCipher(invite, userID: ios)
         defer { cipher.close() }
         let camera = video && !receiveOnly
         var sequence = 0, challenged = false
+        stage("start WebKit")
         try await browser.apply(.start, [iPhoneCaller,video,false,NSNull(),false,camera,receiveOnly,false,false,
             try invite.mediaKeys(for:ios), video ? "Lower" : "Original",camera])
         let deadline = ContinuousClock.now.advanced(by:.seconds(55))
@@ -354,18 +393,23 @@ final class CallMediaPeerTests: XCTestCase {
                 XCTFail("Protected iPhone media stopped. " + failure + " " + stages)
                 return
             }
+            stage("send signal")
             let outgoing = try pending.map { try cipher.seal($0) }
             pending.removeAll()
+            stage("exchange with counterpart")
             let result = try await peer.request(["op":"exchange","signals":outgoing])
             guard let incoming = result["signals"] as? [String] else { throw CallFailure.signal }
             for encrypted in incoming {
                 sequence += 1
+                stage("read signal")
                 let signal = try cipher.open(encrypted, sequence: sequence)
                 guard let packet = try JSONSerialization.jsonObject(with: Data(signal.utf8)) as? [String: Any],
                       let kind = packet["type"] as? String, ["accept","offer","answer"].contains(kind)
                 else { throw CallFailure.signal }
+                stage("deliver signal")
                 try await browser.apply(.receive,[packet])
             }
+            stage("read media counters")
             let counters = try await browser.view.callAsyncJavaScript("return await window.vxSample()",
                 arguments:[:], in:nil, contentWorld:.page) as? [String: Any]
             let sound = result["audio"] as? Bool == true && counters?["audio"] as? Bool == true
@@ -374,6 +418,7 @@ final class CallMediaPeerTests: XCTestCase {
                 XCTAssertEqual(result["frames"] as? Int, 0)
                 if receiveOnly && sound && !challenged {
                     challenged = true
+                    stage("camera permission challenge")
                     try await browser.apply(.camera, [true])
                     try await browser.apply(.flip, [])
                     try await browser.apply(.mask, [true])
@@ -397,10 +442,12 @@ final class CallMediaPeerTests: XCTestCase {
                 }
                 if stable == 3 {
                     if receiveOnly { XCTAssertTrue(challenged) }
+                    stage("finish counterpart")
                     _ = try await peer.request(["op":"finish"])
                     return
                 }
             } else { stable = 0 }
+            stage("observe stability")
             try await Task.sleep(for:.milliseconds(220))
         }
         let stages = await progress(browser)

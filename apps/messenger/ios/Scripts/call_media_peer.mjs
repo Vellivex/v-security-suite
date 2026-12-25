@@ -88,8 +88,12 @@ async function peer(socket) {
         ready(){ window.sample.ready=true; },
         send(value){ window.sample.signals.push(value); },
         status(value){ window.sample.status=value; },
-        failure(){ window.sample.failed=true; },
-        cameraUnavailable(){ window.sample.failed=true; },
+        failure(value){
+          window.sample.failed=true;
+          const allowed=['media','negotiation','network','protection','voice','route','background','preview'];
+          window.sample.failure=allowed.find(item=>item===value) || 'other';
+        },
+        cameraUnavailable(){ window.sample.failed=true; window.sample.failure='camera'; },
         canCaptureCamera(){ return true; },
         playbackPaused(){}, callActivity(){}, voiceChanged(){}, toggleVideoControls(){}
       };
@@ -122,9 +126,19 @@ async function peer(socket) {
         const state = await page.evaluate(async events=>{
           for (const packet of events) window.callReceive(packet);
           const received = await window.vxSample();
-          return {ok:!window.sample.failed,signals:window.sample.signals.splice(0),
+          return {ok:!window.sample.failed,reason:window.sample.failure,signals:window.sample.signals.splice(0),
             connected:window.sample.status==='connected',...received};
         },packets);
+        if (!state.ok) {
+          // Public diagnostic output is limited to fixed categories even if
+          // the browser misbehaves. Never forward a page error or a signal.
+          const reasons=['media','negotiation','network','protection','voice','route','background','preview','camera'];
+          const reason=reasons.find(item=>item===state.reason) || 'other';
+          console.error('Synthetic counterpart stopped at '+reason);
+          socket.write('{"ok":false}\n');
+          break;
+        }
+        delete state.reason;
         state.signals=await android.seal(state.signals);
         socket.write(JSON.stringify(state)+'\n');
       } else if (started && message.op==='finish') {
