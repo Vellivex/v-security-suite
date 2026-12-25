@@ -77,13 +77,13 @@ struct VGuardScreen: View {
         .onAppear {
             guard let access else { return }
             catalogue = VGuardUpdates.local()
-            checking = model.vguardUpdatesFor == access
+            checking = !model.maximumRequested && model.vguardUpdatesFor == access
         }
         .task(id: checking) {
-            guard checking, let expected = access, model.vguardUpdatesFor == expected else { return }
+            guard !model.maximumRequested, checking, let expected = access, model.vguardUpdatesFor == expected else { return }
             do {
                 let list = try await VGuardUpdates.refresh(expected: expected, consent: {
-                    checking && model.vguardUpdatesFor == expected
+                    !model.maximumRequested && checking && model.vguardUpdatesFor == expected
                 }, current: { access }, previous: catalogue)
                 guard !Task.isCancelled, checking, access == expected, model.vguardUpdatesFor == expected else { return }
                 if catalogue?.digest != list.digest {
@@ -107,6 +107,9 @@ struct VGuardScreen: View {
                 report = current
                 return true
             }
+        }
+        .onChange(of: model.maximumRequested) { _, enabled in
+            if enabled { checking = false; updateStatus = "" }
         }
         .onChange(of: access) { previous, next in
             if previous != next { clear(); dismiss() }
@@ -164,13 +167,16 @@ struct VGuardScreen: View {
             Toggle("Check for list updates on opening VGuard", isOn: Binding(get: {
                 model.vguardUpdatesFor == expected
             }, set: { enabled in
-                guard access == expected else { clear(); return }
+                guard !model.maximumRequested, access == expected else { clear(); return }
                 model.vguardUpdatesFor = enabled ? expected : nil
                 if !enabled { checking = false; updateStatus = "" }
-            })).accessibilityIdentifier("vguard-update-consent")
+            })).disabled(model.maximumRequested).accessibilityIdentifier("vguard-update-consent")
+            if model.maximumRequested {
+                Label("Maximum Protection keeps the local list and blocks optional downloads.", systemImage: "lock")
+            }
             Text("Off by default. During this signed-in session, opening VGuard can download the public list from GitHub. GitHub sees your network address. No results or entered names are sent.")
                 .font(.footnote).foregroundStyle(.secondary)
-            if model.vguardUpdatesFor == expected {
+            if !model.maximumRequested, model.vguardUpdatesFor == expected {
                 Button(checking ? "Checking signed list…" : "Check for updates now") {
                     guard access == expected else { return }
                     checking = true

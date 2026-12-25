@@ -6,6 +6,10 @@ import re
 import sys
 
 EXPECTED = {
+    "VGuardMaximumEmergencyTests": {
+        "testMaximumAllowsArmedEmergencyButHoldsPendingAccountChanges",
+        "testMaximumDeniesRemoteStartFreshBeforeAnyRequest",
+    },
     "VGuardMaximumDeviceTests": {
         "testMaximumOnlyNormalPINAndNoCapture",
         "testMaximumBlocksLockRemovalAndAccountReplacement",

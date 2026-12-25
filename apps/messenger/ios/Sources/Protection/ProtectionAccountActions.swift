@@ -86,6 +86,12 @@ final class ProtectionAccountActions {
         guard let ticket, let owner = account() else { return false }
         return !failed && armed && owner.entitled && same(owner, ticket) && !ticket.submitted
     }
+    // A completed emergency enrollment is not an outstanding account change.
+    var blocksMaximumActivation: Bool {
+        guard !failed, !busy else { return true }
+        guard let ticket else { return false }
+        return !allowsEmergency || ticket.action != nil
+    }
     var canSignOut: Bool { !failed && !busy && ticket == nil }
 
     init(account: @escaping @MainActor () -> ProtectionAccount?, request: @escaping ProtectionRequest,

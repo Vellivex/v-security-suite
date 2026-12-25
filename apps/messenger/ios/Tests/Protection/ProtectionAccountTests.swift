@@ -315,3 +315,38 @@ final class ProtectionAccountTests: XCTestCase {
         XCTAssertTrue(device.canSignOut)
     }
 }
+
+final class VGuardMaximumEmergencyTests: XCTestCase {
+    @MainActor func testMaximumAllowsArmedEmergencyButHoldsPendingAccountChanges() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.enable(device)
+        let actions = try XCTUnwrap(device.accountActions)
+        XCTAssertTrue(actions.allowsEmergency)
+        XCTAssertFalse(actions.blocksMaximumActivation)
+        server.user = ("fixture", "different", true)
+        XCTAssertTrue(actions.blocksMaximumActivation)
+        server.user = ("fixture", "simulated", true)
+        try await device.requestAccountCode(.revoke, email: "fixture@example.test")
+        XCTAssertTrue(actions.blocksMaximumActivation)
+        try device.cancelAccountRequest()
+        XCTAssertFalse(actions.blocksMaximumActivation)
+        XCTAssertTrue(device.emergencyConfigured)
+    }
+
+    @MainActor func testMaximumDeniesRemoteStartFreshBeforeAnyRequest() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        device.maximumRequested = { true }
+        for action in [ProtectionServerAction.close, .replace] {
+            do {
+                try await device.requestAccountCode(action, email: "fixture@example.test")
+                XCTFail("Started an account replacement")
+            } catch { }
+        }
+        XCTAssertTrue(server.calls.isEmpty)
+        XCTAssertNil(server.vault.saved)
+        XCTAssertTrue(device.isEnabled)
+    }
+}

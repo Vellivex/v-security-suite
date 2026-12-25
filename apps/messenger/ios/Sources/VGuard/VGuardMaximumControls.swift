@@ -18,7 +18,7 @@ struct VGuardMaximumControls: View {
             Label(model.maximumStatus.explanation, systemImage: model.maximumReady ? "shield.checkered" : "shield")
                 .font(.headline)
             if !model.maximumRequested {
-                Text("Compare contact codes before turning this on. Only existing, verified text chats can open. Calls, invitations, media, retries, contact links and Start fresh are held on this iPhone.")
+                Text("Compare contact codes before turning this on. Only existing, verified text chats can open. Calls, invitations, media, retries, contact links, clipboard export of your ID and Start fresh are held on this iPhone. Optional list downloads switch off.")
                 Text("A proxy or an unavailable network check pauses chats. Changing network type closes the conversation and clears its draft. Your normal PIN is required to turn this mode off.")
             } else {
                 Text("Calls, new contacts, attachments, retries, contact changes and Start fresh are unavailable. Reopen a verified chat after the connection changes.")

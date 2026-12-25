@@ -140,6 +140,7 @@ import Combine
         let end = live?.expiry()
         let wanted = live?.maximumProtection == true
         if wanted != maximumRequested || (wanted && (end != expiry || (lockedOut && (selected != nil || maximumNetwork != nil)))) {
+            if wanted { vguardUpdatesFor = nil }
             maximumRequested = wanted
             maximumNetwork = nil
             clearInvites()
@@ -177,7 +178,7 @@ import Combine
         let grant = VGuardPhone.scope(self, protection)
         return !maximumRequested && protection === maximumDevice &&
             VGuardMaximum.mayEnable(scope: grant, expected: grant, pin: protection.isEnabled,
-                conflict: lockedOut, idle: maximumIdle, replacement: protection.accountActions?.ticket != nil)
+                conflict: lockedOut, idle: maximumIdle, replacement: protection.accountActions?.blocksMaximumActivation == true)
     }
 
     func changeMaximum(_ enable: Bool, expected: VGuardScope?,
@@ -193,6 +194,7 @@ import Combine
               permitted() else { throw VxFailure.changed }
         session.maximumProtection = enable
         try update(session)
+        if enable { ProtectionClipboard.clearOwned() }
     }
 
     func watchMaximum(_ expected: VGuardScope?, protection: DeviceProtection) async {
@@ -700,7 +702,10 @@ extension VxMessenger {
             if epoch == selectedScope {
                 if case VxLog.Issue.conflict = error { conflict() }
                 if case VxLog.Issue.stale = error { cachedLog = nil }
-                paused = explain(error)
+                if maximumRequested {
+                    leave()
+                    notice = explain(error)
+                } else { paused = explain(error) }
             }
         }
     }
@@ -859,6 +864,7 @@ extension VxMessenger {
             try state.submitted(message,at:vxNow())
             try save(state,account:account)
         } catch {
+            if maximumRequested && epoch == selectedScope { leave() }
             if case VxLog.Issue.conflict = error { conflict() }
             throw error
         }

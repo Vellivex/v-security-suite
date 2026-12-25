@@ -30,7 +30,7 @@ import SwiftUI
                         Text("Check iPhone settings, Messenger access and your network. Some checks need your help.")
                     }
                 }
-                if model.maximumRequested && !model.entitlementCurrent {
+                if model.maximumRequested && model.maximumScope(protection) == nil {
                     // A lapsed account can only release a hold, never start a scan.
                     VGuardMaximumControls(model: model, protection: protection)
                 }
@@ -73,8 +73,9 @@ import SwiftUI
                 Section("Your Vellivex ID") {
                     Text(model.userID ?? "").font(.body.monospaced())
                     Button(copied ? "Copied for 30 seconds" : "Copy contact ID",systemImage:"doc.on.doc") {
+                        guard !model.maximumRequested else { return }
                         copied = ProtectionClipboard.copy(model.userID ?? "")
-                    }
+                    }.disabled(model.maximumRequested)
                     LabeledContent("This phone",value:model.deviceID)
                     NavigationLink { ContactSettings(model:model) } label: {
                         Label("Username and contact link",systemImage:"at")
