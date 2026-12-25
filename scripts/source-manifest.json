@@ -45,6 +45,7 @@
   ".github/workflows/messenger-group-call-pilot.yml",
   ".github/workflows/messenger-live-app-to-app.yml",
   ".github/workflows/messenger-turn-operator.yml",
+  ".github/workflows/messenger-vguard-alpha57-platforms.yml",
   ".github/workflows/production-availability.yml",
   ".github/workflows/public-identity.yml",
   ".github/workflows/security-checks.yml",
