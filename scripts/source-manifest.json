@@ -42,6 +42,7 @@
   ".github/workflows/messenger-group-call-pilot.yml",
   ".github/workflows/messenger-iphone-alpha1.yml",
   ".github/workflows/messenger-live-app-to-app.yml",
+  ".github/workflows/messenger-security.yml",
   ".github/workflows/messenger-turn-operator.yml",
   ".github/workflows/production-availability.yml",
   ".github/workflows/public-identity.yml",
