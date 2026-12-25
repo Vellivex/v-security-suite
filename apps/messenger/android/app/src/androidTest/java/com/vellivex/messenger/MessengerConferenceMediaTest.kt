@@ -315,31 +315,84 @@ class MessengerConferenceMediaTest {
         }
         report("conference_private_stage",2)
         peer?.barrier("private-ready")
-        suspend fun receive(client: MatrixRepository): String {
-            val group = client.rosterGroups.first { groups -> groups.any { it.status == PrivateRosterStatus.Invited } }
-                .single { it.status == PrivateRosterStatus.Invited }
+        report("conference_private_stage",21)
+        val creator = if (host) owner else target
+        val title = "Private conference fixture"
+        // Use the inbox's authenticated roster, as in the private-roster integration
+        // test. Reading it also lets pending protected copies resume after sync.
+        // The coordinator never supplies an invitation, group ID or member list.
+        suspend fun awaitRoster(client: MatrixRepository, condition: (PrivateRoster) -> Boolean): PrivateRoster {
+            while (true) {
+                val screen = client.state.value
+                assertNull(screen.selectedRoomId)
+                assertNull(screen.verification)
+                val found = client.privateGroups().filter(condition)
+                check(found.size <= 1)
+                val group = found.singleOrNull()
+                if (group != null) {
+                    check(group.direct && group.creator == creator && group.title == title)
+                    check(!group.paused && !group.keyConflict)
+                    return group
+                }
+                delay(500L)
+            }
+        }
+        suspend fun receive(client: MatrixRepository, expected: String? = null): String {
+            val group = awaitRoster(client) { it.status == PrivateRosterStatus.Invited }
+            if (expected != null) assertEquals(expected, group.id)
             assertTrue(client.acceptPrivateGroup(group.id))
             return group.id
         }
         val id = if (host) {
             val contacts = groupInviteContacts(caller.state.value).filter { it.id in others }
             assertEquals(3,contacts.size)
-            val created = checkNotNull(caller.createPrivateGroup("Private conference fixture",contacts))
-            for (other in clients.drop(1)) assertEquals(created,receive(other))
+            val created = checkNotNull(caller.createPrivateGroup(title,contacts))
+            report("conference_private_stage",22)
+            // Every acceptance changes the revision and supersedes the creator's
+            // pending state announcement. Let B accept first, then admit one local
+            // account at a time. Never treat a queued acceptance as membership.
+            suspend fun accepted(user: String) {
+                awaitRoster(caller) {
+                    it.id == created && it.status == PrivateRosterStatus.Joined && user in it.members
+                }
+            }
+            if (peer != null) {
+                accepted(target)
+                report("conference_private_stage",23)
+            }
+            for ((index,other) in clients.drop(1).withIndex()) {
+                assertEquals(created,receive(other,created))
+                accepted(checkNotNull(other.state.value.userId))
+                report("conference_private_stage",24 + index)
+            }
             created
         } else receive(caller)
-        val roster = caller.rosterGroups.first { all -> all.any {
+        report("conference_private_stage",27)
+        suspend fun joined(client: MatrixRepository): PrivateRoster = awaitRoster(client) {
             it.id == id && it.status == PrivateRosterStatus.Joined && it.members.size == 4
-        } }.single { it.id == id }
+        }
+        val roster = joined(caller)
+        assertTrue(roster.members.containsAll(others + owner))
+        for (other in clients.drop(1)) {
+            val local = joined(other)
+            assertEquals(roster.revision,local.revision)
+            assertEquals(roster.members,local.members)
+        }
+        // Wait for the real four-person roster on both Android installations
+        // before posting the time-limited invitation. Keep the original deadline.
+        report("conference_private_stage",28)
+        peer?.barrier("private-joined")
         report("conference_private_stage",3)
         if (host) {
             val offer = PrivateCallInvite.create(privateCallScope(id,owner,roster.members,roster.revision),true)
             assertTrue(caller.postPrivateGroup(id,offer.content(),offer.expires,roster.revision))
         }
         suspend fun confirmed(client: MatrixRepository): PrivateCallInvite {
-            val joined = client.rosterGroups.first { all -> all.any { it.id == id && it.messages.any { row ->
-                row.confirmed && PrivateCallInvite.parse(row.content) != null
-            } } }.single { it.id == id }
+            val joined = awaitRoster(client) { it.id == id && it.revision == roster.revision &&
+                it.members == roster.members && it.messages.any { row ->
+                    row.confirmed && PrivateCallInvite.parse(row.content) != null
+                }
+            }
             val invite = joined.messages.mapNotNull { PrivateCallInvite.parse(it.content) }.single()
             assertTrue(invite.fits(joined,checkNotNull(client.state.value.userId)))
             return invite
