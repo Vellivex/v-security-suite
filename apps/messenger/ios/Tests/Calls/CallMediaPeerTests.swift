@@ -83,12 +83,53 @@ final class CallMediaPeerTests: XCTestCase {
       'use strict';
       const NativePeer = window.RTCPeerConnection;
       const contexts = [], timers = [], tracks = [], nodes = [];
+      // Test diagnostics are fixed flags. Never collect a key, worker payload,
+      // address, SDP, exception text or media sample in the failure report.
       let peer;
+      const seen = new Set();
+      window.vxProgress = () => [
+        seen.has('worker'), seen.has('initAck'), seen.has('enable'),
+        seen.has('workerError'), seen.has('workerMessageError'), seen.has('keyError'),
+        seen.has('capture'), tracks.length>0, seen.has('construct'), !!peer,
+        seen.has('audio'), seen.has('video'), seen.has('sendTransform'),
+        seen.has('receiveTransform'), seen.has('local'), seen.has('remote'),
+        seen.has('candidate'), seen.has('pair'), seen.has('track')
+      ];
+      window.Worker = new Proxy(window.Worker, {construct(target,args) {
+        const worker = Reflect.construct(target,args);
+        seen.add('worker');
+        worker.addEventListener('error', () => seen.add('workerError'));
+        worker.addEventListener('messageerror', () => seen.add('workerMessageError'));
+        worker.addEventListener('message', event => {
+          if (event.data?.kind === 'initAck') seen.add('initAck');
+          if (event.data?.kind === 'enable') seen.add('enable');
+          if (event.data?.kind === 'error') seen.add('keyError');
+        });
+        return worker;
+      }});
       window.RTCPeerConnection = class extends NativePeer {
         constructor(config) {
           if (!Array.isArray(config.iceServers) || config.iceServers.length || config.iceTransportPolicy !== 'all') throw Error();
+          seen.add('construct');
           super(config);
           peer = this;
+          this.addEventListener('icecandidate', event => { if (event.candidate) seen.add('candidate'); });
+          this.addEventListener('iceconnectionstatechange', () => {
+            if (['connected','completed'].includes(this.iceConnectionState)) seen.add('pair');
+          });
+          this.addEventListener('track', () => seen.add('track'));
+        }
+        close() {
+          try {
+            if (this.localDescription) seen.add('local');
+            if (this.remoteDescription) seen.add('remote');
+            for (const slot of this.getTransceivers()) {
+              if (slot.receiver.track.kind === 'audio') seen.add('audio');
+              if (slot.receiver.track.kind === 'video') seen.add('video');
+              if (slot.sender.transform) seen.add('sendTransform');
+              if (slot.receiver.transform) seen.add('receiveTransform');
+            }
+          } finally { super.close(); }
         }
         setConfiguration(config) {
           if (config.iceServers?.length) throw Error();
@@ -96,6 +137,7 @@ final class CallMediaPeerTests: XCTestCase {
         }
       };
       Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async request => {
+        seen.add('capture');
         const stream = new MediaStream();
         if (request.audio) {
           const ctx = new AudioContext();
@@ -211,6 +253,15 @@ final class CallMediaPeerTests: XCTestCase {
         return state + " missing=" + (missing.isEmpty ? "none" : missing.joined(separator: ","))
     }
 
+    @MainActor private func progress(_ browser: CallBrowser) async -> String {
+        let labels = ["worker","init","enabled","workerError","messageError","keyError","capture","tracks",
+                      "construct","peer","audio","video","sendTransform","receiveTransform",
+                      "local","remote","candidate","pair","track"]
+        guard let output = try? await browser.view.evaluateJavaScript("window.vxProgress()"),
+              let flags = output as? [Bool], flags.count == labels.count else { return browser.startupState }
+        return "seen=" + labels.indices.filter { flags[$0] }.map { labels[$0] }.joined(separator: ",")
+    }
+
     @MainActor private func hostWindow() async throws -> UIWindow {
         for _ in 0..<300 {
             if UIApplication.shared.applicationState == .active,
@@ -223,12 +274,16 @@ final class CallMediaPeerTests: XCTestCase {
 
     @MainActor private func exchange(video: Bool, iPhoneCaller: Bool, receiveOnly: Bool = false) async throws {
         let window = try await hostWindow()
-        var pending = [String](), failed = false, status = "waiting"
+        var pending = [String](), failure: String?, status = "waiting"
+        let reasons = ["media","negotiation","network","protection","voice","route","background","preview"]
         let browser = try CallBrowser(microphone: false, camera: false, authorized: { true }) { kind, value in
             switch kind {
             case "send":
-                if let message = value as? String { pending.append(message) } else { failed = true }
-            case "failure", "cameraOff": failed = true
+                if let message = value as? String { pending.append(message) } else { failure = "signal" }
+            case "failure":
+                let reason = reasons.first { $0 == (value as? String) } ?? "other"
+                failure = failure ?? reason
+            case "cameraOff": failure = failure ?? "cameraOff"
             case "status": status = value as? String ?? ""
             default: break
             }
@@ -275,7 +330,11 @@ final class CallMediaPeerTests: XCTestCase {
         var stable = 0
         var previousLocal = 0, previousRemote = 0, previousPicture = 0, previousSent = 0
         while .now < deadline {
-            if failed { XCTFail("Protected iPhone media stopped"); return }
+            if let failure {
+                let stages = await progress(browser)
+                XCTFail("Protected iPhone media stopped. " + failure + " " + stages)
+                return
+            }
             let outgoing = try pending.map { try cipher.seal($0) }
             pending.removeAll()
             let result = try await peer.request(["op":"exchange","signals":outgoing])
