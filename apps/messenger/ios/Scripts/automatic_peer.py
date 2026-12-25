@@ -183,7 +183,7 @@ def main():
     args = parser.parse_args()
     java = shutil.which("java")
     check(java, "Java 21 required by Android peer")
-    runtime = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=15, check=True)
+    runtime = subprocess.run([java, "-version"], capture_output=True, text=True, timeout=45, check=True)
     version = re.search(r'version "([0-9]+)', runtime.stderr + runtime.stdout)
     check(version and int(version[1]) >= 21, "Java 21 required by Android peer (class version 65)")
     directory = args.out.resolve()

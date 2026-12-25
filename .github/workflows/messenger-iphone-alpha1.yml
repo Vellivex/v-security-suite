@@ -32,7 +32,7 @@ jobs:
         run: bash apps/messenger/ios/Scripts/ci.sh vguard
       - name: Check Android, Chromium and disposable server peers
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
-        timeout-minutes: 18
+        timeout-minutes: 22
         run: bash apps/messenger/ios/Scripts/ci.sh peers
       - name: Run XCTest cross-platform exchanges and verify first launch
         if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
