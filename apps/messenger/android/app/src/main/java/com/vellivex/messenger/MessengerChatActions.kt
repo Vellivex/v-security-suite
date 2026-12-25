@@ -108,7 +108,8 @@ internal fun replySummary(message: MessengerMessage?): String {
 @Composable
 internal fun MessageActionsMenu(message: MessengerMessage, reply: (() -> Unit)?, react: (String, Boolean) -> Unit,
     edit: (() -> Unit)? = null, forward: (() -> Unit)? = null,
-    safety: (() -> Unit)? = null, active: Boolean = true, pin: ((Long) -> Unit)? = null) {
+    safety: (() -> Unit)? = null, active: Boolean = true, pin: ((Long) -> Unit)? = null,
+    plan: (() -> Unit)? = null) {
     var pinning by remember(message.id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
@@ -122,6 +123,8 @@ internal fun MessageActionsMenu(message: MessengerMessage, reply: (() -> Unit)?,
             containerColor = VxRaised) {
             if (active && reply != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Reply") },
                 leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ArrowBack, null, tint = VxBlue) }, onClick = { menu = false; reply() })
+            if (active && plan != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Add to My Day") },
+                leadingIcon = { Icon(Icons.Outlined.Star, null, tint = VxSky) }, onClick = { menu = false; plan() })
             if (active && edit != null && message.canEdit()) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Edit") },
                 leadingIcon = { Icon(Icons.Outlined.Edit, null, tint = VxBlue) }, onClick = { menu = false; edit() })
             if (active && forward != null && message.canForward()) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Forward") },

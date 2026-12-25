@@ -265,6 +265,9 @@ private fun HardenedOverview(userId: String, onClose: () -> Unit,
                         }
                     }
 
+                    if (expiry != null) HardenedSection("World Alerts") {
+                        WorldAlertsPanel(userId)
+                    }
                     HardenedSection("Privacy dashboard") {
                         MessengerPrivacyDashboard(userId, expiry != null)
                     }

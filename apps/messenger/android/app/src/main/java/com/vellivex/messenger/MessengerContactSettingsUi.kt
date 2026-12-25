@@ -161,6 +161,11 @@ internal fun ContactSettingsDialog(owner: String, request: suspend (ContactChang
                             isError = input.isNotBlank() && name == null)
                         Text("Use 3–32 English letters, digits or underscores. Start with a letter. The vx_ prefix is reserved. Capitalisation is ignored. Up to 10 new names per day.",
                             style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = {
+                            input = suggestedContactName()
+                            notice = "Suggested on this phone. Availability is checked when you save. Your account ID stays the same."
+                            error = null
+                        }) { Text("Suggest a username") }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(enabled = name != null && name != prior.username,
                                 onClick = { if (name != null) pending = ContactChange(ContactEdit.SetName, prior, name) }) {
