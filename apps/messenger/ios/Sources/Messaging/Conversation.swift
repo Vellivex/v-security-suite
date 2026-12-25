@@ -6,9 +6,15 @@ struct VxLine: Identifiable, Codable, Equatable {
     let own: Bool
     let body: Data
     let at, expires: Int64
+    // A local marker only. A submitted or opened view-once row keeps no key or file reference.
+    var onceClosed: Bool? = nil
+    func closedCopy() throws -> VxLine {
+        guard expires == .max, StudioOnce.recognizes(body) else { throw VxFailure.invalid }
+        return VxLine(id:id,own:own,body:Data(),at:at,expires:expires,onceClosed:true)
+    }
     var text: String? {
         guard let content = try? vxObject(body), content["msgtype"] as? String == "m.text",
-              !StudioAttachment.recognizes(body) else { return nil }
+              !StudioAttachment.recognizes(body), !StudioOnce.recognizes(body) else { return nil }
         if let timed = content[VxSealedRoute.timed] as? VXJSON { return timed["text"] as? String }
         return content["body"] as? String
     }
@@ -165,10 +171,15 @@ struct VxConversation: Codable {
         }
         pendingAck = receipt.ack
     }
+    mutating func finishOpening(_ line: VxLine) throws {
+        guard !line.own, let index = receipts.firstIndex(of:line) else { throw VxFailure.changed }
+        receipts[index] = try line.closedCopy()
+    }
     mutating func submitted(_ item: VxDeposit, at: Int64) throws {
         guard let line = pendingLine, line.id == item.eventID else { throw VxFailure.storage }
         try box.sent(item.id)
-        insert(line,now:at)
+        let display = StudioOnce.recognizes(line.body) ? try line.closedCopy() : line
+        insert(display,now:at)
         pendingLine = nil
         pendingHardened = nil
     }

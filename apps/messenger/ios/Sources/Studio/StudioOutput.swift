@@ -12,6 +12,7 @@ struct StudioOutput: Sendable {
     let mimeType: String
     let durationMillis: Int?
     let requiresHardened: Bool
+    var allowsOnce: Bool { mimeType == StudioKind.photo.mimeType || mimeType == StudioKind.video.mimeType }
 
     init(transfer: VCipherTransfer) {
         requiresHardened = true

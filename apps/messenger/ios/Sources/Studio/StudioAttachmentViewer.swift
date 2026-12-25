@@ -11,20 +11,32 @@ import UniformTypeIdentifiers
 final class StudioAttachmentLifetime: @unchecked Sendable {
     let expires: Int64
     var timed: Bool { expires != .max }
+    let viewOnce: Bool
+    private var revoked = false
     private let lock = NSLock()
     private var last: ContinuousClock.Instant
     private var budget: Duration
 
-    init(expires: Int64, wall: Int64 = vxNow(), instant: ContinuousClock.Instant = .now) {
+    init(expires: Int64, wall: Int64 = vxNow(), instant: ContinuousClock.Instant = .now,
+         viewOnce: Bool = false) {
+        self.viewOnce = viewOnce
         self.expires = expires
         last = instant
         budget = wall >= 0 && expires > wall ? .milliseconds(expires - wall) : .zero
     }
 
+    /// Revocation is terminal even for a single opening without a wall deadline.
+    func revoke() {
+        lock.lock()
+        revoked = true
+        lock.unlock()
+    }
+
     func remaining(wall: Int64? = nil, instant: ContinuousClock.Instant? = nil) -> Duration {
-        guard timed else { return .milliseconds(Int64.max) }
         lock.lock()
         defer { lock.unlock() }
+        guard !revoked else { return .zero }
+        guard timed else { return .milliseconds(Int64.max) }
         let now = wall ?? vxNow(), tick = instant ?? .now
         guard budget > .zero, now >= 0, expires > now, tick >= last else {
             budget = .zero
@@ -59,7 +71,7 @@ final class StudioAttachmentLifetime: @unchecked Sendable {
     }
 }
 
-/// Timed audio and video stay in memory. Only the exact private asset URL can
+/// Timed playback and single-use video stay in memory. Only the exact private asset URL can
 /// read the buffer. There is no web request, plaintext file or export fallback.
 final class StudioTimedResource: NSObject, AVAssetResourceLoaderDelegate {
     let asset: AVURLAsset
@@ -70,8 +82,10 @@ final class StudioTimedResource: NSObject, AVAssetResourceLoaderDelegate {
 
     init(bytes: inout Data, filename: String, lifetime: StudioAttachmentLifetime) throws {
         try lifetime.check()
-        guard lifetime.timed, (1...StudioAttachment.maximumBytes).contains(bytes.count),
-              ["audio.mp3", "audio.aac", "video.mov", "video.3gp", "video.mp4", "voice.m4a"].contains(filename),
+        let movie = ["video.mov", "video.3gp", "video.mp4"].contains(filename)
+        let audio = !lifetime.viewOnce && ["audio.mp3", "audio.aac", "voice.m4a"].contains(filename)
+        guard lifetime.timed || lifetime.viewOnce, movie || audio,
+              (1...StudioAttachment.maximumBytes).contains(bytes.count),
               let url = URL(string: "vx-private-media://local/" + UUID().uuidString + "/" + filename),
               let uti = UTType(filenameExtension: url.pathExtension)
         else { throw StudioError.input }
@@ -88,6 +102,7 @@ final class StudioTimedResource: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     func revoke() {
+        if lifetime.viewOnce { lifetime.revoke() }
         data.resetBytes(in: 0..<data.count)
         data = Data()
         asset.resourceLoader.setDelegate(nil, queue: nil)
@@ -283,7 +298,8 @@ struct StudioAttachmentViewer: View {
         current.play()
     }
 
-    private nonisolated static func decodePhoto(_ bytes: Data, lifetime: StudioAttachmentLifetime) async throws -> CGImage {
+    nonisolated static func decodePhoto(_ bytes: Data, lifetime: StudioAttachmentLifetime,
+                                        expectedMime: String? = nil) async throws -> CGImage {
         try lifetime.check()
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -291,8 +307,15 @@ struct StudioAttachmentViewer: View {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: 2_048
         ]
-        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-              let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { throw StudioError.input }
+        if let expectedMime {
+            guard let identifier = CGImageSourceGetType(source), let type = UTType(identifier as String),
+                  type.conforms(to: .image), let actual = type.preferredMIMEType else { throw StudioError.input }
+            let heif = ["image/heif", "image/heic"]
+            guard actual == expectedMime || heif.contains(actual) && heif.contains(expectedMime)
+            else { throw StudioError.input }
+        }
+        guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         else { throw StudioError.input }
         try lifetime.check()
         return decoded

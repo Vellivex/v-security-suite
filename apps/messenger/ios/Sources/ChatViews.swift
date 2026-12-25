@@ -108,6 +108,7 @@ private enum ComposerTool: String, Identifiable {
     @State private var attachment: StudioOutput?
     @State private var initialCipher: String?
     @State private var viewing: VxLine?
+    @State private var sendOnce = false
     @State private var confirmBlock = false
     @State private var discard = false
     @State private var search = ""
@@ -127,6 +128,7 @@ private enum ComposerTool: String, Identifiable {
     }
     private func use(_ output: StudioOutput) {
         tool = nil
+        sendOnce = false
         attachment = output
     }
     @ViewBuilder private var timeline: some View {
@@ -155,7 +157,15 @@ private enum ComposerTool: String, Identifiable {
         HStack {
             if row.own { Spacer(minLength:36) }
             VStack(alignment:.leading,spacing:5) {
-                if StudioAttachment.recognizes(row.body) {
+                if row.onceClosed == true {
+                    Label(row.own ? "View-once media sent" : "Opened",systemImage:"1.circle")
+                } else if StudioOnce.recognizes(row.body) {
+                    if !row.own, let item = try? StudioOnce.info(row.body,server:VxHTTP.host) {
+                        Button(item.kind == .photo ? "View-once photo" : "View-once video",systemImage:"1.circle") {
+                            viewing = row
+                        }
+                    } else { Label("View-once media",systemImage:"1.circle") }
+                } else if StudioAttachment.recognizes(row.body) {
                     if (try? StudioTimed.isForwarded(row.body)) == true {
                         Label("Forwarded",systemImage:"arrowshape.turn.up.right").font(.caption)
                     }
@@ -194,17 +204,26 @@ private enum ComposerTool: String, Identifiable {
                 }
             } else if let attachment {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
+                if attachment.allowsOnce {
+                    Toggle("View once",isOn:$sendOnce).disabled(timer != 0 || model.busy)
+                    if timer != 0 {
+                        Text("View once requires the message timer to be off.").font(.footnote)
+                    } else if sendOnce {
+                        Text("One opening per recipient. A screenshot or another camera can still make a copy.").font(.footnote)
+                    }
+                }
                 HStack {
                     Label(attachment.filename,systemImage:"paperclip").lineLimit(1)
                     Spacer()
                     Button("Cancel") { self.attachment = nil }
-                    Button("Send") {
+                    Button(sendOnce ? "Send once" : "Send") {
+                        let once = sendOnce, limit = timer
                         Task {
-                            await model.perform { try await model.sendAttachment(attachment,timer:timer); self.attachment = nil }
+                            await model.perform { try await model.sendAttachment(attachment,timer:limit,once:once); self.attachment = nil }
                             if model.chat?.pendingLine != nil { self.attachment = nil }
                         }
                     }
-                        .disabled(!model.channelReady || (timer != 0 && attachment.mimeType == "text/plain") || (attachment.requiresHardened && !model.entitlementCurrent))
+                        .disabled(!model.channelReady || model.busy || (sendOnce && (!attachment.allowsOnce || timer != 0)) || (timer != 0 && attachment.mimeType == "text/plain") || (attachment.requiresHardened && !model.entitlementCurrent))
                 }
             } else {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
@@ -311,7 +330,11 @@ private enum ComposerTool: String, Identifiable {
         .sheet(item:$viewing) { row in
             NavigationStack {
                 Group {
-                    if row.expires > model.clock, let transport = try? model.mediaTransport(),
+                    if !row.own, row.expires == .max, let info = try? StudioOnce.info(row.body,server:VxHTTP.host) {
+                        StudioViewOnceViewer(kind:info.kind,expires:row.expires,consume:{
+                            try await model.openOnce(row,roomID:room.id)
+                        }).id(row.id)
+                    } else if row.expires > model.clock, let transport = try? model.mediaTransport(),
                        let media = try? StudioTimed.view(row.body,sentAt:row.at,expires:row.expires,server:VxHTTP.host) {
                         StudioAttachmentViewer(content:media,server:VxHTTP.host,expires:row.expires,transport:transport)
                     } else { Text("Media unavailable or expired") }

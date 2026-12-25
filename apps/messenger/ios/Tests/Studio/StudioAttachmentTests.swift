@@ -91,6 +91,64 @@ final class StudioAttachmentTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    @MainActor func testAndroidViewOnceInteroperability() async throws {
+        let server = "fixture.test", account = "@receiver:fixture.test", room = "!test:fixture.test"
+        let epoch = Data(repeating:42,count:32).sealedBase64URL
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let receipts = StudioOnceReceipts(directory:directory)
+        let peer = try KotlinPeer()
+        let input = try await photo()
+        let storage = StudioTestTransport()
+        let inner = try await StudioAttachment.upload(input,server:server) {
+            try await storage.upload($0,$1,$2,$3)
+        }
+        let encrypted = await storage.bytes()
+        let envelope = try StudioOnce.wrap(inner,epoch:epoch,server:server,timer:0)
+        let result = try peer.call("mediaOpen", [
+            "once":"yes","packet":String(decoding:envelope,as:UTF8.self),"bytes":encrypted.base64EncodedString()
+        ])
+        XCTAssertEqual(try vxText(result,"bytes"),input.data.base64EncodedString())
+        for kind in ["photo","video"] {
+            let sample = Data((0..<513).map { UInt8(truncatingIfNeeded:$0) })
+            let sealed = try peer.call("mediaSeal",["kind":kind,"bytes":sample.base64EncodedString(),"once":"yes"])
+            let packet = Data(try vxText(sealed,"packet").utf8)
+            let ciphertext = try XCTUnwrap(Data(base64Encoded:try vxText(sealed,"bytes")))
+            XCTAssertNotEqual(ciphertext,sample)
+            let row = VxLine(id:"$"+kind,own:false,body:packet,at:vxNow(),expires:.max)
+            XCTAssertNil(row.text)
+            let limit = try VxSealedRoute.expiry(packet,at:row.at,owner:account)
+            XCTAssertEqual(limit,.max)
+            XCTAssertThrowsError(try StudioTimed.view(packet,sentAt:row.at,expires:limit,server:server,now:row.at))
+            var operations = [String]()
+            let transport: StudioTransport = { method,path,body,_ in
+                operations.append(method)
+                if method == "GET" {
+                    XCTAssertTrue(path.hasPrefix("/_matrix/client/v1/media/download/"))
+                    return ciphertext
+                }
+                XCTAssertEqual(path,StudioOnce.path)
+                let grant = try vxObject(XCTUnwrap(body))
+                XCTAssertEqual(try vxText(grant,"action"),"claim")
+                XCTAssertEqual(try vxText(grant,"epoch"),epoch)
+                XCTAssertEqual(try vxText(grant,"token"),try vxText(sealed,"claim"))
+                return try vxData(["granted":true])
+            }
+            let read = try await StudioOnce.open(row,room:room,account:account,server:server,
+                receipts:receipts,transport:transport,stillCurrent:{true})
+            XCTAssertEqual(read,sample)
+            XCTAssertEqual(operations,["GET","POST"])
+            XCTAssertTrue(try receipts.contains(room:room,event:row.id))
+            do {
+                _ = try await StudioOnce.open(row,room:room,account:account,server:server,
+                    receipts:StudioOnceReceipts(directory:directory),transport:transport,stillCurrent:{true})
+                XCTFail("Reopened consumed media")
+            } catch { }
+            XCTAssertEqual(operations,["GET","POST"])
+        }
+    }
+
     func testAndroidAttachmentInteroperability() async throws {
         let input = try await photo()
         let storage = StudioTestTransport()

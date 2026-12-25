@@ -23,6 +23,11 @@ enum VxHTTP {
               let url = URL(string:"https://"+host+path), url.scheme == "https", url.host == host,
               url.user == nil, url.password == nil, url.port == nil,
               url.path.hasPrefix(service) || url.path.hasPrefix("/_matrix/") else { throw VxFailure.invalid }
+        if path.hasPrefix(StudioOnce.path) || url.path.hasPrefix(StudioOnce.path) {
+            guard path == StudioOnce.path, method == "POST", type == "application/json",
+                  token != nil, let body else { throw VxFailure.access }
+            try StudioOnce.validateRequest(body)
+        }
         if receiptOnly(path) {
             guard method == "POST", token == nil, let body else { throw VxFailure.access }
             let claim = try vxObject(body,limit:512)
@@ -68,8 +73,10 @@ enum VxHTTP {
         let (stream,response) = try await client.bytes(for:request)
         guard let http = response as? HTTPURLResponse, http.url == request.url else { throw VxFailure.offline }
         guard [200,201,202].contains(http.statusCode) else { throw CallFailure.http(http.statusCode) }
+        let once = path == StudioOnce.path
+        guard !once || http.statusCode == 200 else { throw VxFailure.invalid }
         let download = path.hasPrefix("/_matrix/") && path.contains("/download/") && method == "GET"
-        let limit = download ? 12*1024*1024 : (path == sealed+"poll" ? 1_048_576 : 262144)
+        let limit = once ? 255 : (download ? 12*1024*1024 : (path == sealed+"poll" ? 1_048_576 : 262144))
         guard response.expectedContentLength <= limit, download || response.mimeType == "application/json" else { throw VxFailure.invalid }
         var result = Data()
         if response.expectedContentLength > 0 { result.reserveCapacity(Int(response.expectedContentLength)) }

@@ -120,7 +120,9 @@ for log in build/loopback.log build/media-peer.log build/fixture.log; do
 done
 xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '
-        /^Test Suite .* started|^Test Case .* started/ { print substr($0,1,190); fflush() }' || result=1
+        /^Test Suite .* started|^Test Case .* (started|failed)|: error: |^[[:space:]]*Executed [0-9]+ tests/ {
+            print substr($0,1,360); fflush()
+        }' || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
 required=(
@@ -135,6 +137,11 @@ required=(
     testSwiftInitiatesAndroidReplies
     testAndroidInitiatesSwiftReplies
     testAndroidAttachmentInteroperability
+    testAndroidViewOnceInteroperability
+    testViewOnceRowsDropKeysOnSubmissionAndOpening
+    testMarkersSurviveReopenAndAreExclusiveAndRoomScoped
+    testVideoPlaysOnceAndRevokesMemoryOnCompletion
+    testOnlyVerifiedPhotoCanReachProtectedLayer
     testDirectEncryptedExchange
     testGeneratedVoiceFromIPhoneToAndroid
     testProtectedVideoFromAndroidToIPhoneWithLocalEffects

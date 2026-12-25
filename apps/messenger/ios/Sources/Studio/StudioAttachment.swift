@@ -160,6 +160,21 @@ enum StudioAttachment {
     }
 
     static func download(_ content: Data, server: String, transport: StudioTransport) async throws -> Data {
+        let (file,encrypted) = try await verifiedCiphertext(content, server:server, transport:transport)
+        return try crypt(encrypted, key:file.key, nonce:file.nonce)
+    }
+
+    /// Validate the entire ciphertext before spending a single-use grant.
+    /// A failed check cannot release plaintext or trigger a normal download.
+    @MainActor static func downloadChecked(_ content: Data, server: String, transport: StudioTransport,
+                                           authorize: () async throws -> Void) async throws -> Data {
+        let (file,encrypted) = try await verifiedCiphertext(content, server:server, transport:transport)
+        try await authorize()
+        try Task.checkCancellation()
+        return try crypt(encrypted, key:file.key, nonce:file.nonce)
+    }
+
+    private static func verifiedCiphertext(_ content: Data, server: String, transport: StudioTransport) async throws -> (Descriptor,Data) {
         let file = try descriptor(content, server: server)
         try Task.checkCancellation()
         let encrypted = try await transport("GET", file.path, nil, binary)
@@ -167,7 +182,7 @@ enum StudioAttachment {
         guard encrypted.count == file.byteCount, Data(SHA256.hash(data: encrypted)) == file.digest else {
             throw VxFailure.invalid
         }
-        return try crypt(encrypted, key: file.key, nonce: file.nonce)
+        return (file, encrypted)
     }
 
     private static func random(_ count: Int) throws -> Data {

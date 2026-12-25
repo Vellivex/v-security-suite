@@ -33,6 +33,14 @@ private class AndroidPeer {
         val timer = if (input.has("duration")) {
             requireNotNull(ChatExpiry.fromMillis(input.getString("duration").toLong()))
         } else null
+        val once = input.optString("once") == "yes"
+        require(!once || timer == null)
+        fun recordClaim(ticket: ViewOnceTicket) {
+            // No service calls. Compare a recipient-specific synthetic claim across both clients.
+            val claim = ticket.claimFor("@receiver:fixture.test")
+            check(claim.getString("action") == "claim")
+            result.put("claim",claim.getString("token"))
+        }
         if (input.getString("op") == "mediaSeal") {
             val size = data.size.toLong()
             val meta = when (input.getString("kind")) {
@@ -43,14 +51,20 @@ private class AndroidPeer {
             }
             val upload = MatrixMediaUpload.seal(data)
             val file = upload.fileAt("mxc://fixture.test/sample")
-            val content = if (timer == null) mediaContent(meta,"",file)
+            val content = if (once) {
+                val epoch = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { 42 })
+                val envelope = viewOnceContent(meta,file,epoch)
+                recordClaim(checkNotNull(parseViewOnce(envelope,"fixture.test")?.ticket))
+                envelope
+            } else if (timer == null) mediaContent(meta,"",file)
                 else timedMediaContent(meta,"",file,timer,"fixture.test")
             return result.put("packet",content.toString()).put("bytes",encoder.encodeToString(upload.bytes))
         }
         val content = JSONObject(input.getString("packet"))
         val parsed = checkNotNull(parseProtectedMedia(content,now,"fixture.test",now))
         check(parsed.expiresAt == timer?.let { now + it.millis })
-        check(!parsed.forwarded && !parsed.profile && parsed.media.ticket == null)
+        check(!parsed.forwarded && !parsed.profile && (parsed.media.ticket != null) == once)
+        if (once) recordClaim(checkNotNull(parsed.media.ticket))
         if (timer != null) {
             check(parseProtectedMedia(content,now,"fixture.test",now+timer.millis) == null)
             result.put("duration",timer.millis.toString())

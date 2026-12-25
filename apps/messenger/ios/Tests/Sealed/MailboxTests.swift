@@ -169,6 +169,44 @@ final class MailboxTests: XCTestCase {
         }
     }
 
+    func testViewOnceRowsDropKeysOnSubmissionAndOpening() throws {
+        var (outbox,inbox) = try connect()
+        var (sender,receiver) = try sessions()
+        let key: VXJSON = ["kty":"oct","alg":"A256CTR","ext":true,"key_ops":["encrypt","decrypt"],
+                           "k":Data(repeating:27,count:32).sealedBase64URL]
+        let file: VXJSON = ["v":"v2","url":"mxc://example.test/sample","key":key,
+                            "iv":Data(repeating:0,count:16).sealedBase64URL,
+                            "hashes":["sha256":Data(repeating:6,count:32).sealedBase64URL]]
+        let ordinary = try vxData(["msgtype":"m.image","body":"photo.jpg","filename":"photo.jpg","file":file,
+                                   "info":["size":513,"mimetype":"image/jpeg"] as VXJSON] as VXJSON)
+        let once = try StudioOnce.wrap(ordinary,epoch:Data(repeating:42,count:32).sealedBase64URL,server:"example.test",timer:0)
+        var sent = try VxConversation(sender.pair)
+        sent.ratchet = sender
+        sent.box = outbox
+        try sent.queue(once,checkpoint:note,requiresHardened:true)
+        let deposit = try XCTUnwrap(sent.box.pending())
+        XCTAssertThrowsError(try sent.checkPendingAccess(false))
+        XCTAssertNil(sent.pendingLine?.text)
+        sent = try JSONDecoder().decode(VxConversation.self,from:JSONEncoder().encode(sent))
+        try sent.submitted(deposit,at:vxNow())
+        let delivered = try XCTUnwrap(sent.receipts.first)
+        XCTAssertTrue(delivered.own && delivered.onceClosed == true && delivered.body.isEmpty)
+        let request = try XCTUnwrap(inbox.poll())
+        let receive = try XCTUnwrap(inbox.receive(response(deposit),request:request,ratchet:&receiver) { XCTAssertEqual($0,self.note) })
+        let data = try XCTUnwrap(receive.messages.first)
+        XCTAssertEqual(try vxObject(once) as NSDictionary,try vxObject(data.content) as NSDictionary)
+        var chat = try VxConversation(receiver.pair)
+        let line = VxLine(id:data.eventID,own:false,body:data.content,at:data.at,expires:data.expires)
+        chat.insert(line,now:vxNow())
+        try chat.finishOpening(line)
+        XCTAssertThrowsError(try chat.finishOpening(line))
+        chat = try JSONDecoder().decode(VxConversation.self,from:JSONEncoder().encode(chat))
+        let closed = try XCTUnwrap(chat.receipts.first)
+        XCTAssertTrue(!closed.own && closed.onceClosed == true && closed.body.isEmpty)
+        XCTAssertNil(closed.text)
+        XCTAssertThrowsError(try chat.finishOpening(closed))
+    }
+
     func testExpiredPendingTextReleasesTheComposerAndRemovesTheDeposit() throws {
         let (box,_) = try connect()
         let (sender,_) = try sessions()

@@ -561,12 +561,68 @@ extension VxMessenger {
         guard text.utf8.count <= 4096 else { throw VxFailure.size }
         try await deliver(text:text,timer:timer)
     }
-    func sendAttachment(_ output: StudioOutput, timer: Int64) async throws {
+    private func onceTransport() throws -> StudioTransport {
+        let epoch = selectedScope, account = try current()
+        let media = try mediaTransport()
+        return { [weak self] method,path,body,type in
+            guard let self else { throw VxFailure.access }
+            try self.checkEpoch(epoch,account)
+            if path != StudioOnce.path {
+                guard method == "GET" else { throw VxFailure.invalid }
+                return try await media(method,path,body,type)
+            }
+            guard method == "POST", type == "application/json", let body, body.count <= 512,
+                  self.calls.stage == .idle, self.paused == nil else { throw VxFailure.changed }
+            let response = try await self.request(method,path,body,true,type:type)
+            try self.checkEpoch(epoch,account)
+            return response
+        }
+    }
+    func openOnce(_ row: VxLine, roomID: String) async throws -> (bytes: Data, mime: String) {
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        guard let target = link, target.roomID == roomID, var state = chat,
+              state.pair.room == roomID, !row.own, row.expires == .max, row.at <= vxNow(),
+              state.receipts.contains(row), !blocked.contains(target.peer), paused == nil,
+              calls.stage == .idle else { throw VxFailure.changed }
+        let info = try StudioOnce.info(row.body,server:VxHTTP.host)
+        guard try await signedDirectory(target) == state.pair else { throw VxFailure.changed }
+        try checkEpoch(epoch,account)
+        let opened = StudioOnceReceipts(directory:try store.directory(account))
+        let transport = try onceTransport()
+        do {
+            let decoded = try await StudioOnce.open(row,room:roomID,account:account.userID,server:VxHTTP.host,
+                receipts:opened,transport:transport,stillCurrent:{ [weak self] in
+                    guard let self else { return false }
+                    try self.checkEpoch(epoch,account)
+                    guard try await self.matrix.checkedPair(roomID:roomID) == target else { return false }
+                    try self.checkEpoch(epoch,account)
+                    return self.link == target && self.chat?.pair == state.pair && self.paused == nil
+                        && !self.blocked.contains(target.peer) && self.calls.stage == .idle
+                        && self.chat?.receipts.contains(row) == true && vxNow() >= row.at
+                })
+            try checkEpoch(epoch,account)
+            guard calls.stage == .idle, paused == nil, link == target, !blocked.contains(target.peer),
+                  try opened.contains(room:roomID,event:row.id) else { throw VxFailure.changed }
+            try state.finishOpening(row)
+            try save(state,account:account)
+            return (decoded,info.mime)
+        } catch {
+            // Even if playback fails, a consumed ticket must never be offered again.
+            if (try? checkEpoch(epoch,account)) != nil, (try? opened.contains(room:roomID,event:row.id)) == true,
+               var stored = chat, (try? stored.finishOpening(row)) != nil {
+                try? save(stored,account:account)
+            }
+            throw error
+        }
+    }
+    func sendAttachment(_ output: StudioOutput, timer: Int64, once: Bool = false) async throws {
         guard calls.stage == .idle, !output.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
         if output.mimeType == "text/plain" {
-            guard timer == 0, output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
+            guard !once, timer == 0, output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
             try await deliver(text:text, courier:true)
-        } else { try await deliver(timer:timer,media:output) }
+        } else { try await deliver(timer:timer,media:output,once:once) }
     }
     func discardPending() throws {
         guard !delivering, !pumping, var state = chat else { throw VxFailure.busy }
@@ -574,7 +630,7 @@ extension VxMessenger {
         try save(state,account:current())
     }
     func retryDelivery() async throws { try await deliver() }
-    private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false) async throws {
+    private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false, once: Bool = false) async throws {
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -597,8 +653,18 @@ extension VxMessenger {
                     } else { content = try VxConversation.text(text,timer:duration) }
                 } else if let media {
                     guard calls.stage == .idle, !media.requiresHardened || entitlementCurrent else { throw VxFailure.unsupported }
+                    let grant: String?
+                    if once {
+                        guard media.allowsOnce, duration == 0 else { throw VxFailure.unsupported }
+                        grant = try await StudioOnce.epoch(transport:onceTransport())
+                        try checkEpoch(epoch,account)
+                    } else { grant = nil }
                     let uploaded = try await StudioAttachment.upload(media,server:VxHTTP.host,transport:mediaTransport())
-                    content = duration == 0 ? uploaded : try StudioTimed.wrap(uploaded,duration:duration,server:VxHTTP.host)
+                    if let grant {
+                        content = try StudioOnce.wrap(uploaded,epoch:grant,server:VxHTTP.host,timer:duration)
+                    } else {
+                        content = duration == 0 ? uploaded : try StudioTimed.wrap(uploaded,duration:duration,server:VxHTTP.host)
+                    }
                     guard try await matrix.timerReference(roomID:target.roomID) == reference,
                           try await signedDirectory(target) == state.pair, calls.stage == .idle,
                           !media.requiresHardened || entitlementCurrent else { throw VxFailure.changed }

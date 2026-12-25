@@ -40,6 +40,7 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
@@ -47,12 +48,10 @@ import org.json.JSONObject
 
 internal class MessengerRoom(val peerId: String?)
 private class ExcludedFeature(val expiresAt: Long?)
-internal class ViewOnceTicket
-internal fun parseViewOnce(content: JSONObject, server: String): IncomingMedia? = error("No one-time files")
 private fun privateRosterExpiry(content: JSONObject, at: Long): Long = error("No groups")
 private fun parseTimedCard(content: JSONObject, at: Long, now: Long): ExcludedFeature? = error("No timers")
 internal fun messengerTransferName(text: String): String? {
-    require(text in setOf("photo.jpg", "video.mp4", "voice.m4a"))
+    require(text in setOf("photo.jpg", "video.mp4", "voice.m4a", "View-once media"))
     return null
 }
 internal fun privateCopyTextAllowed(text: String): Boolean = error("No group posts")
@@ -71,6 +70,8 @@ def helpers():
     if timed.count("internal class TimedMedia(") != 1:
         raise SystemExit("Review Android timed media parser")
     result = [SUPPORT,
+              part("ViewOnce", "internal fun MessengerAttachment.allowsViewOnce()", "/** A recovered account"),
+              part("ViewOnce", "internal fun viewOnceContent(", "// Empty, hashed markers"),
               part("MediaDocuments", "private val PRIVATE_TEXT_TYPES =", "internal fun ByteArray.hasPdfHeader()"),
               part("MediaDocuments", "internal fun MessengerAttachment.isPrivateTextDocument()", "/** Store page offsets"),
               part("TimedMedia", "private const val TIMED_MEDIA_VERSION =", "// Each selection starts"),
@@ -156,6 +157,11 @@ def self_test(command):
             check(sealed["bytes"] != sample, "Clear upload")
             opened = step(b, "mediaOpen", packet=sealed["packet"], bytes=sealed["bytes"])
             check(opened["bytes"] == sample, "Media mismatch")
+            if kind != "voice":
+                once = step(a, "mediaSeal", kind=kind, bytes=sample, once="yes")
+                check(once["bytes"] != sample, "Clear view-once upload")
+                view = step(b, "mediaOpen", packet=once["packet"], bytes=once["bytes"], once="yes")
+                check(view["bytes"] == sample and view["claim"] == once["claim"], "View-once grant mismatch")
             for lifetime in ("37000", "2419200000"):
                 timed = step(b, "mediaSeal", kind=kind, bytes=sample, duration=lifetime)
                 check(timed["bytes"] != sample, "Clear timed upload")
@@ -164,7 +170,7 @@ def self_test(command):
         a.stdin.close()
         b.stdin.close()
         check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
-    print("PASS Android ratchet, sealed direct and timed text, reloaded state, encrypted attachments and expiring media")
+    print("PASS Android ratchet, sealed direct and timed text, reloaded state, encrypted attachments, view-once claims and expiring media")
 
 
 def main():

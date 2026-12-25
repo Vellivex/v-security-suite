@@ -115,7 +115,12 @@ enum VxSealedRoute {
         guard excluded.isDisjoint(with: object.keys) else { throw VxFailure.unsupported }
         if StudioAttachment.recognizes(data) {
             guard let colon = owner.firstIndex(of: ":") else { throw VxFailure.unsupported }
-            return try StudioTimed.deadline(data, sentAt: at, server: String(owner[owner.index(after: colon)...]))
+            let server = String(owner[owner.index(after: colon)...])
+            if object[StudioOnce.field] != nil {
+                _ = try StudioOnce.info(data, server: server)
+                return .max
+            }
+            return try StudioTimed.deadline(data, sentAt: at, server: server)
         }
         guard object["msgtype"] as? String == "m.text" else { throw VxFailure.unsupported }
         if object[timed] != nil {
