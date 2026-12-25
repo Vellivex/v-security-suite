@@ -6,15 +6,23 @@ Open-source phone privacy tools, with an experimental small beta before a wider 
 
 ## Vellivex Messenger for Android
 
-**[Download Vellivex Messenger Alpha 55 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha55/Vellivex-Messenger-0.1.0-alpha55-universal.apk)**
+**[Download Vellivex Messenger Alpha 56 APK](https://github.com/Vellivex/v-security-suite/releases/download/messenger-v0.1.0-alpha56/Vellivex-Messenger-0.1.0-alpha56-universal.apk)**
 
 **[Download Vellivex Keyboard Alpha 1 APK](https://github.com/Vellivex/v-security-suite/releases/download/keyboard-v0.1.0-alpha1/Vellivex-Keyboard-0.1.0-alpha1.apk)**
 
-Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 55. You need Android 8 or later on ARM64 or x86-64.
+Use fictional conversations only. This test build has no independent security audit. Use one signed-in phone per account and update everyone to Alpha 56. You need Android 8 or later on ARM64 or x86-64.
 
-Back up first and stay signed in. Choose Update over Alpha 54. Stop if Android asks you to uninstall Messenger or clear its data.
+Back up first and stay signed in. Choose Update over Alpha 55. Stop if Android asks you to uninstall Messenger or clear its data.
 
 Your private groups from Alpha 46 or 47 still work. Their messages still pass through the creator’s phone. Start a new group for direct delivery. Previous posts stay in the earlier group while available. Review pre-Alpha 46 server-managed groups under **Older group memberships** in your profile. Earlier server records can remain.
+
+### Scan your phone with VGuard
+
+With current paid or complimentary Hardened access, open **Your profile → Hardened tools → Device protection → VGuard**. Tap **Scan this phone**. The scan compares visible app IDs and signing records in this Android or GrapheneOS profile with known stalkerware indicators. It also checks sensitive permissions and the active connection.
+
+Start with **Review** and **Not checked**. A match may have an innocent explanation. If changing a setting might alert someone monitoring you, seek help from a separate trusted device first. A scan can miss spyware and cannot certify a device, another profile or a network. For a separate verification of boot integrity on supported Pixels, see [Auditor](https://attestation.app/about).
+
+Scan results stay on this phone and clear when you leave the screen. Scanning does not start a VPN. The optional app firewall uses the VPN slot, can replace a running VPN and does not hide your public IP.
 
 ### Check who you are talking to
 
@@ -151,11 +159,11 @@ Keep Messenger open on an unlocked phone for group calls. Use a current Android 
 
 Try a locked-screen answer, video in both directions and a switch from Wi-Fi to mobile data. Reopen Messenger after a restart. Physical phone testing, including GrapheneOS, and an independent security review remain outstanding. Keep codes, IDs and messages out of test reports.
 
-[Android guide for Alpha 55](https://github.com/Vellivex/v-security-suite/blob/6bdf99673e920360065f503d9a9845edc757a614/apps/messenger/docs/alpha55-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/6bdf99673e920360065f503d9a9845edc757a614/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/6bdf99673e920360065f503d9a9845edc757a614/apps/messenger) · [Previous release, Alpha 54](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha54)
+[Android guide for Alpha 56](https://github.com/Vellivex/v-security-suite/blob/0855efd330eb369103a2a13e8e6a622e52bc44ed/apps/messenger/docs/alpha56-android.md) · [Monitor the public key log](https://github.com/Vellivex/v-security-suite/blob/0855efd330eb369103a2a13e8e6a622e52bc44ed/apps/messenger/docs/monitor.md) · [Exact source and licences](https://github.com/Vellivex/v-security-suite/tree/0855efd330eb369103a2a13e8e6a622e52bc44ed/apps/messenger) · [Previous release, Alpha 55](https://github.com/Vellivex/v-security-suite/releases/tag/messenger-v0.1.0-alpha55)
 
-**APK size** 155,328,890 bytes
+**APK size** 155,394,556 bytes
 
-**APK SHA-256** `c2a8f478231d99e8d915560abba2583b37b7e281a8356e19285900b4f9b1a9c5`
+**APK SHA-256** `f72a2a4983f056a123eeb161c9b1d7eb1a94629fa99b7ff93ed5f7b1ce5e7084`
 
 ## Other tools
 
