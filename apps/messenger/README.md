@@ -1,5 +1,7 @@
 # Vellivex Messenger Android alpha
 
+**Alpha 58 adds optional Maximum Protection for Hardened.** [Set up verified direct messaging](docs/alpha58-android.md), review other linked devices and manage the separate app firewall.
+
 **Alpha 57 adds a foreground watch, signed indicator updates and offline domain checks.** See [VGuard in Messenger Hardened](docs/alpha57-android.md) for key protection, changes in access, coverage limits and optional update privacy.
 
 **Alpha 56 adds on-device VGuard checks to Hardened.** [Check one Android profile and the active network](docs/alpha56-android.md), review possible stalkerware indicators and open the optional app firewall. No scan can guarantee that a phone is free of spyware.

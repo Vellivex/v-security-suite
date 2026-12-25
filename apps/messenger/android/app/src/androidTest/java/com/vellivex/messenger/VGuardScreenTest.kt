@@ -50,7 +50,7 @@ class VGuardScreenTest {
 
     private fun assertLocked() {
         awaitText("Hardened access required")
-        for (label in listOf("Scan this phone", "Scan again", "App firewall")) {
+        for (label in listOf("Scan this phone", "Scan again", "App firewall", "Set up Maximum Protection", "Review Maximum Protection")) {
             compose.onNodeWithText(label).assertDoesNotExist()
         }
     }
@@ -70,6 +70,18 @@ class VGuardScreenTest {
             assertTrue(closed.get())
             assertEquals(0, calls.get())
         }
+    }
+
+    @Test fun maximumSetupClosesWhenAccessEnds() {
+        val entitled = AtomicBoolean(true)
+        compose.setContent { VxTheme {
+            VGuardScreen(owner, {}, accessUntil = { if (entitled.get()) future else null })
+        } }
+        scan("Set up Maximum Protection")
+        awaitText("Close")
+        entitled.set(false)
+        assertLocked()
+        compose.onNodeWithText("Close").assertDoesNotExist()
     }
 
     @Test fun expiredGrantCannotStartEitherTool() {

@@ -58,7 +58,7 @@ internal fun MessengerPrivacyDashboard(owner: String, access: Boolean) {
     val hold = LocalHoldToRead.current
     var failed by remember(owner) { mutableStateOf(false) }
     var expanded by remember(owner) { mutableStateOf(false) }
-    val allowed = access || hold
+    val allowed = (access || hold) && !maximumChosen()
     Row(Modifier.fillMaxWidth().toggleable(value = hold, enabled = allowed, role = Role.Switch,
         onValueChange = { enabled ->
             val saved = MessengerKeyboardSettings(context).write(owner, HOLD_TO_READ, enabled)

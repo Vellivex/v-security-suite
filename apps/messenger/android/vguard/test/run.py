@@ -27,6 +27,9 @@ with tempfile.TemporaryDirectory() as temporary:
     (host / "MessengerGuardGate.java").write_text("""package com.vellivex.messenger;
         public class MessengerGuardGate {
             public static long expires = System.currentTimeMillis() / 1000 + 600;
+            public static int installs, ended;
+            public static void newApp(android.content.Context context) { installs++; }
+            public static void serviceEnded(android.content.Context context) { ended++; }
             public static long activeUntil(android.content.Context context) { return expires; }
         }""")
     (src / "android/os/Handler.java").write_text("""package android.os;

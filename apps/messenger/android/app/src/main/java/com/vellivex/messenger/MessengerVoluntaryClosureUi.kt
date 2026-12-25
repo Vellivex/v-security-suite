@@ -20,6 +20,10 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun MessengerVoluntaryClosureDialog(userId: String, close: () -> Unit) {
+    if (maximumChosen()) {
+        MaximumUnavailable("Regular account deletion", close)
+        return
+    }
     val application = LocalContext.current.applicationContext as MessengerApplication
     val journal = application.emergency.ticket
     val scope = rememberCoroutineScope()

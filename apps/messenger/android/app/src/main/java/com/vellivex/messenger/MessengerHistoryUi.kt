@@ -59,6 +59,14 @@ internal fun MessengerHistoryEntry(
     }
     if (owner != null && state.recovery == MessengerRecovery.Ready && (requested || active != null) &&
         (chat == null || repository.consentCurrent(chat))) {
+        if (maximumChosen()) {
+            MaximumUnavailable("History transfers") {
+                access?.requestedChat = null
+                selection = null
+                onClose()
+            }
+            return
+        }
         key(owner, active, access) {
             EncryptedHistoryPanel(owner, state, repository, picker, active, chat,
                 openLocal = { selection = HistorySelection(owner, HistoryAction.Reopen) },
@@ -820,7 +828,7 @@ private fun ColumnScope.HistoryBrowser(
         color = MaterialTheme.colorScheme.error)
     val rows = filtered.orEmpty()
     val row = selected
-    if (row != null && row in rows && row.attachment != null && repository.historyCopyAllowed(owner, row, store)) {
+    if (!maximumChosen() && row != null && row in rows && row.attachment != null && repository.historyCopyAllowed(owner, row, store)) {
         val attachment = row.attachment
         var preview by remember(row) { mutableStateOf<ByteArray?>(null) }
         var failed by remember(row) { mutableStateOf(false) }

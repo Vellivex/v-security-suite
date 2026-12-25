@@ -78,6 +78,14 @@ internal fun PrivateRosterRow(group: PrivateRoster, open: () -> Unit) {
 
 @Composable
 internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixRepository, group: PrivateRoster, close: () -> Unit) {
+    // Changing protection must dispose any open viewer, draft and in-flight picker.
+    val restricted = maximumChosen()
+    key(restricted) { PrivateRosterContent(state, repository, group, restricted, close) }
+}
+
+@Composable
+private fun PrivateRosterContent(state: MessengerState, repository: MatrixRepository, group: PrivateRoster,
+    restricted: Boolean, close: () -> Unit) {
     val owner = state.userId ?: return
     val server = owner.substringAfter(':')
     val scope = rememberCoroutineScope()
@@ -105,7 +113,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
     var draft by remember(group.id,group.revision) { mutableStateOf<MessengerMediaDraft?>(null) }
     var approvedVideo by remember(owner,group.id,group.revision) { mutableStateOf<ApprovedVideo?>(null) }
     var pickedFor by remember(group.id) { mutableStateOf<Long?>(null) }
-    val canWrite = online && group.canPost(owner)
+    val canWrite = !restricted && online && group.canPost(owner)
     val canAct = online && !working && !state.busy
     val attachment = draft
     val videoPending = attachment?.needsVideoReview(approvedVideo) == true
@@ -198,7 +206,9 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                     }
                 }
                 if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (!online) Text("Reconnecting. Sending is paused.")
+                if (restricted) Text("Maximum Protection pauses group deliveries, calls and attachments. Other phones will receive member changes when deliveries resume.",
+                    style = MaterialTheme.typography.bodySmall)
+                else if (!online) Text("Reconnecting. Sending is paused.")
                 if (isJoined && group.direct && !group.paused) RosterKeyStatus(repository, group, details = members)
                 if (status.isNotBlank()) Text(status, color = MaterialTheme.colorScheme.primary)
                 if (leaving) {
@@ -213,7 +223,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                         "Joining shares your account ID with all members. Open a direct chat with each member for delivery. The host manages the list. The service sees direct connections and active callers."
                         else "Joining shares your ID with the members. The host phone manages the list, relays messages and identifies their authors. The service sees direct traffic and active callers.")
                     if (group.status == PrivateRosterStatus.Invited) {
-                        Button(onClick = { runAction { repository.acceptPrivateGroup(group.id) } }, enabled = canAct) {
+                        Button(onClick = { runAction { repository.acceptPrivateGroup(group.id) } }, enabled = canAct && !restricted) {
                             Text("Join private group")
                         }
                     } else Text("Waiting for the host to confirm your place.")
@@ -237,7 +247,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                 Text("Each member needs a direct chat with every other member. The host sends invitations and applies admin changes. Calls reveal active participants to the call service.")
                                 Text("Offline phones may send to the previous list until they receive an update.",
                                     style = MaterialTheme.typography.bodySmall)
-                                if (host && group.awaiting.isNotEmpty()) {
+                                if (!restricted && host && group.awaiting.isNotEmpty()) {
                                     Text("Waiting for " + group.awaiting.size + " member updates")
                                     TextButton(enabled = canAct && !group.paused, onClick = {
                                         runAction { repository.retryPrivateRoster(group.id, group.revision) }
@@ -264,7 +274,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                 }
                             }
                         }
-                        if (group.acceptsRequests(owner) && eligible.isNotEmpty()) {
+                        if (!restricted && group.acceptsRequests(owner) && eligible.isNotEmpty()) {
                             item { Text("Invite a contact",fontWeight = FontWeight.Bold) }
                             items(eligible,key = { it.id }) { contact ->
                                 OutlinedButton(enabled = canAct,onClick = {
@@ -322,7 +332,7 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                         queued > 0 -> "Private group deliveries pending · " + queued
                         else -> "Encrypted · Messages pass through the host phone"
                     }, style = MaterialTheme.typography.bodySmall)
-                    if (group.members.size >= 2) PrivateConferenceControls(state,repository,group) { status = it }
+                    if (!restricted && group.members.size >= 2) PrivateConferenceControls(state,repository,group) { status = it }
                     LazyColumn(Modifier.weight(1f).fillMaxWidth(),state = list,reverseLayout = true,
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (visible.isEmpty()) item {
@@ -350,11 +360,13 @@ internal fun PrivateRosterDialog(state: MessengerState, repository: MatrixReposi
                                             Text("Mentioned you", fontWeight = FontWeight.Bold, color = VxSky)
                                         if (media != null) {
                                             if (media.caption.isNotBlank()) HeldMessage(media.caption) { Text(media.caption) }
-                                            OutlinedButton(enabled = canAct,onClick = {
+                                            if (restricted) Text("Attachment blocked by Maximum Protection")
+                                            else OutlinedButton(enabled = canAct,onClick = {
                                                 runAction {
                                                     val bytes = repository.readPrivateMedia(group.id,row.id)
                                                     if (bytes == null) false else {
-                                                        if (row.expires > System.currentTimeMillis()) preview = row.id to bytes
+                                                        if (!VGuardMaximum.restricted(context, owner) && row.expires > System.currentTimeMillis())
+                                                            preview = row.id to bytes
                                                         else bytes.fill(0)
                                                         true
                                                     }

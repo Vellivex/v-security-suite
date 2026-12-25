@@ -42,6 +42,7 @@ internal fun localSiteUri(text: String): URI? {
 
 @Composable
 internal fun MessengerSiteCard(text: String, card: SitePreview? = null) {
+    if (maximumChosen()) return
     val uri = remember(text) { localSiteUri(text) } ?: return
     val context = LocalContext.current
     var confirm by remember(uri) { mutableStateOf(false) }

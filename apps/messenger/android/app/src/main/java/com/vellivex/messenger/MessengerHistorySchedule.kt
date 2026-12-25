@@ -252,6 +252,7 @@ internal object AutomaticHistory {
     }
 
     suspend fun execute(context: Context, id: UUID): Boolean = runs.withLock {
+        if (VGuardMaximum.selected(context)) return@withLock true
         val repo = (context.applicationContext as MessengerApplication).repository
         val run = repo.startAutomaticHistory(id) ?: return@withLock true
         val plan = run.plan
@@ -263,7 +264,7 @@ internal object AutomaticHistory {
         fun active() {
             operation.ensureActive()
             check(generation == run.generation && MessengerErasure.revision.value == revision)
-            check(repo.state.value.userId == plan.owner)
+            check(repo.state.value.userId == plan.owner && !VGuardMaximum.selected(context))
         }
         fun permitted() {
             active()

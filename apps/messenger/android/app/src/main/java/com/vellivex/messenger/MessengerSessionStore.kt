@@ -373,7 +373,10 @@ internal class MessengerSessionStore(context: Context, private val namespace: St
         }
         MessengerProtectedStore.clear(keyStore,namespace)
         check(!directory.exists() && !keyStore.containsAlias(keyAlias))
-        if (namespace == "default") MessengerGuardGate.clear(app)
+        if (namespace == "default") {
+            VGuardMaximum.resetAfterSignOut()
+            MessengerGuardGate.clear(app)
+        }
     }
 
     private fun existingOrNewKey(): SecretKey {

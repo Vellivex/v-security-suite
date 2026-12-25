@@ -14,6 +14,7 @@ class MessengerAlertsRestartReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
+                MessengerGuardGate.restored(context)
                 MessengerBackgroundSyncService.resumeIfEnabled(context)
             } catch (_: RuntimeException) {
                 // A user's opt-in remains available on the next visible launch.

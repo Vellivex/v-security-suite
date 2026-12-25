@@ -839,9 +839,12 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     val archiveAccess = rememberChatArchive(model.repository, inboxOwner, historyUnlock)
     CompositionLocalProvider(LocalInbox provides inboxController, LocalChatArchive provides archiveAccess,
         LocalTextDrafts provides textDrafts) {
-    Scaffold(containerColor = Ink, snackbarHost = { if (!showNearby) SnackbarHost(snackbars) }) { padding ->
+    Scaffold(containerColor = Ink, snackbarHost = { if (!showNearby) SnackbarHost(snackbars) },
+        topBar = { VGuardMaximumStrip(inboxOwner, callForeground) }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            if (showNearby) {
+            if (showNearby && maximumChosen()) {
+                MaximumUnavailable("Nearby sharing") { showNearby = false }
+            } else if (showNearby) {
                 var nearbyLockSettings by remember { mutableStateOf(false) }
                 var relayRevision by remember { androidx.compose.runtime.mutableIntStateOf(0) }
                 MessengerNearbyScreen(onClose = { showNearby = false }, setupLock = { nearbyLockSettings = true }, relayRevision = relayRevision)
@@ -935,7 +938,12 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
     }
     if (!showNearby) {
         MessengerHistoryEntry(state, model.repository, showHistory) { showHistory = false }
-        if (!showHistory && !showProfile && canUseMessages && callForeground && !showTools && !showAppLock && !deleteAccount && !signOut)
+        if (maximumChosen() && pickerState.shares.pending != null) {
+            LaunchedEffect(pickerState.shares.pending) {
+                pickerState.clear()
+                snackbars.showSnackbar("External sharing is paused by Maximum Protection.")
+            }
+        } else if (!showHistory && !showProfile && canUseMessages && callForeground && !showTools && !showAppLock && !deleteAccount && !signOut)
             ShareRecipientDialog(pickerState.shares, state, model.repository)
         if (deleteAccount) state.userId?.let { MessengerVoluntaryClosureDialog(it, close = { deleteAccount = false }) }
         if (showProfile && state.userId != null && (canUseMessages || state.recovery == MessengerRecovery.SetupRequired)) ProfileDialog(state.userId!!,
@@ -1837,7 +1845,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     if (room != null && inbox?.value != null) {
         if (privateContact && room.canUsePrivateContact()) PrivateContactDialog(inbox, room) { privateContact = false }
         if (coloursOpen) ChatColours(inbox, room.id) { coloursOpen = false }
-        if (shareProfile && room.peerId != null && state.canSend) ShareProfileDialog(inbox, room) { shareProfile = false }
+        if (shareProfile && !maximumChosen() && room.peerId != null && state.canSend) ShareProfileDialog(inbox, room) { shareProfile = false }
     }
     val canUseTogether = state.canSend && account != null && room != null && !room.selfNotes &&
         !room.contactKeyChanged && state.verification == null && !localReader.active &&
@@ -2081,14 +2089,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                     if (inbox?.value != null) {
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat appearance") },
                             leadingIcon = { Icon(Icons.Outlined.Settings, null, tint = Accent) }, onClick = { options = false; coloursOpen = true })
-                        if (state.canSend && room.peerId != null)
+                        if (state.canSend && room.peerId != null && !maximumChosen())
                             DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Share my profile") },
                                 leadingIcon = { Icon(Icons.Outlined.Share, null, tint = Accent) }, onClick = { options = false; shareProfile = true })
                     }
                     if (sharing != null && state.canSend && !room.selfNotes) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Chat privacy") },
                         leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = Accent) },
                         onClick = { options = false; privacyOpen = true })
-                    if (activityRepository != null) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Share current location") },
+                    if (activityRepository != null && !maximumChosen()) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Share current location") },
                         leadingIcon = { Icon(Icons.Outlined.LocationOn, null, tint = Accent) },
                         enabled = state.canSend && !state.busy && state.connection == MessengerConnection.Synced,
                         onClick = { options = false; locationAudience = room })
@@ -2419,7 +2427,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             var preview by remember(account, roomId, draft, replyTo, effectiveTimer, room?.members, state.connection, room?.sharedTimerUnavailable) {
                 mutableStateOf<SitePreview?>(null)
             }
-            if (link != null && replyTo == null && effectiveTimer != null && effectiveTimer.duration == null &&
+            if (!maximumChosen() && link != null && replyTo == null && effectiveTimer != null && effectiveTimer.duration == null &&
                 room != null && !room.sharedTimerUnavailable && account != null && activityRepository != null && messengerTransferName(draft) == null &&
                 state.connection == MessengerConnection.Synced) {
                 PreviewComposer(link, sharedPage?.takeIf { it.first == draft }?.second, preview) { preview = it }
@@ -2495,7 +2503,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
             }
         }
     }
-    locationAudience?.takeIf { state.canSend && room?.sameLocationAudience(it) == true }?.let { audience ->
+    if (!maximumChosen()) locationAudience?.takeIf { state.canSend && room?.sameLocationAudience(it) == true }?.let { audience ->
         if (activityRepository != null && account != null) {
             ShareMessengerLocationDialog(audience.title, close = { locationAudience = null }) { fix, done ->
                 chatScope.launch { done(activityRepository.sendLocation(account, audience, fix) != null) }
@@ -2777,7 +2785,7 @@ private fun ProfileDialog(userId: String, safetyRepository: MatrixRepository, up
                         val shareId: @Composable () -> Unit = {
                             Text(userId, textAlign = TextAlign.Center, fontSize = 14.sp,
                                 lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-                            Button(onClick = {
+                            if (!maximumChosen()) Button(onClick = {
                                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_TEXT, invitation)

@@ -50,7 +50,8 @@ internal fun MatrixRepository.historyCopyAllowed(owner: String, line: HistoryLin
 }
 
 private fun MatrixRepository.canOpenHistoryMedia(owner: String, line: HistoryLine, store: String?) =
-    restoredAccess(owner, store)[line.room]?.allows(line) == true && historyCopyAllowed(owner, line, store)
+    !maximumRestricted(owner) && restoredAccess(owner, store)[line.room]?.allows(line) == true &&
+        historyCopyAllowed(owner, line, store)
 
 internal class HistorySelection(
     val owner: String, val action: HistoryAction, val uri: Uri? = null,
