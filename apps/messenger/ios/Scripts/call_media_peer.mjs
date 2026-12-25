@@ -198,8 +198,82 @@ async function render() {
   }
 }
 
+// Exercise the exact Swift-adapted script without real devices, service calls
+// or timers. No tracks can be created by the fake worker. The media tests
+// below separately require live, bidirectional encrypted frames.
+async function checkWorkerDeadlines(document) {
+  const {runInNewContext} = await import('node:vm');
+  const {webcrypto} = await import('node:crypto');
+  const scripts = [...document.matchAll(/<script nonce="[^"]+">([\s\S]*?)<\/script>/g)]
+    .map(x => x[1]).filter(x => x.includes('window.VellivexMedia = async'));
+  assert.equal(scripts.length,1);
+  for (const mode of ['cold','noStart','noKeys','late','staleTimer','duplicate','early','oneKey','throw']) {
+    let now=0, alarm, worker, ended=0, revoked=0, requested=0;
+    const window = {VellivexFrameSource:'test', isSecureContext:true, vxSupported:()=>true};
+    const runtime = {
+      window, crypto:webcrypto, atob,btoa,Blob, performance:{now:()=>now},
+      URL:{createObjectURL:()=>'blob:test',revokeObjectURL:()=>revoked++},
+      setTimeout(fn,delay) { alarm={fn,due:now+delay}; return alarm; },
+      clearTimeout(handle) { if (handle===alarm) alarm=null; },
+      Worker:class {
+        constructor() { worker=this; }
+        postMessage(message) {
+          if (message.kind==='setKey') {
+            if (mode==='throw') throw Error('local worker unavailable');
+            requested++;
+          }
+        }
+        terminate() { ended++; }
+      }
+    };
+    runInNewContext(scripts[0],runtime);
+    const keys=[1,2].map(value=>Buffer.alloc(32,value).toString('base64url'));
+    const result=window.VellivexMedia(keys,'local test',()=>assert.fail('Unexpected media failure'));
+    for (let n=0;n<100 && !worker;n++) await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(worker);
+    const emit=(kind,role) => worker.onmessage({data:{kind,data:{enabled:true,participantIdentity:role}}});
+    assert.equal(alarm.due,15000);
+    if (mode==='noStart') {
+      now=alarm.due;
+      alarm.fn();
+    } else if (mode==='early') {
+      emit('enable','send');
+    } else {
+      now=mode==='staleTimer'?100:13500;
+      emit('initAck');
+      if (mode!=='throw') {
+        assert.equal(requested,2);
+        assert.equal(alarm.due,Math.min(25000,now+20000));
+        if (mode==='noKeys') {
+          now=alarm.due;
+          alarm.fn();
+        } else {
+          now=19000;
+          emit('enable','send');
+          if (mode==='oneKey') { now=alarm.due; alarm.fn(); }
+          else {
+            if (mode==='late' || mode==='staleTimer') now=alarm.due;
+            emit('enable',mode==='duplicate'?'send':'receive');
+          }
+        }
+      }
+    }
+    if (mode==='cold') {
+      const media = await result;
+      assert.equal(ended,0);
+      media.close();
+    } else await assert.rejects(result);
+    assert.equal(ended,1);
+    assert.equal(revoked,1);
+    assert.equal(alarm,null);
+  }
+  console.log('PASS nine bounded worker and acknowledgement checks');
+}
+
 async function checkMedia() {
-  const document = await render(), mobile = await launch();
+  const document = await render();
+  await checkWorkerDeadlines(document);
+  const mobile = await launch();
   try {
     async function page() {
       const context = await mobile.newContext({permissions:['camera','microphone'],serviceWorkers:'block'});

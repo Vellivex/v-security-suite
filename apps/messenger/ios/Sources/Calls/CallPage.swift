@@ -79,10 +79,35 @@ enum CallPage {
           try { close(); } finally { failed(); }
         }
         """)
-        // Allow cold WebKit workers to finish setting both media keys.
-        // No capture is requested before both acknowledgements. The native
-        // media setup deadline still bounds the entire negotiation.
-        try replace("setTimeout(fault, 6000)", ";", with: "setTimeout(fault, 15000)")
+        // A cold WebKit worker can use most of its start budget before its
+        // first reply. Grant a separate key-setup interval exactly once, on
+        // initAck. Unrelated traffic cannot extend it. The outer native
+        // deadline still bounds the call and capture needs both confirmations.
+        try replace("timer = setTimeout(fault, 6000);", "identities.forEach(", with: """
+        const started = performance.now();
+        const setupLimit = started + 25000;
+        let waitingUntil = started + 15000;
+        let initialized = false;
+        timer = setTimeout(fault, 15000);
+        worker.onerror = worker.onmessageerror = fault;
+        worker.onmessage = ({data: message}) => {
+          if (closed) return;
+          const now = performance.now();
+          if ((!ready && now >= waitingUntil) || !message || message.kind === 'error') return fault();
+          if (message.kind === 'enable' && (!initialized || !message.data)) return fault();
+          if (message.kind === 'initAck') {
+            if (initialized || ready || !materials.length) return fault();
+            initialized = true;
+            clearTimeout(timer);
+            waitingUntil = Math.min(setupLimit, now + 20000);
+            timer = setTimeout(fault, waitingUntil - now);
+            try {
+        """)
+        try replace("materials.length = 0;\n          } else if", "message.kind === 'enable'", with: """
+            } catch { return fault(); }
+            finally { materials.length = 0; }
+          } else if (
+        """)
         try replace("function endpoint(", "function attach(pc)", with: """
         function endpoint(rtp, kind, video) {
           if (endpoints.has(rtp)) {
