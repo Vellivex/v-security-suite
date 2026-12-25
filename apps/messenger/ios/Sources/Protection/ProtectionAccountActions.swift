@@ -92,6 +92,11 @@ final class ProtectionAccountActions {
         guard let ticket else { return false }
         return !allowsEmergency || ticket.action != nil
     }
+    var permitsHoldToRead: Bool {
+        guard !blocksMaximumActivation, !closing, let live = account(),
+              !live.userID.isEmpty, !live.deviceID.isEmpty else { return false }
+        return live.entitled
+    }
     var canSignOut: Bool { !failed && !busy && ticket == nil }
 
     init(account: @escaping @MainActor () -> ProtectionAccount?, request: @escaping ProtectionRequest,

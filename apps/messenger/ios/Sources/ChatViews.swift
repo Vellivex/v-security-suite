@@ -172,7 +172,7 @@ private enum ComposerTool: String, Identifiable {
             VStack(alignment:.leading,spacing:5) {
                 if model.maximumRequested {
                     if let text = row.text, VGuardMaximum.canDisplay(text) {
-                        Text(verbatim:text).font(.body)
+                        ProtectedMessageText(text: text).font(.body)
                     } else { Label("Content held by Maximum Protection",systemImage:"lock.shield") }
                 } else if row.onceClosed == true {
                     Label(row.own ? "View-once media sent" : "Opened",systemImage:"1.circle")
@@ -194,7 +194,7 @@ private enum ComposerTool: String, Identifiable {
                             initialCipher = text
                             tool = .cipher
                         }.disabled(!model.hardened)
-                    } else { Text(verbatim:text).font(.body) }
+                    } else { ProtectedMessageText(text: text).font(.body) }
                 } else { Label("Unsupported message",systemImage:"lock") }
                 HStack(spacing:6) {
                     Text(Date(timeIntervalSince1970:Double(row.at)/1000),style:.time)

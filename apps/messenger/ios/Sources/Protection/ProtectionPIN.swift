@@ -122,6 +122,8 @@ struct ProtectionSettings: View {
     var startFresh: ProtectionOperation? = nil
     var replaceSameEmail: ProtectionOperation? = nil
     @State private var edit: ProtectionChange?
+    @AppStorage(ProtectionReadPreference.key) private var holdToRead = false
+    @State private var readError: String?
 
     init(protection: DeviceProtection, hardened: Bool, startFresh: ProtectionOperation? = nil,
          replaceSameEmail: ProtectionOperation? = nil) {
@@ -145,6 +147,18 @@ struct ProtectionSettings: View {
                 }
             } header: { Text("App Lock") } footer: {
                 Text("A Messenger PIN locks this app when you leave it. Keep it safe. Your account recovery key cannot unlock this PIN.")
+            }
+            Section {
+                Toggle("Hold to read", isOn: Binding(get: { holdToRead }, set: { enabled in
+                    do {
+                        try protection.setHoldToRead(enabled)
+                        readError = nil
+                    } catch { readError = "Couldn’t change this setting. Check Hardened access and try again." }
+                }))
+                .disabled(protection.busy || (!holdToRead && !protection.canEnableHoldToRead))
+                if let readError { Text(readError).foregroundStyle(.orange) }
+            } header: { Text("Message privacy") } footer: {
+                Text("Hold a message to reveal its text. Release to hide it. Names, drafts and items you open remain visible. Hardened is required to turn this on. It stays on for this iPhone until you switch it off.")
             }
             Section {
                 Toggle("Shuffle PIN digits", isOn: Binding(get: { protection.shuffledPINEnabled },

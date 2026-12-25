@@ -121,6 +121,10 @@ if [[ "$phase" == build ]]; then
     python3 Scripts/verify_product.py "$product" iPhoneSimulator
     exit 0
 fi
+# Each run owns a fresh destination. A previous result can never satisfy this phase.
+python3 -IB Scripts/test_vguard_results.py
+result_dir=$(mktemp -d "$PWD/build/xcresults-$phase.XXXXXX")
+bundle="$result_dir/$phase.xcresult"
 if [[ "$phase" == vguard ]]; then
     # This phase runs directly after the test build. No peer, sign-in,
     # live account, external service or production test switch is needed.
@@ -128,7 +132,7 @@ if [[ "$phase" == vguard ]]; then
         tail -10 build/vguard-boot.log
         exit 1
     }
-    xcodebuild "${options[@]}" -test-timeouts-enabled YES \
+    xcodebuild "${options[@]}" -resultBundlePath "$bundle" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 120 \
         -only-testing:VellivexTests/VGuardMaximumEmergencyTests \
         -only-testing:VellivexTests/VGuardMaximumTests -only-testing:VellivexTests/VGuardMaximumDeviceTests \
@@ -140,7 +144,7 @@ if [[ "$phase" == vguard ]]; then
             }' || result=1
     # Leave the hosted runner free for the separate disposable peer setup.
     if [[ -n "${GITHUB_ACTIONS:-}" ]]; then xcrun simctl shutdown "$id" || result=1; fi
-    python3 -IB Scripts/verify_vguard.py build/vguard.log isolated || result=1
+    python3 -IB Scripts/verify_vguard.py "$bundle" isolated || result=1
     if ((result)); then tail -12 build/vguard.log | cut -c1-380; fi
     exit "$result"
 fi
@@ -166,14 +170,13 @@ xcrun simctl bootstatus "$id" -b
 for pid in "${pids[@]}"; do
     kill -0 "$pid" 2>/dev/null || { echo 'A test peer stopped during boot'; result=1; }
 done
-xcodebuild "${options[@]}" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
+xcodebuild "${options[@]}" -resultBundlePath "$bundle" -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 test-without-building 2>&1 | tee build/test.log | awk '
         /^Test Suite .* started|^Test Case .* (started|failed)|: error: |^[[:space:]]*Executed [0-9]+ tests/ {
             print substr($0,1,360); fflush()
         }' || result=1
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
-python3 -IB Scripts/verify_vguard.py build/test.log full || result=1
 required=(
     testPersonalTimerPersistsAndOnlyTheShorterLimitApplies
     testTimedVoiceUsesRevocableMemoryWithoutAFileURL
@@ -184,6 +187,8 @@ required=(
     testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
     testContactCheckAndReconfirmationAreSeparate
     testContactComparisonRequiredForSealedDeliveryAndRetry
+    testHoldToReadIsLocalIndependentAndStaysOnAfterExpiry
+    testHoldToReadCannotChangeDuringCaptureOrInBackground
     testPinnedWitnessFreshnessIdentityAndCoverage
     testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
     testSwiftInitiatesAndroidReplies
@@ -204,9 +209,7 @@ required=(
     testCallOptionsKeepBooleanAndNullTypes
 
 )
-for name in "${required[@]}"; do
-    grep -E "$name.*passed" build/test.log || { echo "Missing coverage $name"; result=1; }
-done
+python3 -IB Scripts/verify_vguard.py "$bundle" full "${required[@]}" || result=1
 tail -10 build/media-peer.log | cut -c1-300
 test "$(grep -c 'PASS paired call test' build/media-peer.log)" -ge 5 || result=1
 xcrun simctl install "$id" "$product"

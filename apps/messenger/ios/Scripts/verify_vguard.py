@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Make each expected native VGuard XCTest result visible and mandatory."""
 from pathlib import Path
+import json
 import re
+import subprocess
 import sys
 
 EXPECTED = {
@@ -56,34 +58,73 @@ EXPECTED = {
     },
 }
 
-# Xcode prints XCTest using Objective-C selectors or Swift method notation.
-CASE = re.compile(
-    r"^Test [Cc]ase ['\"](?:-\[)?(?:VellivexTests\.)?"
-    r"(VGuard\w+Tests)[ .](test\w+)(?:\(\))?\]?['\"] (passed|failed|skipped)\b"
+# Use the result tree from this invocation, never a total or interleaved
+# console output. XCTest names can include an optional module and trailing ().
+IDENTIFIER = re.compile(
+    r"(?:(Vellivex(?:UI)?Tests)[./])?([A-Za-z_]\w*)/(test\w+)(?:\(\))?"
 )
 
 
-def verify(log, phase):
-    seen = {}
-    for line in log.splitlines():
-        match = CASE.match(line.strip())
-        if match:
-            suite, test, outcome = match.groups()
-            seen.setdefault((suite, test), set()).add(outcome)
-    required = {(suite, test) for suite, tests in EXPECTED.items() for test in tests}
-    passed = 0
+def cases(nodes, bundle=None):
+    if not isinstance(nodes, list):
+        raise ValueError("Invalid XCTest result tree")
+    for node in nodes:
+        if not isinstance(node, dict):
+            raise ValueError("Invalid XCTest result node")
+        kind = node.get("nodeType")
+        if not isinstance(kind, str):
+            raise ValueError("Missing XCTest result node type")
+        if "result" in node and node["result"] != "Passed":
+            raise ValueError("Non-passing XCTest result in the current bundle")
+        target = bundle
+        if kind.casefold().endswith("test bundle"):
+            target = node.get("name", "").removesuffix(".xctest")
+        if kind == "Test Case":
+            if node.get("result") != "Passed":
+                raise ValueError("Missing XCTest outcome")
+            match = IDENTIFIER.fullmatch(node.get("nodeIdentifier", ""))
+            if not match:
+                raise ValueError("Unexpected XCTest case identifier")
+            module, suite, method = match.groups()
+            if module and target and module != target:
+                raise ValueError("Conflicting XCTest target")
+            actual = target or module
+            if actual not in {"VellivexTests", "VellivexUITests"}:
+                raise ValueError("Unexpected or missing XCTest target")
+            yield actual, suite, method
+        yield from cases(node.get("children", []), target)
+
+
+def verify(tree, phase, extra=()):
+    if phase not in {"isolated", "full"} or not isinstance(tree, dict):
+        raise ValueError("Invalid validation phase or bundle")
+    passed = set(cases(tree.get("testNodes")))
+    required = {("VellivexTests", suite, name)
+                for suite, methods in EXPECTED.items() for name in methods}
+    missing = required - passed
     for key in sorted(required):
-        results = seen.get(key, set())
-        ok = results == {"passed"}
-        passed += int(ok)
-        summary = "PASS" if ok else "FAIL " + ("/".join(sorted(results)) or "missing")
-        print(phase, summary, ".".join(key))
-    print(f"VGuard {phase} · {passed} of {len(required)} required native tests passed")
-    return passed == len(required) and all(outcomes == {"passed"} for outcomes in seen.values())
+        print(phase, "FAIL missing" if key in missing else "PASS", ".".join(key[1:]))
+    print(f"VGuard {phase} · {len(required)-len(missing)} of {len(required)} required native tests passed")
+    if phase == "isolated" and passed != required:
+        raise ValueError("The isolated run must contain exactly the expected VGuard cases")
+    if missing:
+        raise ValueError("VGuard coverage incomplete")
+    for name in extra:
+        target = "VellivexUITests" if name == "testEmptySignupAndLocalVault" else "VellivexTests"
+        if sum(module == target and case == name for module, _, case in passed) != 1:
+            raise ValueError("Missing or ambiguous native coverage " + name)
+        print(phase, "PASS", name)
+
+
+def read_bundle(path):
+    if path.suffix != ".xcresult" or not path.is_dir() or path.is_symlink():
+        raise ValueError("Missing or invalid current result bundle")
+    raw = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "tests",
+                                   "--path", str(path)], timeout=90)
+    return json.loads(raw)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[2] not in {"isolated", "full"}:
-        raise SystemExit("Expected test log and isolated or full")
-    if not verify(Path(sys.argv[1]).read_text(errors="replace"), sys.argv[2]):
-        raise SystemExit("VGuard coverage incomplete")
+    if len(sys.argv) < 3:
+        raise SystemExit("Expected current .xcresult bundle and phase")
+    verify(read_bundle(Path(sys.argv[1])), sys.argv[2], sys.argv[3:])

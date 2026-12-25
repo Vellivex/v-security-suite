@@ -3,3 +3,4 @@ build/
 *.xcuserstate
 xcuserdata/
 __pycache__/
+.local-signing/

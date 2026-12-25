@@ -19,7 +19,21 @@ open apps/messenger/ios/build/Vellivex.xcodeproj
 
 Preparation verifies the pinned archives, extracts the local Swift packages, builds the shared media resource and generates the project. Keep changes in the source files and project.yml. Both launchers use the same blue mark on a solid black background. The iPhone icon is generated from the Android launcher vector. The generated directory is temporary. A digest mismatch stops preparation. Review the upstream release before changing any expected digest.
 
-Choose the Vellivex scheme and a simulator in Xcode. For a personal iPhone, add an Apple Account in Xcode, select your own development team for both the app and the keyboard extension, then choose your connected iPhone. If the identifier is unavailable, change the project setting VELLIVEX_ID to a unique identifier in your local build. Keep the extension beneath the app's identifier. Never commit provisioning details. Personal signing is time-limited. See [Apple's account guidance](https://developer.apple.com/help/account/basics/about-your-developer-account).
+Choose the Vellivex scheme and a simulator in Xcode.
+
+## Personal iPhone testing
+
+Run these commands on a Mac to prepare a separate development project for a connected iPhone.
+
+```sh
+python3 -B apps/messenger/ios/Scripts/test_personal.py
+python3 -B apps/messenger/ios/Scripts/personal.py
+open apps/messenger/ios/build/VellivexPersonal.xcodeproj
+```
+
+The script prepares pinned inputs and checks an unsigned arm64 build. It verifies both bundle identifiers, the offline keyboard, permission disclosures and the packaged VGuard list. The generated identifier stays in the ignored `.local-signing/` folder so later builds can reuse it. Keep this folder and build logs private.
+
+Pair the test phone with Xcode. Sign in locally under **Settings → Apple Accounts**. In the project editor select the same Personal Team for **Vellivex** and **VellivexKeyboard** under **Signing & Capabilities**. Choose the Vellivex scheme and paired phone, then **Product → Run**. Signing and installation happen in Xcode. See [Apple’s account guidance](https://developer.apple.com/help/account/basics/about-your-developer-account) for provisioning limits. This procedure supports local testing only.
 
 ## Automated checks
 

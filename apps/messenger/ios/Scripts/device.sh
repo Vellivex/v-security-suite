@@ -3,6 +3,7 @@
 # Verify compilation against device frameworks without signing or installing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 -B Scripts/test_personal.py
 xcodebuild -project build/Vellivex.xcodeproj -scheme Vellivex -configuration Release \
     -derivedDataPath build/Device -destination 'generic/platform=iOS' -skipPackageUpdates \
     -jobs 3 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build >build/device.log 2>&1 || {

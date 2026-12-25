@@ -26,6 +26,18 @@ final class DeviceProtection: ObservableObject {
               isUnlocked, isEnabled, !Task.isCancelled else { throw ProtectionFailure.denied }
     }
 
+    var canEnableHoldToRead: Bool {
+        isUnlocked && !captured && hardened && accountActions?.permitsHoldToRead == true
+    }
+
+    func setHoldToRead(_ enabled: Bool, defaults: UserDefaults = .standard) throws {
+        guard !busy, isUnlocked, !captured, !enabled || canEnableHoldToRead else {
+            throw ProtectionFailure.unavailable
+        }
+        defaults.set(enabled, forKey: ProtectionReadPreference.key)
+        guard defaults.bool(forKey: ProtectionReadPreference.key) == enabled else { throw ProtectionFailure.storage }
+    }
+
     var canSignOut: Bool {
         isUnlocked && !busy && !emergencyConfigured && accountActions?.canSignOut != false
     }

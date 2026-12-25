@@ -314,6 +314,46 @@ final class ProtectionAccountTests: XCTestCase {
         try device.cancelAccountRequest()
         XCTAssertTrue(device.canSignOut)
     }
+    @MainActor func testHoldToReadIsLocalIndependentAndStaysOnAfterExpiry() async throws {
+        let name = "test.vellivex." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { settings.removePersistentDomain(forName: name) }
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        XCTAssertFalse(device.isEnabled)
+        try device.setHoldToRead(true, defaults: settings)
+        let key = ProtectionReadPreference.key
+        remote.user = ("fixture", "simulated", false)
+        device.update(active: true, captured: false, hardened: false)
+        XCTAssertTrue(settings.bool(forKey: key))
+        try device.setHoldToRead(false, defaults: settings)
+        XCTAssertThrowsError(try device.setHoldToRead(true, defaults: settings))
+        device.update(active: true, captured: false, hardened: true)
+        XCTAssertThrowsError(try device.setHoldToRead(true, defaults: settings))
+        XCTAssertFalse(settings.bool(forKey: key))
+        XCTAssertTrue(remote.calls.isEmpty)
+        let visible = ProtectionReadPreference.visible
+        XCTAssertTrue(visible(true, false, true, false))
+        XCTAssertTrue(visible(false, true, true, false))
+        XCTAssertFalse(visible(false, false, true, false))
+        XCTAssertFalse(visible(true, true, false, false))
+        XCTAssertFalse(visible(true, true, true, true))
+    }
+
+    @MainActor func testHoldToReadCannotChangeDuringCaptureOrInBackground() async throws {
+        let name = "test.vellivex." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { settings.removePersistentDomain(forName: name) }
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        try device.setHoldToRead(true, defaults: settings)
+        device.update(active: false, captured: false, hardened: true)
+        XCTAssertThrowsError(try device.setHoldToRead(false, defaults: settings))
+        device.update(active: true, captured: true, hardened: true)
+        XCTAssertThrowsError(try device.setHoldToRead(false, defaults: settings))
+        XCTAssertTrue(settings.bool(forKey: ProtectionReadPreference.key))
+        XCTAssertTrue(remote.calls.isEmpty)
+    }
 }
 
 final class VGuardMaximumEmergencyTests: XCTestCase {
