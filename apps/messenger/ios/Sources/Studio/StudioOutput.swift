@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -9,11 +10,13 @@ struct StudioOutput: Sendable {
     let data: Data
     let filename: String
     let mimeType: String
+    let durationMillis: Int?
 
     init(transfer: VCipherTransfer) {
         data = Data(transfer.text.utf8)
         filename = "v-cipher.txt"
         mimeType = "text/plain"
+        durationMillis = nil
     }
 
     init(render: StudioRender) throws {
@@ -22,6 +25,11 @@ struct StudioOutput: Sendable {
         data = bytes
         filename = render.url.lastPathComponent
         mimeType = render.kind.mimeType
+        if render.kind == .note {
+            let duration = try AVAudioPlayer(data: bytes).duration
+            guard duration.isFinite, duration > 0, duration < 121 else { throw StudioError.output }
+            durationMillis = Int((duration * 1_000).rounded())
+        } else { durationMillis = nil }
     }
 }
 

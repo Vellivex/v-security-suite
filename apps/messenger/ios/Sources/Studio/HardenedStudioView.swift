@@ -176,7 +176,7 @@ struct HardenedStudioView: View {
                 .accessibilityLabel("Review your masked photo")
         } else if let player = studio.player {
             if output.kind == .video {
-                VideoPlayer(player: player).frame(height: 320).clipShape(RoundedRectangle(cornerRadius: 14))
+                StudioPlayer(player: player).frame(height: 320).clipShape(RoundedRectangle(cornerRadius: 14))
             } else {
                 Label("\(studio.options.voice.rawValue) · \(studio.seconds) seconds", systemImage: "waveform")
                     .font(.title3).padding(.vertical)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package com.vellivex.messenger
 
+import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -19,6 +20,29 @@ private class AndroidPeer {
         val body = input.getString("text")
         require(body.isNotBlank() && body.encodeToByteArray().size <= 4_096)
         return JSONObject().put("msgtype", "m.text").put("body", body)
+    }
+
+    private fun media(input: JSONObject, result: JSONObject, now: Long): JSONObject {
+        val data = Base64.getDecoder().decode(input.getString("bytes"))
+        require(data.size in 1..65536)
+        val encoder = Base64.getEncoder()
+        if (input.getString("op") == "mediaSeal") {
+            val size = data.size.toLong()
+            val meta = when (input.getString("kind")) {
+                "photo" -> attachmentMetadata("photo.jpg","image/jpeg",size,false,null)
+                "voice" -> attachmentMetadata("voice.m4a","audio/mp4",size,true,1000)
+                "video" -> attachmentMetadata("video.mp4","video/mp4",size,false,null)
+                else -> error("Expected synthetic media")
+            }
+            val upload = MatrixMediaUpload.seal(data)
+            val content = mediaContent(meta,"",upload.fileAt("mxc://fixture.test/sample"))
+            return result.put("packet",content.toString()).put("bytes",encoder.encodeToString(upload.bytes))
+        }
+        val content = JSONObject(input.getString("packet"))
+        val parsed = checkNotNull(parseProtectedMedia(content,now,"fixture.test",now))
+        check(parsed.expiresAt == null && !parsed.forwarded && !parsed.profile && parsed.media.ticket == null)
+        check(parsed.media.meta.size == data.size.toLong())
+        return result.put("bytes",encoder.encodeToString(parsed.media.file.decrypt(data)))
     }
 
     private fun acceptMail(post: JSONObject, now: Long): String {
@@ -43,6 +67,7 @@ private class AndroidPeer {
             conversation.delivered(item)
         }
         when (input.getString("op")) {
+            "mediaSeal", "mediaOpen" -> return media(input,result,now)
             "start" -> {
                 val pair = when (input.getString("side")) {
                     "a" -> ProtectedPair(A,B,ROOM,"A","B",TAG,TAG)

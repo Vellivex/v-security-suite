@@ -29,7 +29,7 @@ struct ProtectionMark: View {
     }
 }
 
-private struct ProtectionPINEntry: View {
+struct ProtectionPINEntry: View {
     let title: String
     let action: String
     let shuffled: Bool
@@ -138,6 +138,7 @@ struct ProtectionSettings: View {
                     Button("Lock now") { ProtectionClipboard.clearOwned(); protection.lock() }
                     Button("Change PIN") { edit = .change }
                     Button("Turn off App Lock", role: .destructive) { edit = .disable }
+                        .disabled(protection.accountActions?.ticket != nil)
                 } else {
                     Button("Set a Messenger PIN") { edit = .create }
                 }
@@ -154,28 +155,33 @@ struct ProtectionSettings: View {
                      ? "Keys change position after each tap. A shuffled layout cannot stop someone who can see your screen."
                      : "Enable App Lock and Hardened to configure shuffled keys.")
             }.disabled(!hardened || !protection.isEnabled)
-            Section {
-                Button(protection.emergencyConfigured ? "Change emergency PIN" : "Set emergency PIN") { edit = .emergency }
-                    .disabled(!hardened || !protection.isEnabled)
-                if protection.emergencyConfigured {
-                    Button("Remove emergency PIN", role: .destructive) { edit = .removeEmergency }
+            if let actions = protection.accountActions, actions.hasAccount || actions.ticket != nil {
+                ProtectionRemoteControls(protection: protection, actions: actions, hardened: hardened,
+                                         editPIN: { edit = .emergency })
+            } else {
+                Section {
+                    Button(protection.emergencyConfigured ? "Change emergency PIN" : "Set emergency PIN") { edit = .emergency }
+                        .disabled(!hardened || !protection.isEnabled)
+                    if protection.emergencyConfigured {
+                        Button("Remove emergency PIN", role: .destructive) { edit = .removeEmergency }
+                    }
+                } header: { Text("Emergency PIN") } footer: {
+                    Text("When Hardened is active, entering this separate code on the lock screen immediately removes Messenger data from this iPhone. It cannot erase another person’s copies or guarantee removal from backups. It stops working when access expires.")
                 }
-            } header: { Text("Emergency PIN") } footer: {
-                Text("When Hardened is active, entering this separate code on the lock screen immediately removes Messenger data from this iPhone. It cannot erase another person’s copies or guarantee removal from backups. It stops working when access expires.")
+                Section {
+                    if startFresh != nil {
+                        Button("Use a different email", role: .destructive) { edit = .differentAccount }
+                    }
+                    if replaceSameEmail != nil {
+                        Button("Keep this email", role: .destructive) { edit = .sameEmail }
+                    }
+                    if startFresh == nil && replaceSameEmail == nil {
+                        Text("Account replacement is unavailable here.").foregroundStyle(.secondary)
+                    }
+                } header: { Text("Start fresh") } footer: {
+                    Text("Requires Hardened, your normal PIN and confirmation. Using the same email lets the service link both accounts.")
+                }.disabled(!hardened || !protection.isEnabled)
             }
-            Section {
-                if startFresh != nil {
-                    Button("Use a different email", role: .destructive) { edit = .differentAccount }
-                }
-                if replaceSameEmail != nil {
-                    Button("Keep this email", role: .destructive) { edit = .sameEmail }
-                }
-                if startFresh == nil && replaceSameEmail == nil {
-                    Text("Account replacement is unavailable here.").foregroundStyle(.secondary)
-                }
-            } header: { Text("Start fresh") } footer: {
-                Text("Requires Hardened, your normal PIN and confirmation. Using the same email lets the service link both accounts.")
-            }.disabled(!hardened || !protection.isEnabled)
             Section("Screen privacy") {
                 Text("Messenger hides the app switcher preview and covers the app when iOS reports recording or mirroring. iOS can still take screenshots. Software with access to the phone may see what you see.")
                 Text("Copies made with Messenger’s copy button stay on this iPhone and are set to expire after 30 seconds. Other apps can keep content you paste.")

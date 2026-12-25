@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import Foundation
+
+struct VxLine: Identifiable, Codable, Equatable {
+    let id: String
+    let own: Bool
+    let body: Data
+    let at, expires: Int64
+    var text: String? {
+        guard let content = try? vxObject(body), content["msgtype"] as? String == "m.text",
+              !StudioAttachment.recognizes(body) else { return nil }
+        if let timed = content[VxSealedRoute.timed] as? VXJSON { return timed["text"] as? String }
+        return content["body"] as? String
+    }
+}
+
+struct VxConversation: Codable {
+    var ratchet: VxRatchet
+    var box = VxMailbox()
+    var setupReference: String?
+    var receipts = [VxLine]()
+    var events = [String]()
+    var timers = [String:Int64]()
+    var lastTimer: String?
+    var pendingLine: VxLine?
+    var pendingAck: Data?
+    var verified = false
+
+    var pair: VxPair { ratchet.pair }
+    var canSend: Bool { ratchet.ready && box.ready(roster:"") && ratchet.pending == nil && pendingLine == nil }
+    var hasPending: Bool { pendingLine != nil && box.pending() != nil }
+    init(_ pair: VxPair) throws { ratchet = try VxRatchet(pair:pair) }
+
+    static let intervals: [Int64] = [30_000,300_000,3_600_000,28_800_000,86_400_000,604_800_000,2_419_200_000]
+    static let timerField = "com.vellivex.text_timer.v1"
+    static let timerFallback = "Disappearing message · open in an updated Vellivex Messenger"
+
+    static func text(_ value: String, timer: Int64) throws -> Data {
+        guard !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty, value.utf8.count <= 4096 else { throw VxFailure.size }
+        if timer == 0 { return try vxData(["msgtype":"m.text","body":value]) }
+        guard intervals.contains(timer) else { throw VxFailure.unsupported }
+        return try vxData(["msgtype":"m.text","body":timerFallback,
+            VxSealedRoute.timed:["version":1,"text":value,"duration_ms":timer] as VXJSON] as VXJSON)
+    }
+    mutating func effectiveTimer(_ personal: Int64, reference: String?) throws -> Int64 {
+        guard let reference else {
+            guard lastTimer == nil && timers.isEmpty else { throw VxFailure.changed }
+            return personal
+        }
+        guard let shared = timers[reference], shared == 0 || Self.intervals.contains(shared) else { throw VxFailure.waiting }
+        lastTimer = reference
+        return shared == 0 ? personal : (personal == 0 ? shared : min(shared,personal))
+    }
+
+    mutating func expire(_ now: Int64) {
+        receipts.removeAll { $0.expires <= now }
+        if let pendingLine, pendingLine.expires <= now || (now > pendingLine.at && now - pendingLine.at >= VxSealedRoute.lifetime) {
+            if let deposit = box.pending() { box.discard(deposit.id) }
+            self.pendingLine = nil
+        }
+    }
+    mutating func insert(_ item: VxLine, now: Int64) {
+        guard item.expires > now, !receipts.contains(where:{ $0.id == item.id }) else { return }
+        receipts.append(item)
+        receipts.sort { $0.at < $1.at }
+        while receipts.count > 512 || receipts.reduce(0,{ $0+$1.body.count }) > 3_000_000 { receipts.removeFirst() }
+    }
+    mutating func remember(_ event: VxMatrixEvent) {
+        events.append(event.id)
+        if events.count > 1500 { events.removeFirst(events.count-1500) }
+    }
+    mutating func consume(_ event: VxMatrixEvent, log: VxLog) throws -> Data? {
+        guard event.pair.roomID == pair.room, event.sender == pair.peer, event.id.hasPrefix("$"),
+              !events.contains(event.id) else { return nil }
+        let incoming = try VxPacket.parse(event.content)
+        let data = try ratchet.receive(incoming,from:event.sender)
+        remember(event)
+        guard let data else { return nil }
+        if incoming.kind == "mailbox" {
+            try log.compare(box.offered(data))
+            return nil
+        }
+        // The Matrix route carries only authenticated state and live call invites.
+        let message = try vxObject(data)
+        if message[CallInvitation.field] != nil { return data }
+        if let timer = message[Self.timerField] as? VXJSON,
+           timer["room"] as? String == pair.room, timer.count == 2,
+           message["msgtype"] as? String == "m.notice", message["body"] as? String == "Conversation settings updated",
+           let duration = try? vxInt(timer["duration_ms"]), duration >= 0, timers.count < 1024 {
+            timers[event.id] = duration
+        }
+        return nil
+    }
+
+    mutating func advance(log: VxLog) throws -> VxPacket? {
+        // A crashed call cannot ring again on a subsequent launch.
+        ratchet.abandonCall()
+        if let next = try ratchet.next() { return next }
+        guard ratchet.ready, !box.localReady(roster:"") else { return nil }
+        let ref = VxMailbox.reference()
+        let setup = try box.introduction(checkpoint:log.checkpoint,roster:"",reference:ref)
+        let envelope = try ratchet.seal(setup,mailbox:true)
+        setupReference = ref
+        return envelope
+    }
+    mutating func delivered(_ item: VxPacket) throws {
+        guard item == ratchet.pending else { throw VxFailure.changed }
+        if item.kind == "mailbox" {
+            guard let setupReference else { throw VxFailure.storage }
+            box.posted(setupReference)
+            self.setupReference = nil
+        }
+        ratchet.delivered(item)
+    }
+    mutating func queue(_ content: Data, log: VxLog) throws {
+        guard canSend else { throw VxFailure.waiting }
+        let message = try box.prepare(content,checkpoint:log.checkpoint,reference:VxMailbox.reference(),roster:"",ratchet:&ratchet)
+        pendingLine = VxLine(id:message.eventID,own:true,body:content,at:message.at,expires:message.expires)
+    }
+    mutating func received(_ response: Data, request: Data, log: VxLog, now: Int64) throws {
+        guard pendingAck == nil else { throw VxFailure.busy }
+        guard let receipt = try box.receive(response,request:request,roster:"",ratchet:&ratchet,verify:log.compare) else { return }
+        for message in receipt.messages {
+            let item = VxLine(id:message.eventID,own:false,body:message.content,at:message.at,expires:message.expires)
+            insert(item,now:now)
+        }
+        pendingAck = receipt.ack
+    }
+    mutating func submitted(_ item: VxDeposit, at: Int64) throws {
+        guard let line = pendingLine, line.id == item.eventID else { throw VxFailure.storage }
+        try box.sent(item.id)
+        insert(line,now:at)
+        pendingLine = nil
+    }
+}

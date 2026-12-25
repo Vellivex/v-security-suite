@@ -55,6 +55,7 @@ struct ProtectionRecord: Codable, Equatable {
     let salt: Data
     var normal: Data
     var emergency: Data?
+    var serverBound: Bool?
     var shufflePIN = false
     var shuffleTyping = false
     private(set) var failures = 0

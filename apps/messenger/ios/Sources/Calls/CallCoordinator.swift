@@ -69,8 +69,11 @@ struct CallChoices: Equatable {
     }
 
     func dial(roomID: String, peerID: String, video: Bool) {
-        guard stage == .idle, connection != nil, !userID.isEmpty, open,
-              (try? CallInvitation.make(roomID: roomID, caller: userID, callee: peerID, video: video)) != nil else { return }
+        guard stage == .idle, connection != nil, !userID.isEmpty, open else { return }
+        guard (try? CallInvitation.make(roomID: roomID, caller: userID, callee: peerID, video: video)) != nil else {
+            finish(notify: false, error: CallFailure.identity)
+            return
+        }
         if relay != nil { finish(notify: false) }
         self.roomID = roomID
         self.peerID = peerID

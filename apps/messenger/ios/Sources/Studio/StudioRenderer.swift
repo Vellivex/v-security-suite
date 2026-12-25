@@ -8,7 +8,7 @@ import Vision
 
 /// The source URL cannot be used as a render result. Only this file can create one.
 struct StudioRender: Sendable {
-    static let outputLimit = 32 * 1024 * 1024
+    static let outputLimit = 12 * 1024 * 1024
     let kind: StudioKind
     let url: URL
     private let directory: StudioDirectory

@@ -46,7 +46,7 @@ def prepare():
     wrapper = fetch('signal.tgz',f'https://codeload.github.com/signalapp/libsignal/tar.gz/refs/tags/v{SIGNAL}',
                     '9a0567ba352eb590484258b6699e2e3cef79a7015811243003107c0088aa6279')
     sdk = fetch('matrix.tgz', f'https://codeload.github.com/matrix-org/matrix-rust-components-swift/tar.gz/refs/tags/{MATRIX}',
-                '0f3457d01d9462363c6b5372e7d1563affef14ca3acdfd16148023cbabd5befc')
+                '569f823b9921a0ad989239e1b59c7f2b40658e542d438b2aad20f8f919092631')
     ffi = fetch('matrix-ios.zip', f'https://github.com/matrix-org/matrix-rust-components-swift/releases/download/{MATRIX}/MatrixSDKFFI.xcframework.zip',
                 'd09f421732acb445d4fc57e1e7b99d5e91fd8706807bbcf02dcfc56b80e309d8')
     generator = fetch('xcodegen.zip', 'https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip',

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// A courier for the public formats in apps/cipher/protocol.js and MessengerCipherRelay.

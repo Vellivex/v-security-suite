@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import Foundation
+import XCTest
+@testable import Vellivex
+
+final class MailboxTests: XCTestCase {
+    private let note = "fixture.test/log\n1\ncheckpoint\n\nsample\n"
+
+    private func connect() throws -> (VxMailbox, VxMailbox) {
+        var a = VxMailbox(), b = VxMailbox()
+        let local = try vxObject(a.provision()), remote = try vxObject(b.provision())
+        let first = try a.introduction(checkpoint: note, reference: "a")
+        let second = try b.introduction(checkpoint: note, reference: "b")
+        XCTAssertFalse(String(decoding: first, as: UTF8.self).contains(try vxText(local, "read")))
+        XCTAssertFalse(String(decoding: second, as: UTF8.self).contains(try vxText(remote, "read")))
+        XCTAssertEqual(try a.offered(second), note)
+        XCTAssertEqual(try b.offered(first), note)
+        a.posted("stale")
+        XCTAssertFalse(a.ready())
+        b.posted("b")
+        a.posted("a")
+        XCTAssertTrue(a.ready())
+        XCTAssertTrue(b.ready())
+        return (a, b)
+    }
+
+    func testCredentialsStayOnTheirOwnRoute() throws {
+        var (a,b) = try connect()
+        let initial = try a.provision()
+        let other = try b.provision()
+        XCTAssertEqual(try vxObject(initial)["read"] as? String, try vxObject(a.provision())["read"] as? String)
+        XCTAssertThrowsError(try VxSealedRoute.check("send", body: initial, authenticated: false))
+        XCTAssertThrowsError(try VxSealedRoute.check("provision", body: initial, authenticated: false))
+        XCTAssertThrowsError(try VxSealedRoute.check("send", body: initial, authenticated: true))
+        var changed = try vxObject(initial)
+        changed["read"] = try vxText(vxObject(other), "read")
+        XCTAssertThrowsError(try VxSealedRoute.check("provision", body: vxData(changed), authenticated: true))
+        XCTAssertNil(try a.poll(roster: vxDigest("changed membership")))
+        let request = try XCTUnwrap(a.revoke())
+        XCTAssertThrowsError(try VxSealedRoute.check("revoke", body: request, authenticated: false))
+        XCTAssertNil(try a.poll())
+        XCTAssertThrowsError(try a.provision())
+        try a.revoked()
+        XCTAssertFalse(a.localReady())
+        XCTAssertNotEqual(try vxText(vxObject(initial), "mailbox"), try vxText(vxObject(a.provision()), "mailbox"))
+    }
+
+    func testRollbackAndMalformedIntroductionCannotReactivateAnOldDestination() throws {
+        var (a,b) = try connect()
+        let old = try b.introduction(checkpoint: "second", reference: "old")
+        let newest = try b.introduction(checkpoint: "third", reference: "new")
+        XCTAssertEqual(try a.offered(newest), "third")
+        XCTAssertEqual(try a.offered(old), "third")
+        var fields = try XCTUnwrap(try vxObject(newest)[VxSealedRoute.control] as? VXJSON)
+        fields["access"] = try vxText(fields, "mailbox")
+        XCTAssertThrowsError(try a.offered(vxData([VxSealedRoute.control:fields])))
+        XCTAssertFalse(a.ready())
+        _ = try a.offered(old)
+        XCTAssertFalse(a.ready())
+        _ = try a.offered(b.introduction(checkpoint: "fourth", reference: "newer"))
+        XCTAssertTrue(a.ready())
+    }
+
+    func testTimedPayloadBoundsAndControlSeparation() throws {
+        let owner = "@a:example.test"
+        let at: Int64 = 1_800_000_000_000
+        for duration: Int64 in [30_000,300_000,3_600_000,28_800_000,86_400_000,604_800_000,2_419_200_000] {
+            XCTAssertEqual(try VxSealedRoute.expiry(timed(duration), at: at, owner: owner), at + duration)
+        }
+        XCTAssertThrowsError(try VxSealedRoute.expiry(timed(1), at: at, owner: owner))
+        XCTAssertThrowsError(try VxSealedRoute.expiry(timed(30_000), at: Int64.max, owner: owner))
+        for control in [VxSealedRoute.control, "com.vellivex.call", "com.vellivex.automatic.v1", "com.vellivex.group_call"] {
+            let body = try vxData(["msgtype":"m.text","body":"private",control:"control"])
+            XCTAssertThrowsError(try VxSealedRoute.expiry(body, at: at, owner: owner))
+        }
+        let ref = VxMailbox.reference()
+        XCTAssertNotEqual(try VxSealedRoute.eventID(room: "!r", sender: owner, reference: ref),
+                          try VxSealedRoute.eventID(room: "!r", sender: "@b:example.test", reference: ref))
+    }
+
+    private func timed(_ duration: Int64) throws -> Data {
+        let timer: VXJSON = ["version":1, "duration_ms":duration, "text":"temporary"]
+        return try vxData(["msgtype":"m.text", "body":"Disappearing message · open in an updated Vellivex Messenger",
+                           VxSealedRoute.timed:timer] as VXJSON)
+    }
+
+    private func sessions() throws -> (VxRatchet, VxRatchet) {
+        let one = "@a:example.test", two = "@b:example.test", tag = vxDigest("synthetic")
+        var a = try VxRatchet(pair: VxPair(owner:one, peer:two, room:"!room:example.test",
+            mine:"A", other:"B", tag:tag, continuity:tag))
+        var b = try VxRatchet(pair: VxPair(owner:two, peer:one, room:"!room:example.test",
+            mine:"B", other:"A", tag:tag, continuity:tag))
+        for _ in 0..<5 {
+            if let next = try a.next() {
+                a.delivered(next)
+                _ = try b.receive(next, from:one)
+            }
+            if let next = try b.next() {
+                b.delivered(next)
+                _ = try a.receive(next, from:two)
+            }
+            if a.ready && b.ready { return (a,b) }
+        }
+        throw VxFailure.waiting
+    }
+
+    private func response(_ deposit: VxDeposit) throws -> Data {
+        let post = try vxObject(deposit.body)
+        return try vxData(["messages":[["id":deposit.id, "data":vxText(post,"data",limit:100_000)]], "more":false] as VXJSON)
+    }
+
+    func testRecoveredDepositCheckpointRejectionAndLostAck() throws {
+        var (a,b) = try connect()
+        var (sender,receiver) = try sessions()
+        let plain = try vxData(["msgtype":"m.text", "body":"synthetic private text"])
+        let staged = try a.prepare(plain, checkpoint:note, reference:VxMailbox.reference(), ratchet:&sender)
+        XCTAssertFalse(String(decoding: staged.body, as: UTF8.self).contains("synthetic private text"))
+        XCTAssertThrowsError(try VxSealedRoute.check("send", body:staged.body, authenticated:true))
+        XCTAssertThrowsError(try a.prepare(plain, checkpoint:note, reference:VxMailbox.reference(), ratchet:&sender))
+        a = try JSONDecoder().decode(VxMailbox.self, from:JSONEncoder().encode(a))
+        XCTAssertEqual(a.pending(), staged)
+        let poll = try XCTUnwrap(b.poll())
+        let batch = try response(staged)
+        XCTAssertThrowsError(try b.receive(batch, request:poll, ratchet:&receiver) { _ in throw VxFailure.changed })
+        let receipt = try XCTUnwrap(b.receive(batch, request:poll, ratchet:&receiver) { XCTAssertEqual($0, self.note) })
+        XCTAssertEqual(receipt.messages.first?.eventID, staged.eventID)
+        XCTAssertEqual(try vxObject(XCTUnwrap(receipt.messages.first).content)["body"] as? String, "synthetic private text")
+        b = try JSONDecoder().decode(VxMailbox.self, from:JSONEncoder().encode(b))
+        let repeated = try XCTUnwrap(b.receive(batch, request:poll, ratchet:&receiver) { _ in XCTFail("Repeated delivery") })
+        XCTAssertTrue(repeated.messages.isEmpty)
+        XCTAssertEqual(try vxObject(repeated.ack)["ids"] as? [String], [staged.id])
+        try a.sent(staged.id)
+        XCTAssertNil(a.pending())
+        XCTAssertThrowsError(try a.prepare(plain, checkpoint:note, reference:staged.reference, ratchet:&sender))
+    }
+
+    func testExpiredTimedMessageIsAcknowledgedWithoutDisplay() throws {
+        var (a,b) = try connect()
+        var (sender,receiver) = try sessions()
+        let now = vxNow()
+        let staged = try a.prepare(timed(30_000), checkpoint:note, reference:VxMailbox.reference(),
+                                   ratchet:&sender, now:now)
+        XCTAssertNil(a.pending(now: now + 30_000))
+        let poll = try XCTUnwrap(b.poll())
+        let receipt = try XCTUnwrap(b.receive(response(staged), request:poll, ratchet:&receiver,
+            now:now + 30_001) { XCTAssertEqual($0, self.note) })
+        XCTAssertTrue(receipt.messages.isEmpty)
+        XCTAssertEqual(try vxObject(receipt.ack)["ids"] as? [String], [staged.id])
+    }
+}

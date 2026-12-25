@@ -7,19 +7,19 @@ Supply --stdlib-jar, --signal-jar and --json-jar for each action, --kotlinc
 for build. Prefer a Kotlin 2.2.x compiler matching the Android toolchain.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ANDROID = HERE.parents[1] / "android/app/src/main/java/com/vellivex/messenger"
 FULL = ["MessengerAutomatic", "MessengerProtected", "MessengerSealedMailbox",
-        "MatrixUserId", "MessengerPacketPrivacy"]
+        "MatrixUserId", "MessengerPacketPrivacy", "MessengerProtectedMedia"]
 DRIVER = HERE / "Interop/AutomaticPeer.kt"
 MAIN = "com.vellivex.messenger.AutomaticPeerKt"
 PINS = {
@@ -30,25 +30,33 @@ PINS = {
 }
 
 # MessengerSealedPayload combines its wire helpers and the Android UI channel.
-# Keep wire functions verbatim. The only payload permitted in this fixture is
-# direct, ordinary m.text. Fail immediately for routes outside that profile.
+# Keep wire functions verbatim. This fixture handles ordinary direct m.text
+# and synthetic Studio file payloads only. Fail on excluded feature paths.
 SUPPORT = """
 package com.vellivex.messenger
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal class MessengerRoom(val peerId: String?)
 private class ExcludedFeature(val expiresAt: Long?)
-private fun isProtectedMediaContent(content: JSONObject): Boolean {
-    check(content.length() == 2 && content.opt("msgtype") == "m.text" && content.get("body") is String)
-    return false
-}
+internal class ViewOnceTicket
+internal class TimedMedia(val media: IncomingMedia, val expiresAt: Long, val forwarded: Boolean)
+internal fun parseViewOnce(content: JSONObject, server: String): IncomingMedia? = error("No one-time files")
+internal fun parseTimedMedia(content: JSONObject, at: Long, server: String, now: Long): TimedMedia? = error("No timers")
 private fun privateRosterExpiry(content: JSONObject, at: Long): Long = error("No groups")
-private fun parseProtectedMedia(content: JSONObject, at: Long, server: String, now: Long): ExcludedFeature? = error("No media")
 private fun parseTimedCard(content: JSONObject, at: Long, now: Long): ExcludedFeature? = error("No timers")
-private fun messengerTransferName(text: String): String? = error("No manual mailbox")
-private fun privateCopyTextAllowed(text: String): Boolean = error("No group posts")
+internal fun messengerTransferName(text: String): String? {
+    require(text in setOf("photo.jpg", "video.mp4", "voice.m4a"))
+    return null
+}
+internal fun privateCopyTextAllowed(text: String): Boolean = error("No group posts")
 private object MessengerLocation { fun parse(text: String): String? = error("No locations") }
 """
 
@@ -61,6 +69,9 @@ def helpers():
         return text[text.index(start):text.index(end, text.index(start))]
 
     result = [SUPPORT,
+              part("Models", "internal const val MAX_ATTACHMENT_BYTES =", "internal val MESSENGER_REACTIONS ="),
+              part("MatrixMedia", "private const val MAX_CAPTION_BYTES =", "internal fun incomingMedia("),
+              part("DeviceDelivery", "internal fun parseOrdinaryMedia(", "internal fun verifiedDeliveryPeer("),
               part("ChatFeatures", "internal data class ChatExpiry(", "// A choice holding"),
               part("ChatFeatures", "internal const val EXPIRY_FIELD =", "internal fun MessengerState.withoutExpiredTexts"),
               part("PrivateGroups", "internal const val PRIVATE_THREAD_FIELD =", "internal class PrivateThreadRow("),
@@ -71,6 +82,7 @@ def helpers():
         ("AutomaticGroup", "AUTOMATIC_GROUP_FIELD"), ("AutomaticNotes", "AUTOMATIC_NOTE_FIELD"),
         ("AutomaticTransport", "CONTROL_FIELD"), ("CallProtocol", "CALL_INVITE_KEY"),
         ("ViewOnce", "VIEW_ONCE_FIELD"), ("PrivateRoster", "PRIVATE_ROSTER_FIELD"),
+        ("ViewOnce", "VIEW_ONCE_FALLBACK"), ("Inbox", "PROFILE_SHARE_FIELD"),
         ("DeviceDelivery", "DEVICE_DELIVERY_FIELD"), ("GroupCallProtocol", "GROUP_CALL_FIELD"),
         ("GroupProfile", "GROUP_PROFILE_FIELD"), ("GroupProfile", "GROUP_LABEL_FIELD"),
         ("SharedTimer", "SHARED_TIMER_FIELD"), ("Models", "GROUP_MAX_MEMBERS"),
@@ -125,10 +137,16 @@ def self_test(command):
                 check(sample not in message, "Plaintext packet")
                 reply = step(other, "sealedReceive" if sealed else "receive", packet=message)
                 check(reply["text"] == sample, "Wrong message")
+        for kind in ("photo", "video", "voice"):
+            sample = base64.b64encode(bytes(range(251))).decode("ascii")
+            sealed = step(a, "mediaSeal", kind=kind, bytes=sample)
+            check(sealed["bytes"] != sample, "Clear upload")
+            opened = step(b, "mediaOpen", packet=sealed["packet"], bytes=sealed["bytes"])
+            check(opened["bytes"] == sample, "Media mismatch")
         a.stdin.close()
         b.stdin.close()
         check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
-    print("PASS Android ratchet and sealed direct text, both roles with reloaded state")
+    print("PASS Android ratchet, sealed direct text, reloaded state and encrypted attachments")
 
 
 def main():
