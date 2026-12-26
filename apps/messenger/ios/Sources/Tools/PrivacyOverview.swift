@@ -23,7 +23,7 @@ import SwiftUI
             Section {
                 if let preferences = try? model.voicePreferences() {
                     setting("Always relay direct calls",model.maximumRequested || preferences.relayOnly)
-                    let mode = preferences.incomingAlert.effective(maximum:model.maximumRequested)
+                    let mode = preferences.currentAlert(maximum:model.maximumRequested)
                     LabeledContent("Incoming calls",value:mode.rawValue)
                 } else { Text("Check saved voice and camera settings.") }
                 NavigationLink { VoicePreferenceScreen(model:model) } label: {

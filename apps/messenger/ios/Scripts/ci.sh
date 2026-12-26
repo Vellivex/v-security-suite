@@ -331,6 +331,10 @@ required=(
     testCallLinksNeverAdmitNewUnverifiedBlockedOrExpiredRooms
     testDataSavingAffectsOnlyVideoAndPreservesRelayChoice
     testAndroidDirectCallLinksResolveBothDirections
+    testSelectedDayOwnsTheMorningAfterAndEndIsExclusive
+    testLocalDaytimeAndRepeatedOrSkippedHour
+    testOptThroughCannotOverrideSilentGroupExclusionOrMaximum
+    testOlderChoicesMigrateAndScheduleStaysAccountBound
     testAccountDefaultsAndIndependentCallChoices
     testMalformedOrUnsupportedChoiceNeverDecodesAsOriginal
     testReceiptLapsePreservesSelectionsButPermitsExplicitRemoval
@@ -399,6 +403,7 @@ required=(
     testMemberMentionsCheckCurrentMembershipAndUTF8Limit
     testAndroidPrivateRosterInteroperability
     testAndroidPrivateRosterSealedDelivery
+    testAndroidRosterLifetimeExpiresWithoutExtendingEarlierMessages
     testGroupCallVerifiesPairAndRequiresLargerRosterClaim
     testRosterBoundedNamesAndReservations
     testRosterProtectionSurvivesInterruptionsAndStaysLocal
@@ -418,6 +423,7 @@ required=(
     testAuthenticatedAndroidHistoryWithUnicodeAndClosedMedia
     testHistoryNeverAcceptsPartialOrDifferentAccount
     testHistoryMultipleSegmentsAndUniqueRows
+    testHistorySelectionStaysBoundToEveryReviewedChat
     testHistoryRequiresComparedPermanentText
     testExactNamesAndAndroidLinks
     testProfileRevisionAndLinkReplacement
@@ -573,6 +579,11 @@ required=(
     testManualVideoAreaInterpolatesBothCornersAndHoldsOutsideTheMove
     testMovingAreasRejectMissingCrossClipOrInvalidTimesEvenWithFixedRegions
     testMovingAreaRespectsTheEightAreaLimitAndNormalizedBounds
+    testAndroidCatalogueAndKeywordSearch
+    testCustomStickerAndFavouriteIsolation
+    testEveryBundledAsset
+    testGIFStructureAndFrameBudgets
+    testArtworkAndSealedTimerRoundTrip
     testProtectedPhotoHasOnlyChosenAreaCoveredAndNoOriginalPath
     testWholePhotoBlurChangesEdges
     testOfflinePitchAltersFrequencyAndCreatesPlayableVoice
@@ -618,6 +629,10 @@ required=(
     testAndroidCompatibleJCAEnvelopeAndEscapedSlashes
     testReviewedOnlineDestinationsSeparateServicesAndKeepVaultOffline
     testNoCrossAccessBetweenPublicSMSAndDisposableMail
+    testPublicToolsCanLoadOnlyTheirReviewedModules
+    testAllToolsCanCompleteEmailSignInAndReturnToTheirOwnOrigin
+    testOnlySuccessfulBrokerDocumentsAreEligibleForNativeApproval
+    testUnavailableNativeApprovalFallsBackToEmailWithoutAcceptingInvalidReplies
     testOnlineToolSessionClosesOnLockExpiryCaptureOrMaximum
     testEveryToolContentRuleSetCompilesWithoutLoadingAPage
     testToolSignInIsBoundToBrokerFlowAndUsesNoMessengerCredentials

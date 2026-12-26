@@ -166,6 +166,7 @@ struct StudioAttachmentViewer: View {
     @State private var resource: StudioTimedResource?
     @Environment(\.scenePhase) private var phase
     @State private var image: CGImage?
+    @State private var gif: ReactionFrames?
     @State private var player: AVPlayer?
     @State private var directory: StudioDirectory?
     @State private var job: Task<Void, Never>?
@@ -193,11 +194,12 @@ struct StudioAttachmentViewer: View {
                         .foregroundStyle(.secondary)
                     if let document {
                         StudioDocumentPages(file:document)
+                    } else if let gif {
+                        ReactionAnimation(frames:gif)
                     } else if let image {
                         Image(decorative: image, scale: 1).resizable().scaledToFit()
                             .accessibilityLabel("Verified photo")
                             .clipShape(RoundedRectangle(cornerRadius: 14))
-                        if info.mime == "image/gif" { Text("Still preview of the first frame.").font(.footnote) }
                     } else if let player {
                         if lifetime.timed {
                             if info.kind == .video {
@@ -227,7 +229,7 @@ struct StudioAttachmentViewer: View {
                             .buttonStyle(.borderedProminent)
                     }
                     if !info.caption.isEmpty { ProtectedMessageText(text:info.caption).font(.callout).textSelection(.disabled) }
-                    if document != nil || image != nil || player != nil { Button("Clear preview", role: .destructive) { close() } }
+                    if document != nil || image != nil || gif != nil || player != nil { Button("Clear preview", role: .destructive) { close() } }
                 } else {
                     Label("This protected item can’t be opened here.", systemImage: "lock.fill")
                 }
@@ -348,7 +350,13 @@ struct StudioAttachmentViewer: View {
                     return
                 }
                 if info.kind == .photo {
-                    let decoded = try await Self.decodePhoto(bytes, lifetime: deadline)
+                    if info.mime == "image/gif" {
+                        let frames = try await ReactionFrames.open(bytes,lifetime:deadline)
+                        try check()
+                        gif = frames
+                        return
+                    }
+                    let decoded = try await Self.decodePhoto(bytes,lifetime:deadline,expectedMime:info.mime)
                     try check()
                     image = decoded
                     return
@@ -410,6 +418,7 @@ struct StudioAttachmentViewer: View {
         job?.cancel()
         job = nil
         image = nil
+        gif = nil
         document = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)

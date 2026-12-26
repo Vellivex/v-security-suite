@@ -3,10 +3,6 @@ import AVFoundation
 import SwiftUI
 
 extension ForegroundCallSignal {
-    func effective(maximum: Bool) -> Self {
-        maximum && self == .ring ? .tap : self
-    }
-
     /// A banner has no relay connection to observe early hang-up. Signal
     /// once there. Only the live call review may repeat an opted-in alert.
     func pulse(at index: Int, review: Bool, foreground: Bool, captured: Bool,
@@ -79,7 +75,7 @@ extension View {
                       !model.calls.visible, !model.conference.busy,
                       model.pendingCall?.id == invitation.id, !model.blocked.contains(invitation.peer),
                       model.selected?.id != invitation.roomID else { return .quiet }
-                return (try? model.voicePreferences().incomingAlert) ?? .quiet
+                return (try? model.voicePreferences().currentAlert(maximum:model.maximumRequested)) ?? .quiet
             }
         }
     }

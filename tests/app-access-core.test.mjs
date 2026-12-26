@@ -423,7 +423,8 @@ test('mail transport requires a bounded successful receipt and rejects redirects
   await valid(details); assert.equal(calls, 1);
 });
 
-test('Messenger authorizes a short-lived existing account in its exact embedded browser and completes the normal app flow', async () => {
+for (const client of ['android-messenger', 'ios-messenger'])
+test(client + ' authorizes a short-lived existing account in its exact embedded browser and completes the normal app flow', async () => {
   const t = fixture();
   await t.register('https://www.vellivex.com', '/apps/mail', 'reader@example.test');
   t.jar.clear(); // Fresh tools profile. Its browser has no existing sign-in or app cookie.
@@ -440,18 +441,26 @@ test('Messenger authorizes a short-lived existing account in its exact embedded 
     return header+'.'+Buffer.from(sig).toString('base64url');
   }
   const authorize = (value, extraHeaders={}) => t.app.fetch(new Request(CENTRAL+'/api/app-access/messenger-authorize', {
-    method:'POST', headers:{'cf-connecting-ip':'192.0.2.1','content-type':'application/json','x-vellivex-client':'android-messenger',...extraHeaders},
+    method:'POST', headers:{'cf-connecting-ip':'192.0.2.1','content-type':'application/json','x-vellivex-client':client,...extraHeaders},
     body:JSON.stringify({proof:value})}), t.env);
   const signed = await proof();
   assert.equal((await authorize(signed)).status,503);
   t.env.MESSENGER_TOOLS_PUBLIC_SPKI = pin;
   assert.equal((await authorize(signed, {Origin:'https://www.vellivex.com'})).status,400);
+  for (const browserHeader of [{Cookie:'fixture=1'}, {'Sec-Fetch-Site':'same-origin'}]) {
+    assert.equal((await authorize(signed, browserHeader)).status,400);
+  }
+  for (const unsupported of ['', 'browser', 'ios-messenger, android-messenger']) {
+    assert.equal((await authorize(signed, {'x-vellivex-client':unsupported})).status,400);
+  }
   assert.equal((await authorize(await proof({browser:token()}))).status,401);
   assert.equal((await authorize(await proof({path:'/apps/sms'}))).status,401);
   assert.equal((await authorize(await proof({exp:seconds-1,iat:seconds-61}))).status,401);
   assert.equal((await authorize(await proof({email:'unregistered@example.test'}))).status,401);
   const concurrent = await Promise.all([authorize(signed), authorize(signed)]);
   assert.deepEqual(concurrent.map(r=>r.status).sort(), [200,401]);
+  const otherClient = client === 'android-messenger' ? 'ios-messenger' : 'android-messenger';
+  assert.equal((await authorize(signed, {'x-vellivex-client':otherClient})).status,401);
   assert.equal(t.db.count('va_messenger_tool_links'),1);
   assert.equal(t.db.count('va_messenger_tool_claims'),1);
   const otherBrowser = await t.call('/api/app-access/bootstrap?flow='+flow.flowId, undefined,

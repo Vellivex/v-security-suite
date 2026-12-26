@@ -46,6 +46,44 @@ final class HistoryArchiveTests: XCTestCase {
         let duplicate = HistoryArchive.Snapshot(rows:[rows[0],rows[0]],media:0,unavailable:0)
         XCTAssertThrowsError(try HistoryArchive.export(duplicate,owner:owner,code:key))
     }
+    func testHistorySelectionStaysBoundToEveryReviewedChat() throws {
+        let rooms = (0..<17).map {
+            VxMatrixRoom(id:"!room\($0):test",title:"Room \($0)",peer:"@peer\($0):messenger.vellivex.com",
+                         invited:false,trusted:true)
+        }
+        func saved(_ room: VxMatrixRoom, key: String = "B") throws -> VxConversation {
+            let pair = VxPair(owner:owner,peer:room.peer,room:room.id,mine:"A",other:key,
+                              tag:Data(repeating:0,count:32).base64EncodedString(),continuity:"test")
+            var chat = try VxConversation(pair)
+            try chat.recordComparison(for:pair)
+            chat.receipts = [VxLine(id:"$identical",own:true,body:try VxConversation.text("Hello",timer:0),
+                                    at:500,expires:.max)]
+            return chat
+        }
+        let chosen = [rooms[0],rooms[2]]
+        var state = [String:VxConversation]()
+        for room in rooms { state[room.id] = try saved(room) }
+        func review(_ ids: [VxMatrixRoom], _ current: [VxMatrixRoom],
+                    _ excluded: Set<String> = []) throws -> HistorySelection.Review {
+            try HistorySelection.review(ids,current:current,blocked:excluded,owner:owner) { state[$0] }
+        }
+        let original = try review(chosen,rooms)
+        XCTAssertEqual(original.snapshot.rows.map(\.room),chosen.map(\.id))
+        let bytes = try HistoryArchive.export(original.snapshot,owner:owner,code:code)
+        XCTAssertEqual(try HistoryArchive.open(bytes,owner:owner,code:code),original.snapshot)
+        XCTAssertEqual(try review(Array(rooms.prefix(16)),rooms).snapshot.rows.count,16)
+        XCTAssertThrowsError(try review(rooms,rooms))
+        XCTAssertThrowsError(try review([],rooms))
+        XCTAssertThrowsError(try review(chosen+chosen,rooms))
+        XCTAssertThrowsError(try review(chosen,rooms+[rooms[2]]))
+        XCTAssertThrowsError(try review(chosen,[rooms[0]]))
+        XCTAssertThrowsError(try review(chosen,rooms,[rooms[2].peer]))
+        XCTAssertEqual(try review(chosen,rooms,[rooms[1].peer]),original)
+        state[rooms[2].id] = try saved(rooms[2],key:"C")
+        XCTAssertNotEqual(try review(chosen,rooms),original)
+        state[rooms[2].id] = nil
+        XCTAssertThrowsError(try review(chosen,rooms))
+    }
     func testHistoryRequiresComparedPermanentText() throws {
         let room = VxMatrixRoom(id:"!room:test",title:"Sample",peer:sender,invited:false,trusted:true)
         let pair = VxPair(owner:owner,peer:sender,room:room.id,mine:"A",other:"B",

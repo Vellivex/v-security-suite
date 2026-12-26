@@ -55,6 +55,21 @@ private func changed(_ item: VxRosterDelivery, edit: (inout VXJSON) throws -> Vo
 }
 
 final class RosterTests: XCTestCase {
+    func testAndroidRosterLifetimeExpiresWithoutExtendingEarlierMessages() throws {
+        var (host,writer,_,id) = try joined()
+        let end = now + VxRosterBook.lifetime
+        XCTAssertEqual(end-now,2_419_200_000)
+        try host.post(id,content:VxRosterBook.text("Short"),now:now,expires:until)
+        try move(&host,&writer)
+        try host.post(id,content:VxRosterBook.text("Default"),now:now,expires:end)
+        try move(&host,&writer)
+        XCTAssertThrowsError(try host.post(id,content:VxRosterBook.text("Long"),now:now,expires:end+1))
+        XCTAssertEqual(writer.groups(now:until-1).first?.messages.count,2)
+        XCTAssertEqual(writer.groups(now:until).first?.messages.count,1)
+        XCTAssertEqual(writer.groups(now:end-1).first?.messages.first?.text,"Default")
+        XCTAssertEqual(writer.groups(now:end).first?.messages.count,0)
+    }
+
     func testGroupCallVerifiesPairAndRequiresLargerRosterClaim() throws {
         let two = [a:Data(repeating:1,count:32).base64EncodedString(),
                    b:Data(repeating:2,count:32).base64EncodedString()]

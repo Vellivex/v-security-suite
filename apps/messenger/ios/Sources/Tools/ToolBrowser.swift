@@ -5,9 +5,9 @@ import WebKit
 import AVFoundation
 
 @MainActor
-final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
     @Published private(set) var view: WKWebView?
-    @Published private(set) var signIn = false
+    @Published private(set) var offer: ToolAccess?
     @Published private(set) var origin = ""
     @Published private(set) var failed = false
     @Published private(set) var loading = false
@@ -16,6 +16,11 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var supportsMic = false
     private var tool: OnlineTool?
     private var run = UUID()
+    private var page = UUID()
+    private var verifiedFlow: String?
+    private var approvedFlow: String?
+    private var cookieStore: WKHTTPCookieStore?
+    private var eligibility: Task<Void,Never>?
     private var attempt: Task<Void,Never>?
     private var current: @MainActor () -> Bool = { false }
 
@@ -56,6 +61,8 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             content.navigationDelegate = self
             content.uiDelegate = self
             view = content
+            cookieStore = content.configuration.websiteDataStore.httpCookieStore
+            cookieStore?.add(self)
             supportsMic = allowMic && selected.allowsMic
             origin = selected.host
             guard content.load(URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:22)) != nil
@@ -66,12 +73,11 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func stop(failure: Bool = false) {
         run = UUID()
         current = { false }
-        attempt?.cancel()
-        attempt = nil
+        cookieStore?.remove(self)
+        cookieStore = nil
+        clearPage()
+        approvedFlow = nil
         supportsMic = false
-        signIn = false
-        signingIn = false
-        issue = ""
         if let view {
             view.navigationDelegate = nil
             view.uiDelegate = nil
@@ -87,33 +93,79 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         failed = failure
     }
 
-    private func flow(_ web: WKWebView, _ chosen: OnlineTool) async -> ToolAccess? {
-        let cookies: [HTTPCookie] = await withCheckedContinuation { reply in
-            web.configuration.websiteDataStore.httpCookieStore.getAllCookies { reply.resume(returning:$0) }
-        }
-        guard view === web, current(), tool == chosen, !Task.isCancelled else { return nil }
-        return ToolAccess(tool:chosen,address:web.url,cookies:cookies)
+    private func clearPage() {
+        page = UUID()
+        verifiedFlow = nil
+        eligibility?.cancel()
+        eligibility = nil
+        attempt?.cancel()
+        attempt = nil
+        offer = nil
+        signingIn = false
+        issue = ""
     }
 
-    func authorise(_ email: String, model: VxMessenger) {
-        guard let view, let tool, signIn, current(), !signingIn else { return }
-        let id = run
+    private func eligible(_ web: WKWebView, _ id: UUID) -> Bool {
+        guard !Task.isCancelled, id == page, view === web, !loading, current(),
+              let verifiedFlow, verifiedFlow != approvedFlow else { return false }
+        return ToolAccess.identifier(web.url) == verifiedFlow
+    }
+
+    private func flow(_ web: WKWebView, _ id: UUID) async -> ToolAccess? {
+        guard let cookieStore, let tool, eligible(web,id) else { return nil }
+        let cookies: [HTTPCookie] = await withCheckedContinuation { reply in
+            cookieStore.getAllCookies { reply.resume(returning:$0) }
+        }
+        guard eligible(web,id) else { return nil }
+        return ToolAccess(tool:tool,address:web.url,cookies:cookies)
+    }
+
+    // The website can finish loading before its bootstrap response sets
+    // the challenge. Observe only this temporary profile, without polling.
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        if cookieStore === self.cookieStore { checkEligibility() }
+    }
+
+    private func checkEligibility() {
+        eligibility?.cancel()
+        let id = page
+        guard let view, eligible(view,id), !signingIn, issue.isEmpty else { return }
+        eligibility = Task { [weak self] in
+            guard let self else { return }
+            let candidate = await flow(view,id)
+            guard !Task.isCancelled, page == id, !signingIn, issue.isEmpty else { return }
+            offer = candidate
+        }
+    }
+
+    func authorise(_ email: String, for approval: ToolAccess, model: VxMessenger) {
+        let id = page
+        guard let view, eligible(view,id), approval == offer, !signingIn else { return }
+        eligibility?.cancel()
         signingIn = true
-        issue = ""
         attempt = Task { [weak self, weak model] in
             guard let self, let model else { return }
-            defer { if run == id { signingIn = false; attempt = nil } }
+            defer { if page == id { signingIn = false; attempt = nil } }
             do {
-                guard let account = model.voiceAccount, let start = await flow(view,tool),
-                      run == id, current(), model.entitlementCurrent else { throw VxFailure.access }
-                let body = try start.proofRequest(email)
+                guard let account = model.voiceAccount, await flow(view,id) == approval,
+                      eligible(view,id), model.entitlementCurrent else { throw VxFailure.access }
+                let body = try approval.proofRequest(email)
                 let data = try await model.request("POST",VxHTTP.service+"hardened/web-access",body,true)
-                guard let same = await flow(view,tool), same == start, account == model.voiceAccount,
-                      run == id, current(), model.entitlementCurrent else { throw VxFailure.access }
+                guard await flow(view,id) == approval, account == model.voiceAccount,
+                      eligible(view,id), model.entitlementCurrent else { throw VxFailure.access }
                 try await ToolAccess.submit(data)
-                if run == id && signIn { issue = "Approved. Continue in the tool." }
+                guard await flow(view,id) == approval, account == model.voiceAccount,
+                      eligible(view,id), model.entitlementCurrent else { throw VxFailure.access }
+                // A fresh bootstrap consumes the grant. The web page still
+                // asks the user to continue before returning to the tool.
+                approvedFlow = verifiedFlow
+                offer = nil
+                if view.reloadFromOrigin() == nil { issue = "Approval sent. Reopen the tool if sign-in doesn’t continue." }
             } catch {
-                if run == id && signIn { issue = "Couldn’t link this session. Use the tool’s own email sign-in." }
+                if page == id, current(), !Task.isCancelled {
+                    offer = nil
+                    issue = ToolAccess.fallback(error)
+                }
             }
         }
     }
@@ -127,8 +179,7 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return
         }
         if frame.isMainFrame {
-            signIn = false
-            issue = ""
+            clearPage()
             loading = true
             origin = navigationAction.request.url?.host ?? ""
         }
@@ -139,6 +190,9 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         let allowed = webView === view && current() && navigationResponse.canShowMIMEType &&
             tool?.permits(navigationResponse.response.url,main:navigationResponse.isForMainFrame) == true
+        if allowed && navigationResponse.isForMainFrame {
+            verifiedFlow = ToolAccess.pageIdentifier(navigationResponse.response)
+        }
         decisionHandler(allowed ? .allow : .cancel)
     }
 
@@ -149,7 +203,7 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         origin = webView.url?.host ?? ""
         loading = false
-        signIn = ToolAccess.identifier(webView.url) != nil
+        checkEligibility()
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         if webView === view { stop(failure:true) }

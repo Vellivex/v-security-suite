@@ -38,7 +38,7 @@ import UIKit
     @State private var opened: OnlineToolScope?
     @State private var allowMicrophone = false
     @State private var email = ""
-    @State private var authorising = false
+    @State private var authorising: ToolAccess?
     @State private var load: Task<Void,Never>?
 
     private var scope: OnlineToolScope? {
@@ -52,7 +52,7 @@ import UIKit
         opened = nil
         load?.cancel()
         load = nil
-        email = ""; authorising = false
+        email = ""; authorising = nil
         allowMicrophone = false
         browser.stop()
     }
@@ -71,7 +71,7 @@ import UIKit
                 return !Task.isCancelled && model.voiceAccount == current.session && model.expiry == current.expiry &&
                     current.expiry > vxNow()/1000 && model.ready && model.entitlementCurrent &&
                     !model.maximumRequested && !model.lockedOut && !model.calls.visible && !model.conference.busy &&
-                    protection.isUnlocked && !protection.captured && !UIScreen.main.isCaptured &&
+                    protection.isUnlocked && !protection.busy && !protection.captured && !UIScreen.main.isCaptured &&
                     UIApplication.shared.applicationState == .active
             }
         }
@@ -87,7 +87,8 @@ import UIKit
                 } else if tool == .mail {
                     Text("VMail may connect to Cloudflare for a browser check. Disposable mail is unsuitable for account recovery.")
                 }
-                Text("Leaving this page or locking Messenger ends the temporary session. Use a second device if the service asks for an email code.")
+                Text("Messenger approval is optional and needs an updated sign-in service. If unavailable, use the website’s email form and enter the eight-digit code.")
+                Text("Leaving Messenger ends this temporary session. Keep this page open and read the code on a second device.")
                 if tool.allowsMic {
                     Toggle("Allow a microphone prompt for this session",isOn:$allowMicrophone)
                     Text("Grant Messenger microphone access in Settings first. This tool has its own audio. Messenger call effects are unavailable here.").font(.footnote)
@@ -104,21 +105,22 @@ import UIKit
     private var access: some View {
         VStack(alignment:.leading,spacing:6) {
             if browser.signingIn { ProgressView("Checking account…") }
-            else if authorising {
-                Text("Link this Messenger account to " + tool.rawValue + " for this session using the same verified email?").font(.footnote)
+            else if let approval = authorising, approval == browser.offer {
+                Text("Sign in to " + tool.rawValue + " with your verified Messenger email? Vellivex keeps a link to your existing tools account after this session ends.").font(.footnote)
                 SecureField("Messenger email",text:$email).keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .onChange(of:email) { _,value in if value.count > 254 { email = String(value.prefix(254)) } }
                 HStack {
                     Button("Approve sign-in") {
-                        browser.authorise(email,model:model)
-                        email = ""; authorising = false
+                        browser.authorise(email,for:approval,model:model)
+                        email = ""; authorising = nil
                     }.disabled(LinkedDeviceSignOut.email(email) == nil)
                     Spacer()
-                    Button("Cancel",role:.cancel) { authorising = false; email = "" }
+                    Button("Cancel",role:.cancel) { authorising = nil; email = "" }
                 }
-            } else {
-                Button("Use my Messenger account") { authorising = true }.font(.callout)
+            } else if let approval = browser.offer {
+                Button("Use my Messenger account") { authorising = approval }.font(.callout)
+                Text("Requires an updated sign-in service. You can also use email below.").font(.caption)
             }
             if !browser.issue.isEmpty { Text(browser.issue).font(.caption) }
         }.padding(12).background(Brand.panel)
@@ -129,7 +131,7 @@ import UIKit
             if let opened, opened == scope, let page = browser.view {
                 VStack(spacing:0) {
                     Text(browser.origin).font(.caption.monospaced()).padding(6)
-                    if browser.signIn { access }
+                    if browser.offer != nil || !browser.issue.isEmpty { access }
                     if browser.loading { ProgressView().padding(8) }
                     OnlineSurface(page:page)
                 }
@@ -141,7 +143,7 @@ import UIKit
         .privacySensitive()
         .toolbar { if opened != nil { Button("Close") { close() } } }
         .onChange(of:scope) { _,value in if opened != nil && value != opened { close() } }
-        .onChange(of:browser.signIn) { _,eligible in if !eligible { email = ""; authorising = false } }
+        .onChange(of:browser.offer) { _,_ in email = ""; authorising = nil }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)) { _ in close() }
         .onReceive(NotificationCenter.default.publisher(for:UIScreen.capturedDidChangeNotification)) { _ in
             if UIScreen.main.isCaptured { close() }

@@ -88,7 +88,7 @@ struct CallAccess: Equatable {
     var relayOnly: Bool { maximum || baseline?.relayOnly != false }
     var incomingSignal: ForegroundCallSignal {
         guard incoming, stage == .review, let baseline, active(generation), saved(false) == baseline else { return .quiet }
-        return baseline.alert.effective(maximum: maximum)
+        return baseline.hours.signal(baseline.alert,maximum:maximum)
     }
     var invitationExpiry: Int64 { relay?.invite.expires ?? 0 }
     var mediaIssue: VoicePreferenceIssue? { issue(choices) }

@@ -87,7 +87,8 @@ class PersonalTests(unittest.TestCase):
         (product / "Assets.car").touch()
         resources = self.root / "build/Resources"
         for asset in ("messenger-call/media-library.js", "messenger-call/conference.html", "vguard-indicators-v1.txt", "protocol.js", "crypto.js",
-                      "messenger-hardened-issuer.spki.b64", "libsignal-AGPL-3.0.txt"):
+                      "messenger-hardened-issuer.spki.b64", "libsignal-AGPL-3.0.txt",
+                      *(f"reaction-gifs/{n}.gif" for n in range(10))):
             for folder in [resources, product]:
                 (folder / asset).parent.mkdir(parents=True, exist_ok=True)
                 (folder / asset).write_bytes(b"test resource")
@@ -113,6 +114,12 @@ class PersonalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check()
             path.unlink()
+        for folder in [product, resources]:
+            gif = folder / "reaction-gifs/0.gif"
+            gif.unlink()
+            with self.assertRaises(ValueError):
+                check()
+            gif.write_bytes(b"test resource")
         catalogue = "vguard-indicators-v1.txt"
         for folder in [product, resources]:
             (folder / catalogue).unlink()

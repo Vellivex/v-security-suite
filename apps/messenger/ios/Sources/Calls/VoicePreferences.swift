@@ -8,12 +8,17 @@ extension StudioVoice: Codable {}
 
 enum ForegroundCallSignal: String, CaseIterable, Codable {
     case quiet = "Silent", tap = "Tap", ring = "Sound and taps"
+
+    func effective(maximum: Bool) -> Self {
+        maximum && self == .ring ? .tap : self
+    }
 }
 
 private struct DirectCallPreferences: Codable, Equatable {
     var relayOnly = false
     var alert = ForegroundCallSignal.tap
     var saveData: Bool?
+    var group: Bool?
 }
 
 enum VoicePreferenceIssue: Error, Equatable {
@@ -38,6 +43,20 @@ enum VoicePreferenceIssue: Error, Equatable {
 struct VoicePreferences: Codable, Equatable {
     private var version: Int
     private var direct: DirectCallPreferences?
+    private var schedule: CallQuietHours?
+    var quietHours: CallQuietHours {
+        get { schedule ?? CallQuietHours(days:0) }
+        set { schedule = newValue }
+    }
+    var groupAlerts: Bool {
+        get { direct?.group == true }
+        set { direct?.group = newValue ? true : nil }
+    }
+    func currentAlert(maximum: Bool,group: Bool = false,at now: Date = Date(),
+                      calendar: Calendar = .autoupdatingCurrent) -> ForegroundCallSignal {
+        if group && (!groupAlerts || maximum) { return .quiet }
+        return quietHours.signal(incomingAlert,maximum:maximum,at:now,calendar:calendar)
+    }
     var relayOnly: Bool {
         get { direct?.relayOnly ?? true }
         set { direct?.relayOnly = newValue }
@@ -59,7 +78,8 @@ struct VoicePreferences: Codable, Equatable {
     private(set) var needsRecordingReview: Bool
 
     init(account: UUID, legacy: Bool = false) {
-        version = 2
+        version = 3
+        schedule = CallQuietHours()
         direct = DirectCallPreferences()
         self.account = account
         needsRecordingReview = legacy
@@ -76,14 +96,18 @@ struct VoicePreferences: Codable, Equatable {
             saved.version = 2
             saved.direct = DirectCallPreferences()
         }
-        guard saved.version == 2, saved.direct != nil else { throw VoicePreferenceIssue.unavailable }
+        if saved.version == 2 {
+            saved.version = 3
+            if saved.schedule == nil { saved.schedule = CallQuietHours() }
+        }
+        guard saved.version == 3, saved.quietHours.valid, saved.direct != nil else { throw VoicePreferenceIssue.unavailable }
         return saved
     }
 
     // An expired receipt must not silently clear another protected selection.
     // Permit an explicit removal, retaining each untouched choice.
     func encoded(replacing old: Self, entitled: Bool) throws -> Data {
-        guard old.account == account, version == 2, direct != nil, note != .muted else { throw VoicePreferenceIssue.changed }
+        guard old.account == account, version == 3, quietHours.valid, direct != nil, note != .muted else { throw VoicePreferenceIssue.changed }
         guard entitled || (
             (voiceCall == .original || voiceCall == old.voiceCall) &&
             (videoCall == .original || videoCall == old.videoCall) && (!blur || old.blur) &&
@@ -96,7 +120,7 @@ struct VoicePreferences: Codable, Equatable {
 
     func call(video: Bool) -> SavedCallMedia {
         SavedCallMedia(account:account,video:video,voice:video ? videoCall : voiceCall,blur:video && blur,
-                       relayOnly:relayOnly,alert:incomingAlert,saveData:video && reduceCallVideo)
+                       relayOnly:relayOnly,alert:incomingAlert,hours:quietHours,saveData:video && reduceCallVideo)
     }
 
     // Privacy studio always starts protected. A natural voice requires a
@@ -136,6 +160,7 @@ struct SavedCallMedia: Equatable {
     let blur: Bool
     let relayOnly: Bool
     let alert: ForegroundCallSignal
+    let hours: CallQuietHours
     let saveData: Bool
 
     // Both the saved baseline and this call's override must remain permitted.

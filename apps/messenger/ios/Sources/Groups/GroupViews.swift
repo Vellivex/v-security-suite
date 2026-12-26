@@ -143,7 +143,7 @@ extension VxMessenger {
     @State private var reply: VxRosterMessage?
     @State private var viewing: VxRosterMessage?
     @State private var people = false
-    @State private var timer: Int64 = 86_400_000
+    @State private var timer: Int64 = VxRosterBook.lifetime
     @State private var customTimer = false
     @State private var media: GroupPicker?
     @State private var pending: StudioOutput?

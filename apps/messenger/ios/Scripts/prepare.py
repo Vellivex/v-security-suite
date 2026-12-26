@@ -75,6 +75,15 @@ let package = Package(name: "LibSignalClient", platforms: [.iOS(.v15)],
     matrix.write_text(upstream.replace(old, 'path: "MatrixSDKFFI.xcframework"'))
     box = tree('Resources')
     shutil.copytree(PUBLIC/'messenger-call', box/'messenger-call')
+    from verify_android import PINS
+    gifs = [k for k in PINS if k.startswith("assets/reaction-gifs/")]
+    if len(gifs) != 10: raise ValueError("Review the offline reaction list")
+    (box/'reaction-gifs').mkdir()
+    for key in gifs:
+        asset = PUBLIC.parent / key
+        if asset.is_symlink() or digest(asset) != PINS[key]:
+            raise ValueError("Changed reaction file " + asset.name)
+        shutil.copy2(asset, box/'reaction-gifs'/asset.name)
     for name in ('messenger-hardened-issuer.spki.b64','libsignal-AGPL-3.0.txt'):
         shutil.copy2(PUBLIC/name, box/name)
     for asset in ('apps/cipher/protocol.js','apps/vault/crypto.js'):

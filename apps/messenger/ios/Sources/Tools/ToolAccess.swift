@@ -15,8 +15,16 @@ struct ToolAccess: Equatable, CustomStringConvertible {
     static func identifier(_ address: URL?) -> String? {
         let prefix = "https://" + OnlineTool.broker + "/access?flow="
         guard let text = address?.absoluteString, text.hasPrefix(prefix) else { return nil }
-        let raw = String(text.dropFirst(prefix.count))
+        // The broker adds #_ to prevent an earlier fragment being inherited.
+        // A response URL may omit it. No other suffix or query is accepted.
+        let raw = String(text.dropFirst(prefix.count).dropLast(text.hasSuffix("#_") ? 2 : 0))
         return (try? Data(sealed:raw,size:32...32)) == nil ? nil : raw
+    }
+
+    static func pageIdentifier(_ response: URLResponse) -> String? {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.mimeType == "text/html" else { return nil }
+        return identifier(http.url)
     }
 
     init?(tool: OnlineTool, address: URL?, cookies: [HTTPCookie]) {
@@ -55,6 +63,34 @@ struct ToolAccess: Equatable, CustomStringConvertible {
         return request
     }
 
+    static func checkReply(_ response: URLResponse, expected: URL?) throws {
+        guard let http = response as? HTTPURLResponse, let expected, http.url == expected else {
+            throw VxFailure.access
+        }
+        guard http.statusCode == 200 else { throw CallFailure.http(http.statusCode) }
+        guard http.mimeType == "application/json", http.expectedContentLength <= 256 else {
+            throw VxFailure.access
+        }
+    }
+
+    static func fallback(_ error: Error) -> String {
+        let reason: String
+        switch error {
+        case CallFailure.http(400), CallFailure.http(404), CallFailure.http(405),
+             CallFailure.http(501), CallFailure.http(503):
+            reason = "Messenger approval may need a service update."
+        default:
+            reason = "Couldn’t confirm Messenger sign-in."
+        }
+        return reason + " Use the website’s email form below and enter the eight-digit code."
+    }
+
+    static func confirm(_ result: Data) throws {
+        let object = try vxObject(result,limit:256)
+        guard let ok = object["authorized"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(),
+              ok.boolValue else { throw VxFailure.access }
+    }
+
     private final class Direct: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -73,16 +109,13 @@ struct ToolAccess: Equatable, CustomStringConvertible {
         let session = URLSession(configuration:config,delegate:Direct(),delegateQueue:nil)
         defer { session.invalidateAndCancel() }
         let (stream,response) = try await session.bytes(for:request)
-        guard let http = response as? HTTPURLResponse, http.url == request.url,
-              http.mimeType == "application/json", http.statusCode == 200,
-              http.expectedContentLength <= 256 else { throw VxFailure.access }
+        try checkReply(response,expected:request.url)
         var result = Data()
         for try await b in stream {
             guard result.count < 256 else { throw VxFailure.size }
             result.append(b)
         }
-        let object = try vxObject(result,limit:256)
-        guard let ok = object["authorized"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), ok.boolValue
-        else { throw VxFailure.access }
+        try Task.checkCancellation()
+        try confirm(result)
     }
 }

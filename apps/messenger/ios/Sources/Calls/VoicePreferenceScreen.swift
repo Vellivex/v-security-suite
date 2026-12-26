@@ -16,15 +16,23 @@ import SwiftUI
                 Section {
                     Toggle("Always relay one-to-one calls",isOn:$draft.relayOnly)
                     Toggle("Use less data for video calls",isOn:$draft.reduceCallVideo)
+                } header: { Text("One-to-one calls") }
+                footer: {
+                    Text("With relay only, your contact cannot see your IP address. The relay can. Calls stop if the relay is unavailable. Maximum Protection always requires the relay and suppresses sound. Alerts work only while Messenger is open and unlocked.")
+                }
+                Section {
                     Picker("Incoming call alert",selection:$draft.incomingAlert) {
                         ForEach(ForegroundCallSignal.allCases,id:\.self) { signal in
                             Text(signal.rawValue).tag(signal)
                         }
                     }
-                } header: { Text("One-to-one calls") }
-                footer: {
-                    Text("With relay only, your contact cannot see your IP address. The relay can. Calls stop if the relay is unavailable. Maximum Protection always requires the relay and suppresses sound. Alerts work only while Messenger is open and unlocked.")
+                    Toggle("Include private group calls",isOn:$draft.groupAlerts)
+                        .disabled(draft.incomingAlert == .quiet || model.maximumRequested)
+                    LabeledContent("Direct alerts now",value:draft.currentAlert(maximum:model.maximumRequested).rawValue)
+                } header: { Text("Call alerts") } footer: {
+                    Text("New group invitations can alert once while that group is open. Silent and Maximum Protection still apply. Save defaults to apply changes.")
                 }
+                QuietHoursEditor(hours:$draft.quietHours)
                 Section {
                     callVoice("Voice calls",choice:$draft.voiceCall)
                     callVoice("Video calls",choice:$draft.videoCall)
@@ -51,7 +59,7 @@ import SwiftUI
                     }
                     Text("Deep and Bright shift pitch further than Lower and Higher. You may still be recognisable. Check each preview before sharing.")
                     Button("Save defaults") { save(saved) }
-                        .disabled(model.busy || (draft == saved && !saved.needsRecordingReview))
+                        .disabled(model.busy || !draft.quietHours.valid || (draft == saved && !saved.needsRecordingReview))
                 } footer: {
                     Text("Saved for this account on this iPhone. Signing out removes these choices.")
                 }
@@ -76,7 +84,7 @@ import SwiftUI
                 catch { status = "Couldn’t reset saved choices. Unlock this iPhone and try again." }
             }
         } message: {
-            Text("Call alerts return to Tap. You’ll choose a route for each call outside Maximum Protection. Calls and Standard media will use your natural voice, with no preset blur.")
+            Text("Direct alerts return to Tap. Quiet hours and group alerts turn off. You’ll choose a route for each call outside Maximum Protection. Calls and Standard media will use your natural voice, with no preset blur.")
         }
     }
 
@@ -115,5 +123,59 @@ import SwiftUI
             if saved != nil { status = "Saved on this iPhone." }
         } catch let issue as VoicePreferenceIssue { status = issue.message }
         catch { status = "Couldn’t save. Finish any call, check access and try again." }
+    }
+}
+
+private struct QuietHoursEditor: View {
+    @Binding var hours: CallQuietHours
+    private let days = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+
+    var body: some View {
+        Section {
+            Toggle("Quiet hours",isOn:Binding(get:{ hours.enabled },set:{ enabled in
+                if !enabled && !hours.valid { hours = CallQuietHours() }
+                hours.enabled = enabled
+            }))
+            if hours.enabled {
+                picker("From",$hours.start)
+                picker("Until",$hours.end)
+                if hours.valid {
+                    Text(hours.active(at:Date()) ? "Inside quiet hours" : "Outside quiet hours")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else { Text("Choose different times.").foregroundStyle(.orange) }
+                Menu("Start on") {
+                    Button("Every day") { hours.days = 127 }
+                    Button("Weekdays") { hours.days = 31 }
+                    Button("Weekends") { hours.days = 96 }
+                }
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:60))]) {
+                    ForEach(days.indices,id:\.self) { i in
+                        let bit = 1 << i
+                        let selected = hours.days & bit != 0
+                        Button(days[i]) {
+                            if hours.days != bit { hours.days ^= bit }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(selected ? .blue : .gray)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                Toggle("Allow call alerts during quiet hours",isOn:$hours.allowCalls)
+            }
+        } footer: {
+            Text("Uses this iPhone’s local time. Select the day each quiet period starts, even when it ends next morning. Quiet hours silence call sounds and taps. You can still answer.")
+        }
+    }
+
+    // Use a fixed 24-hour day in the editor so even a skipped local hour is selectable.
+    private func picker(_ title: String,_ minute: Binding<Int>) -> some View {
+        DatePicker(title,selection:Binding(get:{
+            Date(timeIntervalSinceReferenceDate:TimeInterval(minute.wrappedValue * 60))
+        },set:{ date in
+            var calendar = Calendar(identifier:.gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT:0)!
+            minute.wrappedValue = calendar.component(.hour,from:date)*60 + calendar.component(.minute,from:date)
+        }),displayedComponents:.hourAndMinute)
+        .environment(\.timeZone,TimeZone(secondsFromGMT:0)!)
     }
 }

@@ -144,7 +144,7 @@ enum StudioAttachment {
         case "application/pdf", "text/plain":
             guard !output.isCourier, output.durationMillis == nil else { throw VxFailure.unsupported }
             type = "m.file"
-        case "image/jpeg": type = "m.image"
+        case "image/jpeg", "image/png", "image/gif": type = "m.image"
         case "video/mp4": type = "m.video"
         case "audio/mp4": type = "m.audio"
         default: throw VxFailure.unsupported

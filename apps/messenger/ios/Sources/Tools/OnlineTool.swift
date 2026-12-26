@@ -67,9 +67,15 @@ enum OnlineTool: String, Identifiable, CaseIterable {
                         "access[.]css[?]", "api/app-access/"].map { broker + $0 }
         if self == .mail || self == .number {
             let doc = String(path.dropFirst())
-            let names = [doc + "/?$", doc + "/?[?#]", "__access/", "assets/", "static/", "images/",
-                         "favicon[.]ico", "styles[.]css"]
+            let names = [doc + "/?$", doc + "/?[?#]", "assets/", "static/", "images/"]
             patterns += names.map { root + $0 }
+            // The public site uses a per-tool module which imports /site.js.
+            // Keep sibling apps and other top-level scripts outside this profile.
+            let module = self == .mail ? "mail-ui[.]js" : "sms-ui[.]js"
+            for file in [module, "site[.]js", "style[.]css", "styles[.]css", "icon[.]svg", "favicon[.]ico",
+                         "__access/start", "__access/finish", "__access/return"] {
+                patterns += [root + file + "$", root + file + "[?#]"]
+            }
             if self == .mail {
                 patterns += [root + "api/mail/", root + "api/mail$",root + "api/mail[?]", "^https://challenges[.]cloudflare[.]com/"]
             } else {

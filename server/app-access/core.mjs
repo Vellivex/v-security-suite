@@ -498,7 +498,8 @@ export function createAppAccess({ renderPage = renderAccessPage, assets = access
       const service = new AppAccess(env, { now, sendMail, mailTransport, budgets });
       if (url.pathname === '/api/app-access/messenger-authorize') {
         if (url.search || request.method !== 'POST' || request.headers.has('origin') || request.headers.has('cookie') ||
-            request.headers.has('sec-fetch-site') || request.headers.get('x-vellivex-client') !== 'android-messenger') fail(400, 'invalid_request');
+            request.headers.has('sec-fetch-site') ||
+            !['android-messenger', 'ios-messenger'].includes(request.headers.get('x-vellivex-client'))) fail(400, 'invalid_request');
         return await service.authorizeMessenger(await readJson(request), request);
       }
       if (request.method === 'GET' && url.pathname === '/api/app-access/bootstrap') {

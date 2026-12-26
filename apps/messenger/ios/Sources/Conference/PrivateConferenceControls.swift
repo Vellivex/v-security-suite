@@ -224,6 +224,7 @@ import SwiftUI
     @ObservedObject private var messenger: VxMessenger
     @ObservedObject private var panel: PrivateConferenceCoordinator
     @State private var access = CallAccess.current
+    @State private var incoming: PrivateCallInvite?
 
     init(group: VxRoster, messenger: VxMessenger) {
         self.group = group
@@ -261,6 +262,23 @@ import SwiftUI
                     }
                 }.buttonStyle(.bordered).controlSize(.regular)
                     .disabled(!messenger.ready || messenger.calls.visible || panel.busy)
+            }
+        }
+        // Opening an older thread must never start a ring. Join remains
+        // available after the short foreground alert window closes.
+        .onChange(of:invite) { _,next in incoming = next }
+        .task(id:incoming?.proofID) { @MainActor in
+            guard let call = incoming else { return }
+            defer { if incoming == call { incoming = nil } }
+            let until = call.expires - PrivateCallInvite.lifetime + CallInvitation.lifetime
+            await ForegroundCallAlert.play(review:false,expires:until) {
+                guard !messenger.maximumRequested, !panel.busy, !messenger.calls.visible,
+                      messenger.pendingCall == nil, messenger.conferenceAllowed(owner),
+                      let latest = messenger.group(group.id),
+                      let message = call.confirmed(latest,owner:owner),
+                      message.sender != owner, !messenger.blocked.contains(message.sender),
+                      message.at > vxNow() - CallInvitation.lifetime else { return .quiet }
+                return (try? messenger.voicePreferences().currentAlert(maximum:messenger.maximumRequested,group:true)) ?? .quiet
             }
         }
         .fullScreenCover(isPresented:presented,onDismiss:{ panel.stop() }) {

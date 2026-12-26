@@ -16,6 +16,21 @@ struct StudioOutput: Sendable {
 
     var isCourier: Bool { requiresHardened && mimeType == "text/plain" }
 
+    @MainActor init(reaction: StudioReaction, animated: Bool) throws {
+        requiresHardened = false
+        durationMillis = nil
+        if let clip = reaction.clip {
+            data = try reaction.shippedGIF()
+            filename = clip + ".gif"
+            mimeType = "image/gif"
+        } else {
+            data = try reaction.stickerData(animated:animated)
+            filename = (reaction.custom ? "Sticker" : reaction.label) + (animated ? ".gif" : ".png")
+            mimeType = animated ? "image/gif" : "image/png"
+        }
+        guard (1...StudioAttachment.maximumBytes).contains(data.count) else { throw StudioError.output }
+    }
+
     init(document: StudioDocument) {
         requiresHardened = false
         data = document.data

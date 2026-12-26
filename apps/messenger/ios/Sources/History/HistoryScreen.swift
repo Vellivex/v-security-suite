@@ -4,6 +4,30 @@ import UniformTypeIdentifiers
 import UIKit
 
 enum HistorySelection {
+    static let roomLimit = 16
+    struct Review: Equatable {
+        let identities: [VxPair]
+        let snapshot: HistoryArchive.Snapshot
+    }
+
+    // Read only the chosen rooms, once per review. A missing, changed or
+    // blocked room invalidates the whole selection, even if its text matches.
+    static func review(_ chosen: [VxMatrixRoom], current: [VxMatrixRoom], blocked: Set<String>,
+                       owner: String, read: (String) throws -> VxConversation?) throws -> Review {
+        guard (1...roomLimit).contains(chosen.count), Set(chosen.map(\.id)).count == chosen.count
+        else { throw HistoryArchive.Failure.limit }
+        var identities = [VxPair](), rows = [HistoryArchive.Row]()
+        for room in chosen {
+            guard room.trusted, !room.invited, !blocked.contains(room.peer),
+                  current.filter({ $0.id == room.id }) == [room],
+                  let chat = try read(room.id) else { throw VxFailure.changed }
+            let batch = try snapshot(room,conversation:chat,owner:owner)
+            identities.append(chat.pair)
+            rows.append(contentsOf:batch.rows)
+        }
+        return Review(identities:identities,snapshot:.init(rows:rows,media:0,unavailable:0))
+    }
+
     // Only completed, permanent text from an already compared direct channel.
     // Never export credentials, drafts, timers, couriers, hidden attachment
     // references, protocol controls, temporary local states or trust choices.
@@ -63,9 +87,8 @@ struct HistoryScreen: View {
     @State private var needle = ""
     @State private var opened: HistoryArchive.Snapshot?
     @State private var document: HistoryDocument?
-    @State private var staged: VxMatrixRoom?
-    @State private var stagingIdentity: VxPair?
-    @State private var reviewed: HistoryArchive.Snapshot?
+    @State private var staged: [VxMatrixRoom] = []
+    @State private var reviewed: HistorySelection.Review?
     @State private var importing = false
     @State private var exporting = false
     @State private var task: Task<Void, Never>?
@@ -85,36 +108,50 @@ struct HistoryScreen: View {
         issue = ""
         task = nil
         code = ""; draft = ""; confirmation = ""; needle = ""
-        document = nil; staged = nil; opened = nil; encryptedFile = nil
-        reviewed = nil; stagingIdentity = nil
+        document = nil; staged = []; opened = nil; encryptedFile = nil
+        reviewed = nil
         exporting = false; importing = false
     }
-    private func prepared(_ room: VxMatrixRoom) {
-        reset()
-        guard session != nil, eligible == session, !covered, !model.blocked.contains(room.peer),
-              let conversation = try? model.savedRoom(room.id), let owner = model.userID,
-              let snapshot = try? HistorySelection.snapshot(room,conversation:conversation,owner:owner)
-        else { issue = "No eligible text in this chat. Check both contact codes first."; return }
-        guard eligible == session else { return }
-        stagingIdentity = conversation.pair
-        reviewed = snapshot
-        staged = room
+    private func checked(_ owner: String) throws -> HistorySelection.Review {
+        try HistorySelection.review(staged,current:model.matrix.rooms,blocked:model.blocked,owner:owner) {
+            try model.savedRoom($0)
+        }
+    }
+    private func prepareSelection() {
+        guard let session, eligible == session, !covered, let owner = model.userID,
+              let value = try? checked(owner), eligible == session
+        else { issue = "Check each chat has a verified contact and permanent text. Clear the selection if a chat has changed."; return }
+        issue = ""
+        reviewed = value
         code = HistoryArchive.newCode()
     }
     private func save() {
-        guard let staged, let session, session == eligible, !covered, let reviewed,
+        guard let session, session == eligible, !covered, let reviewed,
               confirmation.count == 6, code.hasSuffix(confirmation),
-              !model.blocked.contains(staged.peer), model.matrix.rooms.contains(staged),
-              let owner = model.userID, let current = try? model.savedRoom(staged.id),
-              current.pair == stagingIdentity,
-              (try? HistorySelection.snapshot(staged,conversation:current,owner:owner)) == reviewed
-        else { reset(); issue = "Review the chat and create a new backup."; return }
-        do {
-            let sealed = try HistoryArchive.export(reviewed,owner:owner,code:code)
-            guard eligible == session else { reset(); return }
-            document = HistoryDocument(sealed)
-            exporting = true
-        } catch { reset(); issue = "Couldn’t prepare this chat. No file was created." }
+              let owner = model.userID, (try? checked(owner)) == reviewed
+        else { reset(); issue = "Review the chats and create a new backup."; return }
+        let id = revision
+        let source = reviewed.snapshot
+        let key = code
+        task = Task {
+            do {
+                let work = Task.detached(priority:.userInitiated) {
+                    try HistoryArchive.export(source,owner:owner,code:key)
+                }
+                let sealed = try await withTaskCancellationHandler(operation: { try await work.value },
+                                                                    onCancel:{ work.cancel() })
+                guard revision == id, !Task.isCancelled, eligible == session else { return }
+                guard !covered, model.userID == owner, (try? checked(owner)) == reviewed
+                else { reset(); issue = "The selection changed. Review the chats again."; return }
+                task = nil
+                document = HistoryDocument(sealed)
+                exporting = true
+            } catch {
+                guard revision == id, eligible == session else { return }
+                reset()
+                issue = "Couldn’t prepare this backup. Try fewer chats. No file was created."
+            }
+        }
     }
     private func select(_ url: URL) {
         guard let session, eligible == session else { return }
@@ -192,18 +229,36 @@ struct HistoryScreen: View {
                     let rooms = model.matrix.rooms.filter { $0.trusted && !$0.invited && !model.blocked.contains($0.peer) }
                     if rooms.isEmpty { Text("No verified chats available.") }
                     ForEach(rooms) { room in
-                        Button { prepared(room) } label: { Label(room.title.isEmpty ? room.peer : room.title,systemImage:"lock.doc") }
+                        let included = staged.contains { $0.id == room.id }
+                        Button {
+                            issue = ""
+                            if included { staged.removeAll { $0.id == room.id } }
+                            else if staged.count < HistorySelection.roomLimit { staged.append(room) }
+                        } label: {
+                            Label(room.title.isEmpty ? room.peer : room.title,
+                                  systemImage:included ? "checkmark.circle.fill" : "circle")
+                        }
+                        .accessibilityValue(included ? "Selected" : "Unselected")
+                        .disabled(!included && staged.count >= HistorySelection.roomLimit)
+                    }
+                    if !staged.isEmpty {
+                        Button("Review selected chats (\(staged.count))") { prepareSelection() }
+                        Button("Clear selection") { reset() }
                     }
                 }
-            } header: { Text("Back up a conversation") } footer: {
-                Text("Pick one chat. Only permanent plain text saved on this phone is included, up to 512 messages. Files, temporary messages, private notes and offline packages are excluded. Copies outside Messenger survive account deletion.")
+            } header: { Text("Back up conversations") } footer: {
+                Text("Pick up to 16 verified chats. The latest 512 permanent plain text messages saved on this phone from each chat can be included, up to 16 MB in total. Files, temporary messages, private notes and offline packages are excluded. Copies outside Messenger survive account deletion.")
             }
         }
     }
     @ViewBuilder private var saveReview: some View {
+        Section("Check your selection") {
+            ForEach(staged) { room in
+                Text(verbatim:room.title.isEmpty ? room.peer : room.title)
+            }
+            if let reviewed { Text("Permanent messages included · \(reviewed.snapshot.rows.count)") }
+        }
         Section("Write down your backup code") {
-            if let staged { Text(verbatim:staged.title.isEmpty ? staged.peer : staged.title).font(.headline) }
-            if let reviewed { Text("Permanent messages included · \(reviewed.rows.count)") }
             Text(verbatim:code).font(.body.monospaced()).textSelection(.disabled).privacySensitive()
             Text("Keep this code separate from the file. Anyone with both and the account ID can read this copy. We can’t recover it.")
             SecureField("Last six characters",text:$confirmation)

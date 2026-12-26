@@ -57,6 +57,11 @@ struct StandardMediaView: View {
                         Text("Review your saved choices before recording or keeping the sound in a video.")
                         NavigationLink("Voice and camera defaults") { VoicePreferenceScreen(model:messenger) }
                     }
+                    if let protection = messenger.stickerProtection, let scope = messenger.stickerScope {
+                        NavigationLink {
+                            StudioReactionPicker(scope:scope,protection:protection,onUse:onUse)
+                        } label: { Label("GIFs and stickers",systemImage:"face.smiling") }
+                    }
                     NavigationLink {
                         StudioDocumentPicker(onUse:onUse)
                     } label: { Label("Choose a PDF or text file",systemImage:"doc.text") }
@@ -86,7 +91,7 @@ struct StandardMediaView: View {
             }
             .frame(maxWidth: 560, alignment: .leading).padding()
         }
-        .navigationTitle("Photo, video or voice")
+        .navigationTitle("Standard media")
         .navigationBarTitleDisplayMode(.inline)
         .privacySensitive()
         .onAppear { loadDefaults() }

@@ -16,7 +16,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: minimal
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "25"
+    CURRENT_PROJECT_VERSION: "26"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
     VELLIVEX_ID: com.vellivex.messenger.iphone
@@ -36,6 +36,9 @@ targets:
       - path: AppAssets.xcassets
         buildPhase: resources
       - path: Resources/messenger-call
+        type: folder
+        buildPhase: resources
+      - path: Resources/reaction-gifs
         type: folder
         buildPhase: resources
       - path: Resources/protocol.js

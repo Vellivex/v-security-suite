@@ -2043,3 +2043,30 @@ extension VxMessenger {
         try store.write(next,key:previous.key,session:account)
     }
 }
+
+extension VxMessenger {
+    var stickerProtection: DeviceProtection? { maximumDevice }
+    var stickerScope: UUID? {
+        guard !maximumRequested, !conference.busy, calls.stage == .idle, !lockedOut,
+              let protection = maximumDevice, protection.isUnlocked, !protection.captured else { return nil }
+        if groupsAvailable { return groupSession }
+        guard channelReady, permits(.attachment), let chat, chat.verified,
+              selected?.id == chat.pair.room, !blocked.contains(chat.pair.peer) else { return nil }
+        return selectedScope
+    }
+
+    func stickerBook(_ scope: UUID) throws -> StudioStickerBook {
+        guard stickerScope == scope else { throw VxFailure.changed }
+        let account = try current()
+        let value = try store.load(StudioStickerBook.self,key:"sticker-book-v1",session:account)
+            ?? StudioStickerBook(owner:account.id)
+        guard value.valid(for:account.id) else { throw VxFailure.storage }
+        return value
+    }
+
+    func saveStickers(_ next: StudioStickerBook, replacing old: StudioStickerBook, scope: UUID) throws {
+        let account = try current(old.owner)
+        guard try stickerBook(scope) == old, next.valid(for:account.id) else { throw VxFailure.changed }
+        try store.write(next,key:"sticker-book-v1",session:account)
+    }
+}
