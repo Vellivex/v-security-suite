@@ -15,6 +15,7 @@ private struct LifeEdit: Identifiable {
     @State private var editing: LifeEdit?
     @State private var removing: LifeEntry?
     @State private var paying: LifeEntry?
+    @State private var exporting: LifeEntry?
     @State private var filter: LifeKind?
     @State private var scope = "All"
     @State private var query = ""
@@ -62,6 +63,7 @@ private struct LifeEdit: Identifiable {
         .searchable(text:$query,prompt:"Search private entries")
         .autocorrectionDisabled()
         .toolbar { addMenu.disabled(!library.ready) }
+        .sheet(item:$exporting) { item in LifeExportSheet(model:model,item:item) }
         .sheet(item:$editing) { item in
             LifeOfficeEditor(model:model,library:library,editing:item)
         }
@@ -157,6 +159,9 @@ private struct LifeEdit: Identifiable {
                     }
                 }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
+            if item.kind.document {
+                Button("Review PDF",systemImage:"doc.text") { exporting = item }.buttonStyle(.bordered)
+            }
             if item.kind == .bill && !item.done {
                 Button("Record as paid") { paying = item }.buttonStyle(.bordered)
             } else if item.kind == .quote {
@@ -321,7 +326,7 @@ private struct LifeLineDraft: Identifiable {
             }
         } footer: {
             if kind.document && draft.date < draft.issued { Text("Choose a date on or after issue.") }
-            else if kind.canFinish { Text("Open items appear on Today. You can review them in Life without system notifications.") }
+            else if kind.canFinish { Text("Open items appear on Today. Choose an optional one-time local reminder there.") }
         }.environment(\.timeZone,TimeZone(identifier:draft.zone) ?? .current)
     }
 

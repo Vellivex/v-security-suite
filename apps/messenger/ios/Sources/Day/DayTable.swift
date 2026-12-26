@@ -49,7 +49,7 @@ enum DayTable {
         return max(0,min(6,hits)) * 100
     }
 
-    static func hand(_ key: String, mask: Int) -> (cards:[Int],name:String) {
+    static func hand(_ key: String, mask: Int) -> (cards:[Int],name:String,rank:Int) {
         let deck = mixed(Array(0...51),key:key,part:"cards")
         let cards = (0..<5).map { deck[(mask & (1 << $0)) != 0 ? $0 : $0 + 5] }
         let ranks = cards.map { $0 % 13 + 2 }.sorted()
@@ -66,7 +66,17 @@ enum DayTable {
         else if counts == [1,2,2] { name = "Two pairs" }
         else if counts.contains(2) { name = "One pair" }
         else { name = "High card" }
-        return (cards,name)
+        let frequency = Dictionary(grouping:ranks,by:{ $0 }).mapValues(\.count)
+        let order = frequency.keys.sorted { a,b in
+            let x = frequency[a] ?? 0, y = frequency[b] ?? 0
+            return x == y ? a > b : x > y
+        }
+        let strengths = ["High card","One pair","Two pairs","Three of a kind","Straight","Flush",
+                         "Full house","Four of a kind","Straight flush"]
+        let ties = straight ? [ranks == [2,3,4,5,14] ? 5 : ranks[4]] : order
+        let strength = strengths.firstIndex(of:name) ?? 0
+        let score = (0..<5).reduce(strength) { $0 * 15 + ($1 < ties.count ? ties[$1] : 0) }
+        return (cards,name,score)
     }
     static func card(_ id: Int) -> String {
         let rank = ["2","3","4","5","6","7","8","9","10","J","Q","K","A"][id % 13]

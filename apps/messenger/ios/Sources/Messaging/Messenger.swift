@@ -18,6 +18,9 @@ import Combine
     @Published private(set) var chat: VxConversation?
     @Published private(set) var selected: VxMatrixRoom?
     @Published private(set) var forwarding: VxForwardIntent?
+    @Published private var drafts = VxTextDrafts()
+    @Published private var draftTarget: VxScheduleTarget?
+    private var draftTimersChecked: Int?
     @Published private(set) var blocked = Set<String>()
     @Published private(set) var logSize: Int?
     @Published private(set) var lockedOut = false
@@ -132,6 +135,7 @@ import Combine
         active = visible
         matrix.watchForeground(visible)
         if !visible { forwarding = nil; clearInvites(); forgetGroups(); clearMaximumChecks() }
+        if !visible { clearDrafts() }
         if visible {
             if let live { configureCalls(live) }
         } else {
@@ -174,7 +178,12 @@ import Combine
         let end = live?.expiry()
         let wanted = live?.maximumProtection == true
         if wanted != maximumRequested || (wanted && (end != expiry || (lockedOut && (selected != nil || maximumNetwork != nil)))) {
-            if wanted { vguardUpdatesFor = nil; forwarding = nil }
+            if wanted {
+                vguardUpdatesFor = nil
+                forwarding = nil
+                clearDrafts()
+                ProtectionNotices.clearAll()
+            }
             maximumRequested = wanted
             forgetGroups()
             clearMaximumChecks()
@@ -423,6 +432,7 @@ import Combine
     }
     private func purge() async throws {
         forwarding = nil
+        clearDrafts()
         clearInvites()
         forgetGroups()
         guard let account = live ?? (try? store.read()) else {
@@ -477,6 +487,13 @@ import Combine
         accessChanged()
         if let forwarding, !unlocked || !interactionsAvailable || !forwarding.current(clock) {
             self.forwarding = nil
+        }
+        if !drafts.isEmpty || draftTarget != nil {
+            if unlocked && draftsAllowed, let live {
+                if !drafts.isEmpty {
+                    drafts.prune(session:live.id,rooms:matrix.rooms,blocked:blocked,now:ProcessInfo.processInfo.systemUptime)
+                }
+            } else { clearDrafts() }
         }
         if maximumRequested && selected != nil && !maximumReady { leave() }
         if var c = chat, !pumping, !delivering, c.pendingExpired(clock) || c.receipts.contains(where:{ $0.expires <= clock }) {
@@ -549,6 +566,7 @@ import Combine
     func recordLogConflict() { conflict() }
     private func conflict() {
         cachedLog = nil
+        clearDrafts()
         lockedOut = true
         forgetGroups()
         clearInvites()
@@ -569,6 +587,8 @@ import Combine
         // A restricted call belongs to one verified, open direct chat. Tear
         // down media even when the overlay is still waiting for an answer.
         if maximumRequested { calls.reset() }
+        draftTarget = nil
+        draftTimersChecked = nil
         groupSession = UUID()
         selectedScope = UUID()
         schedulePanel = nil
@@ -604,6 +624,7 @@ import Combine
         forgetGroups()
         if block {
             forwarding = nil
+            for room in matrix.rooms where room.peer == peer { drafts.discard(room.id) }
             clearInvites()
             try? holdSchedules(account,where:{ $0.target.pair.peer == peer })
         }
@@ -841,8 +862,12 @@ extension VxMessenger {
             try await synchronize(account,room,epoch)
             try checkEpoch(epoch,account)
             paused = nil
+            await refreshDraftTarget(epoch:epoch,account:account,room:room)
         } catch {
             if epoch == selectedScope {
+                drafts.discard(room.id)
+                draftTarget = nil
+                draftTimersChecked = nil
                 if case VxLog.Issue.conflict = error { conflict() }
                 if case VxLog.Issue.stale = error { cachedLog = nil }
                 if maximumRequested {
@@ -867,12 +892,21 @@ extension VxMessenger {
         guard selected?.id == roomID, var state = chat, state.pair.room == roomID,
               paused == nil, state.pendingLine == nil else { throw VxFailure.changed }
         try state.chooseTimer(value)
+        draftTimersChecked = nil
+        draftTarget = nil
+        if value > 0 { drafts.discard(roomID) }
         try holdSchedules(account,where:{ $0.target.pair.room == roomID && $0.target.personal != value })
         try save(state,account:account)
     }
-    func sendText(_ text: String, timer: Int64 = 0) async throws {
+    func sendText(_ text: String, timer: Int64 = 0, draftRevision: UUID? = nil) async throws {
         guard text.utf8.count <= 4096 else { throw VxFailure.size }
-        try await deliver(text:text,timer:timer)
+        // Pasting an encrypted package must not bypass the same restrictions
+        // as attaching it from a tool, even when it fits ordinary text limits.
+        if StudioCourier.recognizes(text) {
+            guard timer == 0, !maximumRequested, permits(.attachment), calls.stage == .idle else { throw VxFailure.access }
+            guard entitlementCurrent else { throw VxFailure.receipt }
+            try await deliver(text:text, courier:true)
+        } else { try await deliver(text:text,timer:timer,draftRevision:draftRevision) }
     }
     var interactionsAvailable: Bool {
         !maximumRequested && !lockedOut && active && ready && !conference.busy && calls.stage == .idle &&
@@ -990,7 +1024,8 @@ extension VxMessenger {
     }
     private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false,
                          once: Bool = false, scheduled: VxScheduledText? = nil, related: VxDirectAction? = nil,
-                         forward: VxForwardIntent? = nil, location: VxOutgoingPoint? = nil) async throws {
+                         forward: VxForwardIntent? = nil, location: VxOutgoingPoint? = nil,
+                         draftRevision: UUID? = nil) async throws {
         guard !maximumRequested || (permits(.text) && text != nil && media == nil && !once && !courier &&
                                     scheduled == nil && related == nil && forward == nil && location == nil) else { throw VxFailure.access }
         let account = try current(), epoch = selectedScope
@@ -1008,12 +1043,17 @@ extension VxMessenger {
                 guard scheduled.target.sharedID == reference, scheduled.target.personal == (state.personalTimer ?? 0)
                 else { throw VxFailure.changed }
             }
-            let duration = try state.effectiveTimer(timer,reference:reference)
+            let duration = try state.effectiveTimer(scheduled?.copyLimit ?? timer,reference:reference)
+            if let draftRevision {
+                guard duration == 0, let entry = textDraft(target.roomID), entry.id == draftRevision,
+                      entry.text == text, entry.target.pair == state.pair, entry.target.sharedID == reference
+                else { throw VxFailure.changed }
+            }
             if let scheduled {
                 try scheduleContext(target,panel:nil,epoch:epoch,account:account)
                 let exact = try VxScheduleTarget.capture(state,account:account,link:target,reference:reference)
                 guard let text, text == scheduled.body, media == nil, !courier, !once, timer == 0,
-                      duration == exact.duration, scheduled.action(now:vxNow(),matching:exact) == .send
+                      duration == scheduled.duration, scheduled.action(now:vxNow(),matching:exact) == .send
                 else { throw VxFailure.changed }
             }
             state.expire(vxNow())
@@ -1036,7 +1076,7 @@ extension VxMessenger {
                 } else if let text {
                     if courier {
                         guard duration == 0, calls.stage == .idle, entitlementCurrent else { throw VxFailure.receipt }
-                        content = try VCipherTransfer.chatContent(text)
+                        content = try StudioCourier.chatContent(text)
                     } else { content = try VxConversation.text(text,timer:duration) }
                 } else if let media {
                     guard calls.stage == .idle, !media.requiresHardened || entitlementCurrent else { throw VxFailure.unsupported }
@@ -1059,6 +1099,9 @@ extension VxMessenger {
                 try checkEpoch(epoch,account)
                 try state.queue(content,checkpoint:log.checkpoint,requiresHardened:courier || media?.requiresHardened == true)
                 if scheduled == nil { try save(state,account:account) }
+                // A durable pending packet already owns this exact revision.
+                // Do not offer it again as a fresh draft after a disconnect.
+                acceptedDraft(target.roomID,revision:draftRevision)
                 if forward != nil { forwarding = nil }
             }
             guard let message = state.box.pending(), let line = state.pendingLine, message.eventID == line.id,
@@ -1540,6 +1583,66 @@ extension VxMessenger {
     }
 }
 
+extension VxMessenger {
+    private var draftsAllowed: Bool {
+        active && ready && !maximumRequested && !lockedOut &&
+            !UserDefaults.standard.bool(forKey:ProtectionReadPreference.key)
+    }
+    private func clearDrafts() {
+        draftTarget = nil
+        drafts = VxTextDrafts()
+        draftTimersChecked = nil
+    }
+    private func refreshDraftTarget(epoch: UUID, account: VxSession, room: VxMatrixRoom) async {
+        guard draftsAllowed, let chat, chat.verified, chat.pair.room == room.id, let link,
+              room.trusted, !room.invited, !blocked.contains(room.peer), (chat.personalTimer ?? 0) == 0 else {
+            drafts.discard(room.id)
+            draftTarget = nil
+            draftTimersChecked = nil
+            return
+        }
+        guard draftTimersChecked != chat.timers.count else { return }
+        draftTarget = nil
+        guard chat.canSend, chat.pendingAck == nil, chat.moreMail != true else { return }
+        do {
+            let reference = try await matrix.timerReference(roomID:room.id)
+            try checkEpoch(epoch,account)
+            guard let current = self.chat, current.pair == chat.pair, draftsAllowed, self.link == link,
+                  !blocked.contains(room.peer), capturedEvents.isEmpty else { return }
+            let target = try VxScheduleTarget.capture(current,account:account,link:link,reference:reference)
+            draftTimersChecked = current.timers.count
+            if drafts.draft(target,now:ProcessInfo.processInfo.systemUptime) == nil { drafts.discard(room.id) }
+            if target.duration == 0 { draftTarget = target }
+        } catch {
+            // A failed optional draft check must neither restore text nor turn
+            // an otherwise functioning sealed conversation into a failed one.
+            if selectedScope == epoch { drafts.discard(room.id) }
+        }
+    }
+    func hasDraft(_ room: VxMatrixRoom) -> Bool {
+        guard draftsAllowed, let live, !blocked.contains(room.peer) else { return false }
+        return drafts.contains(room,session:live.id,now:ProcessInfo.processInfo.systemUptime)
+    }
+    private func eligibleDraft(_ room: String) -> VxScheduleTarget? {
+        guard draftsAllowed, let draftTarget, draftTarget.session == live?.id,
+              let chat, chat.verified, chat.pair == draftTarget.pair, chat.pair.room == room,
+              selected?.id == room, !blocked.contains(chat.pair.peer), paused == nil,
+              (chat.personalTimer ?? 0) == 0, draftTimersChecked == chat.timers.count else { return nil }
+        return draftTarget
+    }
+    func textDraft(_ room: String) -> VxTextDrafts.Entry? {
+        guard let target = eligibleDraft(room) else { return nil }
+        return drafts.draft(target,now:ProcessInfo.processInfo.systemUptime)
+    }
+    func editDraft(_ text: String, room: String) -> UUID? {
+        guard let target = eligibleDraft(room) else { return nil }
+        return drafts.edit(text,target:target,now:ProcessInfo.processInfo.systemUptime)
+    }
+    func acceptedDraft(_ room: String, revision: UUID?) {
+        if let revision { drafts.discard(room,matching:revision) }
+    }
+}
+
 // Delivery requires an active, unlocked app. The current chat uses the same
 // send gate as manual texts. Other rooms require a separate per-draft opt-in.
 extension VxMessenger {
@@ -1672,7 +1775,8 @@ extension VxMessenger {
         guard reference == entry.target.sharedID else { throw VxFailure.changed }
         let exact = try VxScheduleTarget.capture(state,account:account,link:route,reference:reference)
         guard entry.action(now:vxNow(),matching:exact) == .send else { throw VxFailure.changed }
-        let duration = try state.effectiveTimer(0,reference:reference)
+        let duration = try state.effectiveTimer(entry.copyLimit ?? 0,reference:reference)
+        guard duration == entry.duration else { throw VxFailure.changed }
         let content = try VxConversation.text(body,timer:duration)
         try state.queue(content,checkpoint:log.checkpoint,requiresHardened:false)
         guard let mail = state.box.pending() else { throw VxFailure.expired }
@@ -1749,6 +1853,149 @@ extension VxMessenger {
                 } else { notice = explain(error) }
             } catch { notice = VxFailure.storage.localizedDescription }
             scheduleCheck = vxNow() + 15_000
+        }
+    }
+}
+
+// Every copy is an ordinary direct message. The people selected together
+// never share an attachment key, an upload, an event ID or a recipient list.
+extension VxMessenger {
+    private func checkCopies(_ source: VxPair, account: VxSession, epoch: UUID,
+                             visible: @MainActor () -> Bool) throws {
+        try checkEpoch(epoch,account)
+        guard interactionsAvailable, visible(), !pumping, !groupSyncing, !groupMutation,
+              paused == nil, capturedEvents.isEmpty, schedulePanel == nil, (pendingCall?.expires ?? 0) <= vxNow(),
+              chat?.verified == true, chat?.pair == source, source.room == selected?.id,
+              source.owner == account.userID, source.mine == account.deviceID, !blocked.contains(source.peer),
+              link?.roomID == source.room, link?.peer == source.peer,
+              matrix.rooms.contains(where:{ $0.id == source.room && $0.peer == source.peer && $0.trusted && !$0.invited })
+        else { throw VxFailure.changed }
+    }
+    private func copySnapshot(_ room: VxMatrixRoom, source: VxPair, account: VxSession, epoch: UUID,
+                              visible: @MainActor () -> Bool) async throws -> (VxScheduleTarget,VxConversation,VxLog) {
+        func check() throws {
+            try checkCopies(source,account:account,epoch:epoch,visible:visible)
+            let matches = matrix.rooms.filter { $0.id == room.id }
+            guard matches.count == 1, let current = matches.first, current.peer == room.peer,
+                  current.trusted, !current.invited, !blocked.contains(current.peer)
+            else { throw VxFailure.changed }
+        }
+        try check()
+        let route = try await matrix.checkedPair(roomID:room.id)
+        try check()
+        guard route.owner == account.userID, route.peer == room.peer, route.roomID == room.id,
+              let stored = try savedRoom(room.id), stored.verified, stored.pair.room == room.id,
+              stored.pair.peer == room.peer, let previous = stored.box.peerCheckpoint,
+              try await signedDirectory(route) == stored.pair else { throw VxFailure.changed }
+        try check()
+        let log = try await logFor(route)
+        try check()
+        try log.compare(previous)
+        let reference = try await matrix.timerReference(roomID:room.id)
+        try check()
+        var state = stored
+        state.expire(vxNow())
+        let target = try VxScheduleTarget.capture(state,account:account,link:route,reference:reference)
+        if source.room == room.id {
+            guard source == target.pair, route == link, channelReady else { throw VxFailure.changed }
+        }
+        return (target,state,log)
+    }
+    private func collectCopies(_ rooms: [VxMatrixRoom], source: VxPair, account: VxSession, epoch: UUID,
+                               visible: @MainActor () -> Bool) async throws -> VxSeparateCopies {
+        guard (2...5).contains(rooms.count), rooms.first?.id == source.room,
+              Set(rooms.map(\.peer)).count == rooms.count, Set(rooms.map(\.id)).count == rooms.count
+        else { throw VxFailure.invalid }
+        var targets = [VxScheduleTarget]()
+        for room in rooms {
+            let snapshot = try await copySnapshot(room,source:source,account:account,epoch:epoch,visible:visible)
+            targets.append(snapshot.0)
+        }
+        let result = VxSeparateCopies(targets:targets)
+        try result.validate(session:account.id,owner:account.userID,source:source,blocked:blocked)
+        return result
+    }
+    func reviewCopies(_ rooms: [VxMatrixRoom], source: VxPair,
+                      visible: @MainActor () -> Bool) async throws -> VxSeparateCopies {
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        do {
+            return try await collectCopies(rooms,source:source,account:account,epoch:epoch,visible:visible)
+        } catch {
+            if case VxLog.Issue.conflict = error, live?.id == account.id { conflict() }
+            throw error
+        }
+    }
+    func enqueueCopies(_ rooms: [VxMatrixRoom], source: VxPair, reviewed: VxSeparateCopies,
+                       text: String, visible: @MainActor () -> Bool) async throws {
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        do {
+            let confirmed = try await collectCopies(rooms,source:source,account:account,epoch:epoch,visible:visible)
+            guard reviewed == confirmed else { throw VxFailure.changed }
+            try checkCopies(source,account:account,epoch:epoch,visible:visible)
+            var list = try readSchedule(account)
+            let now = vxNow()
+            try list.enqueue(confirmed,source:source,blocked:blocked,text:text,when:now+1_000,now:now)
+            try writeSchedule(list,account:account)
+        } catch {
+            if case VxLog.Issue.conflict = error, live?.id == account.id { conflict() }
+            throw error
+        }
+    }
+    func sendMediaCopies(_ rooms: [VxMatrixRoom], source: VxPair, reviewed: VxSeparateCopies,
+                         attachment: StudioOutput, visible: @MainActor () -> Bool,
+                         accepted: @MainActor (Int) -> Void) async throws {
+        let account = try current(), epoch = selectedScope
+        try await claim(epoch,account)
+        defer { delivering = false }
+        func check(_ room: VxMatrixRoom) throws {
+            try checkCopies(source,account:account,epoch:epoch,visible:visible)
+            guard permits(.attachment), !attachment.isCourier, !blocked.contains(room.peer),
+                  !attachment.requiresHardened || entitlementCurrent else { throw VxFailure.access }
+        }
+        func persist(_ state: VxConversation) throws {
+            if state.pair == source { try save(state,account:account) }
+            else { try store.write(state,key:"room/"+state.pair.room,session:account) }
+        }
+        do {
+            try reviewed.validate(session:account.id,owner:account.userID,source:source,blocked:blocked)
+            guard rooms.count == reviewed.targets.count else { throw VxFailure.changed }
+            for (index,room) in rooms.enumerated() {
+                try check(room)
+                let target = reviewed.targets[index]
+                let before = try await copySnapshot(room,source:source,account:account,epoch:epoch,visible:visible)
+                guard before.0 == target else { throw VxFailure.changed }
+                try check(room)
+                let content = try await reviewed.upload(attachment,for:target,server:VxHTTP.host,transport:mediaTransport())
+                try check(room)
+                let (after,saved,log) = try await copySnapshot(room,source:source,account:account,epoch:epoch,visible:visible)
+                guard after == target else { throw VxFailure.changed }
+                var state = saved
+                let duration = try state.effectiveTimer(reviewed.limit ?? 0,reference:target.sharedID)
+                guard duration == reviewed.duration(for:target) else { throw VxFailure.changed }
+                try state.queue(content,checkpoint:log.checkpoint,requiresHardened:attachment.requiresHardened)
+                guard let mail = state.box.pending(), mail.validUntil > vxNow(),
+                      state.pendingLine?.id == mail.eventID else { throw VxFailure.expired }
+                try log.compare(mail.checkpoint)
+                try check(room)
+                try state.checkPendingAccess(entitlementCurrent)
+                try persist(state)
+                // An interruption leaves only this recipient's single normal
+                // pending packet. Never repeat earlier uploads or deliveries.
+                try check(room)
+                guard log.current(at:vxNow()/1000), mail.validUntil > vxNow() else { throw VxFailure.expired }
+                try await VxHTTP.deposit(mail.body)
+                try check(room)
+                try state.submitted(mail,at:vxNow())
+                try persist(state)
+                accepted(index+1)
+            }
+        } catch {
+            if case VxLog.Issue.conflict = error, live?.id == account.id { conflict() }
+            throw error
         }
     }
 }

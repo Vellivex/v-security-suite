@@ -15,6 +15,7 @@ import SwiftUI
             if let saved {
                 Section {
                     Toggle("Always relay one-to-one calls",isOn:$draft.relayOnly)
+                    Toggle("Use less data for video calls",isOn:$draft.reduceCallVideo)
                     Picker("Incoming call alert",selection:$draft.incomingAlert) {
                         ForEach(ForegroundCallSignal.allCases,id:\.self) { signal in
                             Text(signal.rawValue).tag(signal)

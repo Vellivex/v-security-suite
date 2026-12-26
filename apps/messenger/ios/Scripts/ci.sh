@@ -327,6 +327,10 @@ required=(
     testMaximumOnlyAcceptsRelayForVoiceVideoAndCameraOffAnswers
     testRequiredRelayNeverAttemptsDirectOrSendsWithoutGrant
     testValidGrantAllowsOneInvitationAndPolicyChangeStopsReuse
+    testCallShortcutsAreOptInBoundedAndForgetOnChange
+    testCallLinksNeverAdmitNewUnverifiedBlockedOrExpiredRooms
+    testDataSavingAffectsOnlyVideoAndPreservesRelayChoice
+    testAndroidDirectCallLinksResolveBothDirections
     testAccountDefaultsAndIndependentCallChoices
     testMalformedOrUnsupportedChoiceNeverDecodesAsOriginal
     testReceiptLapsePreservesSelectionsButPermitsExplicitRemoval
@@ -349,12 +353,18 @@ required=(
     testConfirmedSeatsExchangeOnlyProtectedDeviceKeys
     testDeviceSessionsCannotBeConstructedForDirectRooms
     testStopWakesBlockedReaderAndDropsLateReply
-    testAllEighteenGameHeadersRoundTripAndRejectTamperedDescriptions
+    testAllTwentyFourGameHeadersRoundTripAndRejectTamperedDescriptions
     testDailyUTCRotationCourseAndParticipantLimits
     testSportsRejectTimeoutsOffTableInputsAndPrematureReactions
     testPhysicsAllowWinningShotsOnBothRailsAndVaryBySeed
     testCardsQuizAndFleetReproduceOnTheSameCourse
     testHockeyStepsAreBoundedAndFinalResultFreezesThePuck
+    testInitialChessTreeAndCheckmate
+    testCastleEnPassantPromotionAndDraw
+    testChessRequiresStrictlyExtendedTwoSidedHistory
+    testDrawingsRejectEmptyDuplicateAndSelfVotes
+    testHostCanRevealExactlyOnceAfterPredictions
+    testRoomPuzzlesAndPartyOptions
     testEnglishPlansRequireOneFutureDateAndOneTime
     testClockChangesNeedManualReview
     testPrivateImportsAreBoundedCleanAndUnchecked
@@ -365,6 +375,13 @@ required=(
     testOriginalCourseMatchesAndroidSeedAndRejectsLateShots
     testAndroidGameHeadersBoundsAndMessageOwnership
     testBoardRequiresLegalAlternatingExtensions
+    testTournamentTiesPlayerOrderAndBounds
+    testTrophiesCountOnlyCompletedDistinctPlayers
+    testOneTimeRemindersRespectCyclesAndAreRevokedOnEditOrDelete
+    testInvoiceProjectionExcludesNotesIdentifiersAndSettlementFlags
+    testDraftWarningsAreCategoricalAndCleaningPreservesAmbiguousLinks
+    testNotificationIsGenericPassiveAndNeverRepeats
+    testA4PDFPaginatesLongTermsWithoutPersonalMetadata
     testPriorArchiveDecodesAndCustomisationKeepsPrivateEntries
     testIntegerPenceOnlyAndNoSplitRoundingLoss
     testBillCreatesOneExpenseAndAdvancesFromOriginalAnchor
@@ -378,6 +395,8 @@ required=(
     testNewestMatchingAtomUpdateWinsAndStaleOrFutureResultsAreExcluded
     testTopicLabelsAndRSSDoNotTurnUnrelatedStoriesIntoWarnings
     testEmptyMalformedOversizedOrExternalDocumentsFailClosed
+    testPrivateRosterTimerLimitsAndUnits
+    testMemberMentionsCheckCurrentMembershipAndUTF8Limit
     testAndroidPrivateRosterInteroperability
     testAndroidPrivateRosterSealedDelivery
     testGroupCallVerifiesPairAndRequiresLargerRosterClaim
@@ -425,6 +444,10 @@ required=(
     testDisappearingMessagesAndProtectedPackagesNeverBecomePermanentControls
     testForwardRechecksVisibleRevisionAndCannotCopySourceMetadata
     testSearchFiltersUseCurrentRevisionAndNeverMatchTemporaryOrClosedRows
+    testDraftRevisionCannotClearALaterIdenticalEditAndExpiresAfterThirtyMinutes
+    testDraftLimitTimerPackagesBlockingAndUntrustedRooms
+    testOnlyDistinctVerifiedRecipientsAndNoExtraCopyOfCurrentContact
+    testQueuedCopiesAreAtomicAndCannotLengthenSourceOrRecipientTimer
     testPinUnreadAndArchiveSurviveAccountReopenAndNeverRevealBlockedContacts
     testSealedLocalHistoryDeletionAndNoStaleWrites
     testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
@@ -436,6 +459,7 @@ required=(
     testRejectsExtraFieldsLinksOutOfRangeAndInvalidDurations
     testScheduledTextStagedOnceWithoutManualRetry
     testForegroundOnlyScheduleRequiresExplicitChoiceTrustedRoomAndCurrentSession
+    testSeparateTextReservationCannotUseLongerRecipientTimer
     testScheduleUsesOnlyEncryptedAccountStorage
     testForegroundDraftRotationKeepsRoomOrder
     testScheduleReservationPersistsBeforeOneAttempt
@@ -443,6 +467,7 @@ required=(
     testScheduleRejectsChangedContactSessionOrTimer
     testScheduleDeadlineClockReversalAndAmbiguousMinutes
     testScheduleRejectsUnsupportedPayloadsAndDuplicateStorageIDs
+    testEachRecipientGetsIndependentEncryptedFileAndShorterApplicableTimer
     testContactCodeChecksEverySignedKey
     testSignedLogTamperRollbackAndRevocation
     testPinnedWitnessFreshnessIdentityAndCoverage
@@ -496,6 +521,7 @@ required=(
     testReviewCannotBypassDecoyOrNormalPINPolicy
     testKeyboardPreservesOptInAfterExpiryButRequiresSameLiveOwnerToEnable
     testScreenshotLocksOpenSessionAndNeverActsOnLockedOrDecoyScreens
+    testShuffledEmailCodeStillNeedsASeparateNormalPINAndConsent
     testMaximumAcceptsOnlyOneCurrentSignedInDevice
     testMaximumRechecksAtFourMinutesAndClosesAtFive
     testMaximumDropsDeviceProofOnRouteChangeOrStaleReading
@@ -577,6 +603,22 @@ required=(
     testStrictPublicCardAndEncryptedOnly
     testReverseOrderDuplicateAndMaximumSize
     testRejectsClockReversalMixesCorruptionAndInvalidSequence
+    testPublicFixtureAndStructureOnlyRelay
+    testWebCryptoFixturePreservesBOMNewlinesNULAndOriginalPassphraseBytes
+    testRoundTripUsesFreshSaltAndNonceAndChecksUTF8Limit
+    testStrictEnvelopeRejectsAmbiguitiesAndNonCanonicalBase64
+    testSeparatesVCipherVaultIdentityAndOrdinaryMessages
+    testImportRejectsUnreadableOversizedAndLinkedFiles
+    testRelayNeverAcceptsPassphrasesAndClearsPreviousResultOnEdit
+    testStaleCompletionsAndWrongAccountCannotRestoreContents
+    testTimeoutAndClockReversalInvalidatePendingReadsAndDecryptedOutput
+    testExporterOnlySuppliesReviewedCiphertextUntilRevokedOrExpired
+    testAndroidCompatibleJCAEnvelopeAndEscapedSlashes
+    testReviewedOnlineDestinationsSeparateServicesAndKeepVaultOffline
+    testNoCrossAccessBetweenPublicSMSAndDisposableMail
+    testOnlineToolSessionClosesOnLockExpiryCaptureOrMaximum
+    testEveryToolContentRuleSetCompilesWithoutLoadingAPage
+    testToolSignInIsBoundToBrokerFlowAndUsesNoMessengerCredentials
     testVGuardSignedBundleAndExactDomains
     testVGuardRejectsURLsAddressesWildcardsAndOversizedHostnames
     testVGuardTamperingTruncationAndExpiredDownloads

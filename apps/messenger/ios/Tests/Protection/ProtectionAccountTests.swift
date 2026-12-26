@@ -769,3 +769,34 @@ extension ProtectionAccountTests {
         XCTAssertEqual(ticket, remote.vault.saved)
     }
 }
+
+extension ProtectionAccountTests {
+    @MainActor func testShuffledEmailCodeStillNeedsASeparateNormalPINAndConsent() async throws {
+        XCTAssertTrue(ProtectionEmailCode.valid("00123456"))
+        for bad in ["", "123456", "1234567", "123456789", "١٢٣٤٥٦٧٨", "1234 567", "1234567\n"] {
+            XCTAssertFalse(ProtectionEmailCode.valid(bad))
+        }
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        try await device.authorize(.shufflePIN(true), pin: "123456")
+        try await device.apply(.shufflePIN(true), confirmed: true)
+        XCTAssertTrue(device.shuffledPINEnabled)
+        try await device.requestAccountCode(.enroll, email: "fixture@example.test")
+        do {
+            try await device.submitAccountCode(.enroll, code: "01234567", confirmed: true)
+            XCTFail("Email code skipped the normal PIN")
+        } catch { XCTAssertEqual(error as? ProtectionFailure, .blocked) }
+        try await device.authorize(.emergency, pin: "123456")
+        do {
+            try await device.submitAccountCode(.enroll, code: "01234567", confirmed: false)
+            XCTFail("No explicit consent")
+        } catch { XCTAssertEqual(error as? ProtectionFailure, .blocked) }
+        XCTAssertEqual(server.calls, ["request"])
+        XCTAssertFalse(device.emergencyConfigured)
+        try await device.submitAccountCode(.enroll, code: "01234567", confirmed: true)
+        XCTAssertEqual(server.calls, ["request", "confirm"])
+        XCTAssertTrue(device.shuffledPINEnabled)
+        XCTAssertFalse(device.emergencyConfigured)
+    }
+}

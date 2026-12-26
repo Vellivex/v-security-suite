@@ -133,8 +133,9 @@ import SwiftUI
                 }
             } header: { Text(editing == nil ? "New scheduled text" : "Edit scheduled text") }
               footer: {
-                  if reviewed.duration == 0 { Text("Disappearing messages are off.") }
-                  else { Text("Disappears \(duration(reviewed.duration)) after sending.") }
+                  let effective = editing?.duration ?? reviewed.duration
+                  if effective == 0 { Text("Disappearing messages are off.") }
+                  else { Text("Disappears \(duration(effective)) after sending.") }
               }
             .disabled(working)
         }

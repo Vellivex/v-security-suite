@@ -240,7 +240,7 @@ final class ProtectionAccountActions {
     /// If the response is lost, recovery checks the same receipt, never the code.
     func confirm(_ action: ProtectionServerAction, code: String) async throws {
         guard !busy, !closing, var draft = ticket, draft.action == action, let id = draft.challenge,
-              !draft.submitted, code.utf8.count == 8, code.utf8.allSatisfy({ (48...57).contains($0) })
+              !draft.submitted, ProtectionEmailCode.valid(code)
               else { throw ProtectionFailure.operation }
         _ = try owner(action, checking: draft)
         busy = true

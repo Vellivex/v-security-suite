@@ -10,7 +10,7 @@ import hashlib
 from automatic_peer import helpers, sha
 
 ROOT = Path(__file__).resolve().parents[2] / "android/app/src/main"
-HELPERS = "3c9ea73fec188f77ad9744075392c043efbdbcad90a76c8ba2b985e1f7e15bb0"
+HELPERS = "7333bb162dfce5bf0baae21364ae428b19c0288fa8a9fc6dccffa867d44023b7"
 PINS = {
     "assets/messenger-call/camera-mask.js": "eefd0ea20e2f1e1f8b0c702afb74a2e7b9da4b8bcb4fc207860128480bce4516",
     "assets/messenger-call/client.js": "887db1060f1646fb5813d2dfefc64d09aa40ff28b8ca3b0ab86f2636f923bda6",
@@ -25,6 +25,7 @@ PINS = {
     "assets/vguard-indicators-v1.txt": "dfb7202d5bc45fa79aa88f544fcd9b467b9dd2dbc1b580c20e723a09e65451e3",
     "java/com/vellivex/messenger/MatrixUserId.kt": "cbaa395298ef2a86bc9f996855de140e239d1d9e660553519fe2aba16545ccbd",
     "java/com/vellivex/messenger/MessengerAutomatic.kt": "4d844e0ba421924f548ca79ccd8d3da2b6e25074324f863158007d259230ecfa",
+    "java/com/vellivex/messenger/MessengerCallLinks.kt": "e09b811847157c277c30c3e7b84e254353327ef20bc15d48707ae2716c4d5697",
     "java/com/vellivex/messenger/MessengerCallProtocol.kt": "a5539072587c630386a0df80f9e57e7010559c6c0887ae4833673901c6ab4ac6",
     "java/com/vellivex/messenger/MessengerPacketPrivacy.kt": "3ee8242e26aa312e8292831ae386c93b0d35facc73239181421ebc6875a211db",
     "java/com/vellivex/messenger/MessengerPrivateRoster.kt": "736f4b0a94c6fd18add5862c233a4f19dc15c3fc87ada49a904bd0229cfae207",

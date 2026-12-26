@@ -42,6 +42,13 @@ struct VxScheduledText: Codable, Equatable, Identifiable, CustomStringConvertibl
     // Absent in older schedules. A saved open-chat restriction must survive
     // an upgrade, a restart and any future edit of the scheduled time.
     fileprivate(set) var otherScreens: Bool?
+    // A separate copy can inherit an earlier deadline from the original
+    // chat. Reopening or editing the queued copy must not remove this limit.
+    fileprivate(set) var copyLimit: Int64?
+    var duration: Int64 {
+        guard let copyLimit else { return target.duration }
+        return target.duration == 0 ? copyLimit : min(copyLimit,target.duration)
+    }
     fileprivate(set) var status: Status = .pending
     var description: String { "Scheduled text" }
     static let maximumAge: Int64 = 86_400_000
@@ -51,8 +58,8 @@ struct VxScheduledText: Codable, Equatable, Identifiable, CustomStringConvertibl
         let trimmed = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if trimmed.first == "{", let object = try? vxObject(Data(trimmed.utf8),limit:4096) {
-            // Keep tool packages out of the ordinary text scheduler, including
-            // Android VVault packages which the iPhone composer cannot open.
+            // Keep VVault, V Cipher and identity backups out of ordinary text
+            // scheduling, forwarding and replies, even if the package is malformed.
             if object["format"] as? String == "VVAULT" { return false }
             if let type = object["type"] as? String, ["VCMESSAGE2","PLCONTACT1","VCVAULT2"].contains(type) { return false }
         }
@@ -69,6 +76,7 @@ struct VxScheduledText: Codable, Equatable, Identifiable, CustomStringConvertibl
 
     func validate(session: UUID, owner: String) throws {
         try target.validate(session:session,owner:owner)
+        if let copyLimit, !VxSealedRoute.validTimer(copyLimit) { throw VxFailure.invalid }
         guard created > 0, when > created, when <= Int64.max - Self.maximumAge else { throw VxFailure.invalid }
         switch status {
         case .pending:
@@ -142,10 +150,11 @@ struct VxTextSchedule: Codable, Equatable, CustomStringConvertible {
 
     @discardableResult mutating func save(text: String, when: Int64, matching target: VxScheduleTarget,
                                           replacing old: VxScheduledText? = nil, otherScreens: Bool = false,
+                                          copyLimit: Int64? = nil,
                                           now: Int64) throws -> VxScheduledText {
         guard when > now, now > 0 else { throw VxFailure.expired }
         let item = VxScheduledText(id:UUID(),created:now,when:when,target:target,body:text,
-                                    otherScreens:otherScreens ? true : nil)
+                                    otherScreens:otherScreens ? true : nil,copyLimit:old?.copyLimit ?? copyLimit)
         try item.validate(session:session,owner:owner)
         guard !items.contains(where:{ $0.id == item.id ||
             ($0.id != old?.id && $0.target.pair.room == target.pair.room && $0.when == when && $0.body == text) })

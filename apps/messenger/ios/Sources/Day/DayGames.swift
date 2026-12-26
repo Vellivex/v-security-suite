@@ -7,6 +7,8 @@ enum DayActivity: String, CaseIterable, Identifiable {
     case box = "Boxing", pool = "Pool", bowl = "Bowling", golf = "Golf", reel = "Fishing"
     case shift = "Drag racing", fleet = "Naval search", hockey = "Air hockey", putt = "Mini golf"
     case draw = "Five-card poker", trivia = "General knowledge", cup = "Group tournament"
+    case chess = "Chess", sketch = "Drawing competition", dare = "Truth or dare"
+    case either = "Would you rather?", friends = "How well do you know me?", escape = "Escape room"
     case task = "Team task", meet = "Meet up", decide = "Quick decision", call = "Catch up"
 
     var id: String { rawValue }
@@ -30,6 +32,12 @@ enum DayActivity: String, CaseIterable, Identifiable {
         case .draw: return "suit.spade"
         case .trivia: return "questionmark.bubble"
         case .cup: return "trophy"
+        case .chess: return "square.grid.3x3.fill"
+        case .sketch: return "pencil.and.outline"
+        case .dare: return "questionmark.circle"
+        case .either: return "arrow.left.arrow.right"
+        case .friends: return "person.2.fill"
+        case .escape: return "key.fill"
         case .task: return "person.crop.circle.badge.checkmark"
         case .meet: return "calendar"
         case .decide: return "checkmark.bubble"
@@ -46,6 +54,7 @@ enum DayActivity: String, CaseIterable, Identifiable {
         }
     }
     var game: Bool { answers.isEmpty }
+    var table: Bool { [.chess,.sketch,.dare,.either,.friends,.escape].contains(self) }
     var rounds: Int { self == .target ? 8 : 5 }
     var maxScore: Int { self == .cup ? 3000 : arcadeName == nil ? rounds * 100 : 1000 }
     var arcadeName: String? {
@@ -65,6 +74,12 @@ enum DayActivity: String, CaseIterable, Identifiable {
         case .draw: return "Draw"
         case .trivia: return "Trivia"
         case .cup: return "Cup"
+        case .chess: return "Chess"
+        case .sketch: return "Sketch"
+        case .dare: return "Dare"
+        case .either: return "Either"
+        case .friends: return "Friends"
+        case .escape: return "Escape"
         default: return nil
         }
     }
@@ -87,6 +102,12 @@ enum DayActivity: String, CaseIterable, Identifiable {
         case .draw: return "Select the cards to keep, then draw once. No money or prizes."
         case .trivia: return "Answer five questions. Each correct answer earns 200 points."
         case .cup: return "Complete reaction sprint, darts and a quiz. All three results count."
+        case .chess: return "White starts. Select a piece and a highlighted square to move."
+        case .sketch: return "Draw the prompt on the grid. Try a different design from the other player."
+        case .dare: return "Pick a truth, a friendly dare or pass. You decide what to share."
+        case .either: return "Choose your favourite option and compare answers."
+        case .friends: return "The challenger asks five questions. Predict their favourites before they reveal them."
+        case .escape: return "Solve the four locks to open the room. You can work on them together."
         case .stars: return "Drop a star in any lane. Connect four stars across, down or diagonally."
         default: return ""
         }
@@ -100,12 +121,14 @@ struct DayPost: Equatable, CustomStringConvertible {
     let reply: Bool
     let value: String
     var day = "-"
+    var special: DaySpecial?
     var course: String { day == "-" ? key : "daily-" + day }
     var label: String {
         guard day.count == 8 else { return kind.rawValue }
         return kind.rawValue + " · Daily " + day.suffix(2) + "/" + day.dropFirst(4).prefix(2) + "/" + day.prefix(4)
     }
     var result: String {
+        if let detail = tableDetail { return detail }
         if kind == .draw { return DayTable.hand(course,mask:Int(value) ?? 0).name }
         if kind == .cup {
             let sum = value.split(separator:".").compactMap { Int($0) }.reduce(0,+)
@@ -115,11 +138,11 @@ struct DayPost: Equatable, CustomStringConvertible {
     }
 
     var text: String {
-        let mark = reply ? "Reply" : (kind.game ? "Challenge" : "Invitation")
+        let mark = special?.rawValue ?? (reply ? "Reply" : (kind.game ? "Challenge" : "Invitation"))
         let header = label + " · " + mark
         let detail = result
         if let mode = kind.arcadeName {
-            let action = reply ? "Play" : "Open"
+            let action = special?.rawValue ?? (reply ? "Play" : "Open")
             let line = kind == .stars ? "Move \(value.count) · lane \(String(value.suffix(1)))" : detail
             return "\(header)\n\(line)\nVA1 \(mode) \(key) \(action) \(day) \(value)"
         }
@@ -127,11 +150,15 @@ struct DayPost: Equatable, CustomStringConvertible {
     }
 
     static func parse(_ text: String) -> DayPost? {
-        guard (25...220).contains(text.utf8.count) else { return nil }
+        guard (25...1630).contains(text.utf8.count) else { return nil }
         let lines = text.components(separatedBy: "\n")
         guard lines.count == 3, let name = lines[0].components(separatedBy: " · ").first,
               let kind = DayActivity(rawValue: name) else { return nil }
-        let reply = lines[0].hasSuffix(" · Reply")
+        let suffix = lines[0].components(separatedBy:" · ").last ?? ""
+        let special = DaySpecial(rawValue:suffix)
+        let reply = suffix == "Reply" || special != nil
+        guard special == nil || (kind == .sketch && special == .vote) || (kind == .friends && special == .reveal)
+        else { return nil }
         let tokens = lines[2].components(separatedBy: " ")
         let key: String
         let value: String
@@ -148,7 +175,10 @@ struct DayPost: Equatable, CustomStringConvertible {
             value = kind.game ? String(lines[1].prefix(while: { $0 != " " })) : lines[1]
         }
         guard DayRules.validKey(key) else { return nil }
-        if kind == .stars {
+        let post = DayPost(kind:kind,key:key,reply:reply,value:value,day:day,special:special)
+        if kind.table {
+            guard post.validTableValue else { return nil }
+        } else if kind == .stars {
             guard DayBoard(moves: value) != nil, (reply ? value.count > 1 : value.count == 1) else { return nil }
         } else if kind == .draw {
             guard let held = Int(value), (0...31).contains(held), String(held) == value else { return nil }
@@ -163,7 +193,6 @@ struct DayPost: Equatable, CustomStringConvertible {
         } else {
             guard reply ? kind.answers.contains(value) : DayRules.title(value) else { return nil }
         }
-        let post = DayPost(kind: kind, key: key, reply: reply, value: value,day:day)
         return post.text.utf8.elementsEqual(text.utf8) ? post : nil
     }
 }
@@ -213,18 +242,70 @@ struct DayRound: Identifiable {
     var mine: String?
     var theirs: String?
     var board = DayBoard()
-    var myMove: Bool { !board.over && (board.next == 1) == own }
+    var chess = DayChess()
+    private(set) var history = ""
+    private(set) var reveal: String?
+    private(set) var myVote: String?
+    private(set) var theirVote: String?
+    var chessEnd: String? {
+        guard root.kind == .chess else { return nil }
+        return chess.outcome ?? (history.split(separator:".").count >= 240 ? "Draw · 240 moves" : nil)
+    }
+    var myMove: Bool {
+        switch root.kind {
+        case .chess: return chessEnd == nil && chess.white == own
+        case .stars: return !board.over && (board.next == 1) == own
+        case .escape: return history.count < 4
+        case .friends: return reveal == nil && (own ? theirs != nil : mine == nil)
+        default: return mine == nil
+        }
+    }
+
+    private mutating func accept(_ post: DayPost, fromMe: Bool, opening: Bool) -> Bool {
+        guard post.kind == root.kind, post.day == root.day, post.key == root.key,
+              opening == !post.reply, !opening || post == root else { return false }
+        switch post.kind {
+        case .stars:
+            guard fromMe == myMove, post.value.hasPrefix(board.moves),
+                  post.value.count == board.moves.count + 1, let next = DayBoard(moves:post.value)
+            else { return false }
+            board = next
+        case .chess:
+            guard (chess.white == own) == fromMe, let move = post.value.split(separator:".").last,
+                  post.value == (history.isEmpty ? "" : history + ".") + move,
+                  let next = chess.play(String(move)) else { return false }
+            chess = next
+            history = post.value
+        case .escape:
+            guard DayTable.opens(post.key,history,post.value) else { return false }
+            history = post.value
+        default:
+            if post.special == .vote {
+                guard post.kind == .sketch, (fromMe ? myVote : theirVote) == nil,
+                      post.value == (fromMe ? theirs : mine) else { return false }
+                if fromMe { myVote = post.value } else { theirVote = post.value }
+            } else if post.special == .reveal {
+                guard post.kind == .friends, fromMe == own, reveal == nil, mine != nil, theirs != nil else { return false }
+                reveal = post.value
+            } else if post.reply || post.kind.game {
+                guard !post.kind.game || (fromMe ? mine : theirs) == nil,
+                      post.kind != .sketch || post.value != (fromMe ? theirs : mine),
+                      post.kind != .friends || reveal == nil else { return false }
+                if fromMe { mine = post.value } else { theirs = post.value }
+            }
+        }
+        return true
+    }
 
     static func accepts(_ post: DayPost, events: [DayEvent]) -> Bool {
         guard DayPost.parse(post.text) == post else { return false }
-        if !post.reply { return !events.contains { DayPost.parse($0.text)?.key == post.key } }
-        guard let round = collect(events).first(where:{ $0.root.key == post.key }),
-              round.root.kind == post.kind, round.root.day == post.day else { return false }
-        if post.kind == .stars {
-            return round.myMove && post.value.count == round.board.moves.count + 1 &&
-                post.value.hasPrefix(round.board.moves)
+        if !post.reply {
+            guard !events.contains(where:{ DayPost.parse($0.text)?.key == post.key }) else { return false }
+            var root = DayRound(id:"",root:post,own:true)
+            return root.accept(post,fromMe:true,opening:true)
         }
-        return !post.kind.game || round.mine == nil
+        guard var round = collect(events).first(where:{ $0.root.key == post.key }) else { return false }
+        return round.accept(post,fromMe:true,opening:false)
     }
 
     static func collect(_ messages: [DayEvent]) -> [DayRound] {
@@ -238,17 +319,9 @@ struct DayRound: Identifiable {
         for (event, root) in parsed where !root.reply {
             guard let entries = all[root.key], entries.filter({ !$0.1.reply }).count == 1 else { continue }
             var round = DayRound(id: event.id, root: root, own: event.own)
-            for (line, post) in entries.drop(while: { $0.0.id != event.id }) where post.kind == root.kind && post.day == root.day {
-                if post.kind == .stars {
-                    guard line.own == round.myMove, post.value.hasPrefix(round.board.moves),
-                          post.value.count == round.board.moves.count + 1,
-                          let board = DayBoard(moves: post.value) else { continue }
-                    round.board = board
-                } else if post.reply || post.kind.game {
-                    if line.own {
-                        if !post.kind.game || round.mine == nil { round.mine = post.value }
-                    } else if !post.kind.game || round.theirs == nil { round.theirs = post.value }
-                }
+            guard round.accept(root,fromMe:event.own,opening:true) else { continue }
+            for (line, post) in entries.drop(while:{ $0.0.id != event.id }).dropFirst() {
+                _ = round.accept(post,fromMe:line.own,opening:false)
             }
             rounds.append(round)
         }

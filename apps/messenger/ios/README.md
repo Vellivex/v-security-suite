@@ -13,6 +13,15 @@ This development build targets the Android Alpha 59 release. It includes direct 
 - Test a private note, calendar, shared plan, local memory, business record and game challenge. World Alerts is an optional foreground reader for selected public feeds. These feeds and signed list updates make external requests only when chosen. Neither replaces official emergency notices.
 - Calls can show a foreground alert. Test quiet, haptic and audible choices. Check that requiring a relay prevents a direct connection and that Maximum Protection rejects unsuitable routes. Keep real calls within your existing allowance.
 
+## Additional tests on this revision
+
+- In **Calls**, create a short link on a verified chat. Paste it on the other phone. Confirm the link only selects an existing chat. It cannot add a contact, grant access or start the microphone. Reject expired links. Enable recent calls, finish a connected call and confirm the shortcut disappears after locking. Check the saved reduce-data choice on video and voice separately.
+- Check **Hardened → Privacy dashboard** against App Lock, the selected route and the signed access status. Open **VVault** with a fictional passphrase and compare a protected package on Android. Inspect it with **VRelay** without typing the passphrase. Keep a copy of the original synthetic test text outside the app for comparison.
+- The **Online tools** list has seven reviewed destinations. Each one opens on request using a temporary website profile. The service sees the connection, and VMail may use a Cloudflare check. VNumber is public. Never enter private codes there. Tool sign-in is separate, with optional Messenger approval when a matching sign-in request is available. Leaving closes the embedded session. Test with a disposable account, confirm the correct site and check closing, locking, capture and expiry. Web calls have separate microphone approval and do not apply Messenger effects. No automated test uses a live tool account.
+- In a regular direct conversation, test leaving and reopening an unsent text. Lock and confirm the draft clears. Try a reviewed copy to separate synthetic recipients, compare the expiry limits, and test a partial failure without replaying a successful send.
+- Test My day with local records, two-player challenges and the opt-in reminder on a physical test device. Review only fictional financial data in an exported PDF. The exported copy is outside Messenger. No payment processor is involved.
+- When a screen capture is reported after a screenshot, app relocking can protect subsequent screens only. It cannot remove the screenshot already taken.
+
 ## Build on a Mac
 
 Use Xcode 26 with an installed iPhone Simulator runtime, command-line tools, Python 3, Node.js 22.2 or newer and Git. The full test suite also uses Java 21 and Go 1.24 or newer. Go builds a disposable relay restricted to the local machine. It is excluded from the app. From the repository root run the following commands.

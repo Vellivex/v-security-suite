@@ -118,6 +118,12 @@ private class AndroidPeer {
             conversation.delivered(item)
         }
         when (input.getString("op")) {
+            "callLink" -> {
+                val room = MessengerRoom("@second:fixture.test",input.getString("room"))
+                val value = checkNotNull(MessengerCallLink.parse(input.getString("url")))
+                check(value.resolve(listOf(room),now) === room)
+                return result.put("url",MessengerCallLink.create(room,now,CallLinkDuration.Hour))
+            }
             "contactQR" -> {
                 val card = MessengerContactCode.from(input.getString("owner"), input.getString("ownerKey"),
                     input.getString("peer"), input.getString("peerKey"))

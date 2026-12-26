@@ -53,6 +53,7 @@ import AVFoundation
                         .truncationMode(.middle).foregroundStyle(.secondary)
                 }
                 Spacer()
+                if model.hasDraft(room) { Text("Draft").font(.caption.bold()).foregroundStyle(Brand.ice) }
                 if unread { Image(systemName:"circle.fill").font(.caption2).accessibilityLabel("Marked unread") }
                 if pinned { Image(systemName:"pin.fill").font(.caption).accessibilityLabel("Pinned") }
                 Image(systemName:room.trusted ? "lock" : "chevron.right").foregroundStyle(.secondary)
@@ -173,7 +174,7 @@ import AVFoundation
 }
 
 private enum ComposerTool: String, Identifiable {
-    case studio, cipher, compare, standardMedia, scheduled, location
+    case studio, cipher, vault, relay, compare, standardMedia, scheduled, location
     var id: String { rawValue }
 }
 @MainActor private struct ConversationScreen: View {
@@ -181,6 +182,8 @@ private enum ComposerTool: String, Identifiable {
     @ObservedObject var protection: DeviceProtection
     let room: VxMatrixRoom
     @State private var draft = ""
+    @State private var draftRevision: UUID?
+    @State private var separate: VxCopyRequest?
     private var timer: Int64 { model.chat?.personalTimer ?? 0 }
     @State private var showCustomTimer = false
     @State private var customSeconds = ""
@@ -188,6 +191,7 @@ private enum ComposerTool: String, Identifiable {
     @State private var tool: ComposerTool?
     @State private var attachment: StudioOutput?
     @State private var initialCipher: String?
+    @State private var initialVault: VVaultPackage?
     @State private var viewing: VxLine?
     @State private var responding: VxInteractionDraft?
     @State private var sharedMedia = false
@@ -201,6 +205,19 @@ private enum ComposerTool: String, Identifiable {
     @State private var searchFilter = VxMessageSearch.Filter.all
     @AppStorage(ProtectionReadPreference.key) private var holdToRead = false
     private var concealed: Bool { model.maximumRequested || holdToRead }
+    private var draftBinding: Binding<String> {
+        Binding(get:{ draft },set:{ value in
+            draft = value
+            draftRevision = model.editDraft(value,room:room.id)
+        })
+    }
+    private func accepted(_ value: String, revision: UUID?) {
+        model.acceptedDraft(room.id,revision:revision)
+        if draftRevision == revision && draft == value {
+            draftRevision = nil
+            draft = ""
+        }
+    }
 
     private var rows: [VxDirectItem] {
         guard !model.maximumRequested || model.maximumReady, let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
@@ -306,7 +323,19 @@ private enum ComposerTool: String, Identifiable {
                     if !concealed && row.forwarded {
                         Label("Forwarded",systemImage:"arrowshape.turn.up.right").font(.caption)
                     }
-                    if row.expires == .max && (try? VCipherTransfer(text)) != nil {
+                    if row.expires == .max, let package = VVaultPackage.chatPackage(text) {
+                        Menu {
+                            Button("Decrypt in VVault",systemImage:"lock.open") {
+                                initialVault = package
+                                tool = .vault
+                            }
+                            Button("Check in VRelay",systemImage:"arrow.left.arrow.right") {
+                                initialVault = package
+                                tool = .relay
+                            }
+                        } label: { Label("VVault package",systemImage:"lock.doc") }
+                        .disabled(!model.entitlementCurrent || model.calls.stage != .idle)
+                    } else if row.expires == .max && (try? VCipherTransfer(text)) != nil {
                         Button("View V Cipher package",systemImage:"qrcode") {
                             initialCipher = text
                             tool = .cipher
@@ -375,6 +404,11 @@ private enum ComposerTool: String, Identifiable {
                 }
             } else if !model.maximumRequested, let attachment {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
+                if !sendOnce && !attachment.isCourier && !concealed, let pair = model.chat?.pair {
+                    Button("Send separate copies",systemImage:"person.2") {
+                        separate = VxCopyRequest(source:pair,room:room,payload:.media(attachment))
+                    }.disabled(!model.channelReady || model.delivering || !model.interactionsAvailable)
+                }
                 if attachment.allowsOnce {
                     Toggle("View once",isOn:$sendOnce).disabled(timer != 0 || model.busy)
                     if timer != 0 {
@@ -389,8 +423,13 @@ private enum ComposerTool: String, Identifiable {
                     Button("Cancel") { self.attachment = nil }
                     Button(sendOnce ? "Send once" : "Send") {
                         let once = sendOnce, limit = timer
+                        guard let selected = model.chat?.pair, selected.room == room.id else { return }
                         Task {
-                            await model.perform { try await model.sendAttachment(attachment,timer:limit,once:once); self.attachment = nil }
+                            await model.perform {
+                                guard model.chat?.pair == selected else { throw VxFailure.changed }
+                                try await model.sendAttachment(attachment,timer:limit,once:once)
+                                self.attachment = nil
+                            }
                             if model.chat?.pendingLine != nil { self.attachment = nil }
                         }
                     }
@@ -403,6 +442,12 @@ private enum ComposerTool: String, Identifiable {
                         Button("Scheduled texts",systemImage:"clock") { tool = .scheduled }
                             .accessibilityIdentifier("schedule-text")
                             .disabled(model.maximumRequested || model.delivering || model.lockedOut)
+                        if !concealed, let pair = model.chat?.pair {
+                            Button("Send separate copies",systemImage:"person.2") {
+                                separate = VxCopyRequest(source:pair,room:room,payload:.text(draft,draftRevision))
+                            }.disabled(!model.channelReady || model.delivering || !model.interactionsAvailable ||
+                                       !VxScheduledText.valid(draft))
+                        }
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
                             .disabled(model.chat == nil)
                         Button("Share a location",systemImage:"mappin") { tool = .location }
@@ -413,24 +458,37 @@ private enum ComposerTool: String, Identifiable {
                             Button("Voice and media studio",systemImage:"waveform") { tool = .studio }
                             if timer == 0 {
                                 Button("V Cipher",systemImage:"qrcode") { initialCipher = nil; tool = .cipher }
-                            } else { Text("Turn off the timer to share a V Cipher package.") }
+                                Button("VVault",systemImage:"lock.doc") { initialVault = nil; tool = .vault }
+                                Button("VRelay",systemImage:"arrow.left.arrow.right") { initialVault = nil; tool = .relay }
+                            } else { Text("Turn off the timer to share V Cipher or VVault packages.") }
                         }
                     } label: { Image(systemName:"plus.circle.fill").font(.title).frame(minHeight:42) }
-                    ProtectedTextComposer(text:$draft,protection:protection,hardened:model.hardened,prompt:"Message")
+                    ProtectedTextComposer(text:draftBinding,protection:protection,hardened:model.hardened,prompt:"Message")
                     Button {
-                        let value = draft
+                        let value = draft, revision = draftRevision, limit = timer
+                        guard let selected = model.chat?.pair, selected.room == room.id else { return }
                         Task {
                             await model.perform {
-                                try await model.sendText(value,timer:timer)
-                                if draft == value { draft = "" }
+                                guard model.chat?.pair == selected else { throw VxFailure.changed }
+                                try await model.sendText(value,timer:limit,draftRevision:revision)
+                                accepted(value,revision:revision)
                             }
-                            if model.chat?.pendingLine != nil && draft == value { draft = "" }
+                            if model.chat?.pair.room == room.id && model.chat?.pendingLine?.text == value {
+                                accepted(value,revision:revision)
+                            }
                         }
                     } label: {
                         Image(systemName:"arrow.up.circle.fill").font(.system(size:36)).frame(minHeight:42)
                     }
                     .accessibilityLabel("Send encrypted message")
                     .disabled(!model.channelReady || model.delivering || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                }
+                if draftRevision != nil {
+                    Text("Draft stays in memory for 30 minutes or until Messenger locks.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                if !concealed && !draft.isEmpty {
+                    VxShareReview(model:model,protection:protection,text:draftBinding,room:room.id)
                 }
             }
         }
@@ -451,7 +509,12 @@ private enum ComposerTool: String, Identifiable {
     }
     private func chooseTimer(_ value: Int64) {
         let target = room.id
-        Task { await model.perform { try await model.setPersonalTimer(value,roomID:target) } }
+        Task { await model.perform {
+            // A timed message can still be composed on this screen. Detach
+            // its editor before the untimed, reusable draft is discarded.
+            if value != timer { draftRevision = nil }
+            try await model.setPersonalTimer(value,roomID:target)
+        } }
     }
     @ToolbarContentBuilder private var tools: some ToolbarContent {
         ToolbarItemGroup(placement:.topBarTrailing) {
@@ -484,7 +547,7 @@ private enum ComposerTool: String, Identifiable {
             } label: { Image(systemName:"ellipsis.circle") }
         }
     }
-    var body: some View {
+    private var chatContent: some View {
         VStack(spacing:0) {
             Button { if model.paused != nil { Task { await model.sync() } } else { tool = .compare } } label: {
                 Label(status,systemImage:model.channelReady ? "lock.fill" : "clock")
@@ -512,6 +575,15 @@ private enum ComposerTool: String, Identifiable {
         .navigationTitle(room.title.isEmpty ? "Private chat" : room.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { tools }
+        .onChange(of:model.textDraft(room.id)?.id,initial:true) { previous,next in
+            if let entry = model.textDraft(room.id), entry.id == next, draft.isEmpty {
+                draftRevision = entry.id
+                draft = entry.text
+            } else if next == nil, previous != nil, previous == draftRevision {
+                draftRevision = nil
+                draft = ""
+            }
+        }
         .onChange(of: concealed) { _, _ in
             search = ""
             searching = false
@@ -520,8 +592,20 @@ private enum ComposerTool: String, Identifiable {
             model.cancelForward()
         }
         .onDisappear { search = ""; searching = false }
+    }
+
+    private var chatPanels: some View {
+        chatContent
         .sheet(isPresented:$wallpaperEditor) {
             ChatWallpaperEditor(model:model,revision:$wallpaperRevision)
+        }
+        .sheet(item:$separate) { input in
+            VxSeparateCopiesView(model:model,protection:protection,request:input) {
+                switch input.payload {
+                case .text(let value,let revision): accepted(value,revision:revision)
+                case .media: attachment = nil; sendOnce = false
+                }
+            }
         }
         .sheet(isPresented:$sharedMedia) {
             if !model.maximumRequested, model.chat?.verified == true, model.chat?.pair.room == room.id {
@@ -539,7 +623,7 @@ private enum ComposerTool: String, Identifiable {
                         VxLocationComposer(model:model,protection:protection,room:room.id,close:{ tool = nil })
                     case .scheduled:
                         ScheduledTextsView(model:model,protection:protection,room:room,initial:draft) { old in
-                            if let old, draft == old { draft = "" }
+                            if let old { accepted(old,revision:draftRevision) }
                             tool = nil
                         }
                     case .standardMedia:
@@ -548,6 +632,12 @@ private enum ComposerTool: String, Identifiable {
                         if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
                     case .cipher:
                         if !model.maximumRequested && model.hardened { VCipherView(initialPackage:initialCipher,onUse:use) }
+                    case .vault, .relay:
+                        if !model.maximumRequested && model.entitlementCurrent && model.calls.stage == .idle,
+                           model.chat?.verified == true, model.chat?.pair.room == room.id {
+                            VVaultView(model:model,protection:protection,relay:item == .relay,
+                                       initialPackage:initialVault,onUse:timer == 0 ? use : nil)
+                        }
                     case .compare:
                         if let pair = model.link { CompareContact(model:model,pair:pair,close:{ tool = nil }) }
                         else { Text("Waiting for the encrypted room.") }
@@ -569,6 +659,10 @@ private enum ComposerTool: String, Identifiable {
                 }.toolbar { Button("Done") { viewing = nil } }
             }
         }
+    }
+
+    var body: some View {
+        chatPanels
         .confirmationDialog("New messages disappear after",isPresented:$showTimer,titleVisibility:.visible) {
             ForEach([0]+VxConversation.intervals,id:\.self) { value in Button(duration(value)) { chooseTimer(value) } }
             Button("Custom…") {
@@ -595,11 +689,15 @@ private enum ComposerTool: String, Identifiable {
             if let row = viewing, row.expires <= now || now < row.at { viewing = nil }
         }
         .onChange(of:model.calls.visible) { _,live in
-            if live { tool = nil; viewing = nil; responding = nil; sharedMedia = false }
+            if live { tool = nil; viewing = nil; responding = nil; sharedMedia = false; separate = nil; wallpaperEditor = false }
+        }
+        .onChange(of:tool) { _,next in
+            if next != .vault && next != .relay { initialVault = nil }
         }
         .onChange(of:model.hardened) { _,enabled in
             if !enabled {
-                if tool == .studio || tool == .cipher { tool = nil }
+                if tool == .studio || tool == .cipher || tool == .vault || tool == .relay { tool = nil }
+                initialVault = nil
                 if attachment?.requiresHardened == true { attachment = nil }
                 initialCipher = nil
             }

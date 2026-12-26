@@ -52,6 +52,10 @@ struct CallAccess: Equatable {
     @Published private(set) var expandedVideo = false
     @Published private(set) var previewCamera = false
     @Published var choices = CallChoices()
+    @Published private(set) var shortcuts = CallShortcuts()
+    func rememberCalls(_ enabled: Bool) {
+        shortcuts.enable(userID,enabled && open && !maximum)
+    }
 
     private var connection: CallConnection?
     private var preferences: (@MainActor (Bool) throws -> VoicePreferences)?
@@ -106,6 +110,7 @@ struct CallAccess: Equatable {
         preferences = nil
         userID = ""
         recent.removeAll()
+        shortcuts = CallShortcuts()
     }
 
     func dial(roomID: String, peerID: String, video: Bool) {
@@ -154,6 +159,7 @@ struct CallAccess: Equatable {
         if let baseline {
             choices.voice = baseline.voice
             choices.blur = baseline.blur
+            choices.saveData = baseline.saveData
             if relayOnly { choices.route = .relay }
         }
         stage = .review
@@ -418,6 +424,7 @@ struct CallAccess: Equatable {
             do { try continuity?.media(connected: text == "connected") }
             catch { finish(notify: true, error: error); return }
             if text == "connected" {
+                if !maximum { shortcuts.connected(userID,room:roomID) }
                 stage = .connected
                 status = "Connected"
                 elapsedSeconds = continuity?.elapsed()

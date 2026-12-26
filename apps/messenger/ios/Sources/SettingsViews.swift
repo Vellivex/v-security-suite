@@ -34,6 +34,19 @@ import SwiftUI
                     // A lapsed account can only release a hold, never start a scan.
                     VGuardMaximumControls(model: model, protection: protection)
                 }
+                Section {
+                    NavigationLink { PrivacyOverview(model:model,protection:protection) } label: {
+                        Label("Privacy dashboard",systemImage:"checklist")
+                    }
+                    if model.entitlementCurrent && !model.maximumRequested {
+                        NavigationLink { LifeAlertsView(model:model) } label: {
+                            Label("World Alerts",systemImage:"globe")
+                        }
+                        NavigationLink { OnlineToolsScreen(model:model,protection:protection) } label: {
+                            Label("Online tools",systemImage:"square.grid.2x2")
+                        }
+                    }
+                }
                 Section("Media") {
                     NavigationLink {
                         if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView() }
@@ -48,6 +61,17 @@ import SwiftUI
                     } label: { Label("V Cipher courier",systemImage:"qrcode") }
                         .disabled(model.maximumRequested || !model.hardened)
                     Text("Use a separate offline phone for Vault. Choose Open offline Vault before signing in on that phone. Keep the keys and original text there.")
+                }
+                if model.entitlementCurrent && !model.maximumRequested {
+                    Section("Passphrase packages") {
+                        NavigationLink { VVaultView(model:model,protection:protection,relay:false) } label: {
+                            Label("VVault",systemImage:"lock.doc")
+                        }
+                        NavigationLink { VVaultView(model:model,protection:protection,relay:true) } label: {
+                            Label("VRelay",systemImage:"arrow.left.arrow.right")
+                        }
+                        Text("Keep the passphrase separate from your package. VRelay checks its format without opening it.")
+                    }
                 }
                 Section("On this iPhone") {
                     NavigationLink { PrivateNotes(model: model, protection: protection) } label: {
@@ -122,7 +146,7 @@ import SwiftUI
                         Text("Finish pending account changes and turn off the emergency PIN before signing out.").font(.footnote)
                     }
                 } footer: {
-                    Text("Vellivex Messenger · iPhone test build 23\nThis version is for disposable test accounts.")
+                    Text("Vellivex Messenger · iPhone test build 24\nThis version is for disposable test accounts.")
                 }
             }
             .scrollContentBackground(.hidden).background(VxBackdrop())

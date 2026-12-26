@@ -118,7 +118,7 @@ final class LinkedDeviceSignOut {
     }
 
     static func validCode(_ value: String) -> Bool {
-        value.utf8.count == 8 && value.utf8.allSatisfy { (48...57).contains($0) }
+        ProtectionEmailCode.valid(value)
     }
 
     private func start(_ owner: LinkedDeviceOwner, _ current: Current) throws -> UUID {

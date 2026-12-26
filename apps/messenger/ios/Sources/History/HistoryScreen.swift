@@ -11,7 +11,7 @@ enum HistorySelection {
         guard line.onceClosed != true, line.expires == .max,
               let fields = try? vxObject(line.body),
               Set(fields.keys) == ["msgtype", "body"], let text = line.text,
-              text.utf8.count <= 4096, (try? VCipherTransfer(text)) == nil,
+              text.utf8.count <= 4096, !StudioCourier.recognizes(text),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return text
     }
@@ -25,7 +25,7 @@ enum HistorySelection {
             let line = item.row
             guard let original = exportable(line) else { continue }
             let text = item.edited ?? original
-            guard text.utf8.count <= 4096, (try? VCipherTransfer(text)) == nil else { continue }
+            guard text.utf8.count <= 4096, !StudioCourier.recognizes(text) else { continue }
             let row = HistoryArchive.Row(room:room.id,title:String(room.title.prefix(64)),event:line.id,
                                         sender:line.own ? owner : room.peer,at:line.at,text:text)
             try row.check()

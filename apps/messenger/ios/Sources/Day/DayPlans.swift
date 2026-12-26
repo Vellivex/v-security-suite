@@ -146,7 +146,9 @@ struct DayArchive: Codable, Equatable {
     var valid: Bool {
         entries.count <= 500 && Set(entries.map(\.id)).count == entries.count && entries.allSatisfy(\.valid) &&
             entries.reduce(0, { $0 + ($1.photo?.count ?? 0) }) <= DayMemory.album &&
-            office.valid && best.count <= 24 && best.allSatisfy { $0.key.utf8.count <= 48 && (0...1000).contains($0.value) }
+            office.valid && best.count <= 24 && best.allSatisfy { title,value in
+                title.utf8.count <= 48 && (0...(title == DayActivity.cup.rawValue ? 3000 : 1000)).contains(value)
+            }
     }
 
     func encode() throws -> Data {

@@ -7,6 +7,7 @@ struct ShuffledKeyboard: View {
     typealias Layout = ProtectionTypingLayout
     @Binding var text: String
     let canPersonalize: Bool
+    var secret = false
     @State private var layout = Layout()
     @AppStorage("vellivex.keys.language") private var language = Layout.Language.english
     @AppStorage("vellivex.keys.timing") private var timing = Layout.Timing.each
@@ -30,14 +31,18 @@ struct ShuffledKeyboard: View {
                     Picker("Language", selection: $language) {
                         ForEach(Layout.Language.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
-                    Picker("Shuffle", selection: $timing) {
-                        ForEach(Layout.Timing.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    if !secret {
+                        Picker("Shuffle", selection: $timing) {
+                            ForEach(Layout.Timing.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
                     }
                     Picker("Theme", selection: $theme) {
                         ForEach(Layout.Theme.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
-                    Button(layout.shuffled ? "Use fixed keys this time" : "Use shuffled keys") {
-                        layout.toggleShuffle()
+                    if !secret {
+                        Button(layout.shuffled ? "Use fixed keys this time" : "Use shuffled keys") {
+                            layout.toggleShuffle()
+                        }
                     }
                 } label: {
                     Image(systemName: "slider.horizontal.3").frame(width: 36, height: 36)
@@ -70,7 +75,10 @@ struct ShuffledKeyboard: View {
                     in: RoundedRectangle(cornerRadius: 15))
         .privacySensitive()
         .onChange(of: language, initial: true) { _, value in layout.select(value) }
-        .onChange(of: timing, initial: true) { _, value in layout.select(value) }
+        .onChange(of: timing, initial: true) { _, value in layout.select(secret ? .each : value) }
+        .onChange(of: canPersonalize) { _, allowed in
+            if !allowed && !layout.shuffled { layout.toggleShuffle() }
+        }
         .onChange(of: text.isEmpty) { _, empty in if empty { layout.sent() } }
         .onAppear { layout.opened() }
     }

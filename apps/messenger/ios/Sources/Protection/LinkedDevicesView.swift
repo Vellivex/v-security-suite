@@ -121,7 +121,7 @@ struct LinkedDevicesView: View {
                 Text("Enter the eight-digit code from your email within ten minutes. If you leave to check Mail, unlock Messenger and choose Show linked devices again.")
                 if protection.shuffledPINEnabled {
                     ProtectionPINEntry(title: "Email code", action: "Review sign-out", shuffled: true,
-                                       blockedUntil: 0, busy: operation != nil, note: nil, requiredCount: 8) { value in
+                                       blockedUntil: 0, busy: operation != nil, note: nil, requiredCount: ProtectionEmailCode.length) { value in
                         code = value
                         confirming = true
                     }

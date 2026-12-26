@@ -13,6 +13,7 @@ enum ForegroundCallSignal: String, CaseIterable, Codable {
 private struct DirectCallPreferences: Codable, Equatable {
     var relayOnly = false
     var alert = ForegroundCallSignal.tap
+    var saveData: Bool?
 }
 
 enum VoicePreferenceIssue: Error, Equatable {
@@ -40,6 +41,10 @@ struct VoicePreferences: Codable, Equatable {
     var relayOnly: Bool {
         get { direct?.relayOnly ?? true }
         set { direct?.relayOnly = newValue }
+    }
+    var reduceCallVideo: Bool {
+        get { direct?.saveData == true }
+        set { direct?.saveData = newValue }
     }
     var incomingAlert: ForegroundCallSignal {
         get { direct?.alert ?? .quiet }
@@ -91,7 +96,7 @@ struct VoicePreferences: Codable, Equatable {
 
     func call(video: Bool) -> SavedCallMedia {
         SavedCallMedia(account:account,video:video,voice:video ? videoCall : voiceCall,blur:video && blur,
-                       relayOnly:relayOnly,alert:incomingAlert)
+                       relayOnly:relayOnly,alert:incomingAlert,saveData:video && reduceCallVideo)
     }
 
     // Privacy studio always starts protected. A natural voice requires a
@@ -131,6 +136,7 @@ struct SavedCallMedia: Equatable {
     let blur: Bool
     let relayOnly: Bool
     let alert: ForegroundCallSignal
+    let saveData: Bool
 
     // Both the saved baseline and this call's override must remain permitted.
     // Camera-off answers cannot enable the camera later in the call.

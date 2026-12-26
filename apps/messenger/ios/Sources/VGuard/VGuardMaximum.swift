@@ -87,7 +87,7 @@ struct VGuardMaximum {
     }
 
     static func canDisplay(_ text: String) -> Bool {
-        !text.isEmpty && text.utf8.count <= 4_096
+        !text.isEmpty && text.utf8.count <= 4_096 && !StudioCourier.recognizes(text)
     }
 
     static func mayEnable(scope: VGuardScope?, expected: VGuardScope?, pin: Bool,

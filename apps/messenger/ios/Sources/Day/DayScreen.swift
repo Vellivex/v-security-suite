@@ -25,8 +25,10 @@ final class DayLibrary: ObservableObject {
         do {
             guard ready, owner != nil, owner == model.voiceAccount, !model.maximumRequested else { throw DayProblem.stale }
             var latest = try DayArchive.decode(model.readDay())
+            let before = latest
             try action(&latest)
             try model.writeDay(latest.encode())
+            LifeReminderCenter.cancel(LifeAlarm.revoked(before,latest))
             book = latest
             notice = nil
             return true
@@ -115,7 +117,7 @@ struct DayEditor: View {
                             }
                         }
                         TextField("Notes", text: $entry.note, axis: .vertical).lineLimit(3...12)
-                    } footer: { Text("Repeated dates appear in the private calendar. Only the original date is included in a shared plan. There are no system notifications.") }
+                    } footer: { Text("Repeated dates appear in the private calendar. Only the original date is included in a shared plan. Optional local reminders are available in Today.") }
                 }
                 if !cleaned.valid && (entry.category != .memory || entry.photo != nil) {
                     Text("Use a title and item names up to 100 characters, names of people up to 40, and notes up to 2,400.")
@@ -148,6 +150,8 @@ struct DayOrganizer: View {
     @State private var removing: DayEntry?
     @State private var playing: DayActivity?
     @State private var practiceKey = DayRules.key()
+    @State private var tournament = false
+    @State private var reminders = false
 
     private var kinds: [DayCategory] {
         guard let section, !section.kinds.isEmpty else { return DayCategory.allCases }
@@ -174,6 +178,9 @@ struct DayOrganizer: View {
         Group {
             List {
                 if let notice = library.notice { Text(notice) }
+                if library.ready && (section == .today || section == nil) {
+                    Button("Local reminders",systemImage:"bell") { reminders = true }
+                }
                 if library.ready && section == .today {
                     Section {
                         DatePicker("Calendar",selection:$date,displayedComponents:.date).datePickerStyle(.graphical)
@@ -201,6 +208,7 @@ struct DayOrganizer: View {
                             library.change(model) { $0.hideGames = enabled }
                         }))
                         if !library.book.hideGames {
+                            Button("Pass and play · 2 to 8 players",systemImage:"trophy") { tournament = true }
                             ForEach(DayActivity.allCases.filter(\.game)) { kind in
                                 Button { practiceKey = DayRules.key(); playing = kind } label: {
                                     HStack {
@@ -212,7 +220,7 @@ struct DayOrganizer: View {
                                     }
                                 }
                             }
-                            Text("Practise solo or play Four in a row together on this phone. Chat challenges are separate.")
+                            Text("Practise solo or take turns on this iPhone. Open a verified chat to send a challenge.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
@@ -232,9 +240,11 @@ struct DayOrganizer: View {
             .sheet(item: $editing) { old in
                 DayEditor(item: old) { item in library.change(model) { try $0.update(item, replacing: old) } }
             }
+            .sheet(isPresented:$reminders) { LifeAlarmView(model:model,library:library) }
+            .sheet(isPresented:$tournament) { DayTournamentView() }
             .sheet(item: $playing) { kind in
                 DayGameView(kind: kind, key: practiceKey, moves: "", solo: true) { score in
-                    if let points = Int(score), kind != .stars && kind != .draw {
+                    if let points = kind.points(score,course:practiceKey), kind != .draw {
                         library.change(model) { $0.best[kind.rawValue] = max(points, $0.best[kind.rawValue] ?? 0) }
                     }
                 }

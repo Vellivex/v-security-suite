@@ -24,6 +24,15 @@ struct StudioOutput: Sendable {
         durationMillis = nil
     }
 
+    init(vault: VVaultPackage) throws {
+        guard vault.fitsChat else { throw VxFailure.size }
+        requiresHardened = true
+        data = Data(vault.text.utf8)
+        filename = "message.vvault.json"
+        mimeType = "text/plain"
+        durationMillis = nil
+    }
+
     init(transfer: VCipherTransfer) {
         requiresHardened = true
         data = Data(transfer.text.utf8)

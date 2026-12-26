@@ -17,7 +17,7 @@ private struct DaySource: Equatable, Identifiable {
         let timeline = VxDirectItem.timeline(chat.receipts,now:model.clock)
         let answered = Set(timeline.filter { $0.row.own }.compactMap(\.replyTo))
         return timeline.reversed().compactMap { item in
-            guard let text = item.text,
+            guard let text = item.text, !StudioCourier.recognizes(text),
                   DaySuggestion.eligible(text,allowed:item.row.canRespond,concealed:false) else { return nil }
             return DaySource(id:item.id,revision:item.lastEdit,account:account,text:text,fromMe:item.row.own,
                              unanswered:!item.row.own && text.contains("?") && !answered.contains(item.id))

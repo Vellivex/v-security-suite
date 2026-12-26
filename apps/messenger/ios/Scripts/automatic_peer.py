@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 ANDROID = HERE.parents[1] / "android/app/src/main/java/com/vellivex/messenger"
 FULL = ["MessengerAutomatic", "MessengerProtected", "MessengerSealedMailbox",
         "MatrixUserId", "MessengerPacketPrivacy", "MessengerProtectedMedia",
-        "MessengerPrivateRoster", "MessengerRosterKeys"]
+        "MessengerPrivateRoster", "MessengerRosterKeys", "MessengerCallLinks"]
 DRIVERS = [HERE / "Interop/AutomaticPeer.kt", HERE / "Interop/RosterPeer.kt"]
 MAIN = "com.vellivex.messenger.AutomaticPeerKt"
 PINS = {
@@ -54,7 +54,19 @@ import javax.crypto.spec.SecretKeySpec
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal class MessengerRoom(val peerId: String?)
+// Only direct rooms with synthetic membership are used for links.
+internal enum class MessengerMembership { Joined }
+internal class FixtureMember(val userId:String, val membershipEvent:String?, val membership:MessengerMembership, val verified:Boolean)
+internal class MessengerRoom(val peerId: String?,val id:String="") {
+    val membership = MessengerMembership.Joined
+    val encrypted = true
+    val peerVerified = true
+    val contactKeyChanged = false
+    val selfNotes = false
+    val isGroup = false
+    val canReadHistory = false
+    val members = emptyList<FixtureMember>()
+}
 internal class MessengerProtectedStore {
     fun readRoster(owner: String): ByteArray? = error("Memory fixture only")
     fun saveRoster(owner: String, data: ByteArray) { error("Memory fixture only") }

@@ -61,8 +61,11 @@ struct DayChatView: View {
                 } else {
                     NavigationLink("Find & follow up") { DayFollowUpView(model:model,pair:initial) }
                 }
-                ForEach(DaySharedPlan.collect(events)) { item in plan(item.post) }
-                ForEach(DayRound.collect(events)) { item in
+                let snapshot = events
+                let rounds = DayRound.collect(snapshot)
+                if !library.book.hideGames { trophies(rounds) }
+                ForEach(DaySharedPlan.collect(snapshot)) { item in plan(item.post) }
+                ForEach(rounds) { item in
                     if !item.root.kind.game || !library.book.hideGames { round(item) }
                 }
             }
@@ -80,7 +83,8 @@ struct DayChatView: View {
             }
         }) { play in
             DayGameView(kind: play.kind, key: play.day == "-" ? play.key : "daily-" + play.day, moves: play.moves, solo: false) { result in
-                let post = DayPost(kind: play.kind, key: play.key, reply: play.reply, value: result, day:play.day)
+                let post = DayPost(kind: play.kind, key: play.key, reply: play.reply, value:result, day:play.day,
+                                   special:play.moves == "reveal" ? .reveal : nil)
                 finished = post
                 challenge = nil
             }
@@ -89,7 +93,12 @@ struct DayChatView: View {
             NavigationStack {
                 List {
                     Section("Encrypted direct chat") { Text(verbatim: item.pair.peer) }
-                    Section("Exactly what will be sent") { ProtectedMessageText(text:item.text,maximum:model.maximumRequested) }
+                    Section("Exactly what will be sent") {
+                        if !hold, let post = DayPost.parse(item.text), post.kind == .sketch, let cells = DayTable.cells(post.value) {
+                            DaySketch(tiles:cells).frame(maxWidth:220)
+                        }
+                        ProtectedMessageText(text:item.text,maximum:model.maximumRequested)
+                    }
                     Button("Send to this chat", systemImage: "paperplane.fill") { send(item) }.disabled(!usable || model.busy)
                     Button("Cancel", role: .cancel) { review = nil }
                 }
@@ -133,7 +142,7 @@ struct DayChatView: View {
                     }
                 }.disabled(!usable)
             }
-        } footer: { Text("Supports Android lists, invitations and 18 games. Scores are reported by each player. Only loaded messages count.") }
+        } footer: { Text("Supports Android lists, invitations and 24 games. Scores are reported by each player. Only loaded messages count.") }
     }
 
     private func plan(_ post: DayPlanPost) -> some View {
@@ -157,9 +166,25 @@ struct DayChatView: View {
         }
     }
 
+    @ViewBuilder private func trophies(_ rounds: [DayRound]) -> some View {
+        let results = rounds.compactMap(\.result)
+        if !results.isEmpty {
+            DisclosureGroup("Trophies") {
+                LabeledContent("Your wins",value:String(results.filter { $0 == .won }.count))
+                LabeledContent("Contact wins",value:String(results.filter { $0 == .lost }.count))
+                LabeledContent("Draws",value:String(results.filter { $0 == .drawn }.count))
+                Text("Counts completed boards and scores visible in this chat.").font(.caption)
+            }
+        }
+    }
+
     private func round(_ item: DayRound) -> some View {
         Section(item.root.label) {
-            if item.root.kind == .stars {
+            if item.root.kind.table {
+                DayTableRound(round:item,play:{ beginTurn(item) },vote:{ drawing in
+                    prepare(DayPost(kind:.sketch,key:item.root.key,reply:true,value:drawing,special:.vote).text)
+                }).disabled(!usable)
+            } else if item.root.kind == .stars {
                 Text(item.board.winner.map { $0 == 1 ? "Sky wins" : "Coral wins" } ??
                      (item.board.over ? "Draw" : item.myMove ? "Your move" : "Waiting for their move"))
                 if item.myMove { play(item) }
@@ -177,6 +202,9 @@ struct DayChatView: View {
                     }
                 }
             }
+            if item.root.kind.scored, let result = item.result {
+                Label(result == .drawn ? "Draw" : result == .won ? "You won" : "Contact won",systemImage:"trophy")
+            }
             if item.root.kind.game { Button("Rematch") { newGame(item.root.kind) }.disabled(!usable) }
         }
     }
@@ -189,10 +217,18 @@ struct DayChatView: View {
         challenge = DayChallenge(kind: kind, key: DayRules.key(), reply: false, moves: "")
     }
 
+    private func beginTurn(_ item: DayRound) {
+        let moves: String
+        switch item.root.kind {
+        case .chess,.escape: moves = item.history
+        case .friends: moves = item.own ? "reveal" : "predict"
+        default: moves = item.board.moves
+        }
+        challenge = DayChallenge(kind:item.root.kind,key:item.root.key,reply:true,moves:moves,day:item.root.day)
+    }
+
     private func play(_ item: DayRound) -> some View {
-        Button("Play your turn") {
-            challenge = DayChallenge(kind: item.root.kind, key: item.root.key, reply: true, moves: item.board.moves,day:item.root.day)
-        }.disabled(!usable)
+        Button("Play your turn") { beginTurn(item) }.disabled(!usable)
     }
 
     private func prepare(_ text: String) {

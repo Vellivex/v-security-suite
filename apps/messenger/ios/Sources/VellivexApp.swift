@@ -105,6 +105,8 @@ extension View {
                         Inbox(model:model,matrix:matrix,protection:protection)
                             .tag(0).tabItem { Label("Chats",systemImage:"bubble.left.and.bubble.right") }
                         if !model.maximumRequested {
+                            CallsScreen(model:model,matrix:matrix,calls:calls,protection:protection,returnToChat:{ tab = 0 })
+                                .tag(4).tabItem { Label("Calls",systemImage:"phone") }
                             DayScreen(model:model, inbox: { tab = 0 })
                                 .tag(1).tabItem { Label("My day",systemImage:"checklist") }
                         }
@@ -158,6 +160,16 @@ extension View {
         .task(id: model.maximumScope(protection)) {
             await model.watchMaximum(model.maximumScope(protection), protection: protection)
         }
+        .onChange(of:model.maximumRequested) { _,restricted in
+            if restricted {
+                calls.rememberCalls(false)
+                if tab == 4 || tab == 1 { tab = 0 }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)) { _ in
+            calls.rememberCalls(false)
+        }
+        .onChange(of:protection.isUnlocked) { _,open in if !open { calls.rememberCalls(false) } }
         .onChange(of:model.clock) { _,now in
             if let item = model.pendingCall,
                item.expires <= now || item.roomID == model.selected?.id || calls.visible || model.lockedOut {

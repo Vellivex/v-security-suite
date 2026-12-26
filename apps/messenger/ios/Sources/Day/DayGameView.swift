@@ -24,7 +24,9 @@ struct DayGameView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(kind.instructions).font(.headline)
                     if kind == .stars { lanes }
-                    else if kind.arcadeName != nil {
+                    else if kind.table {
+                        DayPartyView(kind:kind,key:key,moves:moves,solo:solo) { value in finish(value); dismiss() }
+                    } else if kind.arcadeName != nil {
                         DayArcadeView(kind:kind,key:key,solo:solo) { result in finish(result); dismiss() }
                     } else { action }
                 }.padding()

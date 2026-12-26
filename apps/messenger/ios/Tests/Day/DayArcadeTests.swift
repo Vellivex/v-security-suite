@@ -6,11 +6,21 @@ import XCTest
 final class DayArcadeTests: XCTestCase {
     private let key = "cd5e007341c35ab9"
 
-    func testAllEighteenGameHeadersRoundTripAndRejectTamperedDescriptions() {
+    func testAllTwentyFourGameHeadersRoundTripAndRejectTamperedDescriptions() {
         let games = DayActivity.allCases.filter(\.game)
-        XCTAssertEqual(games.count,18)
+        XCTAssertEqual(games.count,24)
         for game in games {
-            let value = game == .stars ? "6" : game == .draw ? "30" : game == .cup ? "905.500.600" : "405"
+            let value: String
+            switch game {
+            case .stars: value = "6"
+            case .draw: value = "30"
+            case .cup: value = "905.500.600"
+            case .chess: value = "e2e4"
+            case .sketch: value = DayTable.sketch([0,3,21,255])
+            case .either,.dare,.escape: value = "1"
+            case .friends: value = "?"
+            default: value = "405"
+            }
             let post = DayPost(kind:game,key:key,reply:false,value:value)
             XCTAssertEqual(DayPost.parse(post.text),post)
             if game.arcadeName != nil {

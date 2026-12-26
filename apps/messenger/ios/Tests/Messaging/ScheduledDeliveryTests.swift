@@ -141,6 +141,27 @@ final class ScheduledDeliveryTests: XCTestCase {
         XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:session,now:now))
     }
 
+    func testSeparateTextReservationCannotUseLongerRecipientTimer() throws {
+        let session = try account()
+        let link = VxMatrixPair(roomID:room,owner:owner,peer:peer,ownerKey:vxDigest("first"),peerKey:vxDigest("second"))
+        for timer: Int64 in [0,300_000,37_000] {
+            var source = try chat().0
+            try source.recordComparison(for:source.pair)
+            let target = try VxScheduleTarget.capture(source,account:session,link:link,reference:nil)
+            let now = vxNow(), sample = "Synthetic separate copy"
+            var schedule = VxTextSchedule(session:session.id,owner:owner)
+            let draft = try schedule.save(text:sample,when:now-1_000,matching:target,otherScreens:true,
+                                          copyLimit:37_000,now:now-2_000)
+            try source.queue(VxConversation.text(sample,timer:timer),checkpoint:note,requiresHardened:false)
+            let mail = try XCTUnwrap(source.box.pending())
+            if timer == draft.duration {
+                XCTAssertNoThrow(try source.reservedScheduleState(mail,expected:draft,now:vxNow()))
+            } else {
+                XCTAssertThrowsError(try source.reservedScheduleState(mail,expected:draft,now:vxNow()))
+            }
+        }
+    }
+
     func testScheduleUsesOnlyEncryptedAccountStorage() throws {
         let store = VxStore(service:"com.vellivex.iphone.xctest."+UUID().uuidString)
         let account = try account()

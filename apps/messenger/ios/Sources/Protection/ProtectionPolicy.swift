@@ -54,6 +54,13 @@ enum ProtectionChange: Equatable, Identifiable {
     var replacesAccount: Bool { self == .differentAccount || self == .sameEmail }
 }
 
+enum ProtectionEmailCode {
+    static let length = 8
+    static func valid(_ value: String) -> Bool {
+        value.utf8.count == length && value.utf8.allSatisfy { (48...57).contains($0) }
+    }
+}
+
 enum ProtectionMatch { case normal, emergency, decoy, rejected }
 
 /// Version 1 stores only salted derivations and device preferences in one Keychain item.

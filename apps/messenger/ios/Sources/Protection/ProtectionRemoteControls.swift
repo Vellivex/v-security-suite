@@ -114,11 +114,22 @@ private struct ProtectionRemoteEditor: View {
                         Button("Send verification code") { Task { await request() } }
                             .buttonStyle(.borderedProminent).disabled(email.isEmpty)
                     case .code:
-                        SecureField("8-digit email code", text: $code)
-                            .textContentType(.oneTimeCode).keyboardType(.numberPad)
-                            .textFieldStyle(.roundedBorder).privacySensitive()
-                        Button("Continue") { step = .pin }.buttonStyle(.borderedProminent)
-                            .disabled(code.utf8.count != 8 || !code.utf8.allSatisfy { (48...57).contains($0) })
+                        if protection.shuffledPINEnabled {
+                            ProtectionPINEntry(title: "Email code", action: "Continue", shuffled: true,
+                                blockedUntil: 0, busy: protection.busy, note: nil,
+                                requiredCount: ProtectionEmailCode.length) { value in
+                                    guard ProtectionEmailCode.valid(value) else { return }
+                                    code = value
+                                    step = .pin
+                                }
+                                .id("verification-code")
+                        } else {
+                            SecureField("8-digit email code", text: $code)
+                                .textContentType(.oneTimeCode).keyboardType(.numberPad)
+                                .textFieldStyle(.roundedBorder).privacySensitive()
+                            Button("Continue") { step = .pin }.buttonStyle(.borderedProminent)
+                                .disabled(!ProtectionEmailCode.valid(code))
+                        }
                         Button("Request a new code") { code = ""; step = .email }
                     case .pin:
                         ProtectionPINEntry(title: "Enter your normal PIN", action: "Review",

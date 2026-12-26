@@ -144,6 +144,7 @@ extension VxMessenger {
     @State private var viewing: VxRosterMessage?
     @State private var people = false
     @State private var timer: Int64 = 86_400_000
+    @State private var customTimer = false
     @State private var media: GroupPicker?
     @State private var pending: StudioOutput?
     @State private var searching = false
@@ -194,7 +195,7 @@ extension VxMessenger {
             pending = nil; reply = nil; viewing = nil; typed = ""; media = nil
             model.conference.stop()
         }
-        .onChange(of:holdToRead) { _,_ in query = ""; searching = false }
+        .onChange(of:holdToRead) { _,_ in query = ""; searching = false; reply = nil }
         .onChange(of:model.clock) { _,now in
             if let reply, reply.expires <= now { self.reply = nil }
             if let viewing, viewing.expires <= now { self.viewing = nil }
@@ -203,6 +204,7 @@ extension VxMessenger {
         .sheet(isPresented:$people) {
             NavigationStack { PrivateGroupPeople(model:model,id:id,closed:{ people = false; dismiss() }) }
         }
+        .sheet(isPresented:$customTimer) { VxRosterTimerView(timer:$timer) }
         .sheet(item:$media) { choice in
             NavigationStack {
                 Group {
@@ -277,8 +279,12 @@ extension VxMessenger {
         VStack(alignment:.leading,spacing:5) {
             Text(row.sender == owner ? "You" : row.sender).font(.caption.bold()).foregroundStyle(Brand.ice)
             if let quote = row.quote {
-                if let original = group.messages.first(where:{ $0.id == quote }) {
+                if let original = group.messages.first(where:{ $0.id == quote && $0.expires > model.clock }) {
                     Label("Reply to " + original.sender,systemImage:"arrowshape.turn.up.left").font(.caption)
+                    if !holdToRead && !model.maximumRequested {
+                        ProtectedMessageText(text:original.text ?? "Attachment")
+                            .lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                    }
                 } else { Text("Earlier message unavailable").font(.caption) }
             }
             if let text = row.text { ProtectedMessageText(text: text, maximum: model.maximumRequested) }
@@ -287,7 +293,14 @@ extension VxMessenger {
             } else if StudioAttachment.recognizes(row.content) {
                 Button("Open encrypted media",systemImage:"play.circle") { viewing = row }
             }
-            if !holdToRead && !row.reactions.isEmpty { Text(row.reactions.values.sorted().joined(separator:" ")) }
+            if !holdToRead && !row.reactions.isEmpty {
+                Menu {
+                    ForEach(row.reactions.keys.sorted(),id:\.self) { actor in
+                        Text(verbatim:(row.reactions[actor] ?? "") + "  " + (actor == owner ? "You" : actor))
+                    }
+                } label: { Text(row.reactions.values.sorted().joined(separator:" ")) }
+                .accessibilityLabel("View reactions")
+            }
             HStack(spacing:5) {
                 Text(Date(timeIntervalSince1970:Double(row.at)/1000),style:.time)
                 if row.uncertain { Text("Delivery unconfirmed") }
@@ -298,7 +311,7 @@ extension VxMessenger {
         .contextMenu {
             if !holdToRead && row.canRespond && group.canPost(owner) {
                 Button("Reply",systemImage:"arrowshape.turn.up.left") { pending = nil; reply = row }
-                ForEach(["👍","❤️","😂","👏"],id:\.self) { icon in
+                ForEach(VxRosterCompose.reactions,id:\.self) { icon in
                     Button(row.reactions[owner] == icon ? "Remove \(icon)" : icon) {
                         let choice = row.reactions[owner] == icon ? "" : icon
                         Task { await model.perform {
@@ -325,18 +338,38 @@ extension VxMessenger {
             if let pending {
                 Button("Reviewed " + pending.filename + "   ×") { self.pending = nil }.font(.caption)
             }
+            let mentions = VxRosterCompose.suggestions(typed,members:group.members,owner:owner)
+            if pending == nil && !mentions.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack {
+                        ForEach(mentions,id:\.self) { peer in
+                            Button(peer) {
+                                guard let current = model.group(id), current.revision == group.revision,
+                                      let updated = VxRosterCompose.insert(peer,into:typed,members:current.members,owner:owner)
+                                else { return }
+                                typed = updated
+                            }.buttonStyle(.bordered).font(.footnote)
+                        }
+                    }
+                }
+            }
             HStack {
                 Menu {
                     Button("Photo, voice, video or document") { media = .standard }
                     if model.entitlementCurrent { Button("Privacy studio") { media = .studio } }
                     Picker("Disappear after",selection:$timer) {
+                        Text("5 seconds").tag(Int64(5_000))
                         Text("30 seconds").tag(Int64(30_000))
                         Text("5 minutes").tag(Int64(300_000))
                         Text("1 hour").tag(Int64(3_600_000))
                         Text("1 day").tag(Int64(86_400_000))
                         Text("7 days").tag(Int64(604_800_000))
                         Text("28 days").tag(VxRosterBook.lifetime)
+                        if ![5_000,30_000,300_000,3_600_000,86_400_000,604_800_000,VxRosterBook.lifetime].contains(timer) {
+                            Text(VxRosterCompose.label(timer)).tag(timer)
+                        }
                     }
+                    Button("Custom timer",systemImage:"timer") { customTimer = true }
                 } label: { Image(systemName:"plus.circle.fill").font(.title2) }
                 if pending == nil {
                     ProtectedTextComposer(text:$typed,protection:protection,hardened:model.hardened,prompt:"Message")
@@ -346,8 +379,7 @@ extension VxMessenger {
                 }.accessibilityLabel("Send to group")
                     .disabled(model.busy || (pending == nil && typed.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
             }.disabled(model.busy)
-            Text("Disappears after " + (timer < 60_000 ? "30 seconds" : timer < 3_600_000 ? "5 minutes" :
-                timer < 86_400_000 ? "1 hour" : timer == 86_400_000 ? "1 day" : timer == 604_800_000 ? "7 days" : "28 days"))
+            Text("Disappears after " + VxRosterCompose.label(timer))
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(.horizontal)
     }

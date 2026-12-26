@@ -54,7 +54,7 @@ extension VxConversation {
               let row = pendingLine, row.own, row.id == mail.eventID, row.at == mail.at,
               row.expires == mail.expires, mail.validUntil > now, box.pending(now:now) == mail,
               row.at >= expected.when else { throw VxFailure.changed }
-        let duration = expected.target.duration
+        let duration = expected.duration
         let clear = try vxObject(row.body)
         if duration == 0 {
             guard row.expires == .max, clear.count == 2, clear["msgtype"] as? String == "m.text",

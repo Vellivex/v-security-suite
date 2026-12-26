@@ -60,7 +60,7 @@ struct VxConversation: Codable {
     static let timerFallback = "Disappearing message · open in an updated Vellivex Messenger"
 
     static func text(_ value: String, timer: Int64) throws -> Data {
-        if timer == 0 && value.utf8.count > 4096 { return try VCipherTransfer.chatContent(value) }
+        if timer == 0 && value.utf8.count > 4096 { return try StudioCourier.chatContent(value) }
         guard !value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty, value.utf8.count <= 4096 else { throw VxFailure.size }
         if timer == 0 { return try vxData(["msgtype":"m.text","body":value]) }
         guard VxSealedRoute.validTimer(timer) else { throw VxFailure.unsupported }
@@ -98,7 +98,7 @@ struct VxConversation: Codable {
         guard verified, let line = pendingLine else { throw VxFailure.waiting }
         // Prior builds allowed only Hardened attachments. Preserve that restriction.
         let restricted = pendingHardened ?? (StudioAttachment.recognizes(line.body)
-            || (line.text.flatMap { try? VCipherTransfer.chatContent($0) } != nil))
+            || (line.text.map(StudioCourier.recognizes) == true))
         guard !restricted || entitled else { throw VxFailure.receipt }
     }
     func pendingExpired(_ now: Int64) -> Bool {
