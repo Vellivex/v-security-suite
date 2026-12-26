@@ -169,7 +169,7 @@ async function peer(socket) {
         socket.write(JSON.stringify(state)+'\n');
       } else if (started && message.op==='finish') {
         socket.phase='finish';
-        await page.evaluate(()=>{window.callStop();window.vxDisposeSample();});
+        assert.equal(await page.evaluate(async()=>{window.callStop();return await window.vxDisposeSample();}),true);
         socket.end('{"ok":true}\n');
         console.log('PASS paired call test');
         break;
@@ -293,11 +293,10 @@ async function checkMedia() {
         const element=document.getElementById('preview');
         return info.preview==='camera' && element.videoWidth>0 && element.currentTime>0;
       },camera,{timeout:15_000});
-      assert.ok(await call.evaluate(()=>{
+      assert.ok(await call.evaluate(async()=>{
         const local = !info.signals.length && window.vxLocalOnly();
         window.vxClose();
-        window.vxDisposeSample();
-        return local;
+        return await window.vxDisposeSample() && local;
       }));
       await call.context().close();
     }
@@ -367,7 +366,7 @@ async function checkMedia() {
         assert.equal(stable,3,'No bidirectional audio/video before timeout');
         if (receiveOnly) assert.ok(challenged);
         await invoke({op:'finish'});
-        await call.evaluate(()=>{window.vxClose();window.vxDisposeSample();});
+        assert.equal(await call.evaluate(async()=>{window.vxClose();return await window.vxDisposeSample();}),true);
       } finally { swift.close(); client.destroy(); await call.context().close(); }
     }
     console.log('PASS Chromium ScriptTransform and Android streams with Swift and Kotlin encrypted signalling, both roles for voice and protected video');

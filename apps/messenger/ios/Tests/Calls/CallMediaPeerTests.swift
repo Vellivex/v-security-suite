@@ -161,13 +161,27 @@ final class CallMediaPeerTests: XCTestCase {
         }
       };
       async function resume(ctx) {
-        let timer;
+        // WebKit may resolve resume before its audio service reports a
+        // running graph. Never create tracks on a suspended context.
+        let timer, changed;
+        const running = new Promise((resolve,reject)=>{
+          changed = () => {
+            if (ctx.state==='running') resolve();
+            if (ctx.state==='closed') reject(new DOMException('','InvalidStateError'));
+          };
+          ctx.addEventListener('statechange',changed);
+          changed();
+        });
         try {
-          await Promise.race([ctx.resume(),new Promise((_,reject)=>{
-            timer=setTimeout(()=>reject(new DOMException('','TimeoutError')),5000);
-          })]);
+          const limit = new Promise((_,reject)=>{
+            timer=setTimeout(()=>reject(new DOMException('','TimeoutError')),8000);
+          });
+          await Promise.race([Promise.all([ctx.resume(),running]),limit]);
           if (ctx.state!=='running') throw new DOMException('','InvalidStateError');
-        } finally { clearTimeout(timer); }
+        } finally {
+          clearTimeout(timer);
+          ctx.removeEventListener('statechange',changed);
+        }
       }
       async function capture(request) {
         stage='stream';
@@ -241,10 +255,13 @@ final class CallMediaPeerTests: XCTestCase {
           frames:video && screen.videoWidth>0 && screen.currentTime>0 ? (video.framesDecoded||0) : 0
         };
       };
-      window.vxDisposeSample = () => {
+      window.vxDisposeSample = async () => {
         timers.forEach(clearInterval);
         tracks.forEach(t=>t.stop());
-        contexts.forEach(c=>c.close());
+        nodes.forEach(node=>node.disconnect());
+        await Promise.all(contexts.map(ctx=>ctx.state==='closed'?undefined:ctx.close()));
+        return contexts.every(ctx=>ctx.state==='closed') &&
+          tracks.every(t=>t.readyState==='ended') && (!peer || peer.signalingState==='closed');
       };
       // Start a silent Web Audio graph during the browser evaluation. Do not
       // rely on user activation surviving IPC, invitation and worker setup.
@@ -359,9 +376,14 @@ final class CallMediaPeerTests: XCTestCase {
         }
         browser.view.frame = window.bounds
         window.addSubview(browser.view)
-        defer {
-            browser.view.evaluateJavaScript("window.vxDisposeSample?.()", completionHandler: nil)
-            browser.stop()
+        // Await teardown on every exit before the next XCTest opens a new
+        // WebKit audio context. A detached view may suspend unfinished work.
+        addTeardownBlock { @MainActor in
+            defer { browser.stop() }
+            let stopped = try await browser.view.callAsyncJavaScript(
+                "window.vxClose?.(); return window.vxDisposeSample ? await window.vxDisposeSample() : true",
+                arguments:[:], in:nil, contentWorld:.page)
+            XCTAssertEqual(stopped as? Bool,true,"Generated tracks or audio context outlived the call")
         }
         do {
             try await browser.waitUntilReady(preview: false)

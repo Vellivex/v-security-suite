@@ -64,7 +64,12 @@ enum CallPage {
         try replace("[source],", "{type:'text/javascript", with: #"""
         [source + '\nif (typeof self.onrtctransform !== "function") throw Error();\n'],
         """#)
-        try replace("new WeakSet()", ";", with: "new WeakMap()")
+        // Retain the WebKit sender/receiver wrappers and their exact transforms
+        // through the remote answer, including a GC between attachments.
+        // Only the active call owns these objects. Release them with the worker.
+        try replace("new WeakSet()", ";", with: "new Map()")
+        try replace("worker?.terminate();", "URL.revokeObjectURL(url);",
+                    with: "worker?.terminate(); endpoints.clear(); ")
         try replace("function endpoint(", "function attach(pc)", with: """
         function endpoint(rtp, kind, video) {
           if (endpoints.has(rtp)) {
