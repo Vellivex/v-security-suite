@@ -216,13 +216,14 @@ def self_test(command):
             transfer(one, other)
             check(step(other, "roster", action="view", id=group)["messages"][-1]["body"] == "Private fixture",
                   "Group text mismatch")
-        for kind in ("photo", "video", "voice"):
-            sample = base64.b64encode(bytes(range(251))).decode("ascii")
+        for kind in ("photo", "video", "voice", "document", "pdf"):
+            fixture = b"Plain text fixture" if kind == "document" else bytes(range(251))
+            sample = base64.b64encode(fixture).decode("ascii")
             sealed = step(a, "mediaSeal", kind=kind, bytes=sample)
             check(sealed["bytes"] != sample, "Clear upload")
             opened = step(b, "mediaOpen", packet=sealed["packet"], bytes=sealed["bytes"])
             check(opened["bytes"] == sample, "Media mismatch")
-            if kind != "voice":
+            if kind in ("photo", "video"):
                 once = step(a, "mediaSeal", kind=kind, bytes=sample, once="yes")
                 check(once["bytes"] != sample, "Clear view-once upload")
                 view = step(b, "mediaOpen", packet=once["packet"], bytes=once["bytes"], once="yes")

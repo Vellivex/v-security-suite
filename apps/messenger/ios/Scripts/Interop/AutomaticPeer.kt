@@ -46,6 +46,7 @@ private class AndroidPeer {
             val size = data.size.toLong()
             val meta = when (input.getString("kind")) {
                 "photo" -> attachmentMetadata("photo.jpg","image/jpeg",size,false,null)
+                "pdf" -> attachmentMetadata("document.pdf","application/pdf",size,false,null)
                 "document" -> attachmentMetadata("document.txt","text/plain",size,false,null)
                 "voice" -> attachmentMetadata("voice.m4a","audio/mp4",size,true,1000)
                 "video" -> attachmentMetadata("video.mp4","video/mp4",size,false,null)

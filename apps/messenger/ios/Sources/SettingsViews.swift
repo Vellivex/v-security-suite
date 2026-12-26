@@ -146,7 +146,7 @@ import SwiftUI
                         Text("Finish pending account changes and turn off the emergency PIN before signing out.").font(.footnote)
                     }
                 } footer: {
-                    Text("Vellivex Messenger · iPhone test build 24\nThis version is for disposable test accounts.")
+                    Text("Vellivex Messenger · iPhone test build 25\nThis version is for disposable test accounts.")
                 }
             }
             .scrollContentBackground(.hidden).background(VxBackdrop())

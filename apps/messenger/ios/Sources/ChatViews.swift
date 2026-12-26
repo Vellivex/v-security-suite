@@ -594,6 +594,44 @@ private enum ComposerTool: String, Identifiable {
         .onDisappear { search = ""; searching = false }
     }
 
+    private var courierHandler: ((StudioOutput) -> Void)? {
+        guard timer == 0 else { return nil }
+        return { output in self.use(output) }
+    }
+
+    @ToolbarContentBuilder private var toolDone: some ToolbarContent {
+        ToolbarItem(placement:.cancellationAction) {
+            Button("Done") { tool = nil }
+        }
+    }
+
+    @ViewBuilder private func toolContent(_ item: ComposerTool) -> some View {
+        switch item {
+        case .location:
+            VxLocationComposer(model:model,protection:protection,room:room.id,close:{ tool = nil })
+        case .scheduled:
+            ScheduledTextsView(model:model,protection:protection,room:room,initial:draft) { old in
+                if let old { accepted(old,revision:draftRevision) }
+                tool = nil
+            }
+        case .standardMedia:
+            if !model.maximumRequested && model.calls.stage == .idle { StandardMediaView(onUse:use) }
+        case .studio:
+            if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
+        case .cipher:
+            if !model.maximumRequested && model.hardened { VCipherView(initialPackage:initialCipher,onUse:use) }
+        case .vault, .relay:
+            if !model.maximumRequested && model.entitlementCurrent && model.calls.stage == .idle,
+               model.chat?.verified == true, model.chat?.pair.room == room.id {
+                VVaultView(model:model,protection:protection,relay:item == .relay,
+                           initialPackage:initialVault,onUse:courierHandler)
+            }
+        case .compare:
+            if let pair = model.link { CompareContact(model:model,pair:pair,close:{ tool = nil }) }
+            else { Text("Waiting for the encrypted room.") }
+        }
+    }
+
     private var chatPanels: some View {
         chatContent
         .sheet(isPresented:$wallpaperEditor) {
@@ -617,32 +655,7 @@ private enum ComposerTool: String, Identifiable {
         }
         .sheet(item:$tool) { item in
             NavigationStack {
-                Group {
-                    switch item {
-                    case .location:
-                        VxLocationComposer(model:model,protection:protection,room:room.id,close:{ tool = nil })
-                    case .scheduled:
-                        ScheduledTextsView(model:model,protection:protection,room:room,initial:draft) { old in
-                            if let old { accepted(old,revision:draftRevision) }
-                            tool = nil
-                        }
-                    case .standardMedia:
-                        if !model.maximumRequested && model.calls.stage == .idle { StandardMediaView(onUse:use) }
-                    case .studio:
-                        if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
-                    case .cipher:
-                        if !model.maximumRequested && model.hardened { VCipherView(initialPackage:initialCipher,onUse:use) }
-                    case .vault, .relay:
-                        if !model.maximumRequested && model.entitlementCurrent && model.calls.stage == .idle,
-                           model.chat?.verified == true, model.chat?.pair.room == room.id {
-                            VVaultView(model:model,protection:protection,relay:item == .relay,
-                                       initialPackage:initialVault,onUse:timer == 0 ? use : nil)
-                        }
-                    case .compare:
-                        if let pair = model.link { CompareContact(model:model,pair:pair,close:{ tool = nil }) }
-                        else { Text("Waiting for the encrypted room.") }
-                    }
-                }.toolbar { ToolbarItem(placement:.cancellationAction) { Button("Done") { tool = nil } } }
+                toolContent(item).toolbar { toolDone }
             }
         }
         .sheet(item:$viewing) { row in

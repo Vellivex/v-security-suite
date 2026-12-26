@@ -198,6 +198,39 @@ final class StudioAttachmentTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAndroidPDFTimerInteroperability() async throws {
+        let writer = UIGraphicsPDFRenderer(bounds:CGRect(x:0,y:0,width:160,height:160))
+        let data = writer.pdfData { output in
+            output.beginPage()
+            output.cgContext.fill(CGRect(x:4,y:4,width:60,height:100))
+        }
+        let input = StudioOutput(document:try StudioDocument(data,type:"application/pdf"))
+        let storage = StudioTestTransport()
+        let original = try await StudioAttachment.upload(input,server:"fixture.test") {
+            try await storage.upload($0, $1, $2, $3)
+        }
+        let bytes = await storage.bytes()
+        let peer = try KotlinPeer()
+        let wire = try StudioTimed.wrap(original,duration:37_000,server:"fixture.test")
+        let result = try peer.call("mediaOpen",[
+            "bytes":bytes.base64EncodedString(),"packet":String(decoding:wire,as:UTF8.self),"duration":"37000"
+        ])
+        XCTAssertEqual(result["bytes"] as? String,data.base64EncodedString())
+        let response = try peer.call("mediaSeal",[
+            "kind":"pdf","bytes":data.base64EncodedString(),"duration":"37000"
+        ])
+        let packet = Data(try vxText(response,"packet").utf8)
+        let sent = vxNow(), deadline = sent + 37_000
+        XCTAssertEqual(try VxSealedRoute.expiry(packet,at:sent,owner:"@bravo:fixture.test"),deadline)
+        let open = try StudioTimed.view(packet,sentAt:sent,expires:deadline,server:"fixture.test",now:sent)
+        let secret = try XCTUnwrap(Data(base64Encoded:try vxText(response,"bytes")))
+        let decoded = try await StudioAttachment.download(open,server:"fixture.test") { _,_,_,_ in secret }
+        XCTAssertEqual(decoded,data)
+        XCTAssertEqual(try StudioDocument(decoded,type:"application/pdf").count,1)
+        XCTAssertThrowsError(try StudioTimed.view(packet,sentAt:sent,expires:deadline,server:"fixture.test",now:deadline))
+    }
+
     func testAndroidAttachmentInteroperability() async throws {
         let input = try await photo()
         let storage = StudioTestTransport()

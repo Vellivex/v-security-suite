@@ -556,6 +556,7 @@ required=(
     testOnlyCiphertextUploadedAndDownloadRejectsCorruptedOrTruncatedBytes
     testBlockedControlsAndForeignReferencesFailBeforeTransport
     testAndroidViewOnceInteroperability
+    testAndroidPDFTimerInteroperability
     testAndroidAttachmentInteroperability
     testCodecOnlyAcceptsUntimedPhotosAndVideos
     testMixedOrMalformedControlsCannotBecomeOrdinaryMedia
@@ -583,6 +584,7 @@ required=(
     testMovingBlurRequiresAFrameAndUsesItsInterpolatedArea
     testChangingManualMaskOrLeavingClearsReview
     testSharedIndexRechecksExpiryAndOmitsClosedAndInvalidFiles
+    testDocumentTimerVersionMustMatchAndroidFileClass
     testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval
     testAndroidForwardedFlagMustBeAnExplicitTrueBoolean
     testInvalidTimerOrFileCannotBecomePermanentMedia

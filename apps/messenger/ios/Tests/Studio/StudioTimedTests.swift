@@ -57,6 +57,28 @@ final class StudioTimedTests: XCTestCase {
         XCTAssertEqual(StudioSharedItem.index(rows,now:at+37_001,server:server).map(\.category),[.photos])
     }
 
+    func testDocumentTimerVersionMustMatchAndroidFileClass() throws {
+        for (mime,name,expected) in [("text/plain","document.txt",3),("application/pdf","document.pdf",4)] {
+            let media = try ordinary("m.file",mime:mime,name:name)
+            let wire = try StudioTimed.wrap(media,duration:37_000,server:server)
+            let body = try vxObject(wire)
+            var fields = try XCTUnwrap(body[timer] as? VXJSON)
+            XCTAssertEqual(try vxInt(fields["version"]),Int64(expected))
+            let end = try VxSealedRoute.expiry(wire,at:at,owner:owner)
+            XCTAssertEqual(end,at+37_000)
+            let opened = try StudioTimed.view(wire,sentAt:at,expires:end,server:server,now:end-1)
+            XCTAssertEqual(try vxText(vxObject(opened),"filename"),name)
+            XCTAssertThrowsError(try StudioTimed.view(wire,sentAt:at,expires:end,server:server,now:end))
+            for variant in 1...5 where variant != expected {
+                fields["version"] = variant
+                let wrong = try packet(fields)
+                XCTAssertTrue(StudioAttachment.recognizes(wrong))
+                XCTAssertThrowsError(try VxSealedRoute.expiry(wrong,at:at,owner:owner))
+                XCTAssertThrowsError(try StudioTimed.view(wrong,sentAt:at,expires:end,server:server,now:at))
+            }
+        }
+    }
+
     func testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval() throws {
         let samples = try [
             ordinary(), ordinary("m.video",mime:"video/mp4",name:"video.mp4"),
