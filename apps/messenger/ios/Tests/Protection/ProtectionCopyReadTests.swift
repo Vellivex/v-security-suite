@@ -86,6 +86,23 @@ final class ProtectionCopyReadTests: XCTestCase {
         XCTAssertNil(ProtectionCopyPolicy.selection(NSRange(location:0,length:1),in:value,expected:"edited"))
     }
 
+    func testEveryUTF16CutOfJoinedEmojiFlagsAccentsAndLineBreaks() {
+        let pieces = ["x", "🧑🏽‍💻", "🇬🇧", "e\u{301}", "\r\n", "1️⃣", "🧑‍🧑‍🧒", "z"]
+        let text = pieces.joined()
+        let offsets = (0...pieces.count).map { pieces.prefix($0).joined().utf16.count }
+        for a in 0..<text.utf16.count {
+            for b in (a+1)...text.utf16.count {
+                let result = ProtectionCopyPolicy.selection(
+                    NSRange(location:a,length:b-a),in:text,expected:text)
+                if let first = offsets.firstIndex(of:a), let last = offsets.firstIndex(of:b) {
+                    XCTAssertEqual(result,pieces[first..<last].joined())
+                } else {
+                    XCTAssertNil(result)
+                }
+            }
+        }
+    }
+
     func testReadDragReachesLastLineAndReverses() {
         var hold = ProtectionReadSession()
         XCTAssertEqual(hold.offset(height:900),0)

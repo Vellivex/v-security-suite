@@ -38,9 +38,27 @@ struct ProtectionCopyPolicy {
     /// selection crossing a composed character boundary is invalid.
     static func selection(_ range: NSRange, in value: String, expected: String) -> String? {
         guard value.utf8.elementsEqual(expected.utf8), range.length > 0, range.location >= 0,
-              range.location < value.utf16.count, range.length <= value.utf16.count - range.location,
-              let valid = Range(range,in:value) else { return nil }
-        return String(value[valid])
+              range.location < value.utf16.count, range.length <= value.utf16.count - range.location
+        else { return nil }
+        // Some Foundation versions accept or round broken UTF-16 ranges.
+        // Form indices only by advancing over complete Swift Characters.
+        let end = range.location + range.length
+        var offset = 0
+        var start: String.Index?
+        var cursor = value.startIndex
+        while cursor < value.endIndex {
+            if offset == range.location { start = cursor }
+            if start == nil && offset > range.location { return nil }
+            let next = value.index(after:cursor)
+            offset += value[cursor..<next].utf16.count
+            if offset > end { return nil }
+            if offset == end {
+                guard let start else { return nil }
+                return String(value[start..<next])
+            }
+            cursor = next
+        }
+        return nil
     }
 
     static func allowed(unlocked: Bool, maximum: Bool, captured: Bool, foreground: Bool,

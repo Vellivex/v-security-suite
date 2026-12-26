@@ -553,6 +553,7 @@ required=(
     testDeferredRemovalNeverTouchesAnotherCopyAndInvalidClockFailsClosed
     testCopyRequiresEveryGuard
     testSelectionValidatesExactUTF16BoundariesAndDraft
+    testEveryUTF16CutOfJoinedEmojiFlagsAccentsAndLineBreaks
     testReadDragReachesLastLineAndReverses
     testReadCancellationRequiresANewPress
     testReadWindowCaptureAndExactContentChanges
