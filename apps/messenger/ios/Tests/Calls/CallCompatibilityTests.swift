@@ -138,6 +138,16 @@ final class CallCompatibilityTests: XCTestCase {
         XCTAssertTrue(page.contains("new RTCRtpScriptTransform(worker"))
         XCTAssertTrue(page.contains("typeof self.onrtctransform"))
         XCTAssertTrue(page.contains("rtp.transform !== transform"))
+        XCTAssertTrue(page.contains("const endpoints = new Map()"))
+        XCTAssertTrue(page.contains("rtp.transform !== endpoints.get(rtp)"))
+        XCTAssertTrue(page.contains("endpoints.clear();"))
+        XCTAssertTrue(page.contains("try { worker?.terminate(); } finally { URL.revokeObjectURL(url); }"))
+        XCTAssertTrue(page.contains("waitingUntil = Math.min(setupLimit, now + 20000);"))
+        XCTAssertTrue(page.contains("message.kind === 'enable' && (!initialized || !message.data)"))
+        XCTAssertTrue(page.contains("window.vxProbeWorker = async budget"))
+        XCTAssertTrue(page.contains("cancelProbe?.();"))
+        XCTAssertTrue(page.contains("timer = setTimeout(fault, 18000);"))
+        XCTAssertFalse(page.contains("timer = setTimeout(fault, 6000);"))
         XCTAssertTrue(page.contains("connect-src 'none'"))
         XCTAssertFalse(page.contains("<script src="))
         XCTAssertFalse(page.contains("rtp.createEncodedStreams()"))
@@ -276,6 +286,79 @@ final class CallCompatibilityTests: XCTestCase {
         XCTAssertNil(broker.content)
         channel.close(notify: false)
     }
+    func testConnectedTimeExcludesRingingAndSurvivesReconnect() throws {
+        let origin = ContinuousClock.now
+        var call = CallContinuity(invitation: try read(), wall: now, now: origin)
+        XCTAssertNil(call.elapsed(now: origin))
+        try call.accept(wall: now + 10_000, now: origin.advanced(by: .seconds(10)))
+        XCTAssertNil(call.elapsed(now: origin.advanced(by: .seconds(14))))
+        let connected = origin.advanced(by: .seconds(15))
+        try call.media(connected: true, now: connected)
+        XCTAssertEqual(call.elapsed(now: connected), 0)
+        try call.media(connected: false, now: connected.advanced(by: .seconds(20)))
+        try call.media(connected: true, now: connected.advanced(by: .seconds(24)))
+        XCTAssertEqual(call.elapsed(now: connected.advanced(by: .milliseconds(24_999))), 24)
+        XCTAssertNil(call.elapsed(now: origin))
+    }
+
+    @MainActor func testAudioControlsOnlyActOnTheCurrentBuiltInRoute() async {
+        let device = TestCallAudio()
+        var route = CallAudioState()
+        route.refresh(device.output)
+        route.toggle(active: false, on: device)
+        XCTAssertTrue(device.requests.isEmpty)
+        device.output = .accessory
+        route.toggle(active: true, on: device)
+        route.toggle(active: true, on: device)
+        XCTAssertTrue(device.requests.isEmpty)
+        XCTAssertEqual(route.output, .accessory)
+        device.output = .receiver
+        route.refresh(device.output)
+        route.toggle(active: true, on: device)
+        XCTAssertEqual(route.output, .speaker)
+        XCTAssertFalse(route.unchanged)
+        device.permitted = false
+        route.toggle(active: true, on: device)
+        XCTAssertEqual(route.output, .speaker)
+        XCTAssertTrue(route.unchanged)
+        device.permitted = true
+        route.toggle(active: true, on: device)
+        XCTAssertEqual(device.requests, [true, false, false])
+        XCTAssertEqual(route.output, .receiver)
+        XCTAssertFalse(route.unchanged)
+    }
+
+    @MainActor func testCleanupRetiresOnlyTheExistingInvitationOnce() async throws {
+        let invite = try CallInvitation.make(roomID: room, caller: sender, callee: user, video: false)
+        let broker = TestCallService()
+        var notices = [Data]()
+        var connection = broker.endpoint(true)
+        connection.notifyEnd = { notices.append($0.body) }
+        let unopened = try CallRelay(invite, userID: sender, connection: connection)
+        unopened.close(notify: true)
+        let channel = try CallRelay(invite, userID: sender, connection: connection)
+        try await channel.create()
+        broker.verified = false
+        channel.close(notify: true)
+        channel.close(notify: true)
+        for _ in 0..<50 where notices.isEmpty { await Task.yield() }
+        XCTAssertEqual(notices.count, 1)
+        let notice = try XCTUnwrap(notices.first)
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: notice), ["id": invite.id])
+        XCTAssertEqual(broker.routes, ["/_synapse/client/vellivex/call/create"])
+    }
+}
+
+@MainActor private final class TestCallAudio: CallAudioDevice {
+    var output = CallOutput.receiver
+    var permitted = true
+    var requests = [Bool]()
+    func setSpeaker(_ enabled: Bool) throws {
+        requests.append(enabled)
+        guard permitted else { throw CallFailure.denied }
+        output = enabled ? .speaker : .receiver
+    }
+    func releaseRoute() { output = .receiver }
 }
 
 @MainActor private final class TestCallService {

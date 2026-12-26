@@ -49,6 +49,7 @@ final class KotlinPeer {
             var sent = 0
             while sent < raw.count {
                 let written = Darwin.write(fd,p.advanced(by:sent),raw.count-sent)
+                if written < 0 && errno == EINTR { continue }
                 guard written > 0 else { throw FixtureError.writeFailed }
                 sent += written
             }
@@ -56,7 +57,7 @@ final class KotlinPeer {
         // The first request starts a fresh JVM and verifies its pinned inputs.
         // Bound the entire reply, even if bytes trickle in. Never replay a
         // request or include any part of its contents in a failure message.
-        let deadline = ProcessInfo.processInfo.systemUptime + (firstReply ? 90 : 30)
+        let deadline = ProcessInfo.processInfo.systemUptime + (firstReply ? 110 : 30)
         let expired: FixtureError = firstReply ? .firstReplyTimeout : .replyTimeout
         var answer = Data(), buf = [UInt8](repeating:0,count:4096)
         while answer.count < 200_000 && answer.last != 10 {

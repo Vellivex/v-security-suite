@@ -12,6 +12,7 @@ struct VGuardScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var report: VGuardReport?
     @State private var settingsUnavailable = false
+    @State private var reviewUnavailable = false
     @State private var catalogue: VGuardCatalogue?
     @State private var checking = false
     @State private var updateStatus = ""
@@ -20,6 +21,8 @@ struct VGuardScreen: View {
 
     private func clear() {
         report = nil
+        settingsUnavailable = false
+        reviewUnavailable = false
         hostname = ""
         answer = nil
         checking = false
@@ -204,11 +207,25 @@ struct VGuardScreen: View {
                     ForEach(report.notices, id: \.self) { Text($0).font(.callout) }
                 }
             }
-            Button("Open Messenger settings", systemImage: "gearshape") {
-                guard report.scope == access, let url = URL(string: UIApplication.openSettingsURLString) else { return }
-                openURL(url) { opened in settingsUnavailable = !opened }
+            if protection.isEnabled {
+                Button("Review iPhone settings", systemImage: "checklist") {
+                    guard report.scope == access else { clear(); return }
+                    if protection.beginVGuardReview(report.scope) { clear() }
+                    else { reviewUnavailable = true }
+                }
+                .disabled(protection.busy || model.busy)
+                .accessibilityIdentifier("vguard-review-settings")
+                Text("Lock Messenger and clear this report. Review several settings for up to ten minutes, then unlock once to scan again.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if reviewUnavailable { Text("Check Hardened access and finish pending account changes first.") }
+            } else {
+                Button("Open Messenger settings", systemImage: "gearshape") {
+                    guard report.scope == access, let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                    openURL(url) { opened in settingsUnavailable = !opened }
+                }
+                Text("Set a Messenger PIN to review several settings while chats stay locked.").font(.footnote)
+                if settingsUnavailable { Text("Open the Settings app and search for Vellivex.") }
             }
-            if settingsUnavailable { Text("Open the Settings app and search for Vellivex.") }
         }
     }
 

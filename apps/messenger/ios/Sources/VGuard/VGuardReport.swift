@@ -18,6 +18,13 @@ struct VGuardScope: Equatable {
         self.device = account.deviceID
         self.expiry = expiry
     }
+
+    // The scan requires an unlocked device. A settings checklist can only
+    // compare its original grant to the still-signed account while locked.
+    func allowsReview(account: ProtectionAccount?, now: Int64) -> Bool {
+        guard let account, account.entitled, now > 0, now < expiry else { return false }
+        return account.userID == user && account.deviceID == device
+    }
 }
 
 enum VGuardStatus: String, CaseIterable {

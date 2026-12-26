@@ -9,6 +9,8 @@ struct VxSession: Codable {
     let matrixKey, storageKey: Data
     let start: Int64
     var recoveryConfirmed = false
+    // Kept with this account until sign-out or local erasure.
+    var voicePreferences: Data?
     var receipt: String?
     var lastCheck: Int64?
     var logCheckpoint: String?

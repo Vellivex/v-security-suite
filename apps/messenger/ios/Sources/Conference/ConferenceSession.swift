@@ -77,6 +77,7 @@ private final class ConferenceObserver: ToDeviceMessageListener, @unchecked Send
     var missed: ((Bool) -> Void)?
     private var live: Bool { !closed && !Task.isCancelled && permitted() && anchor.current() }
     private var admitted: Bool { live && projection.issued && !projection.left }
+    var canRouteAudio: Bool { admitted && projection.joined && seen }
 
     static func open(_ model: VxMessenger, _ review: PrivateCallReview, video: Bool,
                      current: @escaping @MainActor () -> Bool) async throws -> ConferenceSession {

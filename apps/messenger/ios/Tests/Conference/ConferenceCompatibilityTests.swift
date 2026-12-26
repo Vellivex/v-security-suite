@@ -92,6 +92,30 @@ final class ConferenceCompatibilityTests: XCTestCase {
             [other.user,other.id,user,other.member]]] as VXJSON),allowed:Set(users),local:own)
     }
 
+    func testTwentyDistinctSeatsOnlyFromReviewedRoster() throws {
+        let attendees = (1...21).map { n in
+            ConferenceDevice(user:"@test\(n):messenger.vellivex.com",id:"PHONE\(n)")
+        }
+        let allowed = Set(attendees.map(\.user))
+        let local = attendees[0]
+        let rows = attendees.enumerated().map { index, device in
+            [device.user,device.id,"seat-\(index)",device.member]
+        }
+        func parse(_ list: [[String]], members: Set<String>) throws -> ConferenceRoster {
+            try ConferenceRoster(vxData(["epoch":"fixture","devices":list] as VXJSON),allowed:members,local:local)
+        }
+        let full = Array(rows.prefix(20))
+        let roster = try parse(full,members:allowed)
+        XCTAssertEqual(roster.seats.count,20)
+        XCTAssertNil(roster.pair(local))
+        for peer in attendees[1..<20] {
+            XCTAssertEqual(roster.pair(peer)?.remote.device,peer)
+        }
+        XCTAssertThrowsError(try parse(rows,members:allowed))
+        XCTAssertThrowsError(try parse(full,members:allowed.subtracting([attendees[1].user])))
+        XCTAssertThrowsError(try parse(Array(rows.dropFirst()),members:allowed))
+    }
+
     func testSeatAndDeviceBindingAndFrameShape() throws {
         let current = try seats(a,b)
         let peer = try XCTUnwrap(current.pair(b))

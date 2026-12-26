@@ -228,4 +228,120 @@ final class StudioRendererTests: XCTestCase {
             XCTAssertLessThan(Self.red(CIImage(cgImage: image), x: 50, y: 50), 10)
         }
     }
+
+    func testManualVideoMaskProtectsEachDecodedFrameAndStripsPrivateMetadata() async throws {
+        let input = try await silentClip()
+        // A synthetic ISO media UUID box models private vendor metadata.
+        let marker = Data("synthetic-private-location".utf8)
+        let file = try FileHandle(forWritingTo: input.url)
+        try file.seekToEnd()
+        let header = Data([0, 0, 0, UInt8(24 + marker.count)]) + Data("uuid".utf8)
+        try file.write(contentsOf: header + Data(repeating: 0x44, count: 16) + marker)
+        try file.close()
+        XCTAssertNotNil(try Data(contentsOf: input.url).range(of: marker))
+
+        let early = try await StudioRenderer.reference(input, time: 0.2)
+        let late = try await StudioRenderer.reference(input, time: 0.7)
+        let first = try XCTUnwrap(early.frame), last = try XCTUnwrap(late.frame)
+        XCTAssertTrue(first.precedes(last))
+        let left = CGRect(x: 0.03, y: 0.10, width: 0.30, height: 0.37)
+        let right = CGRect(x: 0.65, y: 0.10, width: 0.30, height: 0.37)
+        let permanent = CGRect(x: 0.02, y: 0.70, width: 0.18, height: 0.25)
+        var options = StudioOptions(mask: .area, treatment: .cover, voice: .muted, regions: [permanent],
+                                    movement: StudioMovement(start: .init(time: first, area: left)))
+        do {
+            _ = try await StudioRenderer.render(input, options: options)
+            XCTFail("A fixed box silently replaced an incomplete movement")
+        } catch StudioError.settings {}
+        options.movement?.end = .init(time: last, area: right)
+        let other = StudioInput(directory: input.directory, url: input.url, kind: .video)
+        do {
+            _ = try await StudioRenderer.render(other, options: options)
+            XCTFail("Positions were reused on another import")
+        } catch StudioError.visual {}
+
+        let derivative = try await StudioRenderer.render(input, options: options)
+        let message = try StudioOutput(render: derivative)
+        XCTAssertTrue(message.requiresHardened)
+        XCTAssertNotEqual(input.url, derivative.url)
+        XCTAssertNil(message.data.range(of: marker))
+        let asset = try StudioRenderer.restrictedAsset(derivative.url, movie: true)
+        let tracks = try await asset.load(.tracks)
+        XCTAssertEqual(tracks.count, 1)
+        let visual = try await asset.loadTracks(withMediaType: .video)
+        try checkMovingPixels(asset, track: XCTUnwrap(visual.first), start: first.seconds, end: last.seconds)
+    }
+
+    private func checkMovingPixels(_ asset: AVAsset, track: AVAssetTrack, start: Double, end: Double) throws {
+        let reader = try AVAssetReader(asset: asset)
+        let frames = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        guard reader.canAdd(frames) else { throw StudioError.input }
+        reader.add(frames)
+        guard reader.startReading() else { throw StudioError.input }
+        var before = false, during = false, after = false
+        var count = 0
+        while let sample = frames.copyNextSampleBuffer() {
+            let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            let image = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+            guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { throw StudioError.visual }
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(image)).assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(image)
+            let w = Double(CVPixelBufferGetWidth(image)), h = Double(CVPixelBufferGetHeight(image))
+            func red(_ x: Double, _ y: Double) -> UInt8 { base[Int(y * h) * stride + Int(x * w) * 4 + 2] }
+            let fraction = min(1, max(0, (time - start) / (end - start)))
+            XCTAssertLessThan(red(0.18 + 0.62 * fraction, 0.28), 30)
+            XCTAssertLessThan(red(0.11, 0.82), 30)
+            XCTAssertGreaterThan(red(0.8, 0.82), 220)
+            if time <= start {
+                before = true
+                XCTAssertGreaterThan(red(0.8, 0.28), 220)
+            } else if time >= end {
+                after = true
+                XCTAssertGreaterThan(red(0.18, 0.28), 220)
+            } else { during = true }
+            count += 1
+        }
+        XCTAssertEqual(reader.status, .completed)
+        XCTAssertGreaterThanOrEqual(count, 6)
+        XCTAssertTrue(before && during && after)
+    }
+
+    func testMovingBlurRequiresAFrameAndUsesItsInterpolatedArea() throws {
+        let white = CIImage(color: CIColor.white).cropped(to: CGRect(x: 0, y: 0, width: 128, height: 128))
+        let left = CIImage(color: CIColor.black).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 128))
+        let original = left.composited(over: white)
+        let id = UUID()
+        func time(_ seconds: Double) -> StudioVideoFrame {
+            StudioVideoFrame(sourceID: id, duration: 3, seconds: seconds)
+        }
+        let path = StudioMovement(
+            start: .init(time: time(0), area: CGRect(x: 0, y: 0, width: 0.2, height: 1)),
+            end: .init(time: time(2), area: CGRect(x: 0.8, y: 0, width: 0.2, height: 1)))
+        let settings = StudioOptions(mask: .area, treatment: .blur, voice: .muted, movement: path)
+        XCTAssertThrowsError(try StudioRenderer.applyMask(original, options: settings))
+        let masked = try StudioRenderer.applyMask(original, options: settings, frame: time(1))
+        XCTAssertGreaterThan(Self.red(masked, x: 60, y: 60), 10)
+        XCTAssertLessThan(Self.red(masked, x: 68, y: 60), 250)
+        let start = try StudioRenderer.applyMask(original, options: settings, frame: time(0))
+        XCTAssertLessThan(Self.red(start, x: 60, y: 60), 10)
+        XCTAssertGreaterThan(Self.red(start, x: 68, y: 60), 250)
+    }
+
+    @MainActor func testChangingManualMaskOrLeavingClearsReview() async {
+        let session = StudioSession()
+        session.options = StudioOptions(mask: .area, regions: [StudioOptions.bounds])
+        session.reviewed = true
+        session.options.movement = StudioMovement()
+        XCTAssertFalse(session.reviewed)
+        XCTAssertFalse(session.canRender)
+        session.reviewed = true
+        session.reset()
+        XCTAssertFalse(session.reviewed)
+        XCTAssertNil(session.options.movement)
+        XCTAssertTrue(session.options.regions.isEmpty)
+        XCTAssertNil(session.frameTime)
+    }
 }

@@ -438,3 +438,255 @@ final class VGuardMaximumEmergencyTests: XCTestCase {
         XCTAssertTrue(device.isEnabled)
     }
 }
+
+extension ProtectionAccountTests {
+    @MainActor func testDecoyNeverOpensAccountOrRunsEmergencyAndRelocksOnCapture() async throws {
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        try await remote.enable(device)
+        let before = remote.calls
+        let ticket = remote.vault.saved
+        try await device.authorize(.decoy, pin: "123456")
+        try await device.apply(.decoy, pin: "246810", confirmation: "246810", confirmed: true)
+        XCTAssertTrue(device.decoyConfigured)
+        for operation in [ProtectionChange.disable, .removeDecoy, .removeEmergency] {
+            do {
+                try await device.authorize(operation, pin: "246810")
+                XCTFail("Decoy authorised a change")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .denied) }
+        }
+        device.lock()
+        await device.unlock("246810") { XCTFail("Decoy ran erasure") }
+        XCTAssertEqual(device.mode, .decoy)
+        XCTAssertFalse(device.isUnlocked)
+        XCTAssertFalse(device.canSignOut)
+        await device.unlock("123456") { XCTFail() }
+        await device.resumeAccountActions()
+        XCTAssertEqual(device.mode, .decoy)
+        device.update(active: true, captured: true, hardened: true)
+        XCTAssertEqual(device.mode, .capture)
+        device.update(active: true, captured: false, hardened: true)
+        device.returnAfterCapture()
+        XCTAssertEqual(device.mode, .locked)
+        await device.unlock("246810") { XCTFail() }
+        XCTAssertEqual(device.mode, .decoy)
+        device.update(active: false, captured: false, hardened: true)
+        device.update(active: true, captured: false, hardened: true)
+        XCTAssertEqual(device.mode, .locked)
+        await device.unlock("123456") { XCTFail() }
+        XCTAssertTrue(device.isUnlocked)
+        XCTAssertTrue(device.emergencyConfigured)
+        XCTAssertEqual(remote.calls, before)
+        XCTAssertEqual(remote.purges, 0)
+        XCTAssertEqual(remote.vault.saved, ticket)
+    }
+
+    @MainActor func testDecoyPreservesTheNormalPINRetryLimitAcrossRelaunch() async throws {
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        try await remote.createPIN(device)
+        try await device.authorize(.decoy, pin: "123456")
+        try await device.apply(.decoy, pin: "246810", confirmation: "246810", confirmed: true)
+        device.lock()
+        for _ in 0..<3 { await device.unlock("555555") { XCTFail() } }
+        XCTAssertEqual(remote.vault.lock?.failures, 3)
+        await device.unlock("246810") { XCTFail() }
+        XCTAssertEqual(device.mode, .decoy)
+        XCTAssertEqual(remote.vault.lock?.failures, 3)
+        let restarted = remote.build()
+        await restarted.unlock("555555") { XCTFail() }
+        XCTAssertEqual(remote.vault.lock?.failures, 4)
+        XCTAssertGreaterThan(restarted.retryAt, 0)
+        await restarted.unlock("246810") { XCTFail() }
+        XCTAssertEqual(restarted.mode, .locked)
+        XCTAssertEqual(remote.vault.lock?.failures, 4)
+    }
+
+    @MainActor func testDecoyNeedsStableEntitledOwnerToSetButStillWorksAfterExpiry() async throws {
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        try await remote.createPIN(device)
+        let owner = remote.user
+        remote.user = ("fixture", "simulated", false)
+        do { try await device.authorize(.decoy, pin: "123456"); XCTFail("Expired access") }
+        catch { XCTAssertEqual(error as? ProtectionFailure, .unavailable) }
+        for replacement: ProtectionAccount? in [("other", "simulated", true), ("fixture", "other", true),
+                                                ("fixture", "simulated", false), nil] {
+            remote.user = owner
+            try await device.authorize(.decoy, pin: "123456")
+            remote.user = replacement
+            do {
+                try await device.apply(.decoy, pin: "246810", confirmation: "246810", confirmed: true)
+                XCTFail("Reused an approval with a different account or expired receipt")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .blocked) }
+            XCTAssertFalse(device.decoyConfigured)
+        }
+        remote.user = owner
+        try await device.authorize(.decoy, pin: "123456")
+        try await device.apply(.decoy, pin: "246810", confirmation: "246810", confirmed: true)
+        remote.user = ("fixture", "simulated", false)
+        let restarted = remote.build()
+        restarted.update(active: true, captured: false, hardened: false)
+        await restarted.unlock("246810") { XCTFail() }
+        XCTAssertEqual(restarted.mode, .decoy)
+        restarted.lock()
+        XCTAssertEqual(restarted.mode, .locked)
+        await restarted.unlock("123456") { XCTFail() }
+        try await restarted.authorize(.removeDecoy, pin: "123456")
+        try await restarted.apply(.removeDecoy, confirmed: true)
+        restarted.lock()
+        await restarted.unlock("246810") { XCTFail() }
+        XCTAssertEqual(restarted.mode, .locked)
+        XCTAssertFalse(restarted.decoyConfigured)
+        XCTAssertTrue(remote.calls.isEmpty)
+    }
+
+    @MainActor func testDecoyMustDifferFromBothPinsAndDisablingAppLockRemovesIt() async throws {
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        try await remote.enable(device)
+        for pin in ["123456", "951753"] {
+            try await device.authorize(.decoy, pin: "123456")
+            do {
+                try await device.apply(.decoy, pin: pin, confirmation: pin, confirmed: true)
+                XCTFail("Reused a protected PIN")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .duplicate) }
+        }
+        try await device.authorize(.decoy, pin: "123456")
+        try await device.apply(.decoy, pin: "246810", confirmation: "246810", confirmed: true)
+        for change in [ProtectionChange.emergency, .change] {
+            try await device.authorize(change, pin: "123456")
+            do {
+                try await device.apply(change, pin: "246810", confirmation: "246810", confirmed: true)
+                XCTFail("Reused the decoy PIN")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .duplicate) }
+        }
+        try await remote.submit(.revoke, on: device)
+        XCTAssertTrue(device.decoyConfigured)
+        try await device.authorize(.disable, pin: "123456")
+        try await device.apply(.disable, confirmed: true)
+        XCTAssertFalse(device.decoyConfigured)
+        XCTAssertNil(remote.vault.lock)
+    }
+
+    func testLegacyLockAndInvalidDecoyRecords() throws {
+        let saved = ProtectionRecord(salt: Data(repeating: 4, count: 32), normal: Data(repeating: 3, count: 32))
+        let bytes = try JSONEncoder().encode(saved)
+        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("decoy"))
+        var record = try JSONDecoder().decode(ProtectionRecord.self, from: bytes).checked()
+        XCTAssertNil(record.decoy)
+        record.emergency = Data(repeating: 2, count: 32)
+        for bad in [Data(), record.normal, try XCTUnwrap(record.emergency)] {
+            record.decoy = bad
+            XCTAssertThrowsError(try record.checked())
+        }
+    }
+}
+
+final class ProtectionReviewTests: XCTestCase {
+    private func scope(_ device: String = "simulated") throws -> VGuardScope {
+        let now = vxNow() / 1_000
+        return try XCTUnwrap(VGuardScope(account: ("fixture", device, true), visibleUser: "fixture",
+            expiry: now + 3_600, now: now, ready: true, foreground: true, unlocked: true, captured: false))
+    }
+
+    @MainActor func testReviewRoundTripsKeepChatsLockedUntilExplicitUnlock() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        let grant = try scope()
+        XCTAssertFalse(device.beginVGuardReview(grant))
+        try await server.createPIN(device)
+        XCTAssertFalse(device.beginVGuardReview(try scope("different")))
+        XCTAssertTrue(device.beginVGuardReview(grant))
+        let id = try XCTUnwrap(device.currentReview?.id)
+        for page in VGuardSettingsReview.Page.allCases {
+            XCTAssertEqual(device.mode, .locked)
+            device.update(active: false, captured: false, hardened: true)
+            device.backgrounded()
+            XCTAssertEqual(device.mode, .shielded)
+            XCTAssertNil(device.currentReview)
+            device.update(active: true, captured: false, hardened: true)
+            XCTAssertEqual(device.mode, .locked)
+            XCTAssertEqual(device.currentReview?.id, id)
+            device.markReview(page, id: UUID())
+            XCTAssertFalse(device.currentReview?.reviewed.contains(page) == true)
+            device.markReview(page, id: id)
+            XCTAssertTrue(device.currentReview?.reviewed.contains(page) == true)
+        }
+        device.finishReview(id: UUID(), returnToVGuard: true)
+        XCTAssertEqual(device.currentReview?.id, id)
+        device.finishReview(id: id, returnToVGuard: true)
+        XCTAssertEqual(device.mode, .locked)
+        XCTAssertNil(device.currentReview)
+        XCTAssertTrue(device.settingsReview?.reviewed.isEmpty == true)
+        await device.unlock("456789") { XCTFail("No erasure") }
+        XCTAssertEqual(device.mode, .locked)
+        await device.unlock("123456") { XCTFail("No erasure") }
+        XCTAssertTrue(device.isUnlocked)
+        XCTAssertFalse(device.consumeVGuardReturn(VxMessenger()), "No scan access for another session")
+        XCTAssertNil(device.settingsReview)
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+
+    @MainActor func testReviewClearsOnCaptureLockRevocationAndAccountChanges() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        let grant = try scope()
+        for event in 0..<7 {
+            server.user = ("fixture", "simulated", true)
+            device.update(active: true, captured: false, hardened: true)
+            if !device.isUnlocked { await device.unlock("123456") { XCTFail() } }
+            XCTAssertTrue(device.beginVGuardReview(grant))
+            switch event {
+            case 0: device.lock()
+            case 1:
+                device.update(active: true, captured: true, hardened: true)
+                device.update(active: true, captured: false, hardened: true)
+                device.returnAfterCapture()
+            case 2: server.user = ("other", "simulated", true)
+            case 3: server.user = ("fixture", "simulated", false)
+            case 4: server.user = ("fixture", "other", true)
+            case 5: device.update(active: true, captured: false, hardened: false)
+            default: server.user = nil
+            }
+            device.retireStaleReview()
+            XCTAssertNil(device.currentReview)
+            XCTAssertNil(device.settingsReview)
+            XCTAssertEqual(device.mode, .locked)
+        }
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+
+    @MainActor func testReviewExpiresAfterTenMinutesAndLimitsSystemShortcuts() throws {
+        let grant = try scope()
+        let start = ContinuousClock().now
+        let review = VGuardSettingsReview(grant: grant, start: start)
+        XCTAssertFalse(review.current(at: start.advanced(by: .seconds(-1))))
+        XCTAssertTrue(review.current(at: start.advanced(by: .seconds(599))))
+        XCTAssertFalse(review.current(at: start.advanced(by: .seconds(600))))
+        XCTAssertFalse(grant.allowsReview(account: ("fixture", "simulated", true), now: Int64.max))
+        XCTAssertFalse(grant.allowsReview(account: ("fixture", "simulated", true), now: 0))
+        let shortcuts = VGuardSettingsReview.Page.allCases.filter { $0.shortcut != nil }
+        XCTAssertEqual(shortcuts, [.permissions, .alerts])
+    }
+
+    @MainActor func testReviewCannotBypassDecoyOrNormalPINPolicy() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        try await device.authorize(.decoy, pin: "123456")
+        try await device.apply(.decoy, pin: "222222", confirmation: "222222", confirmed: true)
+        let grant = try scope()
+        XCTAssertTrue(device.beginVGuardReview(grant))
+        let id = try XCTUnwrap(device.currentReview?.id)
+        device.finishReview(id: id, returnToVGuard: true)
+        await device.unlock("222222") { XCTFail() }
+        XCTAssertEqual(device.mode, .decoy)
+        XCTAssertNil(device.settingsReview)
+        XCTAssertFalse(device.beginVGuardReview(grant))
+        device.lock()
+        XCTAssertFalse(device.isUnlocked)
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+}

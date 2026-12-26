@@ -7,6 +7,7 @@ import Foundation
 struct VGuardMaximum {
     enum Status: Equatable {
         case standard, unavailable, checking, offline, dns, proxy, unknown, stale, text
+        case checkingDevice, otherDevice, deviceUnavailable
         var explanation: String {
             switch self {
             case .standard: return "Standard Messenger settings"
@@ -17,7 +18,10 @@ struct VGuardMaximum {
             case .proxy: return "Chats paused. iOS reports a proxy for Messenger."
             case .unknown: return "Chats paused. The current route or proxy could not be checked."
             case .stale: return "Chats paused. Waiting for a fresh network check."
-            case .text: return "Text only · Previously verified contacts"
+            case .checkingDevice: return "Chats paused while checking signed-in devices."
+            case .otherDevice: return "Chats paused. Review unexpected devices signed in to this account."
+            case .deviceUnavailable: return "Chats paused. Waiting for a fresh device check."
+            case .text: return "Verified chats · Text and relay calls"
             }
         }
     }
@@ -28,6 +32,7 @@ struct VGuardMaximum {
 
     private let grant: VGuardScope
     let run = UUID()
+    var linked = VGuardLinkedDevice()
     private var reading: (path: VGuardRoute, proxy: VGuardProxy, time: TimeInterval)?
     private var lastSampleTime: TimeInterval = 0
     init(grant: VGuardScope) { self.grant = grant }
@@ -41,16 +46,24 @@ struct VGuardMaximum {
         guard time.isFinite, time >= lastSampleTime else {
             let hadReading = reading != nil
             reading = nil
+            linked = VGuardLinkedDevice()
             return hadReading
         }
         let changed = reading.map { $0.path != path || $0.proxy != proxy ||
             time - $0.time > 18 } ?? false
+        if changed { linked = VGuardLinkedDevice() }
         lastSampleTime = time
         reading = (path, proxy, time)
         return changed
     }
 
     func status(scope: VGuardScope?, time: TimeInterval) -> Status {
+        let route = routeStatus(scope: scope, time: time)
+        guard route == .text else { return route }
+        return linked.status(at: time)
+    }
+
+    func routeStatus(scope: VGuardScope?, time: TimeInterval) -> Status {
         guard grant == scope else { return .unavailable }
         guard let reading else { return .checking }
         guard time.isFinite, time >= reading.time, time - reading.time <= 18 else { return .stale }
@@ -70,7 +83,7 @@ struct VGuardMaximum {
     static func allows(_ action: Action, mode: Status, previouslyCompared: Bool,
                        trustedRoom: Bool, conflict: Bool) -> Bool {
         guard mode != .standard else { return true } // existing Messenger checks still apply
-        return mode == .text && action == .text && previouslyCompared && trustedRoom && !conflict
+        return mode == .text && (action == .text || action == .call) && previouslyCompared && trustedRoom && !conflict
     }
 
     static func canDisplay(_ text: String) -> Bool {

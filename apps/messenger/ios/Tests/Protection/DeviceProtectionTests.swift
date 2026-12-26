@@ -146,6 +146,139 @@ final class DeviceProtectionTests: XCTestCase {
     }
 }
 
+private final class MockBiometricAccess: ProtectionBiometricStoring {
+    var available = true
+    var tag: UUID?
+    var readCount = 0
+    var cancelled = false
+    var accept = true
+    var duringPrompt: (@MainActor () -> Void)?
+    func enrol(_ tag: UUID) throws {
+        guard available else { throw ProtectionFailure.biometry }
+        XCTAssertNil(self.tag)
+        self.tag = tag
+    }
+    @MainActor func read(_ tag: UUID) async -> Bool {
+        readCount += 1
+        XCTAssertEqual(self.tag,tag)
+        duringPrompt?()
+        // A late success must never override locking, capture or a stale grant.
+        return accept
+    }
+    func remove(_ tag: UUID) {
+        XCTAssertEqual(self.tag,tag)
+        self.tag = nil
+    }
+    @MainActor func cancel() { cancelled = true }
+}
+
+extension DeviceProtectionTests {
+    @MainActor private func withBiometry() async throws -> (DeviceProtection,ProtectionTestStore,MockBiometricAccess) {
+        let store = ProtectionTestStore(), access = MockBiometricAccess()
+        let device = DeviceProtection(store:store,biometric:access,derive:{ pin,_ in
+            Data(repeating:pin.utf8.first!,count:32)
+        },cleanUp:{})
+        device.update(active:true,captured:false,hardened:true)
+        try await setup(device)
+        XCTAssertFalse(device.biometricEnabled)
+        do {
+            try await device.authorize(.biometry(true),pin:"987654")
+            XCTFail("Emergency code was accepted in settings")
+        } catch {}
+        XCTAssertNil(access.tag)
+        try await device.authorize(.biometry(true),pin:"123456")
+        try await device.apply(.biometry(true),confirmed:true)
+        XCTAssertEqual(access.tag,store.item?.biometricTag)
+        XCTAssertTrue(device.biometricEnabled)
+        device.lock()
+        return (device,store,access)
+    }
+
+    @MainActor func testBiometryRequiresPINForChangesAndInvalidatesOnNewPIN() async throws {
+        let (device,store,access) = try await withBiometry()
+        access.accept = false
+        await device.unlockWithBiometry { true }
+        XCTAssertEqual(device.mode,.locked)
+        XCTAssertEqual(device.error,.biometry)
+        access.accept = true
+        await device.unlock("555555") { XCTFail() }
+        let remaining = store.item?.failures
+        XCTAssertEqual(remaining,1)
+        await device.unlockWithBiometry { true }
+        XCTAssertTrue(device.isUnlocked)
+        XCTAssertEqual(store.item?.failures,remaining)
+        do {
+            try await device.apply(.biometry(false),confirmed:true)
+            XCTFail("Biometric unlock approved a change")
+        } catch {}
+        try await device.authorize(.change,pin:"123456")
+        try await device.apply(.change,pin:"456789",confirmation:"456789",confirmed:true)
+        XCTAssertNil(store.item?.biometricTag)
+        XCTAssertNil(access.tag)
+        device.lock()
+        await device.unlockWithBiometry { true }
+        XCTAssertEqual(device.mode,.locked)
+        XCTAssertEqual(access.readCount,2)
+    }
+
+    @MainActor func testBiometryBlocksStaleMatchesCaptureAndBackground() async throws {
+        for event in 0..<5 {
+            let (device,store,access) = try await withBiometry()
+            access.duringPrompt = { [weak device] in
+                guard let device else { return }
+                switch event {
+                case 0: device.lock()
+                case 1: device.update(active:true,captured:true,hardened:true)
+                case 2:
+                    device.update(active:false,captured:false,hardened:true,inactivePrompt:true)
+                    device.backgrounded()
+                    device.update(active:true,captured:false,hardened:true)
+                case 3: store.broken = true
+                default: store.item?.biometricTag = UUID()
+                }
+            }
+            await device.unlockWithBiometry { true }
+            XCTAssertFalse(device.isUnlocked)
+            if event < 3 { XCTAssertTrue(access.cancelled) }
+        }
+    }
+
+    @MainActor func testBiometrySheetIsShieldedAndErasureRevokesGrant() async throws {
+        let (device,store,access) = try await withBiometry()
+        access.duringPrompt = { [weak device] in
+            guard let device else { return }
+            device.update(active:false,captured:false,hardened:true,inactivePrompt:true)
+            XCTAssertEqual(device.mode,.shielded)
+            device.update(active:true,captured:false,hardened:true)
+            XCTAssertFalse(device.isUnlocked)
+        }
+        await device.unlockWithBiometry { true }
+        XCTAssertTrue(device.isUnlocked)
+        device.lock()
+        var erased = false
+        await device.unlock("987654") { erased = true }
+        XCTAssertTrue(erased)
+        XCTAssertNil(store.item)
+        XCTAssertNil(access.tag)
+    }
+
+    @MainActor func testBiometryRespectsPINRetryHoldAndCanBeRevoked() async throws {
+        let (device,store,access) = try await withBiometry()
+        for _ in 0..<4 { await device.unlock("777777") { XCTFail() } }
+        XCTAssertTrue(device.retryAt > 0)
+        await device.unlockWithBiometry { true }
+        XCTAssertEqual(access.readCount,0)
+        XCTAssertEqual(device.mode,.locked)
+        store.item?.resetAttempts()
+        device.reload()
+        await device.unlock("123456") { XCTFail() }
+        try await device.authorize(.biometry(false),pin:"123456")
+        try await device.apply(.biometry(false),confirmed:true)
+        XCTAssertNil(access.tag)
+        XCTAssertFalse(device.biometricEnabled)
+    }
+}
+
 final class VGuardMaximumDeviceTests: XCTestCase {
     @MainActor private func setup(_ store: ProtectionTestStore) async throws -> DeviceProtection {
         let device = DeviceProtection(store: store, derive: { pin, _ in

@@ -14,6 +14,17 @@ struct CallConnection {
     let send: @MainActor (String, Data) async throws -> Void
     let hardened: @MainActor () -> Bool
     var localCheck: (@MainActor (String, String) -> Bool)? = nil
+    var notifyEnd: (@MainActor (CallEndNotice) async -> Void)? = nil
+    var requiresRelay: @MainActor () -> Bool = { false }
+}
+
+/// The one request permitted for teardown after the foreground session ends.
+/// This file alone can construct it, from the validated invitation ID.
+struct CallEndNotice {
+    let body: Data
+    fileprivate init(_ invite: CallInvitation) throws {
+        body = try JSONSerialization.data(withJSONObject: ["id": invite.id])
+    }
 }
 
 enum CallRoute: String, CaseIterable {
@@ -81,6 +92,9 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     }
     private let connection: CallConnection
     private let cipher: CallSignalCipher
+    private let maximum: Bool
+    private let relayOnly: Bool
+    private var relayGranted = false
     let invite: CallInvitation
     let outgoing: Bool
     private var opened: Bool
@@ -93,9 +107,13 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     private var checkedAt: ContinuousClock.Instant?
     private var peer: String { outgoing ? invite.callee : invite.caller }
 
-    init(_ invite: CallInvitation, userID: String, connection: CallConnection) throws {
+    init(_ invite: CallInvitation, userID: String, connection: CallConnection,
+         alwaysRelay: Bool = false) throws {
         self.invite = invite
         self.connection = connection
+        let protected = connection.requiresRelay()
+        maximum = protected
+        relayOnly = protected || alwaysRelay
         outgoing = userID == invite.caller
         opened = !outgoing
         cipher = try CallSignalCipher(invite, userID: userID)
@@ -104,6 +122,9 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     private func current() throws {
         try Task.checkCancellation()
         guard !closed else { throw CallFailure.stale }
+        // A policy change requires a new review, even if the change
+        // would permit a more permissive route.
+        guard maximum == connection.requiresRelay() else { throw CallFailure.denied }
         if connection.localCheck?(invite.roomID, peer) == false { throw CallFailure.identity }
     }
 
@@ -140,6 +161,7 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
 
     func create() async throws {
         guard outgoing, !opened, invite.expires > CallInvitation.now else { throw CallFailure.stale }
+        guard !relayOnly || relayGranted else { throw CallFailure.relay }
         try await validate()
         opened = true
         _ = try await post("create", ["room": invite.roomID, "peer": invite.callee])
@@ -150,7 +172,12 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     }
 
     func turn(_ route: CallRoute) async throws -> CallTurn? {
-        guard route == .relay else { return nil }
+        try current()
+        relayGranted = false
+        guard route == .relay else {
+            if relayOnly { throw CallFailure.relay }
+            return nil
+        }
         try await validate()
         let path = "/_matrix/client/v3/voip/turnServer"
         let data: Data
@@ -163,11 +190,16 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
             data = try await connection.request("GET", path, nil)
         }
         try current()
-        do { return try CallTurn(data) } catch { throw CallFailure.relay }
+        guard let turn = try? CallTurn(data) else { throw CallFailure.relay }
+        relayGranted = true
+        return turn
     }
 
     func write(_ signal: String) async throws {
         guard opened, !sending else { throw CallFailure.sequence }
+        // Polling can establish whether an invitation is still live before
+        // answering. No offer, answer or acceptance may precede a relay grant.
+        guard !relayOnly || relayGranted else { throw CallFailure.relay }
         sending = true
         defer { sending = false }
         try await validate()
@@ -238,9 +270,13 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
         closed = true
         cipher.close()
         priorPacket = nil
-        guard notify, opened, let body = try? JSONSerialization.data(withJSONObject: ["id": invite.id]) else { return }
+        guard notify, opened, let notice = try? CallEndNotice(invite) else { return }
         Task { [connection] in
-            _ = try? await connection.request("POST", "/_synapse/client/vellivex/call/end", body)
+            if let finish = connection.notifyEnd {
+                await finish(notice)
+            } else {
+                _ = try? await connection.request("POST", "/_synapse/client/vellivex/call/end", notice.body)
+            }
         }
     }
 }

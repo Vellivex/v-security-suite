@@ -32,7 +32,7 @@ struct ProtectedMessageText: View {
     @FocusState private var focused: Bool
     @State private var keyDown = false
 
-    init(text: String, maximum: Bool) {
+    init(text: String, maximum: Bool = false) {
         self.text = text
         self.maximum = maximum
     }

@@ -5,10 +5,6 @@ import SwiftUI
 import Network
 #endif
 
-enum CallVoice: String, CaseIterable {
-    case original = "Original", lower = "Lower", higher = "Higher", deep = "Deep", bright = "Bright"
-}
-
 struct CallChoices: Equatable {
     var route: CallRoute?
     var voice: CallVoice = .original
@@ -16,7 +12,8 @@ struct CallChoices: Equatable {
     var withoutCamera = false
     var saveData = false
 
-    func valid(video: Bool, incoming: Bool, hardened: Bool) -> Bool {
+    func valid(video: Bool, incoming: Bool, hardened: Bool, requireRelay: Bool = false) -> Bool {
+        (!requireRelay || route == .relay) &&
         (!withoutCamera || (incoming && video)) && (!blur || (video && !withoutCamera)) &&
             (hardened || (voice == .original && !blur))
     }
@@ -47,20 +44,29 @@ struct CallAccess: Equatable {
     @Published private(set) var muted = false
     @Published private(set) var camera = false
     @Published private(set) var paused = false
-    @Published private(set) var switchingVoice = false
+    @Published private var pendingVoice: CallVoice?
+    var switchingVoice: Bool { pendingVoice != nil }
+    @Published private(set) var audio = CallAudioState()
+    @Published private(set) var elapsedSeconds: Int?
+    private let phoneAudio = CallPhoneAudio()
     @Published private(set) var expandedVideo = false
     @Published private(set) var previewCamera = false
     @Published var choices = CallChoices()
 
     private var connection: CallConnection?
+    private var preferences: (@MainActor (Bool) throws -> VoicePreferences)?
+    private var baseline: SavedCallMedia?
+    private var resumeBlur = false
     private var userID = ""
     private var roomID = ""
     private var relay: CallRelay?
+    private var idleTimer: Bool?
     private var generation = UUID()
     private var page = UUID()
     private var setup: Task<Void, Never>?
     private var monitor: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
+    private var accessWatch: Task<Void, Never>?
     private var delivery: Task<Void, Never>?
     private var sending: AsyncStream<String>.Continuation?
     private var recent = [String: Int64]()
@@ -74,18 +80,30 @@ struct CallAccess: Equatable {
 
     var hardened: Bool { connection?.hardened() == true }
     var visible: Bool { stage != .idle }
-    var canStart: Bool { stage == .review && choices.route != nil && acceptable(choices) }
+    var maximum: Bool { connection?.requiresRelay() == true }
+    var relayOnly: Bool { maximum || baseline?.relayOnly != false }
+    var incomingSignal: ForegroundCallSignal {
+        guard incoming, stage == .review, let baseline, active(generation), saved(false) == baseline else { return .quiet }
+        return baseline.alert.effective(maximum: maximum)
+    }
+    var invitationExpiry: Int64 { relay?.invite.expires ?? 0 }
+    var mediaIssue: VoicePreferenceIssue? { issue(choices) }
+    var canPreview: Bool { stage == .review && mediaIssue == nil && acceptable(choices) }
+    var canStart: Bool { canPreview && choices.route != nil }
     private var open: Bool { UIApplication.shared.applicationState == .active && !UIScreen.main.isCaptured }
 
-    func configure(userID: String, connection: CallConnection) {
+    func configure(userID: String, preferences: @escaping @MainActor (Bool) throws -> VoicePreferences,
+                   connection: CallConnection) {
         if self.userID != userID { reset() }
         self.userID = userID
         self.connection = connection
+        self.preferences = preferences
     }
 
     func reset() {
-        finish(notify: answered)
+        finish(notify: answered || !incoming)
         connection = nil
+        preferences = nil
         userID = ""
         recent.removeAll()
     }
@@ -100,7 +118,7 @@ struct CallAccess: Equatable {
         self.roomID = roomID
         self.peerID = peerID
         self.video = video
-        stage = .review
+        reviewMedia()
     }
 
     // Call only with authenticated, decrypted content. Consume even a stale call
@@ -113,7 +131,8 @@ struct CallAccess: Equatable {
         else { return true }
         recent = recent.filter { $0.value > CallInvitation.now }
         guard recent[invite.id] == nil, recent.count < 64,
-              let channel = try? CallRelay(invite, userID: userID, connection: connection) else { return true }
+              let channel = try? CallRelay(invite, userID: userID, connection: connection,
+                                           alwaysRelay: (try? preferences?(false).relayOnly) != false) else { return true }
         recent[invite.id] = invite.expires
         relay = channel
         incoming = true
@@ -125,12 +144,41 @@ struct CallAccess: Equatable {
         return true
     }
 
+    private func saved(_ verify: Bool) -> SavedCallMedia? {
+        guard let preferences else { return nil }
+        return try? preferences(verify).call(video:video)
+    }
+
+    private func reviewMedia() {
+        baseline = saved(true)
+        if let baseline {
+            choices.voice = baseline.voice
+            choices.blur = baseline.blur
+            if relayOnly { choices.route = .relay }
+        }
+        stage = .review
+    }
+
+    func keepCameraOff(_ off: Bool) {
+        guard stage == .review, incoming, video, choices.withoutCamera != off else { return }
+        if off { resumeBlur = choices.blur }
+        choices.withoutCamera = off
+        choices.blur = off ? false : resumeBlur
+    }
+
+    private func issue(_ settings: CallChoices, verify: Bool = false) -> VoicePreferenceIssue? {
+        guard let baseline else { return .unavailable }
+        return baseline.problem(current:saved(verify),voice:settings.voice,blur:settings.blur,
+                                camera:video && !settings.withoutCamera,entitled:hardened)
+    }
+
     private func acceptable(_ settings: CallChoices) -> Bool {
-        settings.valid(video: video, incoming: incoming, hardened: hardened)
+        settings.valid(video: video, incoming: incoming, hardened: hardened, requireRelay: relayOnly)
     }
 
     private func active(_ id: UUID) -> Bool {
-        id == generation && open && acceptable(reviewed) &&
+        id == generation && open && (!switchingVoice || hardened) &&
+            (stage == .idle || stage == .review || (acceptable(reviewed) && issue(reviewed) == nil)) &&
             connection?.localCheck?(roomID, peerID) != false && continuity?.timeout() == nil
     }
 
@@ -149,12 +197,16 @@ struct CallAccess: Equatable {
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
                 guard let self, self.generation == id else { return }
                 if let failure = self.continuity?.timeout() {
-                    self.finish(notify: self.answered, error: self.stage == .idle ? nil : failure)
+                    self.finish(notify: self.answered || !self.incoming, error: self.stage == .idle ? nil : failure)
                     return
                 }
-                if self.answered && !self.active(id) {
-                    self.finish(notify: true, error: CallFailure.denied)
+                if (self.answered || self.stage == .review) && !self.active(id) {
+                    self.finish(notify: self.answered, error: CallFailure.denied)
                     return
+                }
+                if let elapsed = self.continuity?.elapsed(), elapsed != self.elapsedSeconds {
+                    self.elapsedSeconds = elapsed
+                    self.refreshAudio()
                 }
                 if self.continuity?.shouldSample() == true { self.command(.checkAudio) }
             }
@@ -190,7 +242,7 @@ struct CallAccess: Equatable {
                     if batch.ended { self.finish(notify: false); return }
                     if self.stage == .idle {
                         guard self.incoming, channel.invite.expires > CallInvitation.now else { throw CallFailure.stale }
-                        self.stage = .review
+                        self.reviewMedia()
                     }
                     for signal in batch.signals {
                         guard self.answered, let browser = self.browser,
@@ -217,13 +269,13 @@ struct CallAccess: Equatable {
     }
 
     func preview(camera: Bool) {
-        guard stage == .review, !camera || (video && !choices.withoutCamera), acceptable(choices) else { return }
+        guard stage == .review, !camera || (video && !choices.withoutCamera) else { return }
         previewCamera = camera
         begin(preview: true)
     }
 
     func start() {
-        guard canStart else { return }
+        guard stage == .review, choices.route != nil else { return }
         begin(preview: false)
     }
 
@@ -232,6 +284,8 @@ struct CallAccess: Equatable {
         let id = generation
         let sample = page
         let settings = choices
+        if let issue = issue(settings,verify:true) { status = issue.message; return }
+        guard acceptable(settings) else { return }
         let mic = !preview || !previewCamera
         let camera = preview ? previewCamera : video && !settings.withoutCamera
         // Permission dialogs can deactivate and lock the app. Only the labelled
@@ -243,6 +297,19 @@ struct CallAccess: Equatable {
         reviewed = settings
         stage = .authorizing
         status = "Checking permissions…"
+        // A local preview may never have an invitation deadline. Recheck the
+        // session and selected effects even when WebKit has no events for us.
+        accessWatch?.cancel()
+        accessWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                guard let self, self.generation == id, self.page == sample, !self.answered else { return }
+                guard self.active(id) else {
+                    self.finish(notify: !self.incoming, error: CallFailure.denied)
+                    return
+                }
+            }
+        }
         setup = Task { [weak self] in
             guard let self else { return }
             do {
@@ -258,6 +325,7 @@ struct CallAccess: Equatable {
                 try await browser.waitUntilReady(preview: preview)
                 try self.check(id)
                 if preview {
+                    if let issue = self.issue(settings,verify:true) { throw issue }
                     self.stage = .preview
                     try await browser.apply(.preview, [camera, settings.voice.rawValue, settings.blur])
                     return
@@ -269,7 +337,8 @@ struct CallAccess: Equatable {
                     channel = existing
                 } else {
                     let invite = try CallInvitation.make(roomID: self.roomID, caller: self.userID, callee: self.peerID, video: self.video)
-                    channel = try CallRelay(invite, userID: self.userID, connection: connection)
+                    channel = try CallRelay(invite, userID: self.userID, connection: connection,
+                                            alwaysRelay:self.relayOnly)
                     self.relay = channel
                     self.setDeadline(invite)
                 }
@@ -282,7 +351,12 @@ struct CallAccess: Equatable {
                 try self.check(id)
                 guard channel.invite.expires > CallInvitation.now else { throw CallFailure.stale }
                 if self.incoming { try self.continuity?.accept() }
+                self.accessWatch?.cancel()
+                self.accessWatch = nil
+                if let issue = self.issue(settings,verify:true) { throw issue }
                 self.answered = true
+                self.idleTimer = UIApplication.shared.isIdleTimerDisabled
+                UIApplication.shared.isIdleTimerDisabled = true
                 self.observeNetwork()
                 self.camera = camera
                 self.stage = self.incoming ? .connecting : .ringing
@@ -321,7 +395,7 @@ struct CallAccess: Equatable {
     }
 
     private func event(_ kind: String, _ value: Any?) {
-        guard open, acceptable(reviewed) else { finish(notify: answered); return }
+        guard active(generation) else { interrupt(); return }
         let text = value as? String
         switch kind {
         case "preview" where stage == .preview:
@@ -346,6 +420,8 @@ struct CallAccess: Equatable {
             if text == "connected" {
                 stage = .connected
                 status = "Connected"
+                elapsedSeconds = continuity?.elapsed()
+                refreshAudio()
             } else {
                 stage = .connecting
                 status = text == "reconnecting" ? "Reconnecting…" : "Connecting…"
@@ -354,10 +430,13 @@ struct CallAccess: Equatable {
         case "paused": paused = value as? Bool == true
         case "cameraOff": camera = false
         case "voice":
-            guard let text, let next = CallVoice(rawValue: text), switchingVoice else { return }
+            guard let text, let next = CallVoice(rawValue: text), next == pendingVoice, hardened else {
+                finish(notify: answered, error: CallFailure.media)
+                return
+            }
             choices.voice = next
             reviewed.voice = next
-            switchingVoice = false
+            pendingVoice = nil
         default: break
         }
     }
@@ -365,12 +444,25 @@ struct CallAccess: Equatable {
     func endPreview(error: Error? = nil) {
         guard stage == .preview || stage == .authorizing else { return }
         page = UUID()
+        accessWatch?.cancel()
+        accessWatch = nil
         setup?.cancel()
         browser?.stop()
         browser = nil
         reviewed = CallChoices()
         stage = .review
         status = error.map { Self.reason($0) } ?? ""
+    }
+
+    func refreshAudio() {
+        guard answered, stage == .connected || stage == .connecting else { return }
+        let route = phoneAudio.output
+        if audio.output != route { audio.refresh(route) }
+    }
+
+    func toggleSpeaker() {
+        guard stage == .connected, answered, active(generation) else { return }
+        audio.toggle(active: true, on: phoneAudio)
     }
 
     func toggleVideoSize() {
@@ -388,7 +480,7 @@ struct CallAccess: Equatable {
     func editMask() { if camera && reviewed.blur && hardened { command(.mask, [true]) } }
     func changeVoice(_ next: CallVoice) {
         guard stage == .connected, hardened, !switchingVoice else { return }
-        switchingVoice = true
+        pendingVoice = next
         command(.voice, [next.rawValue])
     }
     private func command(_ command: CallBrowser.Command, _ values: [Any] = []) {
@@ -409,6 +501,8 @@ struct CallAccess: Equatable {
     private func finish(notify: Bool, error: Error? = nil) {
         generation = UUID()
         page = UUID()
+        accessWatch?.cancel()
+        accessWatch = nil
         setup?.cancel()
         monitor?.cancel()
         deadline?.cancel()
@@ -424,6 +518,11 @@ struct CallAccess: Equatable {
         relay?.close(notify: notify)
         relay = nil
         answered = false
+        if let idleTimer { UIApplication.shared.isIdleTimerDisabled = idleTimer }
+        idleTimer = nil
+        phoneAudio.releaseRoute()
+        audio = CallAudioState()
+        elapsedSeconds = nil
         continuity = nil
         #if canImport(Network)
         network?.cancel()
@@ -433,9 +532,11 @@ struct CallAccess: Equatable {
         camera = false
         muted = false
         paused = false
-        switchingVoice = false
+        pendingVoice = nil
         expandedVideo = false
         choices = CallChoices()
+        baseline = nil
+        resumeBlur = false
         reviewed = CallChoices()
         peerID = ""
         roomID = ""
@@ -453,6 +554,7 @@ struct CallAccess: Equatable {
 
     private static func reason(_ error: Error) -> String {
         switch error {
+        case let issue as VoicePreferenceIssue: return issue.message
         case CallFailure.identity: return "Verify this contact again before calling."
         case CallFailure.stale, CallFailure.http(404): return "This invitation expired or the call ended."
         case CallFailure.denied: return "Check camera and microphone access, Hardened and screen recording before trying again."

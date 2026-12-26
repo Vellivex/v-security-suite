@@ -13,6 +13,54 @@ final class DeviceProtection: ObservableObject {
     @Published private(set) var hardened = false
     @Published private var record: ProtectionRecord?
     @Published private(set) var accountActions: ProtectionAccountActions?
+    @Published private(set) var settingsReview: VGuardSettingsReview?
+
+    // Opening the public checklist discards the existing unlock. Returning
+    // from Settings never authenticates, extends a grant or changes retries.
+    @discardableResult
+    func beginVGuardReview(_ grant: VGuardScope) -> Bool {
+        guard isUnlocked, isEnabled, !busy, !captured, hardened,
+              accountActions?.permitsReview(grant) == true else { return false }
+        lock()
+        guard mode == .locked else { return false }
+        settingsReview = VGuardSettingsReview(grant: grant)
+        return true
+    }
+
+    var currentReview: VGuardSettingsReview? {
+        guard mode == .locked, hardened, isEnabled, !captured,
+              let review = settingsReview, !review.returning, review.current(),
+              accountActions?.permitsReview(review.grant) == true else { return nil }
+        return review
+    }
+
+    func markReview(_ page: VGuardSettingsReview.Page, id: UUID) {
+        guard var review = currentReview, review.id == id else { return }
+        review.toggle(page)
+        settingsReview = review
+    }
+
+    func finishReview(id: UUID, returnToVGuard: Bool) {
+        guard var review = currentReview, review.id == id else { return }
+        review.finish()
+        settingsReview = returnToVGuard ? review : nil
+    }
+
+    func retireStaleReview() {
+        guard let review = settingsReview else { return }
+        if !review.current() || !hardened || accountActions?.permitsReview(review.grant) != true {
+            settingsReview = nil
+        }
+    }
+
+    func consumeVGuardReturn(_ model: VxMessenger) -> Bool {
+        guard let review = settingsReview, isUnlocked else { return false }
+        settingsReview = nil
+        return review.returning && review.current() && hardened &&
+            accountActions?.permitsReview(review.grant) == true &&
+            VGuardPhone.scope(model, self) == review.grant
+    }
+
     // Set by the host for the current local session, never stored as an entitlement.
     var maximumRequested: @MainActor () -> Bool = { false }
 
@@ -22,7 +70,7 @@ final class DeviceProtection: ObservableObject {
         defer { busy = false }
         approval = nil
         let version = revision
-        guard try await verify(pin, permitEmergency: false) == .normal, version == revision,
+        guard try await verify(pin, onLockScreen: false) == .normal, version == revision,
               isUnlocked, isEnabled, !Task.isCancelled else { throw ProtectionFailure.denied }
     }
 
@@ -52,9 +100,16 @@ final class DeviceProtection: ObservableObject {
     var shuffledTextEnabled: Bool { hardened && record?.shuffleTyping == true }
     var shuffledPINEnabled: Bool { hardened && record?.shufflePIN == true }
     var emergencyConfigured: Bool { record?.emergency != nil }
+    var biometricEnabled: Bool { record?.biometricTag != nil }
+    var canOfferBiometry: Bool { biometricEnabled || biometric.available }
+    var decoyConfigured: Bool { record?.decoy != nil }
+    private var featureOwner: ProtectionFeatureOwner? { hardened ? accountActions?.featureOwner : nil }
+    var canEnableCover: Bool { isUnlocked && featureOwner != nil }
     var retryAt: TimeInterval { record?.retryAt ?? 0 }
 
     private let store: ProtectionStoring
+    private let biometric: ProtectionBiometricStoring
+    private var biometricPrompt = false
     private let derive: @Sendable (String, Data) throws -> Data
     private let time: () -> TimeInterval
     private let cleanUp: @MainActor () -> Void
@@ -62,23 +117,31 @@ final class DeviceProtection: ObservableObject {
     private var requiresReturn = false
     private var loaded = false
     private var authenticated = false
+    private var showingDecoy = false
     private var revision: UInt64 = 0
-    private var approval: (change: ProtectionChange, revision: UInt64, expiry: TimeInterval)?
+    private var approval: (change: ProtectionChange, revision: UInt64, expiry: TimeInterval, owner: ProtectionFeatureOwner?)?
 
     init(store: ProtectionStoring = ProtectionKeychain(),
+         biometric: ProtectionBiometricStoring = ProtectionBiometricKeychain(),
          derive: @escaping @Sendable (String, Data) throws -> Data = { try ProtectionDerivation.token($0, salt: $1) },
          time: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 },
          cleanUp: @escaping @MainActor () -> Void = { ProtectionNotices.clearAll() }) {
         self.store = store
+        self.biometric = biometric
         self.derive = derive
         self.time = time
         self.cleanUp = cleanUp
     }
 
     private func invalidate() {
+        if biometricPrompt {
+            biometricPrompt = false
+            biometric.cancel()
+        }
         revision &+= 1
         approval = nil
         authenticated = false
+        showingDecoy = false
         error = nil
     }
 
@@ -88,19 +151,32 @@ final class DeviceProtection: ObservableObject {
         else if captured || requiresReturn { next = .capture }
         else if !loaded || accountActions?.failed == true { next = .unavailable }
         else if record?.removing == true || accountActions?.closing == true { next = .erasing }
-        else if record != nil && !authenticated { next = .locked }
+        else if record != nil && !authenticated { next = showingDecoy && decoyConfigured ? .decoy : .locked }
         else { next = .open }
+        if settingsReview != nil {
+            switch next {
+            case .locked, .shielded: break
+            case .open where settingsReview?.returning == true: break
+            default: settingsReview = nil
+            }
+        }
         if mode != next { mode = next }
     }
 
     /// Returns true once per positive capture transition, including a cold start.
     @discardableResult
-    func update(active: Bool, captured nowCaptured: Bool, hardened entitled: Bool) -> Bool {
+    func update(active: Bool, captured nowCaptured: Bool, hardened entitled: Bool,
+                inactivePrompt: Bool = false) -> Bool {
         let beganCapture = !captured && nowCaptured
         let restarting = active && !foreground
-        if beganCapture || (!active && foreground) { invalidate() }
+        // A biometric system sheet may briefly make this scene inactive.
+        // The shield remains in place. Backgrounding always revokes the grant.
+        if beganCapture || (!active && (foreground || biometricPrompt) && !(biometricPrompt && inactivePrompt)) {
+            invalidate()
+        }
         if captured != nowCaptured { captured = nowCaptured }
         if beganCapture { requiresReturn = true }
+        if settingsReview != nil && (nowCaptured || !entitled) { settingsReview = nil }
         if hardened != entitled {
             hardened = entitled
             revision &+= 1
@@ -136,6 +212,7 @@ final class DeviceProtection: ObservableObject {
     }
 
     func lock() {
+        if settingsReview != nil { settingsReview = nil }
         invalidate()
         display()
     }
@@ -149,7 +226,9 @@ final class DeviceProtection: ObservableObject {
         do {
             if let next { try store.save(next.checked()) }
             else { try store.remove() }
+            let old = record?.biometricTag
             record = next
+            if let old, old != next?.biometricTag { biometric.remove(old) }
         } catch {
             invalidate()
             loaded = false
@@ -171,22 +250,59 @@ final class DeviceProtection: ObservableObject {
         return value
     }
 
-    private func verify(_ pin: String, permitEmergency: Bool) async throws -> ProtectionMatch {
+    private func verify(_ pin: String, onLockScreen: Bool) async throws -> ProtectionMatch {
         guard var value = record, value.wait(at: time()) == 0 else { throw ProtectionFailure.denied }
         let derived = try await token(pin, salt: value.salt, at: revision)
-        let permit = permitEmergency && hardened && (!serviceEmergency ||
+        let permit = onLockScreen && hardened && (!serviceEmergency ||
             (value.serverBound == true && accountActions?.allowsEmergency == true))
-        let match = value.match(derived, permitEmergency: permit)
+        let match = value.match(derived, permitEmergency: permit, permitDecoy: onLockScreen)
         if match == .rejected {
             value.reject(at: time())
             try persist(value)
             throw ProtectionFailure.denied
         }
-        if value.failures != 0 {
+        // The decoy is a cover screen only. It must not reset the retry
+        // budget protecting the real PIN.
+        if match != .decoy, value.failures != 0 {
             value.resetAttempts()
             try persist(value)
         }
         return match
+    }
+
+    func backgrounded() {
+        if biometricPrompt { invalidate() }
+        display()
+    }
+
+    func unlockWithBiometry(visible: @escaping @MainActor () -> Bool) async {
+        guard mode == .locked, !busy, visible(), let original = record, let tag = original.biometricTag,
+              original.wait(at:time()) == 0, !original.removing else { return }
+        busy = true
+        error = nil
+        biometricPrompt = true
+        let stamp = revision
+        defer {
+            biometricPrompt = false
+            busy = false
+            display()
+        }
+        let matched = await biometric.read(tag)
+        // On some devices the system callback arrives just before activation.
+        if matched {
+            for _ in 0..<20 where biometricPrompt && (!foreground || !visible()) {
+                do { try await Task.sleep(for:.milliseconds(50)) } catch { return }
+            }
+        }
+        guard matched, biometricPrompt, revision == stamp, foreground, visible(), mode == .locked,
+              !captured, !requiresReturn, !Task.isCancelled, loaded, record == original,
+              accountActions?.closing != true, accountActions?.failed != true,
+              (try? store.read()?.checked()) == original else {
+            if mode == .locked && stamp == revision { error = .biometry }
+            return
+        }
+        // This grants no settings approval and does not reset PIN retries.
+        authenticated = true
     }
 
     /// The emergency code is recognized only on this screen, never in settings.
@@ -196,9 +312,15 @@ final class DeviceProtection: ObservableObject {
         error = nil
         defer { busy = false }
         do {
-            switch try await verify(pin, permitEmergency: true) {
+            switch try await verify(pin, onLockScreen: true) {
             case .normal:
                 authenticated = true
+                display()
+            case .decoy:
+                // Keep the real session locked. Do not touch deletion tickets,
+                // call the account service or run the local removal callback.
+                invalidate()
+                showingDecoy = true
                 display()
             case .emergency:
                 guard hardened, var value = record else { return }
@@ -255,10 +377,13 @@ final class DeviceProtection: ObservableObject {
         busy = true
         defer { busy = false }
         approval = nil
+        let owner = change == .decoy ? featureOwner : nil
+        guard change != .decoy || owner != nil else { throw ProtectionFailure.unavailable }
         if change != .create {
-            guard try await verify(pin, permitEmergency: false) == .normal else { throw ProtectionFailure.denied }
+            guard try await verify(pin, onLockScreen: false) == .normal else { throw ProtectionFailure.denied }
         }
-        approval = (change, revision, ProcessInfo.processInfo.systemUptime + 90)
+        guard change != .decoy || owner == featureOwner else { throw ProtectionFailure.blocked }
+        approval = (change, revision, ProcessInfo.processInfo.systemUptime + 90, owner)
     }
 
     func apply(_ change: ProtectionChange, pin: String = "", confirmation: String = "",
@@ -285,9 +410,17 @@ final class DeviceProtection: ObservableObject {
             guard pin == confirmation else { throw ProtectionFailure.mismatch }
             let salt = try next?.salt ?? ProtectionDerivation.salt()
             let value = try await token(pin, salt: salt, at: grant.revision)
-            guard value != next?.normal && value != next?.emergency else { throw ProtectionFailure.duplicate }
+            guard value != next?.normal && value != next?.emergency && value != next?.decoy
+            else { throw ProtectionFailure.duplicate }
+            if change == .decoy {
+                guard let owner = grant.owner, owner == featureOwner else { throw ProtectionFailure.blocked }
+                next?.decoy = value
+            }
             if change == .create { next = ProtectionRecord(salt: salt, normal: value) }
-            if change == .change { next?.normal = value }
+            if change == .change {
+                next?.normal = value
+                next?.biometricTag = nil
+            }
             if change == .emergency {
                 guard !serviceEmergency || accountActions?.allowsEmergency == true else { throw ProtectionFailure.blocked }
                 next?.emergency = value
@@ -295,7 +428,15 @@ final class DeviceProtection: ObservableObject {
             }
         } else {
             switch change {
+            case .biometry(let enabled):
+                guard let saved = next, (saved.biometricTag != nil) != enabled else { throw ProtectionFailure.blocked }
+                if enabled {
+                    let tag = UUID()
+                    try biometric.enrol(tag)
+                    next?.biometricTag = tag
+                } else { next?.biometricTag = nil }
             case .disable: next = nil
+            case .removeDecoy: next?.decoy = nil
             case .removeEmergency: next?.emergency = nil; next?.serverBound = nil
             case .shufflePIN(let on): next?.shufflePIN = on
             case .shuffleTyping(let on): next?.shuffleTyping = on
@@ -305,12 +446,18 @@ final class DeviceProtection: ObservableObject {
                 do { try await replacement() }
                 catch { lock(); throw ProtectionFailure.operation }
                 next?.emergency = nil
+                next?.decoy = nil
+                next?.biometricTag = nil
                 next?.serverBound = nil
                 cleanUp()
             default: throw ProtectionFailure.unavailable
             }
         }
-        try persist(next)
+        do { try persist(next) }
+        catch {
+            if change == .biometry(true), let tag = next?.biometricTag { biometric.remove(tag) }
+            throw error
+        }
         if change.replacesAccount { lock() }
         else {
             authenticated = next != nil
@@ -370,7 +517,7 @@ extension DeviceProtection {
     }
 
     func resumeAccountActions() async {
-        guard !busy, let actions = accountActions else { return }
+        guard mode != .decoy, !busy, let actions = accountActions else { return }
         actions.reload()
         guard !actions.failed else { display(); return }
         guard actions.closing || actions.ticket?.submitted == true ||

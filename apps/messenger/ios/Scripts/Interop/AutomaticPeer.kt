@@ -108,6 +108,11 @@ private class AndroidPeer {
             conversation.delivered(item)
         }
         when (input.getString("op")) {
+            "contactQR" -> {
+                val card = MessengerContactCode.from(input.getString("owner"), input.getString("ownerKey"),
+                    input.getString("peer"), input.getString("peerKey"))
+                return result.put("qr",card.qr).put("comparison",card.check(input.getString("scan"),card).name)
+            }
             "roster" -> return roster.command(input,result,now)
             "mediaSeal", "mediaOpen" -> return media(input,result,now)
             "start" -> {

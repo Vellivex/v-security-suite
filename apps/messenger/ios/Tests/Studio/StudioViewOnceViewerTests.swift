@@ -99,6 +99,41 @@ final class StudioViewOnceViewerTests: XCTestCase {
         XCTAssertThrowsError(try StudioViewOnceSession.filename(kind: .photo, mime: "image/gif", size: 8))
     }
 
+    @MainActor func testFinalClockCorrectionAndEndNotificationBothCompleteOnlyPlayedVideo() async {
+        typealias Stop = StudioOncePlaybackStop
+        for event in [Stop.Event.tick, .jump, .boundary, .end] {
+            let result = Stop.classify(event, position: 1, previous: 0.98, end: 1, frames: 12,
+                                       active: true, healthy: true, expired: false)
+            XCTAssertEqual(result, event == .end ? .ended : .reachedBoundary)
+            XCTAssertTrue(result?.completed == true)
+            XCTAssertEqual(Stop.classify(event, position: 1, previous: 0, end: 1, frames: 0,
+                                         active: true, healthy: true, expired: false), .noFrames)
+            XCTAssertEqual(Stop.classify(event, position: 1, previous: 0.98, end: 1, frames: 12,
+                                         active: false, healthy: true, expired: false), .interrupted)
+            XCTAssertEqual(Stop.classify(event, position: 1, previous: 0.98, end: 1, frames: 12,
+                                         active: true, healthy: false, expired: false), .playerFailure)
+            XCTAssertEqual(Stop.classify(event, position: 1, previous: 0.98, end: 1, frames: 12,
+                                         active: true, healthy: true, expired: true), .expired)
+        }
+    }
+
+    @MainActor func testEarlyJumpsRewindsAndPlaybackErrorsRemainTerminal() async {
+        typealias Stop = StudioOncePlaybackStop
+        func stop(_ event: Stop.Event, _ position: Double) -> Stop? {
+            Stop.classify(event, position: position, previous: 0.75, end: 1, frames: 9,
+                          active: true, healthy: true, expired: false)
+        }
+        XCTAssertNil(stop(.tick, 0.80))
+        XCTAssertEqual(stop(.jump, Double(1).nextDown), .jump)
+        XCTAssertEqual(stop(.jump, 0), .reversed)
+        XCTAssertEqual(stop(.tick, 0.74), .reversed)
+        XCTAssertEqual(stop(.tick, .nan), .invalidTime)
+        XCTAssertEqual(stop(.failure, 1), .playerFailure)
+        XCTAssertEqual(stop(.stall, 1), .stall)
+        XCTAssertNil(Stop.classify(.jump, position: 0, previous: 0, end: 1, frames: 0,
+                                   active: true, healthy: true, expired: false))
+    }
+
     #if canImport(AVFoundation)
     @MainActor func testOnlyVerifiedPhotoCanReachProtectedLayer() async throws {
         let photo = try StudioRendererTests.photo()
@@ -147,10 +182,12 @@ final class StudioViewOnceViewerTests: XCTestCase {
         XCTAssertEqual(session.state, .showing)
         XCTAssertEqual(session.display.residentBytes, bytes.count)
         for _ in 0..<100 where session.state == .showing { try await Task.sleep(for: .milliseconds(100)) }
-        XCTAssertGreaterThan(session.display.submittedFrames, 0)
-        XCTAssertEqual(session.display.stopReason, "end")
-        XCTAssertGreaterThanOrEqual(session.display.reachedSeconds, 0.9)
-        XCTAssertEqual(session.state, .closed)
+        let detail = "stop=\(session.playbackStop?.rawValue ?? "none"), frames=\(session.display.submittedFrames), " +
+            "event=\(session.display.lastEvent?.rawValue ?? "none"), position=\(session.display.lastPosition.seconds), " +
+            "last=\(session.display.previous.seconds), duration=\(session.display.naturalEnd.seconds)"
+        XCTAssertGreaterThan(session.display.submittedFrames, 0, detail)
+        XCTAssertEqual(session.state, .closed, detail)
+        XCTAssertTrue(session.playbackStop?.completed == true, detail)
         XCTAssertEqual(session.display.residentBytes, 0)
         XCTAssertTrue(session.display.isHidden)
         XCTAssertThrowsError(try session.lifetime.check())

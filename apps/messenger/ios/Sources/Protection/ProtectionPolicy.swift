@@ -2,11 +2,11 @@
 import Foundation
 
 enum ProtectionMode: Equatable {
-    case checking, open, locked, shielded, capture, erasing, unavailable
+    case checking, open, locked, decoy, shielded, capture, erasing, unavailable
 }
 
 enum ProtectionFailure: Error, Equatable {
-    case storage, blocked, invalidPIN, mismatch, duplicate, denied, unavailable, operation
+    case storage, blocked, invalidPIN, mismatch, duplicate, denied, unavailable, operation, biometry
 
     var message: String {
         switch self {
@@ -15,6 +15,7 @@ enum ProtectionFailure: Error, Equatable {
         case .invalidPIN: return "Use 6 to 12 digits."
         case .mismatch: return "The two entries did not match. Start again."
         case .duplicate: return "Choose a different PIN."
+        case .biometry: return "Biometric unlock is unavailable. Use your Messenger PIN."
         case .denied: return "Incorrect PIN."
         case .unavailable: return "This option is unavailable right now."
         case .operation: return "The change could not be confirmed. Check your account before trying again."
@@ -23,22 +24,22 @@ enum ProtectionFailure: Error, Equatable {
 }
 
 enum ProtectionChange: Equatable, Identifiable {
-    case create, change, disable, emergency, removeEmergency
-    case shufflePIN(Bool), shuffleTyping(Bool)
+    case create, change, disable, emergency, removeEmergency, decoy, removeDecoy
+    case shufflePIN(Bool), shuffleTyping(Bool), biometry(Bool)
     case differentAccount, sameEmail
 
     var id: String { String(describing: self) }
 
     var needsNewPIN: Bool {
         switch self {
-        case .create, .change, .emergency: return true
+        case .create, .change, .emergency, .decoy: return true
         default: return false
         }
     }
 
     var needsHardened: Bool {
         switch self {
-        case .emergency, .differentAccount, .sameEmail, .shufflePIN(true), .shuffleTyping(true): return true
+        case .emergency, .decoy, .differentAccount, .sameEmail, .shufflePIN(true), .shuffleTyping(true): return true
         default: return false
         }
     }
@@ -46,7 +47,7 @@ enum ProtectionChange: Equatable, Identifiable {
     var replacesAccount: Bool { self == .differentAccount || self == .sameEmail }
 }
 
-enum ProtectionMatch { case normal, emergency, rejected }
+enum ProtectionMatch { case normal, emergency, decoy, rejected }
 
 /// Version 1 stores only salted derivations and device preferences in one Keychain item.
 /// Updating a PIN preserves the other verifier and its salt.
@@ -55,7 +56,9 @@ struct ProtectionRecord: Codable, Equatable {
     let salt: Data
     var normal: Data
     var emergency: Data?
+    var decoy: Data?
     var serverBound: Bool?
+    var biometricTag: UUID?
     var shufflePIN = false
     var shuffleTyping = false
     private(set) var failures = 0
@@ -74,6 +77,7 @@ struct ProtectionRecord: Codable, Equatable {
     func checked() throws -> Self {
         guard version == 1, salt.count == 32, normal.count == 32,
               emergency == nil || (emergency?.count == 32 && emergency != normal),
+              decoy == nil || (decoy?.count == 32 && decoy != normal && decoy != emergency),
               !removing || emergency != nil,
               (0...12).contains(failures), retryAt.isFinite, retryAt >= 0 else {
             throw ProtectionFailure.storage
@@ -81,15 +85,17 @@ struct ProtectionRecord: Codable, Equatable {
         return self
     }
 
-    func match(_ candidate: Data, permitEmergency: Bool) -> ProtectionMatch {
+    func match(_ candidate: Data, permitEmergency: Bool, permitDecoy: Bool = false) -> ProtectionMatch {
         let regular = Self.same(candidate, normal)
         let alternate = Self.same(candidate, emergency ?? normal)
+        let cover = Self.same(candidate, decoy ?? normal)
         if regular { return .normal }
         if permitEmergency && emergency != nil && alternate { return .emergency }
+        if permitDecoy && decoy != nil && cover { return .decoy }
         return .rejected
     }
 
-    // Both alternatives have the same fixed size. Compare every byte.
+    // All alternatives have the same fixed size. Compare every byte.
     private static func same(_ left: Data, _ right: Data) -> Bool {
         guard left.count == 32, right.count == 32 else { return false }
         var different: UInt8 = 0

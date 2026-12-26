@@ -11,6 +11,7 @@ import SwiftUI
             ProtectionGate(protection:protection,hardened:messenger.hardened,
                            eraseLocal:{ try await messenger.purgeAccountData() },onCapture:{ messenger.conference.stop(); messenger.calls.reset() }) {
                 MessengerHome(model:messenger,matrix:messenger.matrix,calls:messenger.calls,protection:protection)
+                    .environmentObject(messenger)
                     .privacySensitive()
             }
             .tint(Brand.ice)
@@ -84,6 +85,7 @@ extension View {
     @ObservedObject var calls: CallCoordinator
     @ObservedObject var protection: DeviceProtection
     @State private var tab = 0
+    @State private var showVGuard = false
 
     var body: some View {
         ZStack {
@@ -123,7 +125,7 @@ extension View {
                         Image(systemName:item.video ? "video.fill" : "phone.fill").foregroundStyle(Brand.mint)
                         VStack(alignment:.leading,spacing:3) {
                             Text(item.video ? "Incoming video call" : "Incoming voice call").font(.headline)
-                            Text(item.peer).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                            ProtectedMessageText(text:item.peer, maximum:model.maximumRequested).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength:4)
                         Button("Review") {
@@ -137,9 +139,21 @@ extension View {
                     .padding(14).background(Brand.panel,in:RoundedRectangle(cornerRadius:18))
                     .shadow(radius:14).padding(.horizontal,12).privacySensitive()
                     Spacer()
-                }
+                }.foregroundCallAlert(model: model, invitation: item)
             }
             CallOverlay(coordinator:calls)
+        }
+        .onAppear {
+            if protection.consumeVGuardReturn(model) {
+                tab = 2
+                showVGuard = true
+            }
+        }
+        .sheet(isPresented: $showVGuard) {
+            NavigationStack {
+                VGuardScreen(model: model, protection: protection)
+                    .toolbar { Button("Done") { showVGuard = false } }
+            }
         }
         .task(id: model.maximumScope(protection)) {
             await model.watchMaximum(model.maximumScope(protection), protection: protection)

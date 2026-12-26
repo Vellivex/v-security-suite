@@ -36,6 +36,8 @@ PINS = {
 # memory and no Android keystore. Unsupported feature paths must fail closed.
 SUPPORT = """
 package com.vellivex.messenger
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -77,7 +79,7 @@ def helpers():
               part("Models", "internal fun normalizedGroupName", "data class MessengerGroupMember("),
               part("GroupProfile", "internal fun validPrivateGroupName", "internal data class GroupProfileText"),
               part("PrivateConference", "internal const val PRIVATE_CALL_FIELD", "// The direct room is an SDK rendering context"),
-              part("ContactCode", "class ContactKeyRevision", "/**\n * A display fingerprint"),
+              part("ContactCode", "class ContactKeyRevision", "enum class ContactComparison"),
               part("RosterInteractions", "internal const val PRIVATE_INTERACTION", "internal fun rosterMentions"),
               part("RosterUi", "internal fun privatePayloadAllowed", "internal fun privateMedia("),
               part("ViewOnce", "internal fun MessengerAttachment.allowsViewOnce()", "/** A recovered account"),
@@ -142,6 +144,16 @@ def self_test(command):
                                 text=True, encoding="utf-8")
 
     with peer() as a, peer() as b:
+        first = dict(owner="@left:fixture.test", peer="@right:fixture.test",
+                     ownerKey=base64.b64encode(bytes([1])*32).decode("ascii"),
+                     peerKey=base64.b64encode(bytes([2])*32).decode("ascii"))
+        second = dict(owner=first["peer"], peer=first["owner"],
+                      ownerKey=first["peerKey"], peerKey=first["ownerKey"])
+        card = step(a, "contactQR", **first, scan="")
+        response = step(b, "contactQR", **second, scan=card["qr"])
+        check(card["comparison"] == "Invalid" and response["comparison"] == "Match" and
+              step(a, "contactQR", **first, scan=response["qr"])["comparison"] == "Match" and
+              step(a, "contactQR", **first, scan=card["qr"])["comparison"] == "Own", "Contact QR mismatch")
         left, right = step(a, "start", side="a"), step(b, "start", side="b")
         check("packet" not in step(b, "receive", packet=left["packet"]), "Unexpected start")
         start = step(a, "receive", packet=right["packet"])
@@ -203,7 +215,7 @@ def self_test(command):
         a.stdin.close()
         b.stdin.close()
         check(a.wait(timeout=15) == b.wait(timeout=15) == 0, "JVM failed")
-    print("PASS Android ratchet, sealed direct and timed text, reloaded state, encrypted attachments, view-once claims, expiring media and private groups")
+    print("PASS Android contact QR, ratchet, sealed direct and timed text, reloaded state, encrypted attachments, view-once claims, expiring media and private groups")
 
 
 def main():

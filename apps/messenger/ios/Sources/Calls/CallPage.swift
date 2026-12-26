@@ -86,9 +86,9 @@ enum CallPage {
         try replace("timer = setTimeout(fault, 6000);", "identities.forEach(", with: """
         const started = performance.now();
         const setupLimit = started + 25000;
-        let waitingUntil = started + 15000;
+        let waitingUntil = started + 18000;
         let initialized = false;
-        timer = setTimeout(fault, 15000);
+        timer = setTimeout(fault, 18000);
         worker.onerror = worker.onmessageerror = fault;
         worker.onmessage = ({data: message}) => {
           if (closed) return;

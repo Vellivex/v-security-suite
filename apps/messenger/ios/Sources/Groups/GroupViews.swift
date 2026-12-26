@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor struct PrivateGroupsHome: View {
     @ObservedObject var model: VxMessenger
+    @ObservedObject var protection: DeviceProtection
     @State private var creating = false
     @State private var selected: String?
     @State private var search = ""
@@ -51,7 +52,7 @@ import SwiftUI
             }
         }
         .navigationDestination(item:$selected) { id in
-            PrivateGroupChat(model:model,id:id).id(id)
+            PrivateGroupChat(model:model,protection:protection,id:id).id(id)
         }
         .sheet(isPresented:$creating) {
             NavigationStack {
@@ -136,6 +137,7 @@ extension VxMessenger {
 
 @MainActor private struct PrivateGroupChat: View {
     @ObservedObject var model: VxMessenger
+    @ObservedObject var protection: DeviceProtection
     let id: String
     @State private var typed = ""
     @State private var reply: VxRosterMessage?
@@ -144,6 +146,9 @@ extension VxMessenger {
     @State private var timer: Int64 = 86_400_000
     @State private var media: GroupPicker?
     @State private var pending: StudioOutput?
+    @State private var searching = false
+    @State private var query = ""
+    @AppStorage(ProtectionReadPreference.key) private var holdToRead = false
     @Environment(\.dismiss) private var dismiss
     private enum GroupPicker: Int, Identifiable { case standard, studio; var id: Int { rawValue } }
     private var owner: String { model.userID ?? "" }
@@ -155,9 +160,13 @@ extension VxMessenger {
                     if item.status == .joined && !item.paused && !item.keyConflict {
                         PrivateConferenceControls(group:item,messenger:model)
                         if let note = model.groupWarning { Text(note).font(.caption).foregroundStyle(.orange) }
+                        if searching && !holdToRead {
+                            ProtectedTextComposer(text:$query,protection:protection,hardened:model.hardened,prompt:"Find group messages")
+                                .padding(.horizontal)
+                        }
                         timeline(item)
-                        if item.canPost(owner) { composer(item) }
-                        else {
+                        if !searching && item.canPost(owner) { composer(item) }
+                        else if !searching {
                             Text(item.readOnly.contains(owner) ? "Only reading is enabled for you." : "Waiting for members to join.")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
@@ -171,15 +180,22 @@ extension VxMessenger {
         .background(VxBackdrop()).navigationTitle(model.group(id)?.title ?? "Private group")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement:.topBarTrailing) {
+            ToolbarItemGroup(placement:.topBarTrailing) {
+                Button(searching ? "Close search" : "Search messages",systemImage:searching ? "xmark" : "magnifyingglass") {
+                    query = ""
+                    searching.toggle()
+                }.disabled(holdToRead || model.group(id)?.status != .joined)
                 Button("Members",systemImage:"person.2.fill") { people = true }.disabled(model.group(id) == nil)
             }
         }
         .task { await model.watchGroups(id) }
         .onChange(of:model.group(id)?.revision) { _,_ in
+            query = ""; searching = false
             pending = nil; reply = nil; viewing = nil; typed = ""; media = nil
             model.conference.stop()
         }
+        .onChange(of:holdToRead) { _,_ in query = ""; searching = false }
+        .onDisappear { query = ""; searching = false }
         .sheet(isPresented:$people) {
             NavigationStack { PrivateGroupPeople(model:model,id:id,closed:{ people = false; dismiss() }) }
         }
@@ -228,10 +244,15 @@ extension VxMessenger {
     }
 
     private func timeline(_ group: VxRoster) -> some View {
-        ScrollViewReader { reader in
+        let rows = group.messages.filter {
+            VxMessageSearch.include($0.text,expires:$0.expires,now:model.clock,query:query,
+                                    concealed:holdToRead || model.maximumRequested)
+        }
+        return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing:10) {
-                    ForEach(group.messages) { row in
+                    if searching && rows.isEmpty { Text("No matches").foregroundStyle(.secondary) }
+                    ForEach(rows) { row in
                         HStack {
                             if row.sender == owner { Spacer(minLength:32) }
                             bubble(row,group)
@@ -241,7 +262,7 @@ extension VxMessenger {
                 }.padding(.horizontal,14)
             }
             .defaultScrollAnchor(.bottom).scrollDismissesKeyboard(.interactively)
-            .onChange(of:group.messages.last?.id) { _,new in
+            .onChange(of:rows.last?.id) { _,new in
                 if let new { reader.scrollTo(new,anchor:.bottom) }
             }
         }
@@ -313,7 +334,7 @@ extension VxMessenger {
                     }
                 } label: { Image(systemName:"plus.circle.fill").font(.title2) }
                 if pending == nil {
-                    TextField("Message",text:$typed,axis:.vertical).vxInput().lineLimit(1...5)
+                    ProtectedTextComposer(text:$typed,protection:protection,hardened:model.hardened,prompt:"Message")
                 } else { Spacer() }
                 Button { send(group) } label: {
                     Image(systemName:"arrow.up.circle.fill").font(.largeTitle)

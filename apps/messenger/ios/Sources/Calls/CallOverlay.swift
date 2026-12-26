@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
 import AVFoundation
+import UIKit
+import Combine
 
 @MainActor struct CallOverlay: View {
     @ObservedObject var coordinator: CallCoordinator
     @Environment(\.scenePhase) private var scene
     @State private var access = CallAccess.current
+    @State private var silenced = false
     private var needsCamera: Bool { coordinator.video && !coordinator.choices.withoutCamera }
     private var hasAccess: Bool { access.permits(mic: true, video: needsCamera) }
     private let accent = Color(red: 0.40, green: 0.91, blue: 0.83)
@@ -51,13 +54,33 @@ import AVFoundation
             if phase == .active { access = .current }
             if phase == .background || (phase == .inactive && coordinator.browser != nil) { coordinator.interrupt() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+        .onChange(of: coordinator.stage) { previous, current in
+            if current == .idle || current == .failed { silenced = false }
+            if previous == .review, current != .idle && current != .failed { silenced = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)) { note in
             guard coordinator.browser != nil,
                   let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
             coordinator.interrupt()
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { note in
+            guard coordinator.browser != nil else { return }
+            if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+               AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
+                // Stop if headphones disappear rather than continue over the speaker.
+                coordinator.interrupt()
+            } else {
+                coordinator.refreshAudio()
+            }
+        }
+        .onReceive(Publishers.MergeMany([
+            UIApplication.willResignActiveNotification,
+            AVAudioSession.mediaServicesWereLostNotification,
+            AVAudioSession.mediaServicesWereResetNotification
+        ].map { NotificationCenter.default.publisher(for: $0) }).receive(on: DispatchQueue.main)) { _ in
             if coordinator.browser != nil { coordinator.interrupt() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
@@ -69,9 +92,20 @@ import AVFoundation
         VStack(spacing: 6) {
             Label(title, systemImage: coordinator.video ? "video.fill" : "phone.fill")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(accent)
-            Text(verbatim: coordinator.peerID).font(.title3.bold()).lineLimit(2).minimumScaleFactor(0.8)
+            ProtectedMessageText(text:coordinator.peerID, maximum:coordinator.maximum)
+                .font(.title3.bold()).lineLimit(2).minimumScaleFactor(0.8)
             if !coordinator.status.isEmpty {
                 Text(coordinator.status).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            if let seconds = coordinator.elapsedSeconds {
+                HStack {
+                    Text(verbatim: String(format: "%02d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
+                    Text(coordinator.audio.output.rawValue)
+                }.font(.subheadline.weight(.medium))
+                if coordinator.audio.unchanged {
+                    Text("iPhone could not confirm the change. Check your audio output.")
+                        .font(.footnote).multilineTextAlignment(.center)
+                }
             }
         }
     }
@@ -80,11 +114,13 @@ import AVFoundation
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 heading.frame(maxWidth: .infinity)
+                if coordinator.incoming, coordinator.incomingSignal == .ring, !silenced {
+                    Button("Silence alert", systemImage:"bell.slash") { silenced = true }
+                        .buttonStyle(.bordered).frame(maxWidth:.infinity)
+                }
                 if coordinator.video && coordinator.incoming {
-                    Toggle("Keep my camera off", isOn: $coordinator.choices.withoutCamera)
-                        .onChange(of: coordinator.choices.withoutCamera) { _, off in
-                            if off { coordinator.choices.blur = false }
-                        }
+                    Toggle("Keep my camera off", isOn: Binding(
+                        get: { coordinator.choices.withoutCamera }, set: { coordinator.keepCameraOff($0) }))
                 }
                 if !hasAccess {
                     CallPermissionSettings(camera: needsCamera, embedded: true, refreshed: { access = .current })
@@ -96,6 +132,13 @@ import AVFoundation
             }.padding(.vertical, 6)
         }
         .onAppear { access = .current }
+        .task(id:silenced) { @MainActor in
+            guard coordinator.incoming, !silenced, scene == .active else { return }
+            await ForegroundCallAlert.play(review:true, expires:coordinator.invitationExpiry) {
+                guard !silenced, scene == .active else { return .quiet }
+                return coordinator.incomingSignal
+            }
+        }
         Button {
             coordinator.start()
         } label: {
@@ -110,8 +153,12 @@ import AVFoundation
 
     private var routePanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose a connection").font(.headline)
-            ForEach([CallRoute.relay, .direct, .discover], id: \.self) { route in
+            Text(coordinator.relayOnly ? "Relay required" : "Choose a connection").font(.headline)
+            if coordinator.relayOnly {
+                Label(coordinator.maximum ? "Maximum Protection" : "Always relay one-to-one calls",
+                      systemImage:"lock.fill").font(.callout).foregroundStyle(accent)
+            }
+            ForEach(coordinator.relayOnly ? [CallRoute.relay] : [.relay, .direct, .discover], id: \.self) { route in
                 let checked = coordinator.choices.route == route
                 Button {
                     coordinator.choices.route = route
@@ -147,7 +194,9 @@ import AVFoundation
     private var mediaPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Before you connect").font(.headline)
-            if coordinator.hardened {
+            if let issue = coordinator.mediaIssue {
+                Label(issue.message,systemImage:"exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
+            } else if coordinator.hardened {
                 HStack {
                     Label("Voice effect", systemImage: "waveform")
                     Spacer()
@@ -159,16 +208,19 @@ import AVFoundation
                 if coordinator.video && !coordinator.choices.withoutCamera {
                     Toggle("Blur my whole picture", isOn: $coordinator.choices.blur)
                 }
-                Text("Check the effect first. Voice effects and blur can still leave you recognisable.")
+                Text("Changes here apply to this call only. Voice effects and blur can still leave you recognisable.")
                     .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text(needsCamera ? "Original voice and unmasked camera" : "Original voice")
+                    .font(.callout)
             }
             if coordinator.video && !coordinator.choices.withoutCamera {
                 Toggle("Use less data", isOn: $coordinator.choices.saveData)
                 Button { coordinator.preview(camera: true) } label: { Label("Preview camera", systemImage: "video") }
-                    .buttonStyle(.bordered).disabled(!access.camera)
+                    .buttonStyle(.bordered).disabled(!access.camera || !coordinator.canPreview)
             }
             Button { coordinator.preview(camera: false) } label: { Label("Record a voice preview", systemImage: "waveform") }
-                .buttonStyle(.bordered).disabled(!access.microphone)
+                .buttonStyle(.bordered).disabled(!access.microphone || !coordinator.canPreview)
             Text("Previews stay on this phone. Your 2½ second sample plays back once.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
@@ -223,6 +275,10 @@ import AVFoundation
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 Button(coordinator.muted ? "Unmute" : "Mute", action: coordinator.mute)
+                if coordinator.audio.output.builtIn {
+                    Button(coordinator.audio.output == .speaker ? "Use earpiece" : "Use speaker",
+                           action: coordinator.toggleSpeaker).disabled(coordinator.stage != .connected)
+                }
                 if coordinator.video && coordinator.stage == .connected && !coordinator.paused {
                     Button("Full screen", action: coordinator.toggleVideoSize)
                 }

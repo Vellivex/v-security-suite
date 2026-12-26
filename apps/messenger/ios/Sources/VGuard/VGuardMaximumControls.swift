@@ -18,11 +18,19 @@ struct VGuardMaximumControls: View {
             Label(model.maximumStatus.explanation, systemImage: model.maximumReady ? "shield.checkered" : "shield")
                 .font(.headline)
             if !model.maximumRequested {
-                Text("Compare contact codes before turning this on. Only existing, verified text chats can open. Calls, invitations, media, retries, contact links, clipboard export of your ID and Start fresh are held on this iPhone. Optional list downloads switch off.")
+                Text("Compare contact codes before turning this on. Only existing, verified one-to-one chats and relay calls are available. Group chats, invitations, files, retries, contact links, copying your ID and Start fresh are held on this iPhone. Optional list downloads switch off.")
                 Text("A proxy or an unavailable network check pauses chats. Changing network type closes the conversation and clears its draft. Your normal PIN is required to turn this mode off.")
             } else {
-                Text("Calls, new contacts, attachments, retries, contact changes and Start fresh are unavailable. Reopen a verified chat after the connection changes.")
+                Text("Reopen a verified chat after the connection changes. Calls need a working relay. Group chats, new contacts, attachments, retries and Start fresh are unavailable.")
+                if model.maximumStatus == .otherDevice || model.maximumStatus == .deviceUnavailable {
+                    Button("Check signed-in devices again") { model.checkMaximumDevice(retry: true) }
+                        .accessibilityIdentifier("vguard-device-retry")
+                    Text("Wait at least ten seconds between checks. The regular PIN still lets you turn off this mode.")
+                        .font(.footnote)
+                }
             }
+            Text("Messenger asks its server for signed-in devices about every four minutes while open. Another device, a failed check or a result at least five minutes old pauses chats and calls. The server supplies the device list.")
+                .font(.callout)
             Text("Maximum Protection requires Hold to read and turns off message search. Hold a message to reveal its text. Release to hide it.")
             if !protection.isEnabled {
                 Text("First set your Messenger PIN under Hardened → PIN, keyboard and erasure.").foregroundStyle(.orange)

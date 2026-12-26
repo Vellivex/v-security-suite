@@ -23,13 +23,13 @@ final class VGuardMaximumTests: XCTestCase {
                                               conflict: false, idle: true, replacement: false))
     }
 
-    func testMaximumDeniesAllExceptComparedTrustedText() {
-        for mode in [VGuardMaximum.Status.checking, .unavailable, .unknown, .offline, .dns, .proxy, .stale, .text] {
+    func testMaximumRequiresComparedTrustedDirectChatForTextAndCalls() {
+        for mode in [VGuardMaximum.Status.checking, .unavailable, .unknown, .offline, .dns, .proxy, .stale, .checkingDevice, .otherDevice, .deviceUnavailable, .text] {
             for action in VGuardMaximum.Action.allCases {
                 for bits in 0..<8 {
                     let allowed = VGuardMaximum.allows(action, mode: mode, previouslyCompared: bits & 1 == 0,
                                                       trustedRoom: bits & 2 == 0, conflict: bits & 4 != 0)
-                    XCTAssertEqual(allowed, mode == .text && action == .text && bits == 0)
+                    XCTAssertEqual(allowed, mode == .text && (action == .text || action == .call) && bits == 0)
                 }
                 XCTAssertTrue(VGuardMaximum.allows(action, mode: .standard, previouslyCompared: false,
                                                    trustedRoom: false, conflict: false))
@@ -40,17 +40,17 @@ final class VGuardMaximumTests: XCTestCase {
     func testMaximumRejectsStaleSessionDeviceRenewalAndLateCallbacks() throws {
         let grant = try scope()
         var check = VGuardMaximum(grant: grant)
-        XCTAssertEqual(check.status(scope: grant, time: 10), .checking)
+        XCTAssertEqual(check.routeStatus(scope: grant, time: 10), .checking)
         check.update(path: wifi, proxy: .direct, time: 10, run: UUID(), scope: grant)
-        XCTAssertEqual(check.status(scope: grant, time: 10), .checking)
+        XCTAssertEqual(check.routeStatus(scope: grant, time: 10), .checking)
         let foreign: [VGuardScope?] = [nil, try scope("other"), try scope(device: "new"), try scope(expiry: 102)]
         for changed in foreign {
             check.update(path: wifi, proxy: .direct, time: 10, run: check.run, scope: changed)
-            XCTAssertEqual(check.status(scope: grant, time: 10), .checking)
-            XCTAssertEqual(check.status(scope: changed, time: 10), .unavailable)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 10), .checking)
+            XCTAssertEqual(check.routeStatus(scope: changed, time: 10), .unavailable)
         }
         check.update(path: wifi, proxy: .direct, time: 10, run: check.run, scope: grant)
-        for changed in foreign { XCTAssertEqual(check.status(scope: changed, time: 10), .unavailable) }
+        for changed in foreign { XCTAssertEqual(check.routeStatus(scope: changed, time: 10), .unavailable) }
     }
 
     func testMaximumBlocksUnknownDNSProxyAndOffline() throws {
@@ -63,7 +63,7 @@ final class VGuardMaximumTests: XCTestCase {
         var check = VGuardMaximum(grant: grant)
         for (path, proxy, expected) in cases {
             check.update(path: path, proxy: proxy, time: 10, run: check.run, scope: grant)
-            XCTAssertEqual(check.status(scope: grant, time: 10), expected)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 10), expected)
         }
     }
 
@@ -72,12 +72,12 @@ final class VGuardMaximumTests: XCTestCase {
         var check = VGuardMaximum(grant: grant)
         for now in [Double.nan, .infinity, -1] {
             check.update(path: wifi, proxy: .direct, time: now, run: check.run, scope: grant)
-            XCTAssertEqual(check.status(scope: grant, time: 10), .checking)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 10), .checking)
         }
         check.update(path: wifi, proxy: .direct, time: 10, run: check.run, scope: grant)
-        XCTAssertEqual(check.status(scope: grant, time: 28), .text)
+        XCTAssertEqual(check.routeStatus(scope: grant, time: 28), .text)
         for now in [Double.nan, .infinity, 9, 28.001] {
-            XCTAssertEqual(check.status(scope: grant, time: now), .stale)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: now), .stale)
         }
     }
 
@@ -87,15 +87,15 @@ final class VGuardMaximumTests: XCTestCase {
             var check = VGuardMaximum(grant: grant)
             let run = check.run
             check.update(path: wifi, proxy: .direct, time: 10, run: run, scope: grant)
-            XCTAssertEqual(check.status(scope: grant, time: 11), .text)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 11), .text)
             XCTAssertFalse(check.update(path: wifi, proxy: .direct, time: badTime, run: UUID(), scope: grant))
-            XCTAssertEqual(check.status(scope: grant, time: 11), .text)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 11), .text)
             XCTAssertTrue(check.update(path: wifi, proxy: .direct, time: badTime, run: run, scope: grant))
-            XCTAssertEqual(check.status(scope: grant, time: 11), .checking)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 11), .checking)
             check.update(path: wifi, proxy: .direct, time: 9.5, run: run, scope: grant)
-            XCTAssertEqual(check.status(scope: grant, time: 11), .checking)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 11), .checking)
             check.update(path: wifi, proxy: .direct, time: 12, run: run, scope: grant)
-            XCTAssertEqual(check.status(scope: grant, time: 12), .text)
+            XCTAssertEqual(check.routeStatus(scope: grant, time: 12), .text)
         }
     }
 
@@ -111,7 +111,7 @@ final class VGuardMaximumTests: XCTestCase {
         XCTAssertTrue(check.update(path: .connected(.mobile, dns: true), proxy: .direct, time: 53, run: run, scope: grant))
         XCTAssertTrue(check.update(path: .offline, proxy: .unknown, time: 54, run: run, scope: grant))
         XCTAssertTrue(check.update(path: wifi, proxy: .direct, time: 55, run: run, scope: grant))
-        XCTAssertEqual(check.status(scope: grant, time: 55), .text)
+        XCTAssertEqual(check.routeStatus(scope: grant, time: 55), .text)
     }
 
     func testMaximumOnlyShowsBoundedPlainText() {

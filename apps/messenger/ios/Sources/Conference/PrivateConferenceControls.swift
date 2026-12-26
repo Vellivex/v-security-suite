@@ -12,11 +12,14 @@ import SwiftUI
     @Published private(set) var browser: ConferenceBrowser?
     @Published private(set) var participants = [String]()
     @Published private(set) var delayed = false
+    @Published private(set) var audio = CallAudioState()
+    private let phoneAudio = CallPhoneAudio()
     @Published var voice = CallVoice.original
     @Published var blur = false
     @Published var saveData = false
     private var session: ConferenceSession?
     private var invitation: PrivateCallInvite?
+    private var baseline: SavedCallMedia?
     private var generation = UUID()
     private var work, monitor: Task<Void,Never>?
     private var idleTimer: Bool?
@@ -35,6 +38,13 @@ import SwiftUI
         invitation = invite
         self.video = video
         step = .checking
+        guard let choice = try? model.voicePreferences().call(video:video) else {
+            fail(VoicePreferenceIssue.unavailable.message)
+            return
+        }
+        baseline = choice
+        voice = choice.voice
+        blur = choice.blur
         let id = generation
         work = Task { [weak self,weak model] in
             guard let self, let model else { return }
@@ -55,7 +65,14 @@ import SwiftUI
         other.status == .joined && !other.keyConflict && !other.paused
     }
 
+    func mediaIssue(_ model: VxMessenger, verify: Bool = false) -> VoicePreferenceIssue? {
+        guard let baseline else { return .unavailable }
+        return baseline.problem(current:try? model.voicePreferences(verify:verify).call(video:video),
+                                voice:voice,blur:blur,camera:video,entitled:model.entitlementCurrent)
+    }
+
     func approve(_ group: VxRoster, messenger model: VxMessenger) {
+        if let issue = mediaIssue(model,verify:true) { fail(issue.message); return }
         guard step == .review, group.id == groupID, let owner = model.userID, model.conferenceAllowed(owner),
               foreground, let latest = model.group(group.id), same(group,latest),
               CallAccess.current.permits(mic:true,video:video), !blur || video,
@@ -95,6 +112,7 @@ import SwiftUI
                     guard let self, let model, self.generation == id, self.foreground,
                           model.conferenceAllowed(owner), !effects || model.entitlementCurrent,
                           self.voice == reviewedVoice, self.blur == reviewedBlur, self.saveData == reviewedSaveData,
+                          self.mediaIssue(model) == nil,
                           CallAccess.current.permits(mic:true,video:requestedVideo) else { return false }
                     return review.valid(model.group(group.id))
                 }
@@ -102,6 +120,7 @@ import SwiftUI
                 self.status = "Checking participants and preparing the lobby…"
                 let session = try await ConferenceSession.open(model,review,video:requestedVideo,current:allowed)
                 guard allowed() else { session.stop(); throw VxFailure.changed }
+                if let issue = self.mediaIssue(model,verify:true) { session.stop(); throw issue }
                 let page = try ConferencePage(fragment:session.fragment,voice:reviewedVoice.rawValue,
                                               blur:reviewedBlur,saveData:reviewedSaveData)
                 self.session = session
@@ -142,6 +161,7 @@ import SwiftUI
                     guard allowed() else { throw VxFailure.access }
                     try session.tick()
                     browser.mount()
+                    self.refreshAudio()
                     if !browser.started && ContinuousClock.now >= deadline { throw VxFailure.offline }
                     try await Task.sleep(for:.milliseconds(250))
                 } catch {
@@ -150,6 +170,16 @@ import SwiftUI
                 }
             }
         }
+    }
+
+    func refreshAudio() {
+        let route: CallOutput = session?.canRouteAudio == true ? phoneAudio.output : .unknown
+        if audio.output != route { audio.refresh(route) }
+    }
+
+    func toggleSpeaker() {
+        guard step == .calling, foreground, session?.canRouteAudio == true else { return }
+        audio.toggle(active:true,on:phoneAudio)
     }
 
     private func release() {
@@ -162,10 +192,13 @@ import SwiftUI
         browser = nil
         session?.stop()
         session = nil
+        phoneAudio.releaseRoute()
+        audio = CallAudioState()
         if let prior = idleTimer { UIApplication.shared.isIdleTimerDisabled = prior }
         idleTimer = nil
         participants.removeAll()
         invitation = nil
+        baseline = nil
         delayed = false
         voice = .original
         blur = false
@@ -257,6 +290,15 @@ import SwiftUI
                    AVAudioSession.InterruptionType(rawValue:raw) == .began { panel.stop() }
             }
             .onReceive(NotificationCenter.default.publisher(for:AVAudioSession.mediaServicesWereResetNotification)) { _ in panel.stop() }
+            .onReceive(NotificationCenter.default.publisher(for:AVAudioSession.mediaServicesWereLostNotification)) { _ in panel.stop() }
+            .onReceive(NotificationCenter.default.publisher(for:AVAudioSession.routeChangeNotification)
+                .receive(on: DispatchQueue.main)) { note in
+                guard panel.step == .calling else { return }
+                if let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                   AVAudioSession.RouteChangeReason(rawValue:reason) == .oldDeviceUnavailable {
+                    panel.stop()
+                } else { panel.refreshAudio() }
+            }
         }
         .onChange(of:group.revision) { _,_ in if panel.groupID == group.id { panel.stop() } }
     }
@@ -281,6 +323,18 @@ import SwiftUI
                     if panel.delayed {
                         Text("Some participants have not received protected media.").font(.footnote).foregroundStyle(.orange)
                     }
+                    if panel.audio.output != .unknown {
+                        HStack {
+                            Text(panel.audio.output.rawValue)
+                            if panel.audio.output.builtIn {
+                                Button(panel.audio.output == .speaker ? "Use earpiece" : "Use speaker",
+                                       action:panel.toggleSpeaker).buttonStyle(.bordered)
+                            }
+                        }.font(.callout)
+                        if panel.audio.unchanged {
+                            Text("iPhone could not confirm the change. Check your audio output.").font(.footnote)
+                        }
+                    }
                     ConferenceSurface(browser:browser)
                 }
             }
@@ -293,23 +347,26 @@ import SwiftUI
                     }
                     Text("Up to 20 people can join. Invitations and calls expire one hour after creation.")
                     Text("The call service receives a random ID. It can see who requests a place and their IP address. The group name and member list stay on the phones.")
-                    Text("Keep Messenger open and unlocked. Changing the group ends the call on this phone.")
+                    Text("Keep Messenger open and unlocked. Changing the group or disconnecting a headset ends the call on this phone.")
                 }
                 Section("Before joining") {
                     CallPermissionSettings(camera:panel.video,embedded:true) { access = .current }
-                    if messenger.entitlementCurrent {
+                    if let issue = panel.mediaIssue(messenger) {
+                        Label(issue.message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                    } else if messenger.entitlementCurrent {
                         Picker("Voice",selection:$panel.voice) {
                             ForEach(CallVoice.allCases,id:\.self) { value in Text(value.rawValue).tag(value) }
                         }
                         if panel.video { Toggle("Blur the full picture",isOn:$panel.blur) }
-                    }
+                        Text("Changes here apply to this call only.").font(.footnote)
+                    } else { Text("Original voice") }
                     if panel.video { Toggle("Use less video data",isOn:$panel.saveData) }
                     Text(panel.video && !panel.blur ? "The camera is unmasked. Check the preview in the lobby." :
                          "Check your microphone in the lobby before joining.").font(.footnote)
                 }
                 Button(panel.joining ? "Continue to lobby" : "Invite group and open lobby") {
                     panel.approve(group,messenger:messenger)
-                }.disabled(!access.permits(mic:true,video:panel.video))
+                }.disabled(!access.permits(mic:true,video:panel.video) || panel.mediaIssue(messenger) != nil)
             }
         }
     }

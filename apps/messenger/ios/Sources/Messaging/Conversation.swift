@@ -34,6 +34,8 @@ struct VxConversation: Codable {
     // Keep the access flag only in the local pending state, outside the wire format.
     var pendingHardened: Bool?
     var pendingAck: Data?
+    // Staged ciphertext only. A scheduled attempt is never a retryable outbox item.
+    var scheduledPacket: Data?
     // A group delivery uses the same sealed session but never appears in the
     // direct chat timeline. Retain the inbox across a crash before book commit.
     var groupInbox: [VxLine]?
@@ -100,6 +102,7 @@ struct VxConversation: Codable {
         guard !restricted || entitled else { throw VxFailure.receipt }
     }
     func pendingExpired(_ now: Int64) -> Bool {
+        if scheduledPacket != nil { return true }
         guard let line = pendingLine else { return false }
         return line.expires <= now || (now > line.at && now - line.at >= VxSealedRoute.lifetime)
     }
@@ -110,6 +113,7 @@ struct VxConversation: Codable {
         pendingHardened = nil
     }
     mutating func expire(_ now: Int64) {
+        scheduledPacket = nil
         receipts.removeAll { $0.expires <= now }
         groupInbox?.removeAll { $0.expires <= now }
         if let groupFlight, groupFlight.until <= now {

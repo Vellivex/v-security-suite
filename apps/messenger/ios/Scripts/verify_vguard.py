@@ -20,7 +20,7 @@ EXPECTED = {
     },
     "VGuardMaximumTests": {
         "testMaximumRequiresGrantPINNoConflictIdleAndNoAccountChange",
-        "testMaximumDeniesAllExceptComparedTrustedText",
+        "testMaximumRequiresComparedTrustedDirectChatForTextAndCalls",
         "testMaximumRejectsStaleSessionDeviceRenewalAndLateCallbacks",
         "testMaximumBlocksUnknownDNSProxyAndOffline",
         "testMaximumStaleOrInvalidMonotonicSamplesHoldText",

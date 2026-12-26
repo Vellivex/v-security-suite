@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
-import CoreImage.CIFilterBuiltins
+import AVFoundation
 
 @MainActor struct Inbox: View {
     @ObservedObject var model: VxMessenger
     @ObservedObject var matrix: VxMatrixTransport
     @ObservedObject var protection: DeviceProtection
     @State private var adding = false
+    @State private var schedules = false
     @State private var search = ""
     @State private var invite: VxMatrixRoom?
 
@@ -24,7 +25,7 @@ import CoreImage.CIFilterBuiltins
                     HStack {
                         Image(systemName:matrix.synced ? "lock.shield" : "antenna.radiowaves.left.and.right.slash")
                             .foregroundStyle(matrix.synced ? Brand.mint : .orange)
-                        Text(matrix.synced ? "Encrypted direct chats" : "Waiting for connection")
+                        Text(matrix.synced ? "Encrypted chats" : "Waiting for connection")
                         Spacer()
                         if matrix.synced { Text("iPhone test").foregroundStyle(.secondary) }
                     }.font(.footnote.weight(.medium)).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
@@ -38,7 +39,7 @@ import CoreImage.CIFilterBuiltins
                 if search.isEmpty && !model.maximumRequested {
                     Section {
                         NavigationLink {
-                            PrivateGroupsHome(model:model)
+                            PrivateGroupsHome(model:model,protection:protection)
                                 .toolbar(.hidden,for:.tabBar)
                         } label: {
                             Label("Private groups",systemImage:"person.3.fill").font(.headline)
@@ -90,7 +91,10 @@ import CoreImage.CIFilterBuiltins
                 ToolbarItem(placement:.topBarLeading) {
                     if protection.isEnabled { Button("Lock",systemImage:"lock.fill") { protection.lock() } }
                 }
-                ToolbarItem(placement:.topBarTrailing) {
+                ToolbarItemGroup(placement:.topBarTrailing) {
+                    Button("Scheduled texts",systemImage:"clock") { schedules = true }
+                        .accessibilityIdentifier("scheduled-list")
+                        .disabled(model.maximumRequested || model.busy || model.lockedOut)
                     Button("New chat",systemImage:"square.and.pencil") { adding = true }.disabled(model.maximumRequested).accessibilityIdentifier("new-chat")
                 }
             }
@@ -106,12 +110,18 @@ import CoreImage.CIFilterBuiltins
                 }
             }
             .sheet(isPresented:$adding) { NewContactView(model:model,matrix:matrix) }
+            .sheet(isPresented:$schedules) {
+                NavigationStack {
+                    ScheduledTextsView(model:model,protection:protection,room:nil,initial:"",saved:{ _ in })
+                        .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Done") { schedules = false } } }
+                }
+            }
         }
     }
 }
 
 private enum ComposerTool: String, Identifiable {
-    case studio, cipher, compare, standardMedia
+    case studio, cipher, compare, standardMedia, scheduled
     var id: String { rawValue }
 }
 @MainActor private struct ConversationScreen: View {
@@ -132,12 +142,13 @@ private enum ComposerTool: String, Identifiable {
     @State private var discard = false
     @State private var search = ""
     @State private var searching = false
+    @AppStorage(ProtectionReadPreference.key) private var holdToRead = false
+    private var concealed: Bool { model.maximumRequested || holdToRead }
 
     private var rows: [VxLine] {
         guard !model.maximumRequested || model.maximumReady, let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
         return chat.receipts.filter {
-            // Do not expose matches for concealed messages in Maximum Protection.
-            $0.expires > model.clock && (model.maximumRequested || search.isEmpty || ($0.text?.localizedCaseInsensitiveContains(search) ?? false))
+            VxMessageSearch.include($0.text,expires:$0.expires,now:model.clock,query:search,concealed:concealed)
         }
     }
     private var status: String {
@@ -169,7 +180,7 @@ private enum ComposerTool: String, Identifiable {
                                 Text("Hold a message to read it. Release to hide it.")
                                     .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary)
                             } else if !searching {
-                                Text("Keep this chat open to receive calls in this test build. A call starts only after you review its settings.")
+                                Text("Keep Messenger open and unlocked for calls. A call starts only after you review its settings.")
                                     .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary)
                             }
                         }.padding(.horizontal,32).padding(.vertical,55)
@@ -273,6 +284,9 @@ private enum ComposerTool: String, Identifiable {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
                 HStack(alignment:.bottom,spacing:9) {
                     Menu {
+                        Button("Scheduled texts",systemImage:"clock") { tool = .scheduled }
+                            .accessibilityIdentifier("schedule-text")
+                            .disabled(model.maximumRequested || model.delivering || model.lockedOut)
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
                             .disabled(model.chat == nil)
                         Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
@@ -325,17 +339,18 @@ private enum ComposerTool: String, Identifiable {
         ToolbarItemGroup(placement:.topBarTrailing) {
             ForEach([false,true],id:\.self) { video in
                 Button {
-                    if !model.maximumRequested, model.chat?.verified == true { model.calls.dial(roomID:room.id,peerID:room.peer,video:video) }
+                    if model.permits(.call), model.chat?.verified == true { model.calls.dial(roomID:room.id,peerID:room.peer,video:video) }
                     else { tool = .compare }
                 } label: { Image(systemName:video ? "video" : "phone") }
-                .accessibilityLabel(video ? "Video call" : "Voice call").disabled(model.maximumRequested || !model.channelReady)
+                .accessibilityLabel(video ? "Video call" : "Voice call").disabled(!model.permits(.call) || !model.channelReady)
             }
             Menu {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
                     .disabled(model.maximumRequested)
                 NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }.disabled(model.maximumRequested || !model.channelReady)
                 Button("Search chat",systemImage:"magnifyingglass") { searching.toggle(); search = "" }
-                    .disabled(model.maximumRequested)
+                    .disabled(concealed || model.chat?.verified != true)
+                if concealed { Text("Message search is off while Hold to read is on.") }
                 Button("Sync now",systemImage:"arrow.clockwise") { Task { await model.sync() } }
                 Button("Block on this phone",systemImage:"hand.raised",role:.destructive) { confirmBlock = true }
             } label: { Image(systemName:"ellipsis.circle") }
@@ -348,24 +363,33 @@ private enum ComposerTool: String, Identifiable {
                     .font(.caption).foregroundStyle(model.channelReady ? Brand.mint : Brand.ice)
                     .padding(.vertical,10).padding(.horizontal,14)
             }.disabled(model.maximumRequested && model.paused == nil)
-            if searching && !model.maximumRequested { TextField("Find messages",text:$search).vxInput().padding(.horizontal) }
+            if searching && !concealed {
+                ProtectedTextComposer(text:$search,protection:protection,hardened:model.hardened,prompt:"Find messages")
+                    .padding(.horizontal)
+            }
             timeline
-            composer
+            if !searching { composer }
         }
         .background(VxBackdrop())
         .navigationTitle(room.title.isEmpty ? "Private chat" : room.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { tools }
-        .onChange(of: model.maximumRequested) { _, _ in
+        .onChange(of: concealed) { _, _ in
             search = ""
             searching = false
         }
+        .onDisappear { search = ""; searching = false }
         .sheet(item:$tool) { item in
             NavigationStack {
                 Group {
                     switch item {
+                    case .scheduled:
+                        ScheduledTextsView(model:model,protection:protection,room:room,initial:draft) { old in
+                            if let old, draft == old { draft = "" }
+                            tool = nil
+                        }
                     case .standardMedia:
-                        if model.calls.stage == .idle { StandardMediaView(onUse:use) }
+                        if !model.maximumRequested && model.calls.stage == .idle { StandardMediaView(onUse:use) }
                     case .studio:
                         if !model.maximumRequested && model.hardened && model.calls.stage == .idle { HardenedStudioView(onUse:use) }
                     case .cipher:
@@ -432,37 +456,100 @@ private enum ComposerTool: String, Identifiable {
     let pair: VxMatrixPair
     let close: () -> Void
     @State private var compared: VxMatrixPair?
-    private var code: String? { try? VxDirectory.digits(pair.owner,pair.ownerKey,pair.peer,pair.peerKey) }
-    private func qr(_ code: String) -> CGImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        let side = pair.owner < pair.peer ? 0 : 1
-        filter.message = Data("VELLIVEX:CONTACT:1/\(side)/\(code)".utf8)
-        guard let image = filter.outputImage else { return nil }
-        return CIContext().createCGImage(image,from:image.extent)
+    @Environment(\.scenePhase) private var phase
+    @State private var scanning: UUID?
+    @State private var requesting: UUID?
+    @State private var result: String?
+    @State private var mismatch = false
+
+    private var available: Bool {
+        phase == .active && !UIScreen.main.isCaptured && !model.maximumRequested &&
+            model.ready && !model.lockedOut && model.link == pair && model.paused == nil &&
+            !model.blocked.contains(pair.peer) && !model.calls.visible && !model.conference.busy
+    }
+    private func reset() {
+        scanning = nil
+        requesting = nil
+        compared = nil
+        result = nil
+    }
+    private func scan() {
+        guard available, !model.busy, requesting == nil else { return }
+        if scanning != nil { reset(); return }
+        reset()
+        let attempt = UUID()
+        requesting = attempt
+        Task { @MainActor in
+            let allowed = await AVCaptureDevice.requestAccess(for:.video)
+            guard requesting == attempt else { return }
+            requesting = nil
+            guard available else { return }
+            if allowed { scanning = attempt }
+            else { result = "Check camera access in Settings or compare the four lines directly." }
+        }
+    }
+    private func read(_ frame: String, card: VxContactScan, attempt: UUID) {
+        guard available, scanning == attempt else { return }
+        reset()
+        switch card.result(frame,current:model.link) {
+        case .match:
+            mismatch = false
+            compared = card.pair
+            result = "The codes match. Check the contact ID before saving."
+        case .own:
+            result = "This is your own code. Scan the other phone’s screen."
+        case .different:
+            mismatch = true
+            result = "The codes differ. Stop and check the contact and devices before trying again."
+        case .malformed, .stale:
+            result = "Couldn’t confirm this code. Reopen the comparison on both phones."
+        }
+    }
+
+    @ViewBuilder private func scanner(_ card: VxContactScan) -> some View {
+        if let attempt = scanning, available {
+            VCipherScanner(read:{ frame in read(frame,card:card,attempt:attempt) },unavailable:{
+                guard scanning == attempt else { return }
+                reset()
+                result = "Camera unavailable. Compare the four lines directly."
+            },prefix:VxContactScan.prefix)
+                .id(attempt)
+                .aspectRatio(1,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:18))
+                .accessibilityLabel("Point at the other phone’s contact QR code")
+        } else if let picture = VCipherQR.image(card.display) {
+            Image(decorative:picture,scale:1).interpolation(.none).resizable().scaledToFit()
+                .padding(12).background(.white,in:RoundedRectangle(cornerRadius:20)).frame(maxWidth:230)
+                .frame(maxWidth:.infinity)
+        }
+        Button(scanning == nil ? "Scan their code" : "Stop camera",
+               systemImage:scanning == nil ? "qrcode.viewfinder" : "camera.fill", action:scan)
+            .buttonStyle(.bordered).disabled(!available || requesting != nil || model.busy)
+            .accessibilityIdentifier("scan-contact-code")
+        if let result { Text(result).font(.callout).foregroundStyle(mismatch ? Color.orange : Brand.ice) }
     }
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:18) {
                 Text("Compare these codes").font(.title.bold())
-                Text("Check all four lines with your contact in person or through another trusted channel. Their Android phone can also scan this QR code.")
+                Text("Scan the code on the other phone in person, or compare all four lines through another trusted channel.")
                 Text(pair.peer).font(.footnote.monospaced()).foregroundStyle(.secondary)
-                if let code, model.link == pair {
-                    if let picture = qr(code) {
-                        Image(decorative:picture,scale:1).interpolation(.none).resizable().scaledToFit()
-                            .padding(18).background(.white,in:RoundedRectangle(cornerRadius:20)).frame(maxWidth:230)
-                            .frame(maxWidth:.infinity)
-                    }
+                if let card = try? VxContactScan(pair), available {
+                    let code = card.digits
+                    scanner(card)
                     Text(stride(from:0,to:64,by:16).map { String(code.dropFirst($0).prefix(16)) }.joined(separator:"\n"))
                         .font(.title3.monospaced()).tracking(2).frame(maxWidth:.infinity)
                     Toggle("Every character matches",isOn:Binding(
                         get:{ compared == pair }, set:{ compared = $0 ? pair : nil }))
+                        .disabled(mismatch || scanning != nil || requesting != nil)
                     Button("Save comparison") {
-                        guard compared == pair else { return }
+                        guard available, !mismatch, compared == pair else { return }
                         let reviewed = pair
                         Task { await model.perform { try await model.confirm(reviewed); close() } }
-                    }.buttonStyle(VxPrimary()).disabled(compared != pair || model.busy || model.paused != nil || model.lockedOut)
-                }
+                    }.buttonStyle(VxPrimary()).disabled(mismatch || compared != pair || model.busy || !available)
+                } else { Text("Contact comparison unavailable. Reopen the verified connection and try again.") }
             }.padding(22)
-        }
+        }.privacySensitive()
+        .onChange(of:available) { _,value in if !value { reset() } }
+        .onDisappear { reset() }
     }
 }

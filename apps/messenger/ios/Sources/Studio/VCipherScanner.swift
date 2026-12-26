@@ -21,6 +21,7 @@ enum VCipherQR {
 struct VCipherScanner: UIViewRepresentable {
     let read: (String) -> Void
     let unavailable: () -> Void
+    var prefix = "VCQR1|"
 
     final class Preview: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
@@ -67,8 +68,9 @@ struct VCipherScanner: UIViewRepresentable {
         func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject],
                             from connection: AVCaptureConnection) {
             guard let qr = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-                  let frame = qr.stringValue, frame.hasPrefix("VCQR1|") else { return }
-            receiver?.read(frame)
+                  let receiver, !receiver.prefix.isEmpty,
+                  let frame = qr.stringValue, frame.hasPrefix(receiver.prefix) else { return }
+            receiver.read(frame)
         }
     }
 

@@ -85,6 +85,9 @@ import SwiftUI
                     NavigationLink {
                         ProtectionSettings(protection:protection,hardened:model.hardened)
                     } label: { Label("Device protection",systemImage:"lock.shield") }
+                    NavigationLink { VoicePreferenceScreen(model:model) } label: {
+                        Label("Voice and camera",systemImage:"waveform")
+                    }
                     NavigationLink { CallPermissionSettings() } label: { Label("Call permissions",systemImage:"video") }
                     NavigationLink { SecurityDetails(model:model) } label: { Label("Encryption and screen privacy",systemImage:"checkmark.shield") }
                     if protection.isEnabled { Button("Lock now",systemImage:"lock.fill") { protection.lock() } }
@@ -105,7 +108,7 @@ import SwiftUI
                         Text("Finish pending account changes and turn off the emergency PIN before signing out.").font(.footnote)
                     }
                 } footer: {
-                    Text("Vellivex Messenger · iPhone test build 1\nThis version is for disposable test accounts.")
+                    Text("Vellivex Messenger · iPhone test build 22\nThis version is for disposable test accounts.")
                 }
             }
             .scrollContentBackground(.hidden).background(VxBackdrop())
