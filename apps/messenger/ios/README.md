@@ -4,7 +4,7 @@ This source build tests one-to-one messaging, foreground calls and Hardened tool
 
 ## Maximum Protection
 
-See [VGuard for iPhone](VGuard.md) for local checks and PIN setup. Maximum Protection permits only text in existing chats with previously compared contacts. Calls and attachments stay unavailable while it is on. Loss of signed access or a valid connection check pauses chats. The normal Messenger PIN still lets you return to standard settings after access expires.
+See [VGuard for iPhone](VGuard.md) for local checks and PIN setup. Maximum Protection permits only text in existing chats with previously compared contacts. Hold a message to read it and release to hide it. Maximum Protection keeps **Hold to read** on without changing your saved choice. Calls, attachments and message search stay unavailable while it is on. Loss of signed access or a valid connection check pauses chats. The normal Messenger PIN still lets you return to standard settings after access expires.
 
 Use a physical iPhone to check Secure Enclave operation, screen recording, route changes and the lock screen. The simulator cannot establish these protections on a real device.
 

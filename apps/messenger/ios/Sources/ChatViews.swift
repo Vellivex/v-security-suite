@@ -136,7 +136,8 @@ private enum ComposerTool: String, Identifiable {
     private var rows: [VxLine] {
         guard !model.maximumRequested || model.maximumReady, let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
         return chat.receipts.filter {
-            $0.expires > model.clock && (search.isEmpty || ($0.text?.localizedCaseInsensitiveContains(search) ?? false))
+            // Do not expose matches for concealed messages in Maximum Protection.
+            $0.expires > model.clock && (model.maximumRequested || search.isEmpty || ($0.text?.localizedCaseInsensitiveContains(search) ?? false))
         }
     }
     private var status: String {
@@ -160,9 +161,12 @@ private enum ComposerTool: String, Identifiable {
                     if rows.isEmpty {
                         VStack(spacing:10) {
                             Image(systemName:"lock.shield.fill").font(.largeTitle).foregroundStyle(Brand.ice)
-                            Text(searching ? "No matches" : "Your conversation").font(.headline)
+                            Text(searching && !model.maximumRequested ? "No matches" : "Your conversation").font(.headline)
                             if model.chat?.verified == false {
                                 Text("Confirm all four lines with the other person before reading, sending or calling. An encrypted connection alone cannot identify them.")
+                                    .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary)
+                            } else if model.maximumRequested {
+                                Text("Hold a message to read it. Release to hide it.")
                                     .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary)
                             } else if !searching {
                                 Text("Keep this chat open to receive calls in this test build. A call starts only after you review its settings.")
@@ -184,7 +188,7 @@ private enum ComposerTool: String, Identifiable {
             VStack(alignment:.leading,spacing:5) {
                 if model.maximumRequested {
                     if let text = row.text, VGuardMaximum.canDisplay(text) {
-                        ProtectedMessageText(text: text).font(.body)
+                        ProtectedMessageText(text: text, maximum: model.maximumRequested).font(.body)
                     } else { Label("Content held by Maximum Protection",systemImage:"lock.shield") }
                 } else if row.onceClosed == true {
                     Label(row.own ? "View-once media sent" : "Opened",systemImage:"1.circle")
@@ -206,7 +210,7 @@ private enum ComposerTool: String, Identifiable {
                             initialCipher = text
                             tool = .cipher
                         }.disabled(!model.hardened)
-                    } else { ProtectedMessageText(text: text).font(.body) }
+                    } else { ProtectedMessageText(text: text, maximum: model.maximumRequested).font(.body) }
                 } else { Label("Unsupported message",systemImage:"lock") }
                 HStack(spacing:6) {
                     Text(Date(timeIntervalSince1970:Double(row.at)/1000),style:.time)
@@ -331,6 +335,7 @@ private enum ComposerTool: String, Identifiable {
                     .disabled(model.maximumRequested)
                 NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }.disabled(model.maximumRequested || !model.channelReady)
                 Button("Search chat",systemImage:"magnifyingglass") { searching.toggle(); search = "" }
+                    .disabled(model.maximumRequested)
                 Button("Sync now",systemImage:"arrow.clockwise") { Task { await model.sync() } }
                 Button("Block on this phone",systemImage:"hand.raised",role:.destructive) { confirmBlock = true }
             } label: { Image(systemName:"ellipsis.circle") }
@@ -343,7 +348,7 @@ private enum ComposerTool: String, Identifiable {
                     .font(.caption).foregroundStyle(model.channelReady ? Brand.mint : Brand.ice)
                     .padding(.vertical,10).padding(.horizontal,14)
             }.disabled(model.maximumRequested && model.paused == nil)
-            if searching { TextField("Find messages",text:$search).vxInput().padding(.horizontal) }
+            if searching && !model.maximumRequested { TextField("Find messages",text:$search).vxInput().padding(.horizontal) }
             timeline
             composer
         }
@@ -351,6 +356,10 @@ private enum ComposerTool: String, Identifiable {
         .navigationTitle(room.title.isEmpty ? "Private chat" : room.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { tools }
+        .onChange(of: model.maximumRequested) { _, _ in
+            search = ""
+            searching = false
+        }
         .sheet(item:$tool) { item in
             NavigationStack {
                 Group {

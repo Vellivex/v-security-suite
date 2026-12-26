@@ -855,7 +855,8 @@ private fun MessengerApp(model: MessengerViewModel, invitedContact: String?, cle
         if (!showNearby) state.error?.let { snackbars.showSnackbar(it); model.run { clearError() } }
     }
     BackHandler(canUseMessages && state.selectedRoomId != null && !showNearby && !showTools) { model.run { closeRoom() } }
-    val archiveAccess = rememberChatArchive(model.repository, inboxOwner, historyUnlock)
+    // Disposing archive access cancels pending search navigation and drops unlocked copies.
+    val archiveAccess = if (maximumChosen()) null else rememberChatArchive(model.repository, inboxOwner, historyUnlock)
     CompositionLocalProvider(LocalInbox provides inboxController, LocalChatArchive provides archiveAccess,
         LocalTextDrafts provides textDrafts) {
     Scaffold(containerColor = Ink, snackbarHost = { if (!showNearby) SnackbarHost(snackbars) },
@@ -1326,12 +1327,14 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
     privateRosters: List<PrivateRoster> = emptyList(), openPrivate: (String) -> Unit = {}) {
     var options by remember { mutableStateOf(false) }
     val searchSession = LocalTextDrafts.current?.generation
-    var search by remember(state.userId, searchSession) { mutableStateOf<String?>(null) }
-    var searchMessages by remember(state.userId, search != null) { mutableStateOf(false) }
+    val maximum = maximumChosen()
+    // Never reinterpret a saved message query as a contact name when switching modes.
+    var search by remember(state.userId, searchSession, maximum) { mutableStateOf<String?>(null) }
+    var searchMessages by remember(state.userId, search != null, maximum) { mutableStateOf(false) }
     var earlierHistory by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var privateList by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
     var reviewingContacts by remember(state.userId, searchSession, state.verification) { mutableStateOf(false) }
-    LifecycleResumeEffect(state.userId, searchSession) {
+    LifecycleResumeEffect(state.userId, searchSession, maximum) {
         onPauseOrDispose { search = null; reviewingContacts = false; privateList = false; earlierHistory = false }
     }
     var declinedRoomId by remember(state.userId) { mutableStateOf<String?>(null) }
@@ -1526,7 +1529,7 @@ internal fun Inbox(state: MessengerState, profile: () -> Unit, newChat: () -> Un
         if (inbox?.previewWritePending == true && inbox.failure)
             Text("Previews hidden for now. Could not save this setting.", color = VxCoral,
                 modifier = Modifier.padding(horizontal = 18.dp), style = MaterialTheme.typography.bodySmall)
-        if (search != null && !selection.active && inbox != null) {
+        if (!maximum && search != null && !selection.active && inbox != null) {
             InboxSearchTabs(searchMessages) { messages ->
                 searchMessages = messages
                 if (messages) search = search?.take(INBOX_QUERY_LIMIT)
@@ -1676,8 +1679,9 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     var options by remember(state.selectedRoomId) { mutableStateOf(false) }
     var replyTo by remember(editor) { mutableStateOf<String?>(null) }
     var muteSettings by remember(state.selectedRoomId) { mutableStateOf(false) }
-    var searching by remember(state.userId, state.selectedRoomId, room?.membership, actions != null) { mutableStateOf(false) }
-    var searchAnchor by remember(state.userId, state.selectedRoomId) { mutableStateOf<Pair<String, String?>?>(null) }
+    val maximum = maximumChosen()
+    var searching by remember(state.userId, state.selectedRoomId, room?.membership, actions != null, maximum) { mutableStateOf(false) }
+    var searchAnchor by remember(state.userId, state.selectedRoomId, maximum) { mutableStateOf<Pair<String, String?>?>(null) }
     var editId by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
     var forwardId by remember(state.selectedRoomId) { mutableStateOf<String?>(null) }
     var showTimer by remember(state.selectedRoomId) { mutableStateOf(false) }
@@ -1791,11 +1795,14 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
         if (state.connection != MessengerConnection.Synced || state.verification != null || room?.peerId == null)
             showContactCode = false
     }
-    var jump by remember(inbox, account, roomId) {
-        mutableStateOf(inbox?.searchJump?.takeIf { it.room == roomId && account == inbox.owner })
+    var jump by remember(inbox, account, roomId, maximum) {
+        mutableStateOf(inbox?.searchJump?.takeIf { !maximum && it.room == roomId && account == inbox.owner })
     }
-    var highlight by remember(account, roomId) { mutableStateOf<InboxJump?>(null) }
-    var unavailableResult by remember(account, roomId) { mutableStateOf(false) }
+    LaunchedEffect(inbox, maximum) {
+        if (maximum && inbox != null) inbox.searchJump?.let(inbox::consumeJump)
+    }
+    var highlight by remember(account, roomId, maximum) { mutableStateOf<InboxJump?>(null) }
+    var unavailableResult by remember(account, roomId, maximum) { mutableStateOf(false) }
     LaunchedEffect(jump) {
         jump?.let {
             inbox?.consumeJump(it)
@@ -1835,7 +1842,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     }
     val jumpPosition = jump?.let(::resultPosition) ?: -1
     LaunchedEffect(state.selectedRoomId, timeline.size, latestMessage, viewportSize, searching, jump, jumpPosition,
-        restoredFocus.pending, restoredFocus.position) {
+        restoredFocus.pending, restoredFocus.position, maximum) {
         if (searching) { jump = null; highlight = null; unavailableResult = false }
         if (!searching && timeline.isNotEmpty() && viewportSize.height > 0) {
             if (restoredFocus.pending != null) {
@@ -1961,7 +1968,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
     val keyboardOpen by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
     val short = display.screenHeightDp < 480 || keyboardOpen
     Column(Modifier.fillMaxSize().background(palette.backdrop).then(pattern).then(chatWallpaper(inbox, roomId)).imePadding()) {
-        val focusedResult = if (searching && actions != null) key(account, roomId) {
+        val focusedResult = if (!maximum && searching && actions != null) key(account, roomId) {
             ChatSearchBar(state, actions, list, viewportSize, timeline) { selected ->
                 searchAnchor = selected?.let { it to latestMessage?.id }
                 searching = false
@@ -2037,7 +2044,7 @@ internal fun Chat(state: MessengerState, back: () -> Unit, send: (String, () -> 
                         DropdownMenuItem(colors = vxMenuItemColors(), text = { Text(if (room.pinned) "Unpin conversation" else "Pin conversation") },
                             leadingIcon = { Icon(Icons.Outlined.Star, null, tint = Accent) },
                             enabled = !state.busy, onClick = { options = false; actions.setPinned(!room.pinned) })
-                        DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Search conversation") },
+                        if (!maximum) DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Search conversation") },
                             leadingIcon = { Icon(Icons.Outlined.Search, null, tint = Accent) }, onClick = { options = false; searching = true })
                         if (inbox?.value != null && room.canUsePrivateContact())
                             DropdownMenuItem(colors = vxMenuItemColors(), text = { Text("Nickname and note") },

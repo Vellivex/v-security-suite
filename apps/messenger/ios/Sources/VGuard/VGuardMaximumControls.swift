@@ -23,6 +23,7 @@ struct VGuardMaximumControls: View {
             } else {
                 Text("Calls, new contacts, attachments, retries, contact changes and Start fresh are unavailable. Reopen a verified chat after the connection changes.")
             }
+            Text("Maximum Protection requires Hold to read and turns off message search. Hold a message to reveal its text. Release to hide it.")
             if !protection.isEnabled {
                 Text("First set your Messenger PIN under Hardened → PIN, keyboard and erasure.").foregroundStyle(.orange)
             } else {

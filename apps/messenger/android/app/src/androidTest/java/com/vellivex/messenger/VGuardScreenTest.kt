@@ -48,25 +48,23 @@ class VGuardScreenTest {
     }
 
     private fun scan(label: String = "Scan this phone") {
-        // A result can appear before scrollTo(0) finishes and busy clears.
-        // Wait for the actual enabled control and settle layout before one tap.
+        // A scan may finish before its scroll settles. Observe the enabled
+        // control without scrolling repeatedly or swallowing layout errors.
         val action = hasText(label) and hasClickAction() and isEnabled()
-        // When a user changes, the new semantics tree can precede its visible
-        // layout. Wait for the new control, then perform exactly one click.
         compose.waitUntil(15_000L) {
-            if (compose.onAllNodes(action).fetchSemanticsNodes().size != 1) false
-            else {
-                compose.onNode(action).performScrollTo()
-                compose.waitForIdle()
-                try {
-                    compose.onNode(action).assertIsDisplayed().assertIsEnabled()
-                    true
-                } catch (_: AssertionError) {
-                    false
-                }
-            }
+            compose.onAllNodes(action).fetchSemanticsNodes().size == 1
         }
-        compose.onNode(action).assertIsDisplayed().assertIsEnabled().performClick()
+        val button = compose.onNodeWithText(label).performScrollTo().assertIsEnabled()
+        if (android.os.Build.VERSION.SDK_INT == 26) {
+            // Recreating the secure Dialog on Android 8 can leave the outer
+            // window's global rect stale. Check the clipped Compose bounds in
+            // the new root. The real tap must still trigger exactly one scan.
+            val bounds = button.fetchSemanticsNode().boundsInRoot
+            assertTrue("Empty scan button bounds", bounds.width > 0f && bounds.height > 0f)
+        } else {
+            button.assertIsDisplayed()
+        }
+        button.performClick()
     }
 
     private fun assertLocked() {
@@ -139,8 +137,10 @@ class VGuardScreenTest {
         compose.runOnIdle { account = other }
         awaitText("Scan this phone")
         compose.onNodeWithText("Example finding 2").assertDoesNotExist()
+        assertEquals(2, calls.get())
         scan()
         awaitText("Example finding 3")
+        assertEquals(3, calls.get())
         assertNull(previous.get())
     }
 

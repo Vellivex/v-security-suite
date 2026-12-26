@@ -720,7 +720,9 @@ private fun ColumnScope.HistoryBrowser(
     owner: String, state: MessengerState, repository: MatrixRepository, code: String,
     history: HistoryIndex, save: (HistoryLine) -> Unit, close: () -> Unit, actions: @Composable () -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
+    val maximum = maximumChosen()
+    var query by remember(maximum) { mutableStateOf("") }
+    if (maximum) return
     var filesOnly by remember { mutableStateOf(false) }
     var roomId by remember(history) { mutableStateOf(state.selectedRoomId) }
     val list = rememberLazyListState()

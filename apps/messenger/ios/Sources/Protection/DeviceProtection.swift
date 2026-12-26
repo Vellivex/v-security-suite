@@ -27,11 +27,11 @@ final class DeviceProtection: ObservableObject {
     }
 
     var canEnableHoldToRead: Bool {
-        isUnlocked && !captured && hardened && accountActions?.permitsHoldToRead == true
+        !maximumRequested() && isUnlocked && !captured && hardened && accountActions?.permitsHoldToRead == true
     }
 
     func setHoldToRead(_ enabled: Bool, defaults: UserDefaults = .standard) throws {
-        guard !busy, isUnlocked, !captured, !enabled || canEnableHoldToRead else {
+        guard !maximumRequested(), !busy, isUnlocked, !captured, !enabled || canEnableHoldToRead else {
             throw ProtectionFailure.unavailable
         }
         defaults.set(enabled, forKey: ProtectionReadPreference.key)

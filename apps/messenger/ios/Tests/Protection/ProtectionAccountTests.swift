@@ -340,6 +340,54 @@ final class ProtectionAccountTests: XCTestCase {
         XCTAssertFalse(visible(true, true, true, true))
     }
 
+    @MainActor func testMaximumForcesHoldToReadWithoutChangingStandardChoice() async throws {
+        let name = "test.vellivex." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { settings.removePersistentDomain(forName: name) }
+        let key = ProtectionReadPreference.key
+        let choices: [Bool?] = [nil, false, true]
+        for choice in choices {
+            let remote = ProtectionFixtureRemote()
+            let device = remote.build()
+            try await remote.createPIN(device)
+            XCTAssertTrue(device.canEnableHoldToRead)
+            settings.removeObject(forKey: key)
+            if let choice { try device.setHoldToRead(choice, defaults: settings) }
+
+            device.maximumRequested = { true }
+            XCTAssertFalse(device.canEnableHoldToRead)
+            XCTAssertTrue(ProtectionReadPreference.required(standard: settings.bool(forKey: key),
+                                                            maximum: device.maximumRequested()))
+            XCTAssertThrowsError(try device.setHoldToRead(false, defaults: settings))
+            XCTAssertThrowsError(try device.setHoldToRead(true, defaults: settings))
+            XCTAssertEqual(settings.object(forKey: key) as? Bool, choice)
+
+            remote.user = ("fixture", "simulated", false)
+            device.update(active: true, captured: false, hardened: false)
+            XCTAssertTrue(ProtectionReadPreference.required(standard: settings.bool(forKey: key),
+                                                            maximum: device.maximumRequested()))
+            XCTAssertThrowsError(try device.setHoldToRead(false, defaults: settings))
+            device.maximumRequested = { false }
+            XCTAssertEqual(settings.object(forKey: key) as? Bool, choice)
+            XCTAssertEqual(ProtectionReadPreference.required(standard: settings.bool(forKey: key),
+                                                             maximum: device.maximumRequested()), choice ?? false)
+            XCTAssertTrue(remote.calls.isEmpty)
+        }
+    }
+
+    func testHoldToReadConcealsTextOnReleaseFocusLossBackgroundOrCapture() {
+        let text = "Synthetic message"
+        let reveal = ProtectionReadPreference.revealedText
+        XCTAssertNil(reveal(text, false, false, false, true, false))
+        XCTAssertEqual(reveal(text, true, false, false, true, false), text)
+        XCTAssertNil(reveal(text, false, false, false, true, false))
+        XCTAssertEqual(reveal(text, false, true, true, true, false), text)
+        XCTAssertNil(reveal(text, false, true, false, true, false))
+        XCTAssertNil(reveal(text, false, false, true, true, false))
+        XCTAssertNil(reveal(text, true, true, true, false, false))
+        XCTAssertNil(reveal(text, true, true, true, true, true))
+    }
+
     @MainActor func testHoldToReadCannotChangeDuringCaptureOrInBackground() async throws {
         let name = "test.vellivex." + UUID().uuidString
         let settings = try XCTUnwrap(UserDefaults(suiteName: name))

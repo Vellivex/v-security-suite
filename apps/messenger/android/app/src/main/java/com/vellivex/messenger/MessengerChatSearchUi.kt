@@ -56,6 +56,8 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun ChatSearchBar(state: MessengerState, actions: MessengerChatActions, list: LazyListState,
     viewport: IntSize, messages: List<ChatTimelineItem>, close: (String?) -> Unit): String? {
+    // Drop the query, active search and result dialog together on a protection change.
+    if (maximumChosen()) return null
     val focus = remember { FocusRequester() }
     val keyboard = LocalFocusManager.current
     var query by remember { mutableStateOf("") }

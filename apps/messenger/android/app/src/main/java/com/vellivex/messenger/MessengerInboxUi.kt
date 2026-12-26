@@ -86,6 +86,7 @@ internal class InboxController(
         private set
 
     fun openMessage(hit: InboxMessageHit) {
+        if (repository.maximumRestricted(owner)) return
         val state = repository.state.value
         val target = hit.target
         val room = state.rooms.singleOrNull { it.id == target.room } ?: return
@@ -95,7 +96,7 @@ internal class InboxController(
         searchJump = target
         launch {
             try {
-                if (searchJump === target && repository.state.value.selectedRoomId == null)
+                if (searchJump === target && repository.state.value.selectedRoomId == null && !repository.maximumRestricted(owner))
                     repository.openInboxMessage(target)
             } finally {
                 if (repository.state.value.selectedRoomId != target.room) consumeJump(target)
@@ -104,6 +105,7 @@ internal class InboxController(
     }
 
     fun openRestoredMessage(hit: InboxRestoredHit, access: ChatArchiveAccess) {
+        if (repository.maximumRestricted(owner)) return
         val archive = access.unlocked ?: return
         val state = repository.state.value
         if (searchJump != null || access.opening != null || archive.pending != null ||
@@ -118,7 +120,7 @@ internal class InboxController(
         archive.pending = target
         launch {
             try {
-                if (access.unlocked !== archive || access.opening !== target ||
+                if (repository.maximumRestricted(owner) || access.unlocked !== archive || access.opening !== target ||
                     repository.state.value.selectedRoomId != null || !repository.consentCurrent(archive.consent) ||
                     !archive.copies.available(line) || !repository.restoredTargetCurrent(target)) return@launch
                 access.searchNavigation = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]

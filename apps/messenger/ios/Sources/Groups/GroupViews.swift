@@ -255,7 +255,7 @@ extension VxMessenger {
                     Label("Reply to " + original.sender,systemImage:"arrowshape.turn.up.left").font(.caption)
                 } else { Text("Earlier message unavailable").font(.caption) }
             }
-            if let text = row.text { ProtectedMessageText(text:text) }
+            if let text = row.text { ProtectedMessageText(text: text, maximum: model.maximumRequested) }
             else if let call = PrivateCallInvite.parse(row.content) {
                 Label(call.video ? "Group video call" : "Group voice call",systemImage:call.video ? "video" : "phone")
             } else if StudioAttachment.recognizes(row.content) {

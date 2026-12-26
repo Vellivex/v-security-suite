@@ -5,8 +5,18 @@ import UIKit
 enum ProtectionReadPreference {
     static let key = "vellivex.hold-to-read.v1"
 
+    // Maximum is a temporary override. Never store it as the standard choice.
+    static func required(standard: Bool, maximum: Bool) -> Bool {
+        maximum || standard
+    }
+
     static func visible(held: Bool, focusedKey: Bool, foreground: Bool, captured: Bool) -> Bool {
         foreground && !captured && (held || focusedKey)
+    }
+
+    static func revealedText(_ text: String, held: Bool, focused: Bool, keyDown: Bool,
+                             foreground: Bool, captured: Bool) -> String? {
+        visible(held: held, focusedKey: focused && keyDown, foreground: foreground, captured: captured) ? text : nil
     }
 }
 
@@ -15,25 +25,31 @@ enum ProtectionReadPreference {
 @MainActor
 struct ProtectedMessageText: View {
     let text: String
+    let maximum: Bool
     @AppStorage(ProtectionReadPreference.key) private var protect = false
     @Environment(\.scenePhase) private var scene
     @GestureState private var held = false
     @FocusState private var focused: Bool
     @State private var keyDown = false
 
-    init(text: String) { self.text = text }
+    init(text: String, maximum: Bool) {
+        self.text = text
+        self.maximum = maximum
+    }
 
     var body: some View {
-        if !protect {
+        if !ProtectionReadPreference.required(standard: protect, maximum: maximum) {
             Text(verbatim: text)
         } else {
             VStack {
-                if ProtectionReadPreference.visible(held: held, focusedKey: focused && keyDown,
-                    foreground: scene == .active, captured: UIScreen.main.isCaptured) {
-                    Text(verbatim: text)
+                if let revealed = ProtectionReadPreference.revealedText(text, held: held, focused: focused,
+                    keyDown: keyDown, foreground: scene == .active, captured: UIScreen.main.isCaptured) {
+                    Text(verbatim: revealed)
                 } else {
                     Label("Hold to read", systemImage: "hand.tap")
-                        .accessibilityHint("Hold this message or hold Return while it has focus. Release to hide.")
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Hold to read")
+                        .accessibilityHint("Hold this message or hold Return or Space while focused. Release to hide.")
                 }
             }
             .frame(minHeight: 44)
@@ -48,6 +64,7 @@ struct ProtectedMessageText: View {
             }
             .onChange(of: focused) { _, value in if !value { keyDown = false } }
             .onChange(of: scene) { _, _ in keyDown = false }
+            .onChange(of: maximum) { _, _ in keyDown = false }
             .onChange(of: text) { _, _ in keyDown = false }
             .onDisappear { keyDown = false }
             .textSelection(.disabled)

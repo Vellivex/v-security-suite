@@ -41,6 +41,7 @@ import kotlinx.coroutines.delay
 
 @Composable
 internal fun InboxSearchTabs(messages: Boolean, choose: (Boolean) -> Unit) {
+    if (maximumChosen()) return
     Row(Modifier.padding(horizontal = 14.dp).fillMaxWidth().clip(CircleShape).background(VxPanel)
         .selectableGroup().padding(3.dp)) {
         for (tab in listOf(false, true)) {
@@ -64,10 +65,11 @@ internal fun InboxSearchTabs(messages: Boolean, choose: (Boolean) -> Unit) {
 internal fun InboxMessageSearch(
     inbox: InboxController, state: MessengerState, query: String, modifier: Modifier = Modifier,
 ) {
+    if (maximumChosen()) return
     val repository = inbox.repository
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val context = LocalContext.current
-    fun visible() = lifecycle.currentState == Lifecycle.State.RESUMED &&
+    fun visible() = lifecycle.currentState == Lifecycle.State.RESUMED && !repository.maximumRestricted(inbox.owner) &&
         context.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false &&
         context.getSystemService(android.os.PowerManager::class.java)?.isInteractive == true
     val owner = inbox.owner
@@ -164,6 +166,8 @@ internal fun InboxMessageResults(
     openCopy: (InboxRestoredHit) -> Unit = {},
     retry: () -> Unit, open: (InboxMessageHit) -> Unit,
 ) {
+    // A page already computed before protection changed must not disclose even its hit count.
+    if (maximumChosen()) return
     val owner = state.userId ?: return
     val shown = page.forUnlock(copies)
     val byId = remember(rooms) { rooms.associateBy { it.id } }

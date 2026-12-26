@@ -189,6 +189,8 @@ required=(
     testContactComparisonRequiredForSealedDeliveryAndRetry
     testHoldToReadIsLocalIndependentAndStaysOnAfterExpiry
     testHoldToReadCannotChangeDuringCaptureOrInBackground
+    testMaximumForcesHoldToReadWithoutChangingStandardChoice
+    testHoldToReadConcealsTextOnReleaseFocusLossBackgroundOrCapture
     testPinnedWitnessFreshnessIdentityAndCoverage
     testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
     testSwiftInitiatesAndroidReplies

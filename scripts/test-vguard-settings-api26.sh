@@ -9,7 +9,10 @@ prop() { timeout 5 "${adb[@]}" shell getprop "$1" | tr -d '\r'; }
 [[ "$(prop ro.build.version.sdk)" == 26 && "$(prop ro.hardware)" =~ ^(ranchu|goldfish)$ ]]
 focused() {
   timeout 5 "${adb[@]}" shell dumpsys window windows | tr -d '\r' |
-    awk -v expected="$1" '/mCurrentFocus=Window\{/ { if (index($0, " " expected "}")) seen=1 } END {exit !seen}'
+    awk -v full="$1" -v short="com.android.settings/.${1#com.android.settings/com.android.settings.}" '
+      /mCurrentFocus=Window\{/ {
+        if (index($0, " " full "}") || index($0, " " short "}")) seen=1
+      } END {exit !seen}'
 }
 for page in AccessibilitySettingsActivity WifiSettingsActivity; do
   expected='com.android.settings/com.android.settings.Settings$'"$page"
