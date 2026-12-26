@@ -51,7 +51,17 @@ struct CallAccess: Equatable {
     private let phoneAudio = CallPhoneAudio()
     @Published private(set) var expandedVideo = false
     @Published private(set) var previewCamera = false
-    @Published var choices = CallChoices()
+    @Published var choices = CallChoices() {
+        didSet { if oldValue.route != choices.route { invalidateReadiness() } }
+    }
+    @Published private(set) var readiness = CallRelayReadiness.idle
+    @Published private var routeHint: CallRouteHint?
+    @Published private var retrying = false
+    private var checking: Task<Void, Never>?
+    private var relayMemory = CallRelayMemory()
+    private var pairedPath: UUID?
+    private var forgetRoute: Task<Void, Never>?
+    private weak var relayTest: CallRelayProbe?
     @Published private(set) var shortcuts = CallShortcuts()
     func rememberCalls(_ enabled: Bool) {
         shortcuts.enable(userID,enabled && open && !maximum)
@@ -79,6 +89,7 @@ struct CallAccess: Equatable {
     #if canImport(Network)
     private var network: NWPathMonitor?
     private var hasInitialPath = false
+    private var networkID = UUID()
     #endif
     private var reviewed = CallChoices()
 
@@ -93,7 +104,22 @@ struct CallAccess: Equatable {
     var invitationExpiry: Int64 { relay?.invite.expires ?? 0 }
     var mediaIssue: VoicePreferenceIssue? { issue(choices) }
     var canPreview: Bool { stage == .review && mediaIssue == nil && acceptable(choices) }
-    var canStart: Bool { canPreview && choices.route != nil }
+    var canStart: Bool { canPreview && readiness.permits(choices.route) }
+    var detail: String? {
+        guard answered else { return nil }
+        if retrying {
+            return stage == .connected ? "Reconnecting to the call service. Audio can continue." :
+                "Retrying call setup. Check that both phones are online."
+        }
+        switch stage {
+        case .ringing: return "Your microphone stays off until they answer."
+        case .connecting:
+            if continuity?.established == true { return "Give audio up to 25 seconds to return." }
+            return routeHint?.progress ?? "Waiting for the other phone."
+        case .connected where paused: return "Incoming audio is paused on this iPhone."
+        default: return nil
+        }
+    }
     private var open: Bool { UIApplication.shared.applicationState == .active && !UIScreen.main.isCaptured }
 
     func configure(userID: String, preferences: @escaping @MainActor (Bool) throws -> VoicePreferences,
@@ -105,6 +131,7 @@ struct CallAccess: Equatable {
     }
 
     func reset() {
+        stopNetwork()
         finish(notify: answered || !incoming)
         connection = nil
         preferences = nil
@@ -119,6 +146,7 @@ struct CallAccess: Equatable {
             finish(notify: false, error: CallFailure.identity)
             return
         }
+        relayTest?.stop()
         if relay != nil { finish(notify: false) }
         self.roomID = roomID
         self.peerID = peerID
@@ -138,6 +166,7 @@ struct CallAccess: Equatable {
         guard recent[invite.id] == nil, recent.count < 64,
               let channel = try? CallRelay(invite, userID: userID, connection: connection,
                                            alwaysRelay: (try? preferences?(false).relayOnly) != false) else { return true }
+        relayTest?.stop()
         recent[invite.id] = invite.expires
         relay = channel
         incoming = true
@@ -163,6 +192,7 @@ struct CallAccess: Equatable {
             if relayOnly { choices.route = .relay }
         }
         stage = .review
+        observeNetwork()
     }
 
     func keepCameraOff(_ off: Bool) {
@@ -219,18 +249,70 @@ struct CallAccess: Equatable {
         }
     }
 
+    func invalidateReadiness() {
+        checking?.cancel()
+        checking = nil
+        if readiness != .idle { readiness = .idle }
+    }
+
+    func checkRelay() {
+        invalidateReadiness()
+        guard stage == .review, choices.route == .relay, let connection else { return }
+        guard active(generation) else { readiness = .unavailable; return }
+        let id = generation, request = UUID()
+        readiness = .checking(request)
+        checking = Task { [weak self] in
+            guard self?.readiness == .checking(request) else { return }
+            guard self?.active(id) == true else { self?.readiness.complete(request,ok:false); return }
+            let ok = (try? await CallTurn.check(connection)) != nil
+            guard let self, !Task.isCancelled, id == self.generation, self.stage == .review,
+                  self.choices.route == .relay, self.readiness == .checking(request) else { return }
+            let valid = ok && self.active(id)
+            self.readiness.complete(request, ok:valid)
+            self.checking = nil
+        }
+    }
+
+    func runRelayTest(_ test: CallRelayProbe, owner: String, permitted: @escaping @MainActor () -> Bool) {
+        guard let connection, relayTest == nil, userID == owner, stage == .idle, relay == nil,
+              !maximum, open, permitted() else { test.stop(); return }
+        let id = generation
+        relayTest = test
+        observeNetwork()
+        var start: UUID?
+        test.begin(connection, starting: { [weak self] in start = self?.relayMemory.path }, permitted: { [weak self] in
+            guard let self else { return false }
+            return self.generation == id && self.stage == .idle && self.relay == nil &&
+                self.userID == owner && !self.maximum && self.open && permitted()
+        }, complete: { [weak self, weak test] tcp in
+            guard let self, let test, test === self.relayTest else { return }
+            self.relayTest = nil
+            if let tcp, self.generation == id, self.open, permitted() {
+                self.relayMemory.heard(tcp:tcp, started:start)
+            }
+            self.releaseNetwork()
+        })
+    }
+
     private func observeNetwork() {
         #if canImport(Network)
-        let id = generation
+        guard network == nil else { return }
+        let id = networkID
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] _ in
+        monitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
             Task { @MainActor [weak self] in
-                guard let self, self.generation == id, self.answered else { return }
-                if self.hasInitialPath {
-                    // Pass no network or address information to the isolated call.
-                    self.command(.networkChanged)
-                }
+                guard let self, self.networkID == id else { return }
+                self.relayMemory.changed(available:available)
+                let changed = self.hasInitialPath
                 self.hasInitialPath = true
+                if changed {
+                    // Pass no network or address information to the isolated call.
+                    if self.answered { self.command(.networkChanged) }
+                    if self.stage == .review, self.open { self.checkRelay() }
+                    self.relayTest?.stop()
+                    self.releaseNetwork()
+                }
             }
         }
         network = monitor
@@ -238,8 +320,34 @@ struct CallAccess: Equatable {
         #endif
     }
 
+    private func releaseNetwork() {
+        guard stage == .idle || stage == .failed, relayTest == nil else { return }
+        guard relayMemory.preferTCP() else { stopNetwork(); return }
+        forgetRoute?.cancel()
+        forgetRoute = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(600)) } catch { return }
+            self?.releaseNetwork()
+        }
+    }
+
+    private func stopNetwork() {
+        forgetRoute?.cancel()
+        forgetRoute = nil
+        relayMemory.changed(available:false)
+        #if canImport(Network)
+        networkID = UUID()
+        network?.cancel()
+        network = nil
+        hasInitialPath = false
+        #endif
+    }
+
     private func watch(_ channel: CallRelay) {
         let id = generation
+        channel.retrying = { [weak self] retry in
+            guard let self, self.generation == id else { return }
+            self.retrying = retry
+        }
         monitor = Task { [weak self] in
             do {
                 while let self, self.generation == id {
@@ -260,7 +368,11 @@ struct CallAccess: Equatable {
                             try await channel.validate()
                             try self.check(id)
                         }
-                        if kind == "accept" { try self.continuity?.accept() }
+                        if kind == "accept" {
+                            try self.continuity?.accept()
+                            self.stage = .connecting
+                            self.status = "Starting microphone…"
+                        }
                         guard self.continuity?.accepted == true else { throw CallFailure.sequence }
                         try await browser.apply(.receive, [body])
                         try self.check(id)
@@ -281,7 +393,7 @@ struct CallAccess: Equatable {
     }
 
     func start() {
-        guard stage == .review, choices.route != nil else { return }
+        guard canStart else { return }
         begin(preview: false)
     }
 
@@ -300,6 +412,7 @@ struct CallAccess: Equatable {
             status = "Check call permissions before continuing."
             return
         }
+        invalidateReadiness()
         reviewed = settings
         stage = .authorizing
         status = "Checking permissions…"
@@ -363,14 +476,15 @@ struct CallAccess: Equatable {
                 self.answered = true
                 self.idleTimer = UIApplication.shared.isIdleTimerDisabled
                 UIApplication.shared.isIdleTimerDisabled = true
-                self.observeNetwork()
+                self.pairedPath = route == .relay && turn?.paired == true ? self.relayMemory.path : nil
+                let preferTCP = self.pairedPath != nil && self.relayMemory.preferTCP()
                 self.camera = camera
                 self.stage = self.incoming ? .connecting : .ringing
                 self.status = self.incoming ? "Connecting…" : "Ringing…"
                 self.writer(channel)
                 let keys = try channel.invite.mediaKeys(for: self.userID)
                 try await browser.apply(.start, [channel.outgoing, self.video, route == .discover, credentials,
-                    route == .relay, camera, settings.withoutCamera, false, settings.saveData, keys,
+                    route == .relay, camera, settings.withoutCamera, preferTCP, settings.saveData, keys,
                     settings.voice.rawValue, settings.blur])
                 try self.check(id)
                 if channel.outgoing { self.watch(channel) }
@@ -420,7 +534,18 @@ struct CallAccess: Equatable {
         case "send":
             guard answered, let text, let sending, text.utf8.count <= 70_000,
                   case .enqueued = sending.yield(text) else { finish(notify: true, error: CallFailure.signal); return }
+        case "routeHint" where answered:
+            guard stage == .connecting, continuity?.accepted == true, continuity?.established == false,
+                  let hint = CallRouteHint(text, route:reviewed.route) else { return }
+            routeHint = hint
+        case "relayAudio" where answered:
+            guard stage == .connected, continuity?.established == true, reviewed.route == .relay,
+                  let pairedPath, text == "tcp" || text == "udp" else { return }
+            relayMemory.heard(tcp:text == "tcp", started:pairedPath)
+            self.pairedPath = nil
         case "status" where answered:
+            guard text == "connecting" || text == "connected" || text == "reconnecting" else { return }
+            routeHint = nil
             do { try continuity?.media(connected: text == "connected") }
             catch { finish(notify: true, error: error); return }
             if text == "connected" {
@@ -503,10 +628,24 @@ struct CallAccess: Equatable {
     }
 
     func dismiss() { finish(notify: true) }
-    func interrupt() { finish(notify: answered || !incoming) }
+    func interrupt() { stopNetwork(); finish(notify: answered || !incoming) }
 
     private func finish(notify: Bool, error: Error? = nil) {
+        let result = error.map { error -> String in
+            if let failure = error as? CallFailure, failure == .media || failure == .relay {
+                if let routeHint { return routeHint.recovery(reviewed.route) }
+                if continuity?.established == true, stage == .connecting {
+                    return "Audio didn’t return. Check both phones’ connections and try again."
+                }
+            }
+            return Self.reason(error)
+        } ?? ""
         generation = UUID()
+        invalidateReadiness()
+        relayTest?.stop()
+        retrying = false
+        pairedPath = nil
+        routeHint = nil
         page = UUID()
         accessWatch?.cancel()
         accessWatch = nil
@@ -531,11 +670,6 @@ struct CallAccess: Equatable {
         audio = CallAudioState()
         elapsedSeconds = nil
         continuity = nil
-        #if canImport(Network)
-        network?.cancel()
-        network = nil
-        hasInitialPath = false
-        #endif
         camera = false
         muted = false
         paused = false
@@ -549,8 +683,9 @@ struct CallAccess: Equatable {
         roomID = ""
         incoming = false
         video = false
-        status = error.map { Self.reason($0) } ?? ""
+        status = result
         stage = error == nil ? .idle : .failed
+        releaseNetwork()
     }
 
     static func mediaFailure(_ reason: String?, route: CallRoute?) -> CallFailure {

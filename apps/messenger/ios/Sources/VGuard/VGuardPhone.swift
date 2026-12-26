@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AVFoundation
 import CFNetwork
+import CoreLocation
 import Security
 import CryptoKit
 import Foundation
@@ -28,7 +29,7 @@ enum VGuardPhone {
             VGuardDevice(system: UIDevice.current.systemVersion, authentication: authentication(),
                          pin: protection.isEnabled, microphone: permission(.audio), camera: permission(.video),
                          photos: photoAccess(.readWrite), history: history(model), hardware: hardware(),
-                         photoExport: photoAccess(.addOnly))
+                         photoExport: photoAccess(.addOnly), location: locationAccess())
         }
     }
 
@@ -73,6 +74,26 @@ enum VGuardPhone {
         case .notDetermined: return .unrequested
         case .denied: return .denied
         case .restricted: return .restricted
+        @unknown default: return .unknown
+        }
+    }
+
+    // Snapshot only the app's permission and precision. Never request
+    // authorisation, start updates, or read a location from the manager.
+    private static func locationAccess() -> VGuardLocation {
+        let manager = CLLocationManager()
+        let status = manager.authorizationStatus
+        switch status {
+        case .authorizedWhenInUse, .authorizedAlways:
+            let always = status == .authorizedAlways
+            switch manager.accuracyAuthorization {
+            case .fullAccuracy: return .allowed(precise: true, always: always)
+            case .reducedAccuracy: return .allowed(precise: false, always: always)
+            @unknown default: return .unknown
+            }
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .unrequested
         @unknown default: return .unknown
         }
     }
@@ -180,7 +201,7 @@ enum VGuardPhone {
         let monitor = NWPathMonitor()
         let timer = Task {
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                do { try await Task.sleep(for: .seconds(routeOnly ? 10 : VGuardReport.sampleSeconds)) } catch { return }
                 sink.yield(.resample)
             }
         }
@@ -211,7 +232,8 @@ enum VGuardPhone {
                 if !routeOnly {
                     let values = VGuardAccess(microphone: permission(.audio), camera: permission(.video),
                                               photos: photoAccess(.readWrite), history: history(model),
-                                              photoExport: photoAccess(.addOnly))
+                                              photoExport: photoAccess(.addOnly), location: locationAccess(),
+                                              authentication: authentication(), pin: protection.isEnabled)
                     guard receive(.access(values)) else { return }
                     notices()
                 }

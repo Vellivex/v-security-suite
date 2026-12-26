@@ -8,6 +8,25 @@ import subprocess
 import sys
 
 EXPECTED = {
+    "VGuardToolSessionTests": {
+        "testVGuardToolSettingsMigrateWithDeviceSessionWithoutChangingMaximum",
+        "testVGuardUnstartedSessionCannotReadWriteOrOpenOnlineTool",
+    },
+    "VGuardToolRulesTests": {
+        "testVGuardToolRulesMigrateAndRejectInvalidForeignOrDamagedSettings",
+        "testVGuardEveryToolAndDestinationSelectionIncludingSharedHosts",
+        "testVGuardWebResourcesLoginRedirectAndNativeApprovalUseReviewedHosts",
+        "testVGuardIndicatorAndUnavailableResultsCloseEveryAffectedTool",
+        "testVGuardSignedBundleAllowsDefaultRoutesAndHonoursBlockBeforeLaunch",
+        "testVGuardRunningToolPassDoesNotSurviveRevisionAccountOrRequiredListExpiry",
+    },
+    "VGuardChangeTests": {
+        "testVGuardLocationPermissionAndAccuracyReviewWithoutPositionData",
+        "testVGuardFiveSecondScanKeepsLocationReversalsAfterBannerDismissal",
+        "testVGuardTwelveEventHistoryPrioritisesWarningsThenGapsAndCountsOmissions",
+        "testVGuardUnknownLocationAndReplacedScanNeverGenerateFalseGrantAlerts",
+        "testVGuardLossOfPhoneAndMessengerLocksSupersedesEarlierChecks",
+    },
     "VGuardMaximumEmergencyTests": {
         "testMaximumAllowsArmedEmergencyButHoldsPendingAccountChanges",
         "testMaximumDeniesRemoteStartFreshBeforeAnyRequest",

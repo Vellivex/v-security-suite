@@ -47,8 +47,19 @@ struct VGuardFinding: Identifiable, Equatable {
     }
 }
 
-enum VGuardAuth { case available, noPasscode, unknown }
+enum VGuardAuth: Sendable { case available, noPasscode, unknown }
 enum VGuardPermission: Sendable { case allowed, selected, denied, restricted, unrequested, unknown }
+enum VGuardLocation: Equatable, Sendable {
+    case allowed(precise: Bool, always: Bool)
+    case denied, restricted, unrequested, unknown
+
+    func expanded(from old: Self) -> Bool {
+        guard old != .unknown, case .allowed(let precise, let always) = self else { return false }
+        guard case .allowed(let wasPrecise, let wasAlways) = old else { return true }
+        return (precise && !wasPrecise) || (always && !wasAlways)
+    }
+}
+
 enum VGuardPreview: Sendable { case always, hidden, off, unknown }
 enum VGuardProxy: Sendable { case configured, direct, unknown }
 enum VGuardHistory: Sendable { case conflict, observed, unknown }
@@ -67,16 +78,20 @@ struct VGuardAccess: Sendable {
     let microphone, camera, photos: VGuardPermission
     let history: VGuardHistory
     var photoExport: VGuardPermission = .unknown
+    var location: VGuardLocation?
+    var authentication: VGuardAuth?
+    var pin: Bool?
 }
 
 struct VGuardDevice {
     let system: String
-    let authentication: VGuardAuth
-    let pin: Bool
+    var authentication: VGuardAuth
+    var pin: Bool
     var microphone, camera, photos: VGuardPermission
     var history: VGuardHistory
     var hardware: VGuardHardware = .unavailable
     var photoExport: VGuardPermission = .unknown
+    var location: VGuardLocation?
 }
 
 enum VGuardEvent: Sendable {
@@ -90,19 +105,46 @@ enum VGuardEvent: Sendable {
 /// addresses, app lists, files, photos or notification content enter a report.
 struct VGuardReport: Identifiable {
     let id = UUID()
+    static let sampleSeconds = 5
+    static let historyLimit = 12
+    struct Change: Identifiable {
+        let id = UUID()
+        let time = Date()
+        let status: VGuardStatus
+        let message: String
+    }
+
     let scannedAt = Date()
     let scope: VGuardScope
     private var phone: VGuardDevice
     private var proxyFinding = VGuardCatalogue.Finding.unavailable
     private(set) var notices = [String]()
 
-    private mutating func notify(_ text: String) {
+    private(set) var changes = [Change]()
+    private(set) var omitted = 0
+
+    private mutating func notify(_ text: String, _ status: VGuardStatus = .information) {
+        // Keep actual reversals and repeats in the foreground history. As on
+        // Android, discard the oldest routine event first, then a gap, then a warning.
+        changes.insert(Change(status: status, message: text), at: 0)
+        if changes.count > Self.historyLimit {
+            let index = changes.lastIndex { $0.status == .information }
+                ?? changes.lastIndex { $0.status == .notChecked }
+                ?? (changes.count - 1)
+            changes.remove(at: index)
+            omitted += 1
+        }
         notices.removeAll { $0 == text }
         notices.insert(text, at: 0)
         if notices.count > 6 { notices.removeLast() }
     }
 
     mutating func dismissNotices() { notices.removeAll() }
+    mutating func clearChanges() {
+        changes.removeAll()
+        omitted = 0
+        dismissNotices()
+    }
     private var route = VGuardRoute.unknown
     private var proxy = VGuardProxy.unknown
     private var previews = VGuardPreview.unknown
@@ -121,7 +163,10 @@ struct VGuardReport: Identifiable {
         switch event {
         case .previews(let result):
             if previews != .unknown && result != .unknown && previews != result {
-                notify(result == .always ? "Lock Screen previews now allowed" : "Lock Screen previews changed")
+                notify(result == .always ? "Lock Screen previews now allowed" : "Lock Screen previews changed",
+                       result == .always ? .review : .information)
+            } else if previews != .unknown && result == .unknown {
+                notify("Lock Screen preview setting unavailable", .notChecked)
             }
             previews = result
         case .access(let sample):
@@ -131,10 +176,32 @@ struct VGuardReport: Identifiable {
                                       ("Save to Photos", phone.photoExport, sample.photoExport)] {
                 if old != .unknown && new != .unknown && old != new {
                     let expanded = new == .allowed || (new == .selected && old != .allowed)
-                    notify(label + (expanded ? " access expanded" : " access changed"))
+                    notify(label + (expanded ? " access expanded" : " access changed"), expanded ? .review : .information)
+                } else if old != .unknown && new == .unknown {
+                    notify(label + " permission unavailable", .notChecked)
                 }
             }
-            if phone.history != .conflict && sample.history == .conflict { notify("Contact key conflict") }
+            if let location = sample.location {
+                if let old = phone.location, old != .unknown && old != location {
+                    if location == .unknown { notify("Location permission unavailable", .notChecked) }
+                    else if location.expanded(from: old) { notify("Location access expanded", .review) }
+                    else { notify("Location access changed") }
+                }
+                phone.location = location
+            }
+            if let authentication = sample.authentication, authentication != phone.authentication {
+                switch authentication {
+                case .available: notify("iPhone authentication available")
+                case .noPasscode: notify("No iPhone passcode", .review)
+                case .unknown: notify("iPhone authentication status unavailable", .notChecked)
+                }
+                phone.authentication = authentication
+            }
+            if let pin = sample.pin, pin != phone.pin {
+                notify(pin ? "Messenger App Lock enabled" : "Messenger App Lock disabled", pin ? .information : .review)
+                phone.pin = pin
+            }
+            if phone.history != .conflict && sample.history == .conflict { notify("Contact key conflict", .review) }
             phone.history = sample.history
             phone.microphone = sample.microphone
             phone.camera = sample.camera
@@ -147,7 +214,7 @@ struct VGuardReport: Identifiable {
             }
             if observedRoute && proxy != setting {
                 changed = true
-                if setting == .configured { notify("A proxy appeared for Messenger") }
+                if setting == .configured { notify("A proxy appeared for Messenger", .review) }
                 else if setting == .direct { notify("Proxy settings changed") }
             }
             if proxy != setting || route != path { proxyFinding = .unavailable }
@@ -158,9 +225,9 @@ struct VGuardReport: Identifiable {
             guard case .connected = route, proxy == .configured else { return false }
             if replaced {
                 changed = true
-                notify("Messenger’s proxy destination changed")
+                notify("Messenger’s proxy destination changed", .review)
             }
-            if result == .match && proxyFinding != .match { notify("Proxy hostname matches an indicator") }
+            if result == .match && proxyFinding != .match { notify("Proxy hostname matches an indicator", .review) }
             proxyFinding = result
         }
         return true
@@ -225,6 +292,23 @@ struct VGuardReport: Identifiable {
             case .unknown:
                 add(id, .notChecked, accessTitle, "Open Messenger’s settings to check this permission.")
             }
+        }
+        let location = "Messenger · Location"
+        switch phone.location {
+        case nil: break
+        case .allowed(let precise, let always):
+            let accuracy = precise ? "Precise" : "Approximate"
+            let scope = always ? "Always" : "While Using the App"
+            add("location", always || precise ? .review : .information, location,
+                accuracy + " location is enabled · " + scope + ". Review Location in Settings. VGuard reads the permission only and never requests a position.")
+        case .denied:
+            add("location", .information, location, "Location is denied or Location Services are off.")
+        case .restricted:
+            add("location", .information, location, "iOS restricts access to location.")
+        case .unrequested:
+            add("location", .information, location, "Location access has not been requested.")
+        case .unknown:
+            add("location", .notChecked, location, "Check Location in Messenger’s settings.")
         }
         switch previews {
         case .always:

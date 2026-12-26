@@ -28,9 +28,8 @@ struct ProtectedMessageText: View {
     let maximum: Bool
     @AppStorage(ProtectionReadPreference.key) private var protect = false
     @Environment(\.scenePhase) private var scene
-    @GestureState private var held = false
-    @FocusState private var focused: Bool
-    @State private var keyDown = false
+    @State private var keyed = false
+    @State private var readerWindow = UUID()
 
     init(text: String, maximum: Bool = false) {
         self.text = text
@@ -38,50 +37,129 @@ struct ProtectedMessageText: View {
     }
 
     var body: some View {
-        if !ProtectionReadPreference.required(standard: protect, maximum: maximum) {
-            Text(verbatim: text)
+        if !ProtectionReadPreference.required(standard:protect,maximum:maximum) {
+            Text(verbatim:text)
         } else {
-            VStack {
-                if let revealed = ProtectionReadPreference.revealedText(text, held: held, focused: focused,
-                    keyDown: keyDown, foreground: scene == .active, captured: UIScreen.main.isCaptured) {
-                    Text(verbatim: revealed)
+            ZStack(alignment:.leading) {
+                if ProtectionReadSession.canBegin(active:scene == .active,keyWindow:keyed,
+                                                   captured:UIScreen.main.isCaptured) {
+                    ActiveHoldSurface(value:text)
+                        .id(ProtectionReadIdentity(text,maximum:maximum))
                 } else {
-                    Label("Hold to read", systemImage: "hand.tap")
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Hold to read")
-                        .accessibilityHint("Hold this message or hold Return or Space while focused. Release to hide.")
+                    HoldPrompt().frame(minHeight:44)
                 }
             }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .simultaneousGesture(hold)
-            .focusable()
-            .focused($focused)
-            .onKeyPress(keys: [.return, .space], phases: .all) { key in
-                if key.phase == .down { keyDown = true }
-                if key.phase == .up { keyDown = false }
-                return .handled
-            }
-            .onChange(of: focused) { _, value in if !value { keyDown = false } }
-            .onChange(of: scene) { _, _ in keyDown = false }
-            .onChange(of: maximum) { _, _ in keyDown = false }
-            .onChange(of: text) { _, _ in keyDown = false }
-            .onDisappear { keyDown = false }
+            .background(ProtectionReadWindow(keyed:$keyed).id(readerWindow).allowsHitTesting(false).accessibilityHidden(true))
+            .onDisappear { keyed = false; readerWindow = UUID() }
             .textSelection(.disabled)
             .privacySensitive()
-            .transaction { $0.animation = nil }
+            .transaction { $0.animation = nil; $0.disablesAnimations = true }
         }
+    }
+}
+
+private struct HoldPrompt: View {
+    var body: some View {
+        Label("Hold to read", systemImage:"hand.tap")
+            .accessibilityElement(children:.ignore)
+            .accessibilityLabel("Hold to read")
+            .accessibilityHint("Hold this message or hold Return or Space. Slide up or use arrow keys to read more. Release to hide.")
+    }
+}
+
+@MainActor
+private struct ActiveHoldSurface: View {
+    let value: String
+    @GestureState private var press: ProtectionReadSession? = nil
+    @FocusState private var focused: Bool
+    @State private var keyDown = false
+    @State private var keyOffset: CGFloat = 0
+    @State private var height: CGFloat = 0
+    private var limit: CGFloat { max(0,height - ProtectionReadSession.viewport) }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:4) {
+            if let visible = ProtectionReadPreference.revealedText(value,held:press?.ended == false,
+                focused:focused,keyDown:keyDown,foreground:true,captured:UIScreen.main.isCaptured) {
+                Text(limit > 0 ? "Slide up to read more · Release to hide" : "Release to hide")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(verbatim:visible)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .background(GeometryReader { reader in
+                        Color.clear.onChange(of:reader.size.height,initial:true) { _,new in height = new }
+                    })
+                    .offset(y:-(press?.offset(height:height) ?? min(keyOffset,limit)))
+                    .frame(maxHeight:ProtectionReadSession.viewport,alignment:.topLeading)
+                    .clipped()
+            } else {
+                HoldPrompt()
+            }
+        }
+        .frame(minHeight:44)
+        .contentShape(Rectangle())
+        .highPriorityGesture(hold)
+        .focusable()
+        .focused($focused)
+        .onKeyPress(keys:[.return,.space],phases:.all) { key in
+            if key.phase == .down { keyDown = true; keyOffset = 0 }
+            if key.phase == .up { keyDown = false; keyOffset = 0 }
+            return .handled
+        }
+        .onKeyPress(keys:[.upArrow,.downArrow],phases:[.down,.repeat]) { key in
+            guard focused, keyDown else { return .ignored }
+            keyOffset = min(limit,max(0,keyOffset + (key.key == .upArrow ? -48 : 48)))
+            return .handled
+        }
+        .onChange(of:focused) { _,active in if !active { keyDown = false; keyOffset = 0 } }
+        .onDisappear { keyDown = false; keyOffset = 0 }
     }
 
     private var hold: some Gesture {
-        LongPressGesture(minimumDuration: 0.28, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($held) { value, pressed, _ in
-                if case .second(true, let drag) = value {
-                    pressed = drag.map { abs($0.translation.width) < 32 && abs($0.translation.height) < 32 } ?? true
-                } else {
-                    pressed = false
+        LongPressGesture(minimumDuration:0.28,maximumDistance:12)
+            .sequenced(before:DragGesture(minimumDistance:0,coordinateSpace:.global))
+            .updating($press) { value,current,_ in
+                guard case .second(true,let drag) = value else { current = nil; return }
+                var state = current ?? ProtectionReadSession()
+                if let drag {
+                    state.move(x:drag.translation.width,y:drag.translation.height,start:drag.startLocation.y)
                 }
+                current = state
             }
+    }
+}
+
+/// A second window can take focus while the scene remains active.
+/// Bind only to the actual window containing this message.
+@MainActor
+private struct ProtectionReadWindow: UIViewRepresentable {
+    @Binding var keyed: Bool
+
+    final class Probe: UIView {
+        var report: ((Bool) -> Void)?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            if let window {
+                center.addObserver(self,selector:#selector(gained),name:UIWindow.didBecomeKeyNotification,object:window)
+                center.addObserver(self,selector:#selector(gained),name:UIWindow.didBecomeVisibleNotification,object:window)
+                center.addObserver(self,selector:#selector(lost),name:UIWindow.didResignKeyNotification,object:window)
+                center.addObserver(self,selector:#selector(lost),name:UIWindow.didBecomeHiddenNotification,object:window)
+            }
+            DispatchQueue.main.async { [weak self] in self?.gained() }
+        }
+        @objc private func gained() { report?(window?.isKeyWindow == true && window?.isHidden == false) }
+        @objc private func lost() { report?(false) }
+    }
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.isUserInteractionEnabled = false
+        probe.report = { value in if keyed != value { keyed = value } }
+        return probe
+    }
+    func updateUIView(_ uiView: Probe,context: Context) {}
+    static func dismantleUIView(_ uiView: Probe,coordinator: ()) {
+        NotificationCenter.default.removeObserver(uiView)
+        uiView.report = nil
     }
 }

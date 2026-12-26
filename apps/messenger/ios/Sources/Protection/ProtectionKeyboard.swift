@@ -118,38 +118,130 @@ struct ShuffledKeyboard: View {
     }
 }
 
+private enum PrivateChatTypingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var privateChatTyping: Bool {
+        get { self[PrivateChatTypingKey.self] }
+        set { self[PrivateChatTypingKey.self] = newValue }
+    }
+}
+
 @MainActor
 struct ProtectedTextComposer: View {
     @Binding var text: String
     @ObservedObject var protection: DeviceProtection
     let hardened: Bool
     let prompt: String
+    var scope: ProtectionTypingScope? = nil
+    var visit: Binding<Bool>? = nil
+    @Environment(\.privateChatTyping) private var inherited
     @State private var hidden = false
+    @State private var wasPrivate = false
+    @State private var confirmStandard = false
+    @State private var change: ProtectionChange?
+
+    private var saved: Bool {
+        guard let scope else { return protection.shuffledTextEnabled }
+        return protection.protectedTyping(in:scope)
+    }
+    private var usePrivate: Bool { saved || inherited || visit?.wrappedValue == true }
+
+    @ViewBuilder private var shield: some View {
+        if let scope, let visit, protection.isEnabled,
+           usePrivate || (hardened && protection.canEnableCover) {
+            Menu {
+                if protection.shuffledTextEnabled {
+                    Text("Shuffled typing is on for all chats. Change it in Device privacy.")
+                } else {
+                    if !usePrivate {
+                        Button("Type privately until I leave") {
+                            guard protection.isUnlocked, protection.isEnabled, !protection.busy,
+                                  hardened, protection.canEnableCover else { return }
+                            visit.wrappedValue = true
+                        }
+                    }
+                    if let action = protection.typingChange(for:scope,enabled:!saved) {
+                        Button(saved ? "Restore iPhone keyboard" : "Always type privately here") {
+                            change = action
+                        }
+                    } else if !saved && hardened && protection.canEnableCover {
+                        Text("To protect more chats, turn on shuffled typing for all chats.")
+                    }
+                    if !saved && visit.wrappedValue {
+                        Button("Restore iPhone keyboard") { confirmStandard = true }
+                    }
+                }
+            } label: {
+                Image(systemName:usePrivate ? "checkmark.shield.fill" : "shield")
+                    .frame(width:36,height:44)
+            }
+            .accessibilityLabel(usePrivate ? "Private keyboard on" : "Private keyboard")
+            .disabled(protection.busy)
+        }
+    }
 
     var body: some View {
-        if protection.isUnlocked {
-            if protection.shuffledTextEnabled {
-                VStack(spacing: 6) {
+        VStack(spacing:6) {
+            if protection.isUnlocked {
+                // Never mount a standard text input with a private draft, even
+                // for the update immediately following a confirmed switch.
+                if usePrivate || wasPrivate {
                     HStack {
+                        shield
                         ScrollView {
-                            Text(verbatim: text.isEmpty ? prompt : (hidden ? "Draft hidden" : text))
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(verbatim:text.isEmpty ? prompt : (hidden ? "Draft hidden" : text))
+                                .frame(maxWidth:.infinity,alignment:.leading)
                                 .foregroundStyle(text.isEmpty ? Color.secondary : .primary)
+                                .textSelection(.disabled)
                                 .privacySensitive()
                         }
-                        .defaultScrollAnchor(.bottom).frame(minHeight: 40, maxHeight: 96)
+                        .defaultScrollAnchor(.bottom).frame(minHeight:40,maxHeight:96)
                         Button { hidden.toggle() } label: {
-                            Image(systemName: hidden ? "eye" : "eye.slash").frame(width: 36, height: 44)
+                            Image(systemName:hidden ? "eye" : "eye.slash").frame(width:36,height:44)
                         }
                         .accessibilityLabel(hidden ? "Show draft" : "Hide draft")
                     }
-                    ShuffledKeyboard(text: $text, canPersonalize: hardened && protection.canEnableCover)
+                    ShuffledKeyboard(text:$text,canPersonalize:hardened && protection.canEnableCover)
+                        .disabled(!usePrivate)
+                } else {
+                    HStack(spacing:2) {
+                        shield
+                        ProtectionDraftField(text:$text,prompt:prompt,protection:protection)
+                            .frame(minWidth:48,maxWidth:.infinity,minHeight:40)
+                            .overlay(alignment:.topLeading) {
+                                if text.isEmpty {
+                                    Text(verbatim:prompt).lineLimit(1).foregroundStyle(.secondary)
+                                        .padding(8).allowsHitTesting(false).accessibilityHidden(true)
+                                }
+                            }
+                            .background(.quaternary,in:RoundedRectangle(cornerRadius:10))
+                            .privacySensitive()
+                    }
                 }
-            } else {
-                TextField(prompt, text: $text, axis: .vertical)
-                    .lineLimit(1...5).autocorrectionDisabled().textInputAutocapitalization(.never)
-                    .privacySensitive()
             }
+        }
+        .onChange(of:usePrivate,initial:true) { _,on in
+            if on { ProtectionClipboard.clearOwned() }
+            if wasPrivate && !on { text = ""; hidden = false }
+            wasPrivate = on
+        }
+        .onChange(of:saved) { _,on in
+            if on { visit?.wrappedValue = false }
+        }
+        .sheet(item:$change) { action in
+            ProtectionEditor(protection:protection,change:action,replace:nil)
+        }
+        .confirmationDialog("Restore the iPhone keyboard and clear the private draft?",
+                            isPresented:$confirmStandard,titleVisibility:.visible) {
+            Button("Clear draft and switch",role:.destructive) {
+                guard !saved, visit?.wrappedValue == true else { return }
+                text = ""
+                visit?.wrappedValue = false
+            }
+            Button("Cancel",role:.cancel) {}
         }
     }
 }

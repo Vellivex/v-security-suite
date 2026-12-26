@@ -76,6 +76,12 @@ let package = Package(name: "LibSignalClient", platforms: [.iOS(.v15)],
     box = tree('Resources')
     shutil.copytree(PUBLIC/'messenger-call', box/'messenger-call')
     from verify_android import PINS
+    (box/'messenger-check').mkdir()
+    for name in ('index.html', 'probe.js'):
+        probe = PUBLIC/'messenger-check'/name
+        if probe.is_symlink() or digest(probe) != PINS['assets/messenger-check/'+name]:
+            raise ValueError('Changed relay check ' + name)
+        shutil.copy2(probe, box/'messenger-check'/name)
     gifs = [k for k in PINS if k.startswith("assets/reaction-gifs/")]
     if len(gifs) != 10: raise ValueError("Review the offline reaction list")
     (box/'reaction-gifs').mkdir()

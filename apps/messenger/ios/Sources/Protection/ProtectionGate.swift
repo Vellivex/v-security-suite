@@ -6,23 +6,51 @@ import UserNotifications
 
 @MainActor
 enum ProtectionClipboard {
-    private static var count: Int?
+    private static var copies = ProtectionCopyPolicy()
+    private static var timer: Task<Void,Never>?
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private static var active: Bool {
+        UIApplication.shared.applicationState == .active &&
+            UIApplication.shared.isProtectedDataAvailable && !UIScreen.main.isCaptured
+    }
 
     @discardableResult static func copy(_ text: String) -> Bool {
-        guard !text.isEmpty, UIApplication.shared.applicationState == .active,
-              !UIScreen.main.isCaptured else { return false }
-        let pasteboard = UIPasteboard.general
-        pasteboard.setItems([[UTType.utf8PlainText.identifier: text]],
-                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(30)])
-        count = pasteboard.changeCount
+        guard !text.isEmpty, active else { return false }
+        let board = UIPasteboard.general
+        let before = board.changeCount
+        let expiry = Date().addingTimeInterval(ProtectionCopyPolicy.lifetime)
+        board.setItems([[UTType.utf8PlainText.identifier:text]],
+                       options:[.localOnly:true,.expirationDate:expiry])
+        guard let token = copies.wrote(before:before,after:board.changeCount,now:now) else { return false }
+        timer?.cancel()
+        guard active else { clearOwned(); return false }
+        schedule(token.id)
         return true
     }
 
-    static func clearOwned() {
-        guard let written = count else { return }
-        count = nil
+    // ExpirationDate works even if iOS suspends this process. A second,
+    // monotonic deadline handles an active process and wall clock changes.
+    private static func schedule(_ id: UUID) {
+        timer = Task { @MainActor in
+            do { try await Task.sleep(for:.seconds(ProtectionCopyPolicy.lifetime)) }
+            catch { return }
+            guard !Task.isCancelled, copies.latest?.id == id else { return }
+            clearOwned()
+        }
+    }
+
+    static func clearOwned() { check(immediately:true) }
+    static func clearIfDue() { check(immediately:false) }
+
+    private static func check(immediately: Bool) {
+        guard let id = copies.latest?.id else { return }
         let board = UIPasteboard.general
-        if board.changeCount == written { board.items = [] }
+        copies.clear(id,now:now,immediately:immediately,
+                     revision:{ board.changeCount },erase:{ board.items = [] })
+        if copies.latest?.due != false {
+            timer?.cancel()
+            timer = nil
+        }
     }
 }
 
@@ -191,6 +219,7 @@ struct ProtectionGate<Content: View>: View {
             sync(active:false)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+            ProtectionClipboard.clearOwned()
             protection.lock()
             sync(active:false)
         }
@@ -198,6 +227,7 @@ struct ProtectionGate<Content: View>: View {
             sync(active: scene == .active)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            ProtectionClipboard.clearOwned()
             if protection.screenshotTaken() {
                 shield.hide()
                 ProtectionNotices.clearAll()
@@ -214,10 +244,10 @@ struct ProtectionGate<Content: View>: View {
         let visible = active && UIApplication.shared.applicationState == .active
         let captured = UIScreen.main.isCaptured
         if !visible || captured { shield.hide() }
-        if !visible && protection.isEnabled { ProtectionClipboard.clearOwned() }
+        if captured || (!visible && protection.isEnabled) { ProtectionClipboard.clearOwned() }
+        else if visible { ProtectionClipboard.clearIfDue() }
         let prompt = scene != .background && UIApplication.shared.applicationState != .background
         if protection.update(active: visible, captured: captured, hardened: hardened, inactivePrompt:prompt) {
-            ProtectionClipboard.clearOwned()
             onCapture()
         }
         if visible && !captured { shield.revealAfterUpdate() }

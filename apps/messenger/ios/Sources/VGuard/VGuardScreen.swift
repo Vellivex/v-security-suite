@@ -50,6 +50,7 @@ struct VGuardScreen: View {
                         }.padding(.vertical, 8)
                     }.listRowBackground(Brand.panel)
                     VGuardMaximumControls(model: model, protection: protection)
+                    VGuardToolLink(model: model, protection: protection)
                     if let report, report.scope == access {
                         summary(report)
                     }
@@ -62,7 +63,7 @@ struct VGuardScreen: View {
                             Label("Review changes", systemImage: "bell.badge").bold().foregroundStyle(.orange)
                             if let first = current.notices.first { Text(first).font(.callout) }
                             if current.notices.count > 1 {
-                                Text("See all changes in the scan summary.").font(.footnote)
+                                Text("See recent changes in the scan summary.").font(.footnote)
                             }
                             Button("Dismiss changes") { report?.dismissNotices() }.font(.callout)
                         }
@@ -198,13 +199,25 @@ struct VGuardScreen: View {
                 Text(reviews == 0 ? "No review flags in the checks run" : "Items to review · \(reviews)")
                     .font(.headline).accessibilityAddTraits(.isHeader)
                 Text("Not checked · \(unknown)").font(.subheadline.bold())
-                Text("Scanned at \(report.scannedAt.formatted(date: .omitted, time: .standard)). While this page stays open, Messenger access and proxy settings are sampled about every 10 seconds. Connection changes can also appear between samples. A review flag alone does not mean someone is monitoring you.")
+                Text("Scanned at \(report.scannedAt.formatted(date: .omitted, time: .standard)). While this page stays open, lock status, Messenger permissions and proxy settings are sampled about every \(VGuardReport.sampleSeconds) seconds. Connection changes can also appear between samples. A review flag alone does not mean someone is monitoring you.")
                     .font(.footnote).foregroundStyle(.secondary)
             }.accessibilityElement(children: .combine)
-            if !report.notices.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+            if !report.changes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Recent changes").font(.headline)
-                    ForEach(report.notices, id: \.self) { Text($0).font(.callout) }
+                    ForEach(report.changes) { change in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(change.message).font(.callout)
+                            Text(change.time.formatted(date: .omitted, time: .standard) + " · " + change.status.rawValue)
+                                .font(.caption).foregroundStyle(change.status == .review ? Color.orange : Color.secondary)
+                        }.accessibilityElement(children: .combine)
+                    }
+                    if report.omitted > 0 {
+                        Text("\(report.omitted) changes omitted. VGuard keeps up to \(VGuardReport.historyLimit), giving review flags priority.")
+                            .font(.footnote)
+                    }
+                    Button("Clear changes") { self.report?.clearChanges() }
+                        .accessibilityIdentifier("vguard-clear-changes")
                 }
             }
             if protection.isEnabled {

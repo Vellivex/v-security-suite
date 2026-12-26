@@ -159,3 +159,19 @@ test('source archive refuses local properties and binary files disguised as Mess
   assert.match(result.stderr, error);
  });
 });
+
+test('iPhone and other public source budgets stay independent', async () => {
+ await checked(async t => {
+  await addReviewedFile(t.root, 'apps/messenger/ios/Sources/Large.swift', 'x'.repeat(2305204 + 256 * 1024 + 1));
+  const result = t.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /iPhone source exceeds/);
+ });
+ await checked(async t => {
+  await addReviewedFile(t.root, 'docs/large-a.md', 'x'.repeat(7 * 1024 * 1024));
+  await addReviewedFile(t.root, 'docs/large-b.md', 'x'.repeat(7 * 1024 * 1024));
+  const result = t.run();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Other public source exceeds/);
+ });
+});

@@ -93,6 +93,7 @@ enum VGuardUpdates {
             flags.isExcludedFromBackup = true
             try folder.setResourceValues(flags)
             try data.write(to: folder.appending(path: filename), options: [.atomic, .completeFileProtection])
+            NotificationCenter.default.post(name: VGuardToolProfile.changed, object: nil)
         }
         return list
     }

@@ -17,6 +17,8 @@ struct VxSession: Codable {
     var conflict = false
     // Only a preference to hold operations. Never grants access.
     var maximumProtection: Bool?
+    // Per-account restrictions for the embedded online tools only.
+    var vguardToolRules: Data?
     init(_ response: Data) throws {
         let body = try vxObject(response,limit:16_384)
         userID = try vxText(body,"user_id",limit:255)

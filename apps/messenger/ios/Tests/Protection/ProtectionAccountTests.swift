@@ -800,3 +800,71 @@ extension ProtectionAccountTests {
         XCTAssertFalse(device.emergencyConfigured)
     }
 }
+
+extension ProtectionAccountTests {
+    @MainActor func testPrivateChatNeedsTheSameAccountForBothPINAndConfirmation() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        let target = ProtectionTypingScope.direct("private-room")
+        XCTAssertNil(device.typingChange(for:target,enabled:true))
+        try await server.createPIN(device)
+        let requested = try XCTUnwrap(device.typingChange(for:target,enabled:true))
+        XCTAssertFalse(requested.id.contains("private-room"))
+        try await device.authorize(requested,pin:"123456")
+        server.user = ("fixture","other",true)
+        do {
+            try await device.apply(requested,confirmed:true)
+            XCTFail("An approval cannot follow the identity to a different device")
+        } catch { XCTAssertEqual(error as? ProtectionFailure,.blocked) }
+        XCTAssertFalse(device.protectedTyping(in:target))
+        server.user = ("fixture","simulated",true)
+        try await device.authorize(requested,pin:"123456")
+        try await device.apply(requested,confirmed:true)
+        XCTAssertTrue(device.protectedTyping(in:target))
+        XCTAssertFalse(device.protectedTyping(in:.group("private-room")))
+        XCTAssertFalse(device.protectedTyping(in:.direct("different")))
+        let encoded = try JSONEncoder().encode(XCTUnwrap(server.vault.lock))
+        XCTAssertFalse(String(decoding:encoded,as:UTF8.self).contains("private-room"))
+        server.user = ("another","simulated",true)
+        XCTAssertFalse(device.protectedTyping(in:target))
+        server.user = nil
+        XCTAssertTrue(device.protectedTyping(in:target))
+        XCTAssertNil(device.typingChange(for:target,enabled:false))
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+
+    @MainActor func testPrivateGroupSurvivesExpiryAndCannotOverrideGlobalSettings() async throws {
+        let server = ProtectionFixtureRemote()
+        let device = server.build()
+        try await server.createPIN(device)
+        let room = ProtectionTypingScope.group("group-one")
+        let protect = try XCTUnwrap(device.typingChange(for:room,enabled:true))
+        try await device.authorize(protect,pin:"123456")
+        try await device.apply(protect,confirmed:true)
+        try await device.authorize(.shuffleTyping(true),pin:"123456")
+        try await device.apply(.shuffleTyping(true),confirmed:true)
+        XCTAssertNil(device.typingChange(for:room,enabled:false))
+        XCTAssertTrue(device.protectedTyping(in:.group("group-two")))
+        try await device.authorize(.shuffleTyping(false),pin:"123456")
+        try await device.apply(.shuffleTyping(false),confirmed:true)
+        server.user = ("fixture","simulated",false)
+        let reopened = server.build()
+        reopened.update(active:true,captured:false,hardened:false)
+        await reopened.unlock("123456") { XCTFail() }
+        XCTAssertTrue(reopened.protectedTyping(in:room))
+        XCTAssertFalse(reopened.protectedTyping(in:.group("group-two")))
+        XCTAssertNil(reopened.typingChange(for:.group("group-two"),enabled:true))
+        let restore = try XCTUnwrap(reopened.typingChange(for:room,enabled:false))
+        try await reopened.authorize(restore,pin:"123456")
+        server.user = ("new-user","simulated",false)
+        do {
+            try await reopened.apply(restore,confirmed:true)
+            XCTFail("Cannot remove another account’s protection")
+        } catch { XCTAssertEqual(error as? ProtectionFailure,.blocked) }
+        server.user = ("fixture","simulated",false)
+        try await reopened.authorize(restore,pin:"123456")
+        try await reopened.apply(restore,confirmed:true)
+        XCTAssertFalse(reopened.protectedTyping(in:room))
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+}

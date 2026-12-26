@@ -14,6 +14,7 @@ import UIKit
     @State private var entry = ""
     @State private var createFor: VxMatrixRoom?
     @State private var linkStatus = ""
+    @State private var showRelayTest = false
 
     private var visible: Bool {
         phase == .active && protection.isUnlocked && !protection.captured && !UIScreen.main.isCaptured &&
@@ -138,12 +139,20 @@ import UIKit
                         NavigationLink { VoicePreferenceScreen(model:model) } label: {
                             Label("Voice, camera and relay",systemImage:"waveform")
                         }
+                        Button { showRelayTest = true } label: {
+                            Label("Test relay audio", systemImage:"waveform.path")
+                        }.disabled(!available)
                         NavigationLink { CallPermissionSettings() } label: { Label("Permissions",systemImage:"lock") }
                     } footer: { Text("Incoming alerts require Messenger to stay open and unlocked.") }
                 }
             }
             .scrollContentBackground(.hidden).background(VxBackdrop())
             .navigationTitle("Calls").privacySensitive()
+            .sheet(isPresented:$showRelayTest) {
+                if let owner = model.userID {
+                    CallRelayTestScreen(model:model,calls:calls,protection:protection,owner:owner)
+                }
+            }
             .confirmationDialog("Call link lifetime",isPresented:Binding(
                 get:{createFor != nil},set:{if !$0 {createFor = nil}}
             ),presenting:createFor) { room in
@@ -151,7 +160,7 @@ import UIKit
                     Button("Copy for " + duration.label) { copy(room,duration) }
                 }
             } message: { _ in Text("Only share with the intended contact. Other apps could read a pasted link.") }
-            .onChange(of:visible) { _,show in if !show { clear() } }
+            .onChange(of:visible) { _,show in if !show { showRelayTest = false; clear() } }
             .onChange(of:concealed) { _,_ in clear() }
             .onDisappear { clear() }
         }

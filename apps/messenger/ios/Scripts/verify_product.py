@@ -49,7 +49,7 @@ def inspect(product, platform, *, expected_id="com.vellivex.messenger.iphone"):
     require(extension["NSExtensionPointIdentifier"] == "com.apple.keyboard-service", "Keyboard extension type")
     require(extension["NSExtensionAttributes"].get("RequestsOpenAccess") is False, "Keyboard must have no open access")
     resources = Path(__file__).resolve().parents[1] / "build" / "Resources"
-    for name in ("messenger-call/media-library.js", "messenger-call/conference.html", "vguard-indicators-v1.txt", "protocol.js", "crypto.js",
+    for name in ("messenger-call/media-library.js", "messenger-call/conference.html", "messenger-check/index.html", "messenger-check/probe.js", "vguard-indicators-v1.txt", "protocol.js", "crypto.js",
                  "messenger-hardened-issuer.spki.b64", "libsignal-AGPL-3.0.txt"):
         require((resources / name).is_file(), "Missing prepared resource " + name)
     require(len(list((resources/"reaction-gifs").glob("*.gif"))) == 10, "Missing reaction files")

@@ -145,8 +145,15 @@ for name, data in public.items():
             raise RuntimeError(f'Expected UTF-8 Messenger source: {name}') from None
         if b'\0' in data:
             raise RuntimeError(f'Unexpected binary Messenger input: {name}')
-if sum(map(len, public.values())) > 16 * 1024 * 1024:
-    raise RuntimeError('Public source exceeds the reviewed 16 MiB bound')
+# Keep the existing total budget for the rest of the repository. Only
+# reviewed iPhone inputs may use the additional 256 KiB for the new client
+# code and its native tests. Neither allocation can borrow from the other.
+iphone_baseline = 2_305_204
+iphone_bytes = sum(len(data) for name, data in public.items() if name.startswith(messenger_root + 'ios/'))
+if iphone_bytes > iphone_baseline + 256 * 1024:
+    raise RuntimeError('iPhone source exceeds its reviewed size bound')
+if sum(map(len, public.values())) - iphone_bytes > 16 * 1024 * 1024 - iphone_baseline:
+    raise RuntimeError('Other public source exceeds its reviewed size bound')
 checked_path(root / 'releases')
 
 

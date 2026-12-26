@@ -9,7 +9,7 @@ In Messenger, sign in and open **Hardened → VGuard → Device and connection c
 - **Checked** means the specific check returned the stated setting.
 - **Information** gives context about the connection or Messenger permissions.
 
-VGuard reads local settings. It never requests new permissions, reads photos or messages, records audio, downloads proxy rules, contacts a test server or sends results to Vellivex. Messenger’s regular activity, including account access checks, continues separately.
+The device scan reads local settings. It never requests new permissions, reads photos or messages, records audio, downloads proxy rules, contacts a test server or sends results to Vellivex. Messenger’s regular activity, including account access checks, continues separately.
 
 The network section follows changes to the iOS route, DNS availability and proxy recommendation for Messenger while the page is open. It cannot identify every Wi-Fi change, validate DNS answers or assess the integrity of routers, carriers and other devices. An available route does not establish internet access. The screen protection relies on iOS reporting recording or mirroring. Individual screenshots and external cameras are outside its scope.
 
@@ -84,3 +84,10 @@ Use disposable accounts and fictional content. Run the existing iPhone build and
 15. Use a synthetic private note with five-minute expiry in each mode. Confirm timed hiding and deletion on review. Test leaving an unsaved draft, holding to read a saved note, shuffled typing, signing out and signing in with a separate test account.
 
 These checks use signed public indicators and synthetic examples. They do not establish detection rates against live spyware or constitute independent forensic validation.
+
+
+## Online tool controls and change history
+
+With current Hardened access, block individual embedded tools or a listed destination on this iPhone. A blocked dependency also holds other tools that need it. The check includes sign-in and approval destinations. A signed-list match or unavailable required check can also stop a tool. Review the reason before changing a rule. The rules belong to this account on this phone. They do not filter other apps or general device traffic.
+
+While the report is open, the foreground check runs about every five seconds. Review up to twelve recent changes, with warnings kept first. The history is temporary. Location checks look at permission and precision without requesting coordinates.

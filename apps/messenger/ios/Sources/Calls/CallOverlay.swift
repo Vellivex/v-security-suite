@@ -51,7 +51,10 @@ import Combine
             }
         }
         .onChange(of: scene) { _, phase in
-            if phase == .active { access = .current }
+            if phase == .active {
+                access = .current
+                if coordinator.stage == .review { coordinator.checkRelay() }
+            } else { coordinator.invalidateReadiness() }
             if phase == .background || (phase == .inactive && coordinator.browser != nil) { coordinator.interrupt() }
         }
         .onChange(of: coordinator.stage) { previous, current in
@@ -97,6 +100,9 @@ import Combine
             if !coordinator.status.isEmpty {
                 Text(coordinator.status).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
+            if let detail = coordinator.detail {
+                Text(detail).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
             if let seconds = coordinator.elapsedSeconds {
                 HStack {
                     Text(verbatim: String(format: "%02d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
@@ -132,6 +138,9 @@ import Combine
             }.padding(.vertical, 6)
         }
         .onAppear { access = .current }
+        .onChange(of: coordinator.choices.route, initial:true) { _,_ in
+            if scene == .active { coordinator.checkRelay() }
+        }
         .task(id:silenced) { @MainActor in
             guard coordinator.incoming, !silenced, scene == .active else { return }
             await ForegroundCallAlert.play(review:true, expires:coordinator.invitationExpiry) {
@@ -176,6 +185,12 @@ import Combine
                     .background(.white.opacity(checked ? 0.12 : 0.055), in: RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain).accessibilityAddTraits(checked ? .isSelected : [])
+            }
+            if coordinator.choices.route == .relay {
+                Text(coordinator.readiness.message).font(.footnote)
+                if coordinator.readiness == .unavailable {
+                    Button("Check relay again", action:coordinator.checkRelay).buttonStyle(.bordered)
+                }
             }
         }
     }

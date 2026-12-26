@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
+import CryptoKit
 import CoreFoundation
 
 typealias ProtectionAccount = (userID: String, deviceID: String, entitled: Bool)
@@ -87,6 +88,11 @@ final class ProtectionAccountActions {
     private(set) var failed = false
     private(set) var busy = false
     var hasAccount: Bool { account() != nil }
+    func typingKey(_ scope: ProtectionTypingScope, salt: Data) -> Data? {
+        guard !failed, !closing, let live = account(),
+              let bytes = scope.material(salt:salt,user:live.userID,device:live.deviceID) else { return nil }
+        return Data(SHA256.hash(data:bytes))
+    }
     var featureOwner: ProtectionFeatureOwner? {
         guard !failed, !busy, !closing, ticket?.submitted != true,
               let live = account(), live.entitled, !live.userID.isEmpty, !live.deviceID.isEmpty else { return nil }

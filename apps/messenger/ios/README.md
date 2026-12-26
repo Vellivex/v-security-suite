@@ -1,6 +1,13 @@
 # Vellivex Messenger for iPhone
 
-This development build targets the Android Alpha 59 release. It includes direct chats, version 3 private groups, foreground calls, experimental group calling, My day, Hardened and VGuard. Use disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+This development build targets the Android Alpha 61 client. It includes direct chats, version 3 private groups, foreground calls, experimental group calling, My day, Hardened and VGuard. Use disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+
+## What to try first
+
+- Pull down on Chats to check up to four verified contacts at a time. Repeated checks rotate through the list. Automatic checks are optional and run only while the unlocked chat list is visible. They contact the key directory and the sealed mailbox. The unread marks stay on this phone. Maximum Protection disables these checks.
+- Try protected typing in a direct chat and a private group. Confirm a saved preference with the app PIN. Check that a protected draft is absent when you leave and return. For the standard composer, copy a test phrase and check clipboard expiry after 30 seconds. Copy something else first and check that Messenger leaves the replacement alone.
+- On Calls, try the optional relay check only with an authorised test account. It contacts the existing relay using test audio. A temporary transport preference expires and cannot replace the call's own route checks.
+- In VGuard, block a tool and then a destination it shares with another tool. Verify that the affected tools stop before a browser opens. Restore the settings afterwards.
 
 ## Compare the two platforms
 
@@ -54,7 +61,7 @@ The script prepares the pinned inputs, generates a separate project and builds t
 
 ## Automated checks
 
-Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 21, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. Run `python3 -B apps/messenger/ios/Scripts/verify_android.py` to check pinned Android Alpha 59 inputs and extracted protocol functions. The test setup runs this check automatically. The Android comparison covers these protocol paths. It does not run a complete Android phone. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
+Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 21, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. Run `python3 -B apps/messenger/ios/Scripts/verify_android.py` to check pinned Android Alpha 61 inputs and extracted protocol functions. The test setup runs this check automatically. The Android comparison covers these protocol paths. It does not run a complete Android phone. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
 
 ## Two-phone checks
 

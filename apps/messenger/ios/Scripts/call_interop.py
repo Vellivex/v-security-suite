@@ -86,7 +86,7 @@ fun main(args: Array<String>) {
             }
         } finally { cipher.close() }
     }
-    System.err.println("PASS Android Alpha 59 caller and recipient, voice and video")
+    System.err.println("PASS Android Alpha 61 caller and recipient, voice and video")
 }
 """
 

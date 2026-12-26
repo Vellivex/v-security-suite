@@ -40,6 +40,30 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     var debugDescription: String { description }
     var credentials: [String: Any] { ["urls": urls, "username": name, "credential": secret] }
 
+    static let settings = "/_matrix/client/v3/voip/turnServer"
+
+    @MainActor static func check(_ connection: CallConnection) async throws -> Self {
+        try Task.checkCancellation()
+        let data = try await connection.request("GET", settings, nil)
+        try Task.checkCancellation()
+        return try Self(data)
+    }
+
+    // Split exactly the pair that the shared call client can try sequentially.
+    // Keep TLS, unpaired or multi-server grants intact.
+    private var pair: (udp: String, tcp: String)? {
+        guard urls.count == 2, let udp = urls.first(where: {
+            $0.hasPrefix("turn:") && $0.hasSuffix("?transport=udp")
+        }) else { return nil }
+        let tcp = String(udp.dropLast(3)) + "tcp"
+        return urls.contains(tcp) ? (udp,tcp) : nil
+    }
+    var paired: Bool { pair != nil }
+    var probeRoutes: [[String: Any]] {
+        guard let pair else { return [credentials] }
+        return [pair.udp,pair.tcp].map { ["urls": [$0], "username": name, "credential": secret] }
+    }
+
     private struct Response: Decodable {
         let username, password: String
         let ttl: Int64
@@ -104,6 +128,7 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     private var priorPacket: String?
     private var sending = false
     private var polling = false
+    var retrying: ((Bool) -> Void)?
     private var checkedAt: ContinuousClock.Instant?
     private var peer: String { outgoing ? invite.callee : invite.caller }
 
@@ -179,7 +204,7 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
             return nil
         }
         try await validate()
-        let path = "/_matrix/client/v3/voip/turnServer"
+        let path = CallTurn.settings
         let data: Data
         do {
             data = try await connection.request("GET", path, nil)
@@ -250,15 +275,18 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     private func readCursor(_ request: [String: Int]) async throws -> Data {
         var transientFailures = 0
         var occupied = false
+        defer { if occupied || transientFailures > 0 { retrying?(false) } }
         while true {
             do { return try await post("poll", request) }
             catch CallFailure.http(429) where !occupied {
                 // A final unanswered read may briefly hold the active poll slot.
                 occupied = true
+                retrying?(true)
                 try await Task.sleep(for: .milliseconds(2200))
             } catch {
                 guard Self.temporary(error), transientFailures < 2 else { throw error }
                 transientFailures += 1
+                retrying?(true)
                 try await Task.sleep(for: .milliseconds(transientFailures == 1 ? 400 : 1000))
             }
             try await validate(always:false)
@@ -268,6 +296,7 @@ struct CallTurn: CustomStringConvertible, CustomDebugStringConvertible {
     func close(notify: Bool) {
         guard !closed else { return }
         closed = true
+        retrying = nil
         cipher.close()
         priorPacket = nil
         guard notify, opened, let notice = try? CallEndNotice(invite) else { return }

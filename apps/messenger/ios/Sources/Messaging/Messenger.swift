@@ -63,6 +63,8 @@ import Combine
     @Published private(set) var groupWarning: String?
     private var groupPosition = 0
     private var groupSession = UUID()
+    private var inboxSweep = VxInboxSweep()
+    @Published private(set) var inboxRevision = UUID()
     private var groupMutation = false
 
     init() {
@@ -1393,6 +1395,37 @@ extension VxMessenger {
 
     // Commit the updated direct ratchet and retained inbox before consuming it.
     // Book replay protection covers a crash between the two encrypted writes.
+    // Use the same directory, key log and authenticated mailbox as the
+    // group screen. This refresh never starts an outgoing group delivery.
+    func checkInbox(session: UUID) async -> String? {
+        guard inboxSession == session, groupsAvailable, !busy, !groupSyncing, !groupMutation,
+              !conference.busy, schedulePanel == nil, !Task.isCancelled else { return nil }
+        let epoch = groupSession
+        groupSyncing = true
+        defer { groupSyncing = false }
+        do {
+            let account = try groupAccount(epoch,session)
+            try loadGroups()
+            let peers = inboxSweep.next(groupContacts,session:session,blocked:blocked,maximum:maximumRequested)
+            guard !peers.isEmpty else { return "Open a chat and compare contact codes first." }
+            var failed = false
+            for room in peers {
+                _ = try groupAccount(epoch,session)
+                guard !conference.busy, !busy, schedulePanel == nil else { return nil }
+                do { _ = try await pollGroups(room,epoch:epoch,account:account) }
+                catch VxLog.Issue.conflict { throw VxLog.Issue.conflict }
+                catch { failed = true }
+            }
+            _ = try groupAccount(epoch,session)
+            if failed { return "Some chats could not be checked. Open them to review." }
+            return peers.count < groupContacts.count ? "Four verified chats checked. Next check rotates through the rest." : "Verified chats checked."
+        } catch {
+            if case VxLog.Issue.conflict = error { conflict() }
+            guard epoch == groupSession, inboxSession == session, !Task.isCancelled else { return nil }
+            return explain(error)
+        }
+    }
+
     private func pollGroups(_ room: VxMatrixRoom, epoch: UUID, account: VxSession) async throws -> VxMatrixPair {
         let pair = try await trustedGroupPair(room,account:account,epoch:epoch)
         let log = try await logFor(pair)
@@ -1427,8 +1460,21 @@ extension VxMessenger {
             guard let payload = try state.box.poll() else { throw VxFailure.waiting }
             let response = try await request("POST",VxHTTP.sealed+"poll",payload,true)
             try check()
-            try state.received(response,request:payload,log:log,now:vxNow())
+            let previous = Set(state.receipts.map { $0.id })
+            let now = vxNow()
+            try state.received(response,request:payload,log:log,now:now)
+            // Direct messages have been separated from the private group
+            // inbox at this point. No group activity or text goes into marks.
+            var next: VxInboxMarks?
+            if VxInboxSweep.hasArrival(state.receipts,previous:previous,now:now) {
+                var marks = try inboxMarks()
+                if try marks.arrived(in:room,account:account.id) { next = marks }
+            }
             try store.write(state,key:key,session:account)
+            if let next {
+                try store.write(next,key:VxInboxMarks.key,session:account)
+                inboxRevision = UUID()
+            }
             try await drain()
             if state.moreMail != true { break }
         }
@@ -2068,5 +2114,37 @@ extension VxMessenger {
         let account = try current(old.owner)
         guard try stickerBook(scope) == old, next.valid(for:account.id) else { throw VxFailure.changed }
         try store.write(next,key:"sticker-book-v1",session:account)
+    }
+}
+
+extension VxMessenger {
+    func vguardToolProfile(_ expected: VGuardScope, protection: DeviceProtection) throws -> VGuardToolProfile {
+        guard protection === maximumDevice, !lockedOut, !protection.busy,
+              VGuardPhone.scope(self, protection) == expected else { throw VxFailure.access }
+        let session = try current()
+        guard let stored = try store.read(), stored.id == session.id, stored.userID == session.userID,
+              stored.deviceID == session.deviceID, stored.expiry() == expiry, !stored.conflict,
+              stored.maximumProtection == session.maximumProtection,
+              stored.vguardToolRules == session.vguardToolRules else { throw VxFailure.changed }
+        return try VGuardToolProfile(account: session.id, saved: session.vguardToolRules)
+    }
+
+    func saveVGuardTools(_ rules: VGuardToolRules, replacing previous: VGuardToolProfile,
+                         expected: VGuardScope, protection: DeviceProtection) throws -> VGuardToolProfile {
+        guard try vguardToolProfile(expected, protection: protection) == previous else { throw VxFailure.changed }
+        var session = try current(previous.account)
+        let data = try rules.encoded(account: session.id)
+        let next = try VGuardToolProfile(account: session.id, saved: data)
+        session.vguardToolRules = data
+        try update(session)
+        NotificationCenter.default.post(name: VGuardToolProfile.changed, object: nil)
+        return next
+    }
+
+    func permitsTool(_ tool: OnlineTool, pass: VGuardToolPass, protection: DeviceProtection) -> Bool {
+        guard protection === maximumDevice, !maximumRequested, !lockedOut, !protection.busy,
+              let session = try? current(pass.profile.account), session.maximumProtection != true,
+              VGuardPhone.scope(self, protection) != nil else { return false }
+        return pass.valid(for: tool, account: session.id, saved: session.vguardToolRules, now: Date())
     }
 }

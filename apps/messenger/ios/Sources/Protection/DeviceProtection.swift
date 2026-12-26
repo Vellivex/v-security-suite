@@ -102,6 +102,25 @@ final class DeviceProtection: ObservableObject {
     // A receipt is required to opt in. Expiry must never move a draft to
     // the system keyboard, or expose a previously shuffled PIN layout.
     var shuffledTextEnabled: Bool { record?.shuffleTyping == true }
+    func protectedTyping(in scope: ProtectionTypingScope) -> Bool {
+        guard let record else { return false }
+        return record.protectsTyping(key:accountActions?.typingKey(scope,salt:record.salt))
+    }
+
+    func typingChange(for scope: ProtectionTypingScope, enabled: Bool) -> ProtectionChange? {
+        guard let record, isUnlocked, !captured, !record.shuffleTyping,
+              let key = accountActions?.typingKey(scope,salt:record.salt),
+              record.protectsTyping(key:key) != enabled,
+              !enabled || (canEnableCover && (record.shuffledChats?.count ?? 0) < ProtectionRecord.privateChatLimit)
+        else { return nil }
+        return .chatTyping(scope,key,enabled)
+    }
+
+    private func currentTypingChange(_ change: ProtectionChange) -> Bool {
+        guard case .chatTyping(let scope,_,let enabled) = change else { return true }
+        return typingChange(for:scope,enabled:enabled) == change
+    }
+
     var shuffledPINEnabled: Bool { record?.shufflePIN == true }
     var emergencyConfigured: Bool { record?.emergency != nil }
     var biometricEnabled: Bool { record?.biometricTag != nil }
@@ -394,7 +413,7 @@ final class DeviceProtection: ObservableObject {
     /// Grant only one named action for a short foreground interval. The sheet
     /// need not keep the existing PIN while collecting a new one or confirmation.
     func authorize(_ change: ProtectionChange, pin: String) async throws {
-        guard mode == .open, !busy, (!change.needsHardened || hardened),
+        guard mode == .open, !busy, currentTypingChange(change), (!change.needsHardened || hardened),
               (record == nil) == (change == .create) else { throw ProtectionFailure.unavailable }
         busy = true
         defer { busy = false }
@@ -404,7 +423,7 @@ final class DeviceProtection: ObservableObject {
         if change != .create {
             guard try await verify(pin, onLockScreen: false) == .normal else { throw ProtectionFailure.denied }
         }
-        guard !change.needsFeatureOwner || owner == featureOwner else { throw ProtectionFailure.blocked }
+        guard currentTypingChange(change), !change.needsFeatureOwner || owner == featureOwner else { throw ProtectionFailure.blocked }
         approval = (change, revision, ProcessInfo.processInfo.systemUptime + 90, owner)
     }
 
@@ -414,7 +433,7 @@ final class DeviceProtection: ObservableObject {
               grant.revision == revision, ProcessInfo.processInfo.systemUptime < grant.expiry,
               !change.needsHardened || hardened else { throw ProtectionFailure.blocked }
         approval = nil
-        guard confirmed else { throw ProtectionFailure.blocked }
+        guard confirmed, currentTypingChange(change) else { throw ProtectionFailure.blocked }
         if change.needsFeatureOwner {
             guard let owner = grant.owner, owner == featureOwner else { throw ProtectionFailure.blocked }
         }
@@ -465,6 +484,7 @@ final class DeviceProtection: ObservableObject {
             case .removeEmergency: next?.emergency = nil; next?.serverBound = nil
             case .shufflePIN(let on): next?.shufflePIN = on
             case .shuffleTyping(let on): next?.shuffleTyping = on
+            case .chatTyping(_,let key,let on): try next?.setChatTyping(key:key,enabled:on)
             case .differentAccount, .sameEmail:
                 guard let replacement else { throw ProtectionFailure.unavailable }
                 // The host revalidates its current account and server capabilities.
@@ -474,6 +494,7 @@ final class DeviceProtection: ObservableObject {
                 next?.decoy = nil
                 next?.biometricTag = nil
                 next?.serverBound = nil
+                next?.shuffledChats = nil
                 cleanUp()
             default: throw ProtectionFailure.unavailable
             }

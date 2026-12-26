@@ -187,6 +187,11 @@ enum CallPage {
       window.MessengerCall = Object.freeze({
         ready:()=>post('ready'), status:v=>post('status',v), send:v=>post('send',v),
         failure:v=>post('failure',v), voiceChanged:v=>post('voice',v),
+        routeHint:v=>{
+          if (['audio','mic','nosend','sent','arrived','stats','relay','mixed','secure','busy','local','pairing'].includes(v))
+            post('routeHint',v);
+        },
+        relayAudio:v=>{ if (typeof v === 'boolean') post('relayAudio',v ? 'tcp' : 'udp'); },
         cameraUnavailable:()=>post('cameraOff'), playbackPaused:v=>post('paused',!!v),
         canCaptureCamera:()=>!document.hidden, callActivity:()=>{}, toggleVideoControls:()=>post('toggleVideo')
       });

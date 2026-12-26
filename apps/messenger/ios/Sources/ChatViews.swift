@@ -11,6 +11,26 @@ import AVFoundation
     @State private var search = ""
     @State private var invite: VxMatrixRoom?
     @State private var marks: VxInboxMarks?
+    @State private var monitoring: UUID?
+    @State private var checkResult: String?
+    private func stopChecks() { monitoring = nil; checkResult = nil }
+    private func checkMessages(_ session: UUID) async {
+        let result = await model.checkInbox(session:session)
+        guard !Task.isCancelled, model.inboxSession == session, !model.maximumRequested,
+              model.selected == nil, let result else { return }
+        checkResult = result
+    }
+    private var checks: some View {
+        Section {
+            Toggle("Check while Chats is open", isOn:Binding(
+                get:{ monitoring != nil && monitoring == model.inboxSession },
+                set:{ if $0 { monitoring = model.inboxSession } else { stopChecks() } }))
+                .font(.subheadline)
+                .accessibilityIdentifier("check-verified-inbox")
+        } footer: {
+            Text(checkResult ?? "Pull down to check up to four verified chats, or check every 30 seconds here. This contacts the key directory and mailbox.")
+        }.listRowBackground(Brand.panel)
+    }
     @State private var filter = VxInboxMarks.Filter.chats
     @State private var unreadable = false
 
@@ -113,6 +133,10 @@ import AVFoundation
                             .accessibilityIdentifier("private-groups")
                     }.listRowBackground(Brand.panel)
                 }
+                if !model.maximumRequested && !unreadable && filter == .chats &&
+                    search.isEmpty && matrix.rooms.contains(where:{ $0.trusted && !$0.invited && !model.blocked.contains($0.peer) }) {
+                    checks
+                }
                 if visible.isEmpty && !unreadable {
                     Section {
                         VStack(spacing:14) {
@@ -132,14 +156,31 @@ import AVFoundation
                 }
             }
             .navigationTitle("Chats")
+            .onDisappear { stopChecks() }
+            .onChange(of:model.inboxRevision) { _,_ in loadMarks() }
+            .task(id:monitoring) {
+                guard let session = monitoring else { return }
+                while !Task.isCancelled, session == monitoring, model.inboxSession == session,
+                      !model.maximumRequested, model.selected == nil {
+                    if !adding && !schedules && invite == nil && filter == .chats && search.isEmpty {
+                        await checkMessages(session)
+                    }
+                    do { try await Task.sleep(for:.seconds(30)) } catch { return }
+                }
+            }
             .onChange(of:model.inboxSession,initial:true) { _,_ in
+                stopChecks()
                 filter = .chats; search = ""; invite = nil; schedules = false; adding = false
                 loadMarks()
             }
-            .onChange(of:model.maximumRequested) { _,_ in filter = .chats; search = ""; invite = nil; adding = false; schedules = false }
+            .onChange(of:model.maximumRequested) { _,_ in stopChecks(); filter = .chats; search = ""; invite = nil; adding = false; schedules = false }
             .searchable(text:$search,prompt:"Contact name or ID")
             .scrollContentBackground(.hidden).background(VxBackdrop())
-            .refreshable { try? await matrix.refresh() }
+            .refreshable {
+                let id = model.inboxSession
+                do { try await matrix.refresh() } catch { return }
+                if let id, !model.maximumRequested, !Task.isCancelled { await checkMessages(id) }
+            }
             .toolbar {
                 ToolbarItem(placement:.topBarLeading) {
                     if protection.isEnabled { Button("Lock",systemImage:"lock.fill") { protection.lock() } }
@@ -183,6 +224,8 @@ private enum ComposerTool: String, Identifiable {
     let room: VxMatrixRoom
     @State private var draft = ""
     @State private var draftRevision: UUID?
+    @State private var privateVisit = false
+    private var privateTyping: Bool { privateVisit || protection.protectedTyping(in:.direct(room.id)) }
     @State private var separate: VxCopyRequest?
     private var timer: Int64 { model.chat?.personalTimer ?? 0 }
     @State private var showCustomTimer = false
@@ -208,7 +251,12 @@ private enum ComposerTool: String, Identifiable {
     private var draftBinding: Binding<String> {
         Binding(get:{ draft },set:{ value in
             draft = value
-            draftRevision = model.editDraft(value,room:room.id)
+            if privateTyping {
+                model.acceptedDraft(room.id,revision:draftRevision)
+                draftRevision = nil
+            } else {
+                draftRevision = model.editDraft(value,room:room.id)
+            }
         })
     }
     private func accepted(_ value: String, revision: UUID?) {
@@ -463,7 +511,8 @@ private enum ComposerTool: String, Identifiable {
                             } else { Text("Turn off the timer to share V Cipher or VVault packages.") }
                         }
                     } label: { Image(systemName:"plus.circle.fill").font(.title).frame(minHeight:42) }
-                    ProtectedTextComposer(text:draftBinding,protection:protection,hardened:model.hardened,prompt:"Message")
+                    ProtectedTextComposer(text:draftBinding,protection:protection,hardened:model.hardened,prompt:"Message",
+                                          scope:.direct(room.id),visit:$privateVisit)
                     Button {
                         let value = draft, revision = draftRevision, limit = timer
                         guard let selected = model.chat?.pair, selected.room == room.id else { return }
@@ -483,7 +532,9 @@ private enum ComposerTool: String, Identifiable {
                     .accessibilityLabel("Send encrypted message")
                     .disabled(!model.channelReady || model.delivering || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                 }
-                if draftRevision != nil {
+                if privateTyping && !draft.isEmpty {
+                    Text("Private draft clears when you leave.").font(.caption2).foregroundStyle(.secondary)
+                } else if draftRevision != nil {
                     Text("Draft stays in memory for 30 minutes or until Messenger locks.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
@@ -564,7 +615,9 @@ private enum ComposerTool: String, Identifiable {
                     Spacer()
                     Button("Done") { search = ""; searching = false; searchFilter = .all }
                 }.padding(.horizontal)
-                ProtectedTextComposer(text:$search,protection:protection,hardened:model.hardened,prompt:"Find messages")
+                ProtectedTextComposer(text:$search,protection:protection,hardened:model.hardened,prompt:"Find messages",
+                                      scope:.direct(room.id))
+                    .environment(\.privateChatTyping,privateTyping)
                     .padding(.horizontal)
                 Text("Disappearing and view-once messages are excluded.").font(.caption).foregroundStyle(.secondary)
             }
@@ -575,7 +628,21 @@ private enum ComposerTool: String, Identifiable {
         .navigationTitle(room.title.isEmpty ? "Private chat" : room.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { tools }
+        .onChange(of:privateTyping,initial:true) { wasSecure,secure in
+            if secure {
+                model.acceptedDraft(room.id,revision:draftRevision)
+                draftRevision = nil
+            } else if wasSecure {
+                draft = ""
+                search = ""
+            }
+        }
         .onChange(of:model.textDraft(room.id)?.id,initial:true) { previous,next in
+            if privateTyping {
+                model.acceptedDraft(room.id,revision:next)
+                draftRevision = nil
+                return
+            }
             if let entry = model.textDraft(room.id), entry.id == next, draft.isEmpty {
                 draftRevision = entry.id
                 draft = entry.text
@@ -591,7 +658,16 @@ private enum ComposerTool: String, Identifiable {
             responding = nil
             model.cancelForward()
         }
-        .onDisappear { search = ""; searching = false }
+        .onDisappear {
+            search = ""
+            searching = false
+            if privateTyping {
+                model.acceptedDraft(room.id,revision:draftRevision)
+                draftRevision = nil
+                draft = ""
+                privateVisit = false
+            }
+        }
     }
 
     private var courierHandler: ((StudioOutput) -> Void)? {
@@ -652,10 +728,13 @@ private enum ComposerTool: String, Identifiable {
         }
         .sheet(item:$responding) { draft in
             VxInteractionEditor(model:model,protection:protection,room:room.id,draft:draft,close:{ responding = nil })
+                .environment(\.privateChatTyping,privateTyping)
         }
         .sheet(item:$tool) { item in
             NavigationStack {
-                toolContent(item).toolbar { toolDone }
+                toolContent(item)
+                    .environment(\.privateChatTyping,privateTyping)
+                    .toolbar { toolDone }
             }
         }
         .sheet(item:$viewing) { row in

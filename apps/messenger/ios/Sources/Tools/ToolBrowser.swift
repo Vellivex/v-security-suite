@@ -37,8 +37,9 @@ final class ToolBrowser: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
-    func start(_ selected: OnlineTool, allowMic: Bool, live: @escaping @MainActor () -> Bool) async {
+    func start(_ pass: VGuardToolPass, allowMic: Bool, live: @escaping @MainActor () -> Bool) async {
         guard !loading, view == nil, live() else { return }
+        let selected = pass.tool
         failed = false
         loading = true
         tool = selected

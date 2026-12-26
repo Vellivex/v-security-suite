@@ -251,6 +251,9 @@ if [[ "$phase" == vguard ]]; then
     }
     xcodebuild "${options[@]}" -resultBundlePath "$bundle" -test-timeouts-enabled YES \
         -default-test-execution-time-allowance 90 -maximum-test-execution-time-allowance 120 \
+        -only-testing:VellivexTests/VGuardToolSessionTests \
+        -only-testing:VellivexTests/VGuardToolRulesTests \
+        -only-testing:VellivexTests/VGuardChangeTests \
         -only-testing:VellivexTests/VGuardMaximumEmergencyTests \
         -only-testing:VellivexTests/VGuardMaximumTests -only-testing:VellivexTests/VGuardMaximumDeviceTests \
         -only-testing:VellivexTests/VGuardCatalogueTests -only-testing:VellivexTests/VGuardWatchTests \
@@ -327,6 +330,16 @@ required=(
     testMaximumOnlyAcceptsRelayForVoiceVideoAndCameraOffAnswers
     testRequiredRelayNeverAttemptsDirectOrSendsWithoutGrant
     testValidGrantAllowsOneInvitationAndPolicyChangeStopsReuse
+    testBundledProbeIsPinnedAndCannotLoadExternalScripts
+    testRelayTestNeedsLiveConsentAndNoStaleSettingsCanStartIt
+    testProbeRequiresTwoRelaySelectionsAndAudioBothWaysThenStopsBothPeers
+    testOnlyMostRecentCheckCanEnableARelayCall
+    testSettingsCheckCannotIssueAnInvitationOrReplaceTheCallGrant
+    testProbeSplitsOnlyAnAdvertisedPairAtOneEndpoint
+    testRelayTransportHintExpiresAndNeverCrossesNetworkChanges
+    testRouteHintsAreFixedAndCannotMislabelDirectCalls
+    testProbeProgressAndBackupRouteAreStrictlyBounded
+    testServiceRetryStartsAndClearsWithoutMediaOrSignallingChanges
     testCallShortcutsAreOptInBoundedAndForgetOnChange
     testCallLinksNeverAdmitNewUnverifiedBlockedOrExpiredRooms
     testDataSavingAffectsOnlyVideoAndPreservesRelayChoice
@@ -455,6 +468,10 @@ required=(
     testOnlyDistinctVerifiedRecipientsAndNoExtraCopyOfCurrentContact
     testQueuedCopiesAreAtomicAndCannotLengthenSourceOrRecipientTimer
     testPinUnreadAndArchiveSurviveAccountReopenAndNeverRevealBlockedContacts
+    testSweepRotatesFourVerifiedRoomsAcrossFailuresAndResetsBySession
+    testSweepExcludesAmbiguousBlockedUntrustedAndMaximumRooms
+    testNewDirectDeliverySetsUnreadOnceAndPreservesArchiveAndManualMarks
+    testSweepArrivalExcludesReplayExpiredOwnAndClosedRows
     testSealedLocalHistoryDeletionAndNoStaleWrites
     testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
     testInterruptedCleanupResumesWithoutSessionAndCannotRemoveDifferentAccount
@@ -528,6 +545,19 @@ required=(
     testKeyboardPreservesOptInAfterExpiryButRequiresSameLiveOwnerToEnable
     testScreenshotLocksOpenSessionAndNeverActsOnLockedOrDecoyScreens
     testShuffledEmailCodeStillNeedsASeparateNormalPINAndConsent
+    testPrivateChatNeedsTheSameAccountForBothPINAndConfirmation
+    testPrivateGroupSurvivesExpiryAndCannotOverrideGlobalSettings
+    testClipboardExpiryOnlyClearsOnceAtDeadline
+    testStaleTimerAndAnotherAppsNewCopyArePreserved
+    testCaptureClearRetriesIfSystemDefersIt
+    testDeferredRemovalNeverTouchesAnotherCopyAndInvalidClockFailsClosed
+    testCopyRequiresEveryGuard
+    testSelectionValidatesExactUTF16BoundariesAndDraft
+    testReadDragReachesLastLineAndReverses
+    testReadCancellationRequiresANewPress
+    testReadWindowCaptureAndExactContentChanges
+    testPrivateResponderCopyAndCutRequireSuccessfulTransfer
+    testEditedDraftIsNotCutAndPredictionAndDragAreDisabled
     testMaximumAcceptsOnlyOneCurrentSignedInDevice
     testMaximumRechecksAtFourMinutesAndClosesAtFive
     testMaximumDropsDeviceProofOnRouteChangeOrStaleReading
@@ -537,6 +567,10 @@ required=(
     testPrintablesAndMultiScalarEmojiAreSingleKeys
     testShuffleCadenceAndPageSwitching
     testFixedLayoutDoesNotMoveOrChangeDuringConcealment
+    testOldAppLockRecordRoundTripsWithoutAChatPreference
+    testGlobalOptionDominatesEveryRoomAndPreservesExistingOptIns
+    testMalformedKeysFailClosedAndLimitDoesNotRemoveAnotherPreference
+    testTypingMaterialSeparatesRoomTypeDeviceUserAndFieldBoundaries
     testCredentialsStayOnTheirOwnRoute
     testRollbackAndMalformedIntroductionCannotReactivateAnOldDestination
     testTimedPayloadBoundsAndControlSeparation
@@ -643,6 +677,11 @@ required=(
     testVGuardStrictSyntaxDatesOrderAndUniqueRows
     testVGuardUpdateRequiresConsentAndMatchingGrant
     testVGuardUpdateRejectsRedirectsWrongTargetsAndOversize
+    testVGuardLocationPermissionAndAccuracyReviewWithoutPositionData
+    testVGuardFiveSecondScanKeepsLocationReversalsAfterBannerDismissal
+    testVGuardTwelveEventHistoryPrioritisesWarningsThenGapsAndCountsOmissions
+    testVGuardUnknownLocationAndReplacedScanNeverGenerateFalseGrantAlerts
+    testVGuardLossOfPhoneAndMessengerLocksSupersedesEarlierChecks
     testMaximumRequiresGrantPINNoConflictIdleAndNoAccountChange
     testMaximumRequiresComparedTrustedDirectChatForTextAndCalls
     testMaximumRejectsStaleSessionDeviceRenewalAndLateCallbacks
@@ -659,6 +698,14 @@ required=(
     testVGuardNoStaleNetworkResultAfterLosingConnectivity
     testVGuardProxyChangeAndNotificationVisibility
     testVGuardNetworkAndPermissionMatrixKeepsLimitsAndStableRowIDs
+    testVGuardToolRulesMigrateAndRejectInvalidForeignOrDamagedSettings
+    testVGuardEveryToolAndDestinationSelectionIncludingSharedHosts
+    testVGuardWebResourcesLoginRedirectAndNativeApprovalUseReviewedHosts
+    testVGuardIndicatorAndUnavailableResultsCloseEveryAffectedTool
+    testVGuardSignedBundleAllowsDefaultRoutesAndHonoursBlockBeforeLaunch
+    testVGuardRunningToolPassDoesNotSurviveRevisionAccountOrRequiredListExpiry
+    testVGuardToolSettingsMigrateWithDeviceSessionWithoutChangingMaximum
+    testVGuardUnstartedSessionCannotReadWriteOrOpenOnlineTool
     testVGuardHardwareResultNeverCertifiesSystemIntegrity
     testVGuardPermissionChangesRefreshRowsWithoutStaleOrRepeatedAlerts
     testVGuardProxyReplacementsAndLostRoutesClearHostnameResult

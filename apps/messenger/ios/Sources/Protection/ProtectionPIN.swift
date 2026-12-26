@@ -181,7 +181,7 @@ struct ProtectionSettings: View {
                 if protection.maximumRequested() {
                     Text("Maximum Protection requires Hold to read. Your saved choice returns when you switch back to standard settings. Names, times and drafts stay visible.")
                 } else {
-                    Text("Hold a message to reveal its text. Release to hide it. Names, drafts and items you open remain visible. Hardened is required to turn this on. It stays on for this iPhone until you switch it off.")
+                    Text("Hold a message to reveal its text. Slide up to read more. Release to hide it. Names, drafts and items you open remain visible. Hardened is required to turn this on. It stays on for this iPhone until you switch it off.")
                 }
             }
             Section {
@@ -201,7 +201,7 @@ struct ProtectionSettings: View {
                     set: { edit = .shuffleTyping($0) }))
                     .disabled(!protection.shuffledTextEnabled && !protection.canEnableCover)
             } header: { Text("Hardened keyboard") } footer: {
-                Text("Enable with App Lock and Hardened. Your choices stay on until you turn them off or remove App Lock. The shuffled keyboard enters text directly in Messenger. A camera can still film your screen.")
+                Text("Enable with App Lock and Hardened. Your choices stay on until you turn them off or remove App Lock. Use the shield in a chat to type privately there. Turning on shuffled typing for all chats keeps it on even in chats without their own setting. Private drafts clear when you leave. A camera can still film your screen.")
             }.disabled(!protection.isEnabled)
             Section("Use Vellivex Keyboard in other apps") {
                 Text("Open iPhone Settings → General → Keyboard → Keyboards → Add New Keyboard. Choose Vellivex Keyboard, then hold the globe key to switch.")
@@ -237,7 +237,7 @@ struct ProtectionSettings: View {
             }
             Section("Screen privacy") {
                 Text("Messenger hides the app switcher preview and covers the app when iOS reports recording or mirroring. iOS can still take screenshots. With App Lock, Messenger locks after iOS reports one. This cannot remove the screenshot.")
-                Text("Copies made with Messenger’s copy button stay on this iPhone and are set to expire after 30 seconds. Other apps can keep content you paste.")
+                Text("Copy buttons and selections copied or cut from the standard Messenger message editor use a local clipboard with a 30-second expiry. Maximum Protection blocks copying from that editor. Other apps can keep content you paste.")
             }
         }
         .navigationTitle("Device privacy")
@@ -251,7 +251,7 @@ struct ProtectionSettings: View {
 }
 
 @MainActor
-private struct ProtectionEditor: View {
+struct ProtectionEditor: View {
     enum Step { case current, new, again, review }
     @ObservedObject var protection: DeviceProtection
     let change: ProtectionChange
@@ -288,7 +288,9 @@ private struct ProtectionEditor: View {
         case .sameEmail: return "This replaces your current account. You may lose access to it permanently. The same email can link the accounts."
         case .removeEmergency: return "The emergency code will stop working."
         case .shufflePIN(let on): return on ? "Move the PIN digits after every tap?" : "Restore the usual PIN layout?"
-        case .shuffleTyping(let on): return on ? "Use the shuffled keyboard for messages?" : "Restore the system keyboard for messages?"
+        case .shuffleTyping(let on): return on ? "Use the shuffled keyboard for messages?" : "Restore the iPhone keyboard except in chats you protected separately?"
+        case .chatTyping(_,_,true): return "Always use shuffled typing in this chat on this iPhone? Unsent private text clears when you leave."
+        case .chatTyping(_,_,false): return "Restore the iPhone keyboard in this chat? Your private draft will be cleared."
         case .create, .change: return "You will need your new PIN whenever you return to Messenger."
         }
     }

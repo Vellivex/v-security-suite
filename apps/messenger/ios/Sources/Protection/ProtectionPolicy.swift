@@ -27,6 +27,7 @@ enum ProtectionChange: Equatable, Identifiable {
     case create, change, disable, emergency, removeEmergency, decoy, removeDecoy
     case shufflePIN(Bool), shuffleTyping(Bool), biometry(Bool)
     case differentAccount, sameEmail
+    case chatTyping(ProtectionTypingScope, Data, Bool)
 
     var id: String { String(describing: self) }
 
@@ -39,14 +40,14 @@ enum ProtectionChange: Equatable, Identifiable {
 
     var needsHardened: Bool {
         switch self {
-        case .emergency, .decoy, .differentAccount, .sameEmail, .shufflePIN(true), .shuffleTyping(true): return true
+        case .emergency, .decoy, .differentAccount, .sameEmail, .shufflePIN(true), .shuffleTyping(true), .chatTyping(_, _, true): return true
         default: return false
         }
     }
 
     var needsFeatureOwner: Bool {
         switch self {
-        case .decoy, .shufflePIN(true), .shuffleTyping(true): return true
+        case .decoy, .shufflePIN(true), .shuffleTyping(true), .chatTyping(_, _, true): return true
         default: return false
         }
     }
@@ -75,6 +76,7 @@ struct ProtectionRecord: Codable, Equatable {
     var biometricTag: UUID?
     var shufflePIN = false
     var shuffleTyping = false
+    var shuffledChats: [Data]?
     private(set) var failures = 0
     private(set) var retryAt: TimeInterval = 0
     var removing = false
@@ -89,7 +91,7 @@ struct ProtectionRecord: Codable, Equatable {
     }
 
     func checked() throws -> Self {
-        guard version == 1, salt.count == 32, normal.count == 32,
+        guard version == 1, validChatTyping, salt.count == 32, normal.count == 32,
               emergency == nil || (emergency?.count == 32 && emergency != normal),
               decoy == nil || (decoy?.count == 32 && decoy != normal && decoy != emergency),
               !removing || emergency != nil,

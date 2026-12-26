@@ -140,6 +140,8 @@ extension VxMessenger {
     @ObservedObject var protection: DeviceProtection
     let id: String
     @State private var typed = ""
+    @State private var privateVisit = false
+    private var privateTyping: Bool { privateVisit || protection.protectedTyping(in:.group(id)) }
     @State private var reply: VxRosterMessage?
     @State private var viewing: VxRosterMessage?
     @State private var people = false
@@ -162,7 +164,9 @@ extension VxMessenger {
                         PrivateConferenceControls(group:item,messenger:model)
                         if let note = model.groupWarning { Text(note).font(.caption).foregroundStyle(.orange) }
                         if searching && !holdToRead {
-                            ProtectedTextComposer(text:$query,protection:protection,hardened:model.hardened,prompt:"Filter by sender")
+                            ProtectedTextComposer(text:$query,protection:protection,hardened:model.hardened,prompt:"Filter by sender",
+                                                  scope:.group(id))
+                                .environment(\.privateChatTyping,privateTyping)
                                 .padding(.horizontal)
                         }
                         timeline(item)
@@ -200,7 +204,11 @@ extension VxMessenger {
             if let reply, reply.expires <= now { self.reply = nil }
             if let viewing, viewing.expires <= now { self.viewing = nil }
         }
-        .onDisappear { query = ""; searching = false }
+        .onDisappear {
+            query = ""
+            searching = false
+            if privateTyping { typed = ""; privateVisit = false }
+        }
         .sheet(isPresented:$people) {
             NavigationStack { PrivateGroupPeople(model:model,id:id,closed:{ people = false; dismiss() }) }
         }
@@ -372,7 +380,8 @@ extension VxMessenger {
                     Button("Custom timer",systemImage:"timer") { customTimer = true }
                 } label: { Image(systemName:"plus.circle.fill").font(.title2) }
                 if pending == nil {
-                    ProtectedTextComposer(text:$typed,protection:protection,hardened:model.hardened,prompt:"Message")
+                    ProtectedTextComposer(text:$typed,protection:protection,hardened:model.hardened,prompt:"Message",
+                                          scope:.group(id),visit:$privateVisit)
                 } else { Spacer() }
                 Button { send(group) } label: {
                     Image(systemName:"arrow.up.circle.fill").font(.largeTitle)

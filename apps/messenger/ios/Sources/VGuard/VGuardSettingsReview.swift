@@ -24,7 +24,7 @@ struct VGuardSettingsReview {
         }
         var route: String {
             switch self {
-            case .permissions: return "In Settings, search for Vellivex. Check Camera, Microphone and Photos."
+            case .permissions: return "In Settings, search for Vellivex. Check Camera, Microphone, Photos and Location. Review Precise Location if enabled."
             case .alerts: return "Settings → Notifications → Vellivex → Show Previews. Review which alerts can appear while locked."
             case .privacy: return "Settings → Privacy & Security → App Privacy Report. Review sensor and network activity."
             case .apps: return "Settings → Privacy & Security. Check access by app for Camera, Microphone, Photos and Location Services."
