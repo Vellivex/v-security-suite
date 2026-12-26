@@ -298,6 +298,7 @@ required=(
     testGeneratedVoiceFromAndroidToIPhone
     testProtectedVideoFromIPhoneToAndroidWithLocalEffects
     testAnswerVideoWithoutCamera
+    testAcknowledgedWorkerStartupAndBoundedFailureBeforeCapture
 
 )
 for name in "${required[@]}"; do

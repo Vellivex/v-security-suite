@@ -283,6 +283,62 @@ final class CallMediaPeerTests: XCTestCase {
     })()
     """#
 
+    // Standalone WebKit check on a fresh page. Delay only the initial start
+    // signal. No acknowledgement is simulated, logged or sent to a peer.
+    private static let delayedStartup = #"""
+    (async () => {
+      const Native = window.Worker;
+      const material = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+        .replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+      async function check(stalled) {
+        let launches=0, acknowledgements=0, sent=false, fault=false, timer, channel;
+        window.Worker = function(...args) {
+          const worker = new Native(...args);
+          const post = worker.postMessage.bind(worker);
+          worker.addEventListener('message',event=>{
+            if (event.data?.kind==='enable' && event.data.data?.enabled===true) acknowledgements++;
+          });
+          worker.postMessage = function(body,...rest) {
+            if (body?.kind!=='init') return post(body,...rest);
+            launches++;
+            if (!stalled) timer=setTimeout(()=>{sent=true;post(body,...rest);},6500);
+          };
+          return worker;
+        };
+        const started=performance.now();
+        try {
+          channel=await window.VellivexMedia([material(),material()],'Vellivex direct media 2',()=>{fault=true;});
+          return !stalled && sent && launches===1 && acknowledgements===2 && !fault;
+        } catch {
+          return stalled && launches===1 && !sent && acknowledgements===0 && performance.now()-started>=17500;
+        } finally {
+          clearTimeout(timer);
+          channel?.close();
+          window.Worker=Native;
+        }
+      }
+      return (await check(false)) && (await check(true));
+    })()
+    """#
+
+    @MainActor func testAcknowledgedWorkerStartupAndBoundedFailureBeforeCapture() async throws {
+        let window = try await hostWindow()
+        var unexpected = false
+        let browser = try CallBrowser(microphone:false,camera:false,authorized:{ true }) { kind,_ in
+            if kind == "send" || kind == "failure" { unexpected = true }
+        }
+        defer { browser.stop() }
+        browser.view.frame = window.bounds
+        window.addSubview(browser.view)
+        try await browser.waitUntilReady(preview:false)
+        let valid = try await browser.view.callAsyncJavaScript("return await " + Self.delayedStartup,
+            arguments:[:], in:nil, contentWorld:.page)
+        XCTAssertEqual(valid as? Bool,true,"Slow protection startup or bounded failure did not meet the media gate")
+        XCTAssertFalse(unexpected)
+        XCTAssertEqual(browser.view.microphoneCaptureState,.none)
+        XCTAssertEqual(browser.view.cameraCaptureState,.none)
+    }
+
     @MainActor func testGeneratedVoiceFromIPhoneToAndroid() async throws {
         try await exchange(video: false, iPhoneCaller: true)
     }

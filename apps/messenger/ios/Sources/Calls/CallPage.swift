@@ -68,6 +68,11 @@ enum CallPage {
         // through the remote answer, including a GC between attachments.
         // Only the active call owns these objects. Release them with the worker.
         try replace("new WeakSet()", ";", with: "new Map()")
+        // Starting the first WebKit module worker can outlast the embedded
+        // Chromium limit. Require the same two acknowledgements before any
+        // capture. The native 40-second limit still covers all setup.
+        try replace("timer = setTimeout(fault, 6000)", ";",
+                    with: "timer = setTimeout(fault, 18000)")
         try replace("worker?.terminate();", "URL.revokeObjectURL(url);",
                     with: "worker?.terminate(); endpoints.clear(); ")
         try replace("function endpoint(", "function attach(pc)", with: """

@@ -262,7 +262,7 @@ async function render() {
 async function checkMedia() {
   const document = await render(), mobile = await launch();
   try {
-    async function page() {
+    async function page(withTracks=true) {
       const context = await mobile.newContext({permissions:['camera','microphone'],serviceWorkers:'block'});
       const call = await context.newPage();
       await call.route('**/*',route=>route.request().url()==='https://call.invalid/' ?
@@ -281,9 +281,16 @@ async function checkMedia() {
       });
       await call.goto('https://call.invalid/');
       assert.ok(await call.evaluate(()=>window.info.ready && window.vxSupported()));
-      assert.ok(await call.evaluate(generator));
+      if (withTracks) assert.ok(await call.evaluate(generator));
       return call;
     }
+    const startup = tests.split('private static let delayedStartup = #"""')[1].split('"""#')[0].trim();
+    const cold = await page(false);
+    try {
+      assert.equal(await cold.evaluate(startup),true);
+      assert.equal(await cold.evaluate(()=>!info.failed && !info.signals.length),true);
+    } finally { await cold.context().close(); }
+    console.log('PASS late worker acknowledgement and bounded startup failure before capture');
     for (const camera of [false,true]) {
       const call = await page();
       await call.evaluate(camera=>window.vxPreview(camera,'Lower',camera),camera);

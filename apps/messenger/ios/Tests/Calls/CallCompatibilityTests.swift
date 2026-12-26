@@ -141,6 +141,8 @@ final class CallCompatibilityTests: XCTestCase {
         XCTAssertTrue(page.contains("const endpoints = new Map()"))
         XCTAssertTrue(page.contains("rtp.transform !== endpoints.get(rtp)"))
         XCTAssertTrue(page.contains("worker?.terminate(); endpoints.clear();"))
+        XCTAssertTrue(page.contains("timer = setTimeout(fault, 18000);"))
+        XCTAssertFalse(page.contains("timer = setTimeout(fault, 6000);"))
         XCTAssertTrue(page.contains("connect-src 'none'"))
         XCTAssertFalse(page.contains("<script src="))
         XCTAssertFalse(page.contains("rtp.createEncodedStreams()"))
