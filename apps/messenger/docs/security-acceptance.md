@@ -16,7 +16,7 @@ Keep production on hold. These checks can run without publishing a file, authori
 
 Make a non-draft in-repository pull request into main with "Production release" in its title. Include the reviewed tree, both build digests, phone test evidence, signer fingerprint and deployment scope. Use only public-safe summaries. Have an authorised maintainer other than the author and operator approve the exact commit. An automated chat review is advisory. Never grant it the signing key.
 
-Run the following on the review machine using a trusted copy of the script and the operator's authenticated GitHub CLI. Use Python 3.11 or newer. The script checks the open PR, commit, account, reviewer permission and release immutability. Hold if any check fails. Rerun immediately before authorising signing. Recheck after any change. This command is a local check. Enforce the same separation through the repository's protected release process before going live.
+Run the following on the review machine using a trusted copy of the script and the operator's authenticated GitHub CLI. Use Python 3.11 or newer. The script checks the production release title, open PR, commit, account, reviewer permission and current decision. It checks the release lock and then reads the PR, permission and decisions again. A changed description, title, author or target revision stops the check even if the app commit is unchanged. Review the scope and evidence yourself. These reads cannot prevent changes after the check. Hold if any check fails and repeat immediately before signing. Enforce the same separation through the repository's protected release process before going live.
 
 ```sh
 python3 -B apps/messenger/scripts/production_release.py review \

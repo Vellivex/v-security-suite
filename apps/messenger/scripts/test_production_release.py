@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Local checks with synthetic metadata only."""
-import copy
 import json
 from pathlib import Path
 import tempfile
@@ -17,7 +16,8 @@ SIGNED = ("Verified using v2 scheme (APK Signature Scheme v2): true\n"
           "Verified using v3 scheme (APK Signature Scheme v3): true\n"
           "Signer #1 certificate SHA-256 digest: " + PIN + "\n")
 REPO = {"full_name":"Vellivex/v-security-suite"}
-PR = {"head":{"sha":HEAD,"repo":REPO}, "base":{"ref":"main","repo":REPO},
+PR = {"title":"Production release for Android", "head":{"sha":HEAD,"repo":REPO},
+      "base":{"ref":"main","repo":REPO,"sha":"c"*40},
       "state":"open", "draft":False, "user":{"login":"ExampleAuthor"}}
 DECISION = {"user":{"login":"ExampleReviewer","type":"User"},"id":7,
             "commit_id":HEAD,"state":"APPROVED","submitted_at":"2026-01-01T01:00:00Z"}
@@ -96,18 +96,44 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.require_review(pr,[DECISION],HEAD,"ExampleReviewer","ExampleOperator")
 
+    def test_production_title_required(self):
+        for title in (None, "", "Fix a test", "Nonproduction release", "Production releases"):
+            with self.subTest(title=title), self.assertRaises(ValueError):
+                gate.require_review(dict(PR,title=title),[DECISION],HEAD,"ExampleReviewer","ExampleOperator")
+        gate.require_review(dict(PR,title="Android production release 60"),[DECISION],HEAD,
+                            "ExampleReviewer","ExampleOperator")
+
+    def run_review(self, changes=None):
+        responses=[{"login":"ExampleOperator"},PR,{"permission":"write"},[DECISION],
+                   {"enabled":True},PR,{"permission":"write"},[DECISION]]
+        for i, value in (changes or {}).items():
+            responses[i] = value
+        with patch("subprocess.check_output",side_effect=list(map(json.dumps,responses))) as cli:
+            gate.review(1,HEAD,"ExampleReviewer","ExampleOperator")
+            self.assertEqual(cli.call_count,len(responses))
+            self.assertEqual(cli.call_args_list[1:4],cli.call_args_list[5:8])
+
     def test_github_permissions_and_settings(self):
-        responses=[{"login":"ExampleOperator"},PR,{"permission":"write"},[DECISION],{"enabled":True},PR]
-        def run(args):
-            with patch("subprocess.check_output",side_effect=list(map(json.dumps,args))):
-                gate.review(1,HEAD,"ExampleReviewer","ExampleOperator")
-        run(responses)
+        self.run_review()
         for position,value in ((0,{"login":"other"}),(2,{"permission":"read"}),(4,{"enabled":False}),
-                               (5,{"head":{"sha":"b"*40}})):
-            altered=copy.deepcopy(responses)
-            altered[position]=value
-            with self.assertRaises(ValueError):
-                run(altered)
+                               (5,dict(PR,head=dict(PR["head"],sha="b"*40)))):
+            with self.subTest(position=position), self.assertRaises(ValueError):
+                self.run_review({position:value})
+
+    def test_unchanged_commit_does_not_preserve_stale_approval(self):
+        for decision in ("CHANGES_REQUESTED", "DISMISSED"):
+            with self.subTest(decision=decision), self.assertRaises(ValueError):
+                self.run_review({7:[DECISION,dict(DECISION,id=8,state=decision)]})
+        for position, value in ((6,{"permission":"read"}),(7,[]),(7,[DECISION]*100)):
+            with self.subTest(position=position), self.assertRaises(ValueError):
+                self.run_review({position:value})
+
+    def test_unchanged_commit_does_not_cover_changed_request(self):
+        for patch_pr in (dict(draft=True),dict(state="closed"),dict(title="Production release B"),
+                         dict(body="Changed deployment scope"),dict(base=dict(PR["base"],ref="stage")),
+                         dict(base=dict(PR["base"],sha="d"*40)),dict(user={"login":"OtherAuthor"})):
+            with self.subTest(change=patch_pr), self.assertRaises(ValueError):
+                self.run_review({5:dict(PR,**patch_pr)})
 
 if __name__ == '__main__':
     unittest.main()

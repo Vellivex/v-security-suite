@@ -86,6 +86,9 @@ def verify_pair(unsigned, signed, expected, pin, prior, tools):
 
 def require_review(pr, reviews, commit, reviewer, initiator):
     # A recommendation from the same account, even in a new AI chat, cannot count.
+    title = pr.get("title")
+    require(isinstance(title, str) and re.search(r"\bproduction release\b", title, re.IGNORECASE),
+            "Expected a production release pull request")
     require(re.fullmatch(r"[0-9a-f]{40}",commit) and pr["head"]["sha"] == commit and
             pr["base"]["repo"]["full_name"] == pr["head"]["repo"]["full_name"] == "Vellivex/v-security-suite" and
             pr["base"]["ref"] == "main" and pr["draft"] is False and pr["state"] == "open",
@@ -111,14 +114,24 @@ def review(number, commit, reviewer, initiator):
     # Compare the claimed operator with the current CLI identity.
     login = json.loads(subprocess.check_output(["gh","api","--hostname","github.com","user"],text=True))["login"]
     require(login.lower() == initiator.lower(), "Unexpected operator account")
-    pr = get(route)
-    require(get("collaborators/"+reviewer+"/permission")["permission"] in ("write","admin","maintain"),
-            "The independent reviewer must be a repository maintainer or writer")
-    reviews = get(route+"/reviews?per_page=100")
-    require(len(reviews)<100, "Review history needs separate pagination checks")
-    require_review(pr,reviews,commit,reviewer,initiator)
+    def check_current_approval():
+        pr = get(route)
+        require(get("collaborators/"+reviewer+"/permission")["permission"] in ("write","admin","maintain"),
+                "The independent reviewer must be a repository maintainer or writer")
+        reviews = get(route+"/reviews?per_page=100")
+        require(isinstance(reviews, list) and len(reviews)<100,
+                "Review history needs separate pagination checks")
+        require_review(pr,reviews,commit,reviewer,initiator)
+        return pr
+
+    first = check_current_approval()
     require(get("immutable-releases")["enabled"] is True, "Immutable releases are required")
-    require(get(route)["head"]["sha"] == commit, "Head changed during review")
+    # A decision can be dismissed, a PR retargeted or evidence edited without a new commit.
+    current = check_current_approval()
+    require(first["title"] == current["title"] and first.get("body") == current.get("body")
+            and first["user"]["login"] == current["user"]["login"]
+            and first["base"].get("sha") == current["base"].get("sha"),
+            "The release request changed during review")
     print("Review and repository settings checked for",commit)
 
 def main():
