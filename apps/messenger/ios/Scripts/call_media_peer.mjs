@@ -375,7 +375,95 @@ async function checkSampleReadiness() {
   console.log('PASS synthetic signalling and ICE readiness checks');
 }
 
+// Run the same generator in isolation with a controllable audio clock. No
+// transport, incoming frames, media counters or test successes are simulated.
+async function checkToneReadiness() {
+  const {runInNewContext}=await import('node:vm');
+  function fixture(modes) {
+    const graphs=[];
+    let now=0;
+    class AudioContext {
+      constructor() {
+        this.mode=modes[graphs.length];
+        this.state=this.mode==='interrupted'?'interrupted':'suspended';
+        this.track={kind:'audio',readyState:'live',stop(){this.readyState='ended';}};
+        graphs.push(this);
+      }
+      get currentTime() {
+        return this.state==='running' && this.mode!=='frozen' ? now/1000 : 0;
+      }
+      createOscillator(){return {frequency:{},connect:x=>x,start(){},stop(){}};}
+      createGain(){return {gain:{},connect:x=>x};}
+      createMediaStreamDestination(){return {stream:{getAudioTracks:()=>[this.track]}};}
+      resume() {
+        if (this.mode==='rejected') return Promise.reject(Error());
+        if (this.mode==='ended') this.track.stop();
+        if (this.mode!=='pending' && this.mode!=='interrupted') this.state='running';
+        if (['pending','delayed-promise','interrupted'].includes(this.mode)) return new Promise(()=>{});
+        return Promise.resolve();
+      }
+      close(){this.state='closed';return Promise.resolve();}
+    }
+    const page={
+      Worker:class {}, RTCPeerConnection:class {}, navigator:{mediaDevices:{}},
+      AudioContext, clearInterval, document:{hidden:false}, performance:{now:()=>now},
+      setTimeout(fn,ms){now+=ms;Promise.resolve().then(fn);},
+      MediaStream:class {
+        constructor(){this.tracks=[];}
+        addTrack(t){this.tracks.push(t);}
+        getTracks(){return this.tracks;}
+      }
+    };
+    page.window=page;
+    assert.equal(runInNewContext(generator,page),true);
+    return {page,graphs,elapsed:()=>now};
+  }
+  for (const mode of ['running','delayed-promise','pending','rejected','interrupted','ended','frozen']) {
+    const {page,graphs,elapsed}=fixture([mode,'running']);
+    assert.equal(await page.vxPrepareTone(),true);
+    assert.equal(graphs.length,['running','delayed-promise'].includes(mode)?1:2);
+    if (graphs.length===2) {
+      assert.equal(graphs[0].state,'closed');
+      assert.equal(graphs[0].track.readyState,'ended');
+    }
+    assert.ok(elapsed()>0 && elapsed()<=8000);
+    assert.equal(page.vxLocalOnly(),true);
+    assert.equal(await page.vxPrepareTone(),false);
+    const track=graphs.at(-1).track;
+    const stream=await page.navigator.mediaDevices.getUserMedia({audio:true,video:false});
+    assert.equal(stream.getTracks().length,1);
+    assert.equal(stream.getTracks()[0],track);
+    assert.equal((await page.vxSample()).capturedVideo,false);
+    page.vxDisposeSample();
+    assert.equal(track.readyState,'ended');
+    assert.ok(graphs.every(g=>g.state==='closed'));
+    assert.equal(await page.vxPrepareTone(),false);
+  }
+  for (const mode of ['pending','interrupted','frozen','rejected','ended']) {
+    const {page,graphs,elapsed}=fixture([mode,mode]);
+    assert.equal(await page.vxPrepareTone(),false);
+    assert.equal(graphs.length,2);
+    assert.ok(elapsed()<=8000 && graphs.every(g=>g.state==='closed' && g.track.readyState==='ended'));
+  }
+  for (const cancel of ['hide','dispose']) {
+    const {page,graphs}=fixture(['pending','running']);
+    const waiting=page.vxPrepareTone();
+    if (cancel==='hide') page.document.hidden=true;
+    else page.vxDisposeSample();
+    assert.equal(await waiting,false);
+    assert.equal(graphs.length,1);
+    assert.equal(graphs[0].state,'closed');
+  }
+  const {page,graphs}=fixture(['running']);
+  assert.equal(await page.vxPrepareTone(),true);
+  graphs[0].track.stop();
+  await assert.rejects(page.navigator.mediaDevices.getUserMedia({audio:true,video:false}));
+  assert.equal(graphs.length,1);
+  console.log('PASS synthetic audio clock, interruption, disposal and same-track handoff checks');
+}
+
 async function checkMedia() {
+  await checkToneReadiness();
   await checkSampleReadiness();
   const document = await render();
   await checkWorkerDeadlines(document);
@@ -437,7 +525,7 @@ async function checkMedia() {
       try {
         assert.ok(await call.evaluate(async () => {
           const ok = await window.vxProbeWorker(12000);
-          return ok && window.vxLocalOnly() && !window.info.signals.length;
+          return ok && await window.vxPrepareTone() && window.vxLocalOnly() && !window.info.signals.length;
         }));
         const outbound = caller ? await swift.start({caller,video}) : null;
         const response = await invoke({op:'start',caller:!caller,video,invite:outbound?.invite});

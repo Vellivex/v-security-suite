@@ -82,7 +82,8 @@ final class CallMediaPeerTests: XCTestCase {
     (() => {
       'use strict';
       const NativePeer = window.RTCPeerConnection;
-      const contexts = [], timers = [], tracks = [], nodes = [];
+      const tones = new Set(), timers = [], tracks = [];
+      let preparedTone, preparing = false, disposed = false;
       // Test diagnostics are fixed flags. Never collect a key, worker payload,
       // address, SDP, exception text or media sample in the failure report.
       let peer;
@@ -94,7 +95,9 @@ final class CallMediaPeerTests: XCTestCase {
         seen.has('audio'), seen.has('video'), seen.has('sendTransform'),
         seen.has('receiveTransform'), seen.has('local'), seen.has('remote'),
         seen.has('candidate'), seen.has('pair'), seen.has('track'), fixtureReady(),
-        seen.has('sendKey'), seen.has('receiveKey'), seen.has('sentKeys'), seen.has('cloneError')
+        seen.has('sendKey'), seen.has('receiveKey'), seen.has('sentKeys'), seen.has('cloneError'),
+        seen.has('tone'), seen.has('clock'), seen.has('rebuild'), seen.has('rejected'),
+        seen.has('interrupted'), seen.has('stalled'), seen.has('handoff')
       ];
       window.Worker = new Proxy(window.Worker, {construct(target,args) {
         const worker = Reflect.construct(target,args);
@@ -156,20 +159,83 @@ final class CallMediaPeerTests: XCTestCase {
       // setup. A newly materialised WebKit wrapper could otherwise lose a
       // test-only override and request a real microphone from the simulator.
       const owner = navigator, devices = owner.mediaDevices;
+      // Synthetic audio stays in a MediaStream destination. Never connect to
+      // speakers, request permission, start a camera or construct a peer here.
+      function discardTone(source) {
+        if (!tones.delete(source)) return;
+        source.track?.stop();
+        try { source.tone?.stop(); } catch {}
+        try { source.ctx.close().catch(()=>{}); } catch {}
+      }
+      function liveTone(source) {
+        return !disposed && !document.hidden && tones.has(source) &&
+          source.ctx.state==='running' && source.track.readyState==='live';
+      }
+      async function makeTone() {
+        const source = {ctx:new AudioContext({latencyHint:'interactive'})};
+        tones.add(source);
+        try {
+          const ctx=source.ctx;
+          source.tone=ctx.createOscillator();
+          source.level=ctx.createGain();
+          source.output=ctx.createMediaStreamDestination();
+          source.track=source.output.stream.getAudioTracks()[0];
+          source.tone.frequency.value=490;
+          source.level.gain.value=0.045;
+          source.tone.connect(source.level).connect(source.output);
+          source.tone.start();
+          seen.add('tone');
+          // A resume promise can remain pending. A promise resolving alone
+          // also cannot prove that Web Audio renders. Require a live track
+          // and a moving audio clock while this page stays in the foreground.
+          const first=ctx.currentTime, end=performance.now()+4000;
+          let rejected=false;
+          if (ctx.state!=='running') ctx.resume().catch(()=>{ rejected=true; });
+          while (!disposed && !document.hidden && !rejected && performance.now()<end &&
+                 ctx.state!=='closed' && source.track?.readyState==='live') {
+            if (ctx.state==='interrupted') seen.add('interrupted');
+            if (liveTone(source) && ctx.currentTime-first>=0.01) {
+              seen.add('clock');
+              return source;
+            }
+            await new Promise(resolve=>setTimeout(resolve,25));
+          }
+          seen.add(rejected?'rejected':'stalled');
+          throw Error();
+        } catch (error) {
+          discardTone(source);
+          throw error;
+        }
+      }
+      window.vxPrepareTone = async () => {
+        const allowed=()=>!disposed && !document.hidden && !preparedTone &&
+          !seen.has('capture') && fixtureReady() && !peer;
+        if (preparing || !allowed()) return false;
+        preparing=true;
+        try {
+          // One clean replacement is allowed only before the invitation.
+          // Never restart an exchange or manufacture a successful result.
+          for (let attempt=0;attempt<2 && allowed();attempt++) {
+            if (attempt) seen.add('rebuild');
+            let source;
+            try { source=await makeTone(); } catch { continue; }
+            if (!allowed() || !liveTone(source)) { discardTone(source); return false; }
+            preparedTone=source;
+            return true;
+          }
+          return false;
+        } finally { preparing=false; }
+      };
       const sample = async request => {
+        if (disposed || preparing || document.hidden) throw Error();
         seen.add('capture');
         const stream = new MediaStream();
         if (request.audio) {
-          const ctx = new AudioContext();
-          contexts.push(ctx);
-          const tone = ctx.createOscillator(), level = ctx.createGain(), output = ctx.createMediaStreamDestination();
-          tone.frequency.value = 490;
-          level.gain.value = 0.045;
-          tone.connect(level).connect(output);
-          nodes.push(tone,level,output);
-          tone.start();
-          await ctx.resume();
-          stream.addTrack(output.stream.getAudioTracks()[0]);
+          const source=preparedTone || await makeTone();
+          preparedTone=undefined;
+          if (!liveTone(source)) { discardTone(source); throw Error(); }
+          stream.addTrack(source.track);
+          seen.add('handoff');
         }
         if (request.video) {
           const canvas = document.createElement('canvas');
@@ -224,9 +290,12 @@ final class CallMediaPeerTests: XCTestCase {
         };
       };
       window.vxDisposeSample = () => {
+        if (disposed) return;
+        disposed=true;
+        preparedTone=undefined;
         timers.forEach(clearInterval);
         tracks.forEach(t=>t.stop());
-        contexts.forEach(c=>c.close());
+        tones.forEach(discardTone);
       };
       return fixtureReady();
     })()
@@ -288,7 +357,8 @@ final class CallMediaPeerTests: XCTestCase {
 
     @MainActor private func progress(_ browser: CallBrowser) async -> String {
         let labels = ["wk","in","en","wkErr","msgErr","keyErr","cap","src",
-                      "new","pc","a","v","tx","rx","loc","rem","ice","pair","track","fixture","keyTx","keyRx","sentKeys","cloneError"]
+                      "new","pc","a","v","tx","rx","loc","rem","ice","pair","track","fixture","keyTx","keyRx","sentKeys","cloneError",
+                      "tone","clock","rebuild","rejected","interrupted","stalled","handoff"]
         guard let output = try? await browser.view.evaluateJavaScript("window.vxProgress()"),
               let flags = output as? [Bool], flags.count == labels.count else { return browser.startupState }
         return "seen=" + labels.indices.filter { flags[$0] }.map { labels[$0] }.joined(separator: ",")
@@ -374,6 +444,15 @@ final class CallMediaPeerTests: XCTestCase {
         stage("install generator")
         let installed = try await browser.view.evaluateJavaScript(Self.generator)
         guard installed as? Bool == true else { XCTFail("Generated media setup failed"); return }
+        stage("prepare synthetic audio")
+        let toneReady = try await browser.view.callAsyncJavaScript(
+            "return await window.vxPrepareTone() && window.vxLocalOnly()",
+            arguments: [:], in: nil, contentWorld: .page)
+        guard toneReady as? Bool == true, pending.isEmpty, failure == nil else {
+            let stages = await progress(browser)
+            XCTFail("Synthetic audio did not start before signalling. " + stages)
+            return
+        }
         // Opening the loopback peer earlier needlessly burns its idle budget
         // while WebKit starts on slower runners.
         stage("open fixture")

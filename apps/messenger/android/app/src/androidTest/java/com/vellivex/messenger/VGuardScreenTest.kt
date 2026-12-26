@@ -51,11 +51,21 @@ class VGuardScreenTest {
         // A result can appear before scrollTo(0) finishes and busy clears.
         // Wait for the actual enabled control and settle layout before one tap.
         val action = hasText(label) and hasClickAction() and isEnabled()
+        // When a user changes, the new semantics tree can precede its visible
+        // layout. Wait for the new control, then perform exactly one click.
         compose.waitUntil(15_000L) {
-            compose.onAllNodes(action).fetchSemanticsNodes().size == 1
+            if (compose.onAllNodes(action).fetchSemanticsNodes().size != 1) false
+            else {
+                compose.onNode(action).performScrollTo()
+                compose.waitForIdle()
+                try {
+                    compose.onNode(action).assertIsDisplayed().assertIsEnabled()
+                    true
+                } catch (_: AssertionError) {
+                    false
+                }
+            }
         }
-        compose.onNode(action).performScrollTo()
-        compose.waitForIdle()
         compose.onNode(action).assertIsDisplayed().assertIsEnabled().performClick()
     }
 
