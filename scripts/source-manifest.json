@@ -43,6 +43,7 @@
   ".github/workflows/messenger-alpha57-release.yml",
   ".github/workflows/messenger-alpha58-package.yml",
   ".github/workflows/messenger-alpha58-release.yml",
+  ".github/workflows/messenger-alpha59-conference-checkpoints.yml",
   ".github/workflows/messenger-alpha59-package.yml",
   ".github/workflows/messenger-android.yml",
   ".github/workflows/messenger-app-to-app.yml",
