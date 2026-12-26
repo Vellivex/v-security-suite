@@ -194,9 +194,18 @@ final class CallMediaPeerTests: XCTestCase {
       const fixtureReady = () => navigator===owner && navigator.mediaDevices===devices &&
         devices.getUserMedia===sample;
       window.vxLocalOnly = () => fixtureReady() && !peer;
+      // Do not queue a stats request ahead of exchanging an offer or answer.
+      // The same fixture runs in Chromium and WebKit. A pending or replaced
+      // transport provides no evidence of received media on either endpoint.
+      const measurable = pc => pc && pc.signalingState==='stable' &&
+        (pc.iceConnectionState==='connected' || pc.iceConnectionState==='completed');
+      const waiting = () => ({audio:false,frames:0,capturedVideo:tracks.some(t=>t.kind==='video')});
       window.vxSample = async () => {
-        if (!peer) return {audio:false,frames:0,capturedVideo:tracks.some(t=>t.kind==='video')};
-        const stats = [...(await peer.getStats()).values()].filter(row =>
+        const current = peer;
+        if (!measurable(current)) return waiting();
+        const report = await current.getStats();
+        if (current!==peer || !measurable(current)) return waiting();
+        const stats = [...report.values()].filter(row =>
           row.type==='inbound-rtp' && row.bytesReceived>0 && row.packetsReceived>2);
         const audio = stats.find(x => (x.kind||x.mediaType)==='audio');
         const video = stats.find(x => (x.kind||x.mediaType)==='video');
@@ -408,7 +417,14 @@ final class CallMediaPeerTests: XCTestCase {
             let outgoing = try pending.map { try cipher.seal($0) }
             pending.removeAll()
             stage("exchange with counterpart")
-            let result = try await peer.request(["op":"exchange","signals":outgoing])
+            let result: [String:Any]
+            do {
+                result = try await peer.request(["op":"exchange","signals":outgoing])
+            } catch {
+                // Report only the fixed capability flags, never messages or signaling data.
+                stage("exchange with counterpart " + (await progress(browser)))
+                throw error
+            }
             guard let incoming = result["signals"] as? [String] else { throw CallFailure.signal }
             for encrypted in incoming {
                 sequence += 1

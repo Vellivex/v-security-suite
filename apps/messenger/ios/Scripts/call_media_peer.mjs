@@ -81,7 +81,10 @@ async function peer(socket) {
         body:assets.get(url.pathname)});
     });
     const page = await context.newPage();
-    let started=false, count=0;
+    let started=false, count=0, lastSignal='none', startedAt=0;
+    const mark=(direction,type)=>{
+      if (['accept','offer','answer'].includes(type)) lastSignal=direction+'-'+type;
+    };
     await page.addInitScript(() => {
       window.sample = {signals:[],status:'waiting',failed:false};
       window.MessengerCall = {
@@ -111,6 +114,7 @@ async function peer(socket) {
         assert.ok(Array.isArray(keys) && keys.length===2 &&
           keys.every(k=>typeof k==='string' && /^[\w-]{43}$/.test(k)));
         started=true;
+        startedAt=performance.now();
         await page.evaluate(({caller,video,keys})=> {
           window.callStart(caller,video,false,null,false,video,false,false,false,keys,'Original',false);
         },{caller:message.caller,video:message.video,keys});
@@ -121,6 +125,7 @@ async function peer(socket) {
           assert.ok(typeof text==='string' && text.length<=70_000);
           const event = JSON.parse(text);
           assert.ok(['offer','answer','accept'].includes(event.type));
+          mark('in',event.type);
           return event;
         });
         const state = await page.evaluate(async events=>{
@@ -134,11 +139,15 @@ async function peer(socket) {
           // the browser misbehaves. Never forward a page error or a signal.
           const reasons=['media','negotiation','network','protection','voice','route','background','preview','camera'];
           const reason=reasons.find(item=>item===state.reason) || 'other';
-          console.error('Synthetic counterpart stopped at '+reason);
+          // Closed labels only. Never print raw signals, codec output or device data.
+          const elapsed=performance.now()-startedAt;
+          const bucket=elapsed<5000?'under-5':elapsed<35000?'5-to-35':'35-plus';
+          console.error('Synthetic counterpart stopped at '+reason+' last='+lastSignal+' elapsed='+bucket);
           socket.write('{"ok":false}\n');
           break;
         }
         delete state.reason;
+        for (const text of state.signals) mark('out',JSON.parse(text).type);
         state.signals=await android.seal(state.signals);
         socket.write(JSON.stringify(state)+'\n');
       } else if (started && message.op==='finish') {
@@ -337,7 +346,37 @@ async function checkWorkerDeadlines(document) {
   console.log('PASS nine bounded worker and acknowledgement checks');
 }
 
+// Unit-test the shared sampler without producing any media evidence. A
+// stats request always throws here. Live media still has to pass separately.
+async function checkSampleReadiness() {
+  const {runInNewContext}=await import('node:vm');
+  const sentinel=new Error('stats requested');
+  const page={navigator:{mediaDevices:{}},Worker:class {},RTCPeerConnection:class {
+    addEventListener() {}
+    async getStats() { throw sentinel; }
+  }};
+  page.window=page;
+  assert.equal(runInNewContext(generator,page),true);
+  const peer=new page.RTCPeerConnection({iceServers:[],iceTransportPolicy:'all'});
+  for (const state of ['new','have-local-offer','have-remote-offer','stable','closed']) {
+    for (const ice of ['new','checking','connected','completed','disconnected','failed','closed']) {
+      peer.signalingState=state;
+      peer.iceConnectionState=ice;
+      if (state==='stable' && ['connected','completed'].includes(ice)) {
+        await assert.rejects(page.vxSample(),error=>error===sentinel);
+      } else {
+        const waiting=await page.vxSample();
+        assert.equal(waiting.audio,false);
+        assert.equal(waiting.frames,0);
+        assert.equal(waiting.packets,undefined);
+      }
+    }
+  }
+  console.log('PASS synthetic signalling and ICE readiness checks');
+}
+
 async function checkMedia() {
+  await checkSampleReadiness();
   const document = await render();
   await checkWorkerDeadlines(document);
   const mobile = await launch();
