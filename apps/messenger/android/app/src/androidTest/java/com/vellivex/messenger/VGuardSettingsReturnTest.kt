@@ -70,19 +70,41 @@ class VGuardSettingsReturnTest {
             if (trip != null && (!locked || trip.visibleBeforeUnlock())) review.Render(trip,active,locked)
             else Text(if (locked) "Regular PIN gate" else "Starting test")
         } }
-        fun backFromSettings(label: String) {
+        fun backFromSettings(label: String, action: String) {
             assertTrue("Settings did not open", left.await(15,TimeUnit.SECONDS))
-            val end = android.os.SystemClock.elapsedRealtime() + 15000L
+            // When no accessibility root is available, check the foreground window
+            // directly on this fresh emulator as a second signal. Never log window contents.
+            val target = requireNotNull(vGuardSystemSetting(screen.targetContext,action)?.component).packageName
+            assertNotEquals(screen.targetContext.packageName,target)
+            assertTrue(target.contains("settings"))
+            fun settingsHasFocus(): Boolean {
+                val window = ui.executeShellCommand("dumpsys window windows")
+                return android.os.ParcelFileDescriptor.AutoCloseInputStream(window).bufferedReader().useLines { lines ->
+                    lines.any { it.contains("mCurrentFocus=Window{") && it.contains(" " + target + "/") }
+                }
+            }
+            val end = android.os.SystemClock.elapsedRealtime() + 45000L
             var shown = false
+            var lastRoot = "none"
+            var checks = 0
             while (android.os.SystemClock.elapsedRealtime() < end) {
+                assertEquals("Early return from system Settings",1L,returned.count)
                 val name = ui.rootInActiveWindow?.packageName?.toString()
-                if (name != null && name != screen.targetContext.packageName && name.contains("settings")) {
+                lastRoot = when (name) {
+                    null -> "none"
+                    screen.targetContext.packageName -> "test"
+                    "android" -> "system"
+                    "com.android.systemui" -> "systemui"
+                    "com.android.launcher3" -> "home"
+                    else -> "other"
+                }
+                if (name == target || (checks++ % 5 == 0 && settingsHasFocus())) {
                     shown = true
                     break
                 }
-                android.os.SystemClock.sleep(100)
+                android.os.SystemClock.sleep(180)
             }
-            assertTrue("System Settings never became visible", shown)
+            assertTrue("No focused system Settings page. Root=" + lastRoot + ", resumed=" + (returned.count == 0L),shown)
             ui.waitForIdle(300L, 6000L)
             assertTrue(ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
             assertTrue("Settings did not return to the test activity", returned.await(20, TimeUnit.SECONDS))
@@ -93,13 +115,13 @@ class VGuardSettingsReturnTest {
             compose.onNodeWithText("hidden test").assertDoesNotExist()
         }
         compose.runOnIdle { assertTrue(review.start("owner",start)) }
-        backFromSettings("1 of 2 opened")
+        backFromSettings("1 of 2 opened",pages.first())
         compose.runOnIdle {
             left = CountDownLatch(1)
             returned = CountDownLatch(1)
         }
         compose.onNodeWithText("Open Wi-Fi").performScrollTo().performClick()
-        backFromSettings("2 of 2 opened")
+        backFromSettings("2 of 2 opened",pages.last())
         compose.onNodeWithText("Unlock & return to VGuard").performScrollTo().performClick()
         compose.onNodeWithText("Regular PIN gate").assertExists()
         compose.runOnIdle {
