@@ -2,18 +2,18 @@ name: Messenger security, interoperability and repeatable Android builds
 on:
   push:
     branches:
-    - test/messenger-iphone-alpha1-r-security-six-60-r1
+    - test/messenger-iphone-alpha1-r-security-six-60-r3
 permissions:
   actions: read
   contents: read
 env:
-  BASE: 45662e64fb929cc1cc693ac9a0326279a9a214cf
+  BASE: 22e0eabcbb6041a1eaa426295f88496e6167db33
   SDK_SOURCE: f38c4509d550a471c583cf5a7fbc38f1023b17b6
   CHECK_SHA: ${{ github.sha }}
 jobs:
   reproducibility-inputs:
     name: Prepare source history and public offline verification tools
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     permissions: {}
     timeout-minutes: 15
@@ -61,7 +61,7 @@ jobs:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
       alpha: ${{ steps.alphabuild.outputs.sha }}
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -73,7 +73,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -117,6 +117,24 @@ jobs:
         test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
         test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
         (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+        # Fetch only the reviewed TLS support revision, independently of the raw content CDN.
+        revision=1aa691352a5e0c215210dfc9a3c2f2078639dc91
+        tls="$RUNNER_TEMP/pinned-tls"
+        git init --bare --quiet "$tls"
+        for delay in 0 8 20; do
+          sleep "$delay"
+          if git -C "$tls" -c fetch.fsckObjects=true fetch --quiet --depth=1 --no-tags https://github.com/rustls/rustls-platform-verifier.git "$revision"; then break; fi
+        done
+        test "$(git -C "$tls" rev-parse FETCH_HEAD)" = "$revision"
+        folder=org/rustls/rustls-platform-verifier/0.2.0
+        prefix="$folder/rustls-platform-verifier-0.2.0"
+        mkdir -p "$RUNNER_TEMP/rustls-maven/$folder"
+        for ext in pom aar module; do
+          item="$revision:android-release-support/maven/$prefix.$ext"
+          if [[ "$ext" == module ]] && ! git -C "$tls" cat-file -e "$item" 2>/dev/null; then continue; fi
+          git -C "$tls" cat-file blob "$item" > "$RUNNER_TEMP/rustls-maven/$prefix.$ext"
+        done
+        echo "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b  $RUNNER_TEMP/rustls-maven/$prefix.aar" | sha256sum -c -
         mkdir -p "$HOME/.gradle/init.d"
         cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
         beforeSettings { settings ->
@@ -128,6 +146,9 @@ jobs:
         settingsEvaluated { settings ->
             [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
                 repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                    if (repo.url.toString().replaceAll('/+$','') == 'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/1aa691352a5e0c215210dfc9a3c2f2078639dc91/android-release-support/maven') {
+                        repo.url = new File(System.getenv('RUNNER_TEMP'), 'rustls-maven').toURI()
+                    }
                     if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
                         repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
                     }
@@ -258,7 +279,7 @@ jobs:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
       alpha: ${{ steps.alphabuild.outputs.sha }}
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -270,7 +291,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -314,6 +335,24 @@ jobs:
         test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
         test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
         (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+        # Fetch only the reviewed TLS support revision, independently of the raw content CDN.
+        revision=1aa691352a5e0c215210dfc9a3c2f2078639dc91
+        tls="$RUNNER_TEMP/pinned-tls"
+        git init --bare --quiet "$tls"
+        for delay in 0 8 20; do
+          sleep "$delay"
+          if git -C "$tls" -c fetch.fsckObjects=true fetch --quiet --depth=1 --no-tags https://github.com/rustls/rustls-platform-verifier.git "$revision"; then break; fi
+        done
+        test "$(git -C "$tls" rev-parse FETCH_HEAD)" = "$revision"
+        folder=org/rustls/rustls-platform-verifier/0.2.0
+        prefix="$folder/rustls-platform-verifier-0.2.0"
+        mkdir -p "$RUNNER_TEMP/rustls-maven/$folder"
+        for ext in pom aar module; do
+          item="$revision:android-release-support/maven/$prefix.$ext"
+          if [[ "$ext" == module ]] && ! git -C "$tls" cat-file -e "$item" 2>/dev/null; then continue; fi
+          git -C "$tls" cat-file blob "$item" > "$RUNNER_TEMP/rustls-maven/$prefix.$ext"
+        done
+        echo "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b  $RUNNER_TEMP/rustls-maven/$prefix.aar" | sha256sum -c -
         mkdir -p "$HOME/.gradle/init.d"
         cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
         beforeSettings { settings ->
@@ -325,6 +364,9 @@ jobs:
         settingsEvaluated { settings ->
             [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
                 repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                    if (repo.url.toString().replaceAll('/+$','') == 'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/1aa691352a5e0c215210dfc9a3c2f2078639dc91/android-release-support/maven') {
+                        repo.url = new File(System.getenv('RUNNER_TEMP'), 'rustls-maven').toURI()
+                    }
                     if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
                         repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
                     }
@@ -506,7 +548,7 @@ jobs:
         "${verify[@]}" --cert-sha "$cert"
         if "${verify[@]}" --cert-sha "$(printf '%064d' 0)" >/dev/null 2>&1; then exit 1; fi
   media:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     name: Two independent call clients and interrupted Wi-Fi negotiation
@@ -519,7 +561,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -551,7 +593,7 @@ jobs:
         node scripts/test-messenger-call-webrtc.mjs
         node apps/messenger/scripts/test-video-preview.mjs
   capacity:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     name: Encrypted chat and conference capacity
@@ -564,7 +606,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -626,7 +668,7 @@ jobs:
         OPENBLAS_NUM_THREADS=1 timeout 165s "$1" apps/messenger/pilots/conference/test_media.py
         ISOLATED
   group-authority:
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 23
     steps:
@@ -638,7 +680,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -813,7 +855,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -857,6 +899,24 @@ jobs:
         test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
         test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
         (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+        # Fetch only the reviewed TLS support revision, independently of the raw content CDN.
+        revision=1aa691352a5e0c215210dfc9a3c2f2078639dc91
+        tls="$RUNNER_TEMP/pinned-tls"
+        git init --bare --quiet "$tls"
+        for delay in 0 8 20; do
+          sleep "$delay"
+          if git -C "$tls" -c fetch.fsckObjects=true fetch --quiet --depth=1 --no-tags https://github.com/rustls/rustls-platform-verifier.git "$revision"; then break; fi
+        done
+        test "$(git -C "$tls" rev-parse FETCH_HEAD)" = "$revision"
+        folder=org/rustls/rustls-platform-verifier/0.2.0
+        prefix="$folder/rustls-platform-verifier-0.2.0"
+        mkdir -p "$RUNNER_TEMP/rustls-maven/$folder"
+        for ext in pom aar module; do
+          item="$revision:android-release-support/maven/$prefix.$ext"
+          if [[ "$ext" == module ]] && ! git -C "$tls" cat-file -e "$item" 2>/dev/null; then continue; fi
+          git -C "$tls" cat-file blob "$item" > "$RUNNER_TEMP/rustls-maven/$prefix.$ext"
+        done
+        echo "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b  $RUNNER_TEMP/rustls-maven/$prefix.aar" | sha256sum -c -
         mkdir -p "$HOME/.gradle/init.d"
         cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
         beforeSettings { settings ->
@@ -868,6 +928,9 @@ jobs:
         settingsEvaluated { settings ->
             [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
                 repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                    if (repo.url.toString().replaceAll('/+$','') == 'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/1aa691352a5e0c215210dfc9a3c2f2078639dc91/android-release-support/maven') {
+                        repo.url = new File(System.getenv('RUNNER_TEMP'), 'rustls-maven').toURI()
+                    }
                     if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
                         repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
                     }
@@ -1019,7 +1082,7 @@ jobs:
         for report in "${reports[@]}"; do
           grep -Eq '^OK \([1-9][0-9]* tests?\)$' "$RUNNER_TEMP/messenger-evidence/$report.log"
         done
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
 
   compare:
     name: Verify alpha and production reproducibility
@@ -1044,7 +1107,7 @@ jobs:
 
   vguard-api:
     name: Android API ${{ matrix.api }} / VGuard and contact checks
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -1061,7 +1124,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -1105,6 +1168,24 @@ jobs:
         test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
         test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
         (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+        # Fetch only the reviewed TLS support revision, independently of the raw content CDN.
+        revision=1aa691352a5e0c215210dfc9a3c2f2078639dc91
+        tls="$RUNNER_TEMP/pinned-tls"
+        git init --bare --quiet "$tls"
+        for delay in 0 8 20; do
+          sleep "$delay"
+          if git -C "$tls" -c fetch.fsckObjects=true fetch --quiet --depth=1 --no-tags https://github.com/rustls/rustls-platform-verifier.git "$revision"; then break; fi
+        done
+        test "$(git -C "$tls" rev-parse FETCH_HEAD)" = "$revision"
+        folder=org/rustls/rustls-platform-verifier/0.2.0
+        prefix="$folder/rustls-platform-verifier-0.2.0"
+        mkdir -p "$RUNNER_TEMP/rustls-maven/$folder"
+        for ext in pom aar module; do
+          item="$revision:android-release-support/maven/$prefix.$ext"
+          if [[ "$ext" == module ]] && ! git -C "$tls" cat-file -e "$item" 2>/dev/null; then continue; fi
+          git -C "$tls" cat-file blob "$item" > "$RUNNER_TEMP/rustls-maven/$prefix.$ext"
+        done
+        echo "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b  $RUNNER_TEMP/rustls-maven/$prefix.aar" | sha256sum -c -
         mkdir -p "$HOME/.gradle/init.d"
         cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
         beforeSettings { settings ->
@@ -1116,6 +1197,9 @@ jobs:
         settingsEvaluated { settings ->
             [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
                 repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                    if (repo.url.toString().replaceAll('/+$','') == 'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/1aa691352a5e0c215210dfc9a3c2f2078639dc91/android-release-support/maven') {
+                        repo.url = new File(System.getenv('RUNNER_TEMP'), 'rustls-maven').toURI()
+                    }
                     if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
                         repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
                     }
@@ -1240,6 +1324,44 @@ jobs:
         if [[ ! -s "$tests" ]]; then tests="$outputs/androidTest/debug/app-debug-androidTest.apk"; fi
         "${adb[@]}" install -t "$outputs/debug/app-x86_64-debug.apk"
         "${adb[@]}" install -t "$tests"
+        # The API 26 AOSP image can show a crash of its web-link verification service
+        # during adb install. Record it and close its error dialog only before testing.
+        # Do not disable verification, alter app links or interact with any other dialog.
+        if [[ "$API" == 26 ]]; then
+          sleep 8
+          current_window() {
+            "${adb[@]}" shell dumpsys window | tr -d '\r' | awk '/mCurrentFocus=/ && !found {print; found=1} END {exit !found}'
+          }
+          focus=$(current_window)
+          if [[ "$focus" == *" Application Error: com.android.statementservice}" ]]; then
+            echo "::warning::Android 8 system web-link verification service crashed at installation. Link verification is untested on this image."
+            "${adb[@]}" logcat -b crash -d > "$RUNNER_TEMP/boot-crash.txt"
+            grep -Fq 'com.android.statementservice.IntentFilterVerificationReceiver' "$RUNNER_TEMP/boot-crash.txt"
+            if grep -Fq 'Process: com.vellivex.messenger' "$RUNNER_TEMP/boot-crash.txt"; then exit 1; fi
+            "${adb[@]}" shell uiautomator dump /sdcard/guard-dialog.xml
+            "${adb[@]}" exec-out cat /sdcard/guard-dialog.xml > "$RUNNER_TEMP/guard-dialog.xml"
+            "${adb[@]}" shell rm /sdcard/guard-dialog.xml
+            point=$(python3 - "$RUNNER_TEMP/guard-dialog.xml" <<'PY'
+        import sys,re
+        import xml.etree.ElementTree as XML
+        rows=[node for node in XML.parse(sys.argv[1]).iter('node') if node.get('package')=='android' and node.get('resource-id')=='android:id/aerr_close' and node.get('enabled')=='true']
+        assert len(rows)==1
+        limits=list(map(int,re.findall('[0-9]+',rows[0].get('bounds'))))
+        x,y,u,v=limits
+        assert 0<=x<u<=720 and 0<=y<v<=1280
+        print((x+u)//2,(y+v)//2)
+        PY
+            )
+            read -r x y <<< "$point"
+            test "$(current_window)" = "$focus"
+            "${adb[@]}" shell input tap "$x" "$y"
+            sleep 3
+            echo "Closed the Android link-service error dialog before launching the test app."
+          fi
+          focus=$(current_window)
+          [[ "$focus" != *"Application Error:"* && "$focus" != *"Application Not Responding:"* ]]
+          echo "No app error dialog is open. Starting the full Android 8 suite."
+        fi
         runner=com.vellivex.messenger.alpha.test/androidx.test.runner.AndroidJUnitRunner
         run_checked_class() {
           local selector=$1 count=$2 report="$RUNNER_TEMP/${1}.log"
@@ -1253,6 +1375,7 @@ jobs:
              grep -Eq '^INSTRUMENTATION_STATUS_CODE: -[0-9]+$' "$report"; then
             grep -E '^(INSTRUMENTATION_(STATUS_)?CODE: -?[0-9]+|OK \([0-9]+ tests?\)|FAILURES!!!)$' "$report" || true
             grep -Eo '([A-Za-z]+Test\.kt:[0-9]+)' "$report" | head -8 || true
+            grep -Eo 'No focused system Settings page[.] Root=(none|test|system|systemui|home|other), resumed=(true|false)|Early return from system Settings' "$report" | head -1 || true
             return 1
           fi
           echo "API $API passed $count tests in $selector" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -1260,7 +1383,14 @@ jobs:
         run_checked_class VGuardMaximumFixtureTest 1 -e maximumFixture isolated
         run_checked_class VGuardScreenTest 15
         run_checked_class VGuardSettingsStepsUiTest 5
-        run_checked_class VGuardSettingsReturnTest 1 -e maximumFixture isolated
+        if [[ "$API" == 26 ]]; then
+          bash "$GITHUB_WORKSPACE/scripts/test-vguard-settings-api26.sh" &
+          settings_observer=$!
+          run_checked_class VGuardSettingsReturnTest 1 -e maximumFixture isolated -e settingsObserver host
+          wait "$settings_observer"
+        else
+          run_checked_class VGuardSettingsReturnTest 1 -e maximumFixture isolated
+        fi
         run_checked_class VGuardIntegrityDeviceTest 1
         run_checked_class VGuardFeedDeviceTest 3
         run_checked_class VGuardDomainUiTest 2
@@ -1276,7 +1406,7 @@ jobs:
     outputs:
       candidate: ${{ steps.reproduce.outputs.sha }}
     name: Separate installation, signer and upgrade policy on Android 15
-    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r1'
+    if: github.event.repository.private == false && github.repository == 'Vellivex/v-security-suite' && github.ref == 'refs/heads/test/messenger-iphone-alpha1-r-security-six-60-r3'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -1288,7 +1418,7 @@ jobs:
         git fetch --quiet --depth=2 https://github.com/Vellivex/v-security-suite.git "$CHECK_SHA"
         git checkout --quiet --detach FETCH_HEAD
         test "$(git rev-list --parents -n 1 HEAD)" = "$CHECK_SHA $BASE"
-        test "$(git rev-parse "$BASE^{tree}")" = c3ed347b8eaa386e574eb88640a52647b7dd40bd
+        test "$(git rev-parse "$BASE^{tree}")" = f88ea4f5d04f7717b3edc7703f96f17408e20846
         for commit in "$CHECK_SHA" "$BASE"; do
           test "$(git show -s --format='%an|%ae|%cn|%ce' "$commit")" = 'Vellivex|v@vellivex.com|Vellivex|v@vellivex.com'
         done
@@ -1332,6 +1462,24 @@ jobs:
         test "$(git rev-parse HEAD:apps/messenger/sdk)" = "5d9b3bb3217c5339a2c88ec8f0dd15fef29528bd"
         test "$(cat "$bundle/source-commit.txt")" = "$SDK_SOURCE"
         (cd "$bundle" && grep -Fx '695ec434368b942d63b9e366cf2463abb2a16f36446324394b24e0b4c79df6f1  vellivex-matrix-sdk.aar' vellivex-matrix-sdk.aar.sha256 && sha256sum -c --strict vellivex-matrix-sdk.aar.sha256)
+        # Fetch only the reviewed TLS support revision, independently of the raw content CDN.
+        revision=1aa691352a5e0c215210dfc9a3c2f2078639dc91
+        tls="$RUNNER_TEMP/pinned-tls"
+        git init --bare --quiet "$tls"
+        for delay in 0 8 20; do
+          sleep "$delay"
+          if git -C "$tls" -c fetch.fsckObjects=true fetch --quiet --depth=1 --no-tags https://github.com/rustls/rustls-platform-verifier.git "$revision"; then break; fi
+        done
+        test "$(git -C "$tls" rev-parse FETCH_HEAD)" = "$revision"
+        folder=org/rustls/rustls-platform-verifier/0.2.0
+        prefix="$folder/rustls-platform-verifier-0.2.0"
+        mkdir -p "$RUNNER_TEMP/rustls-maven/$folder"
+        for ext in pom aar module; do
+          item="$revision:android-release-support/maven/$prefix.$ext"
+          if [[ "$ext" == module ]] && ! git -C "$tls" cat-file -e "$item" 2>/dev/null; then continue; fi
+          git -C "$tls" cat-file blob "$item" > "$RUNNER_TEMP/rustls-maven/$prefix.$ext"
+        done
+        echo "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b  $RUNNER_TEMP/rustls-maven/$prefix.aar" | sha256sum -c -
         mkdir -p "$HOME/.gradle/init.d"
         cat > "$HOME/.gradle/init.d/maven-central-mirror.gradle" <<'GROOVY'
         beforeSettings { settings ->
@@ -1343,6 +1491,9 @@ jobs:
         settingsEvaluated { settings ->
             [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
                 repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+                    if (repo.url.toString().replaceAll('/+$','') == 'https://raw.githubusercontent.com/rustls/rustls-platform-verifier/1aa691352a5e0c215210dfc9a3c2f2078639dc91/android-release-support/maven') {
+                        repo.url = new File(System.getenv('RUNNER_TEMP'), 'rustls-maven').toURI()
+                    }
                     if (repo.url.host in ['repo.maven.apache.org', 'repo1.maven.org'] && repo.url.path.replaceAll('/+$', '') == '/maven2') {
                         repo.url = java.net.URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
                     }
