@@ -18,7 +18,7 @@ struct VGuardMaximumControls: View {
             Label(model.maximumStatus.explanation, systemImage: model.maximumReady ? "shield.checkered" : "shield")
                 .font(.headline)
             if !model.maximumRequested {
-                Text("Compare contact codes before turning this on. Only existing, verified one-to-one chats and relay calls are available. Group chats, invitations, files, retries, contact links, copying your ID and Start fresh are held on this iPhone. Optional list downloads switch off.")
+                Text("Compare contact codes before turning this on. Use local private notes, existing verified one-to-one chats and relay calls. Group chats, invitations, files, retries, contact links, copying your ID and Start fresh are held on this iPhone. Optional list downloads switch off.")
                 Text("A proxy or an unavailable network check pauses chats. Changing network type closes the conversation and clears its draft. Your normal PIN is required to turn this mode off.")
             } else {
                 Text("Reopen a verified chat after the connection changes. Calls need a working relay. Group chats, new contacts, attachments, retries and Start fresh are unavailable.")

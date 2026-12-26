@@ -27,7 +27,8 @@ enum VGuardPhone {
         VGuardReport.start(scope: scope(model, protection)) {
             VGuardDevice(system: UIDevice.current.systemVersion, authentication: authentication(),
                          pin: protection.isEnabled, microphone: permission(.audio), camera: permission(.video),
-                         photos: photoAccess(), history: history(model), hardware: hardware())
+                         photos: photoAccess(.readWrite), history: history(model), hardware: hardware(),
+                         photoExport: photoAccess(.addOnly))
         }
     }
 
@@ -76,8 +77,8 @@ enum VGuardPhone {
         }
     }
 
-    private static func photoAccess() -> VGuardPermission {
-        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+    private static func photoAccess(_ level: PHAccessLevel) -> VGuardPermission {
+        switch PHPhotoLibrary.authorizationStatus(for: level) {
         case .authorized: return .allowed
         case .limited: return .selected
         case .notDetermined: return .unrequested
@@ -209,7 +210,8 @@ enum VGuardPhone {
             case .resample:
                 if !routeOnly {
                     let values = VGuardAccess(microphone: permission(.audio), camera: permission(.video),
-                                              photos: photoAccess(), history: history(model))
+                                              photos: photoAccess(.readWrite), history: history(model),
+                                              photoExport: photoAccess(.addOnly))
                     guard receive(.access(values)) else { return }
                     notices()
                 }

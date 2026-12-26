@@ -105,7 +105,7 @@ extension View {
                         Inbox(model:model,matrix:matrix,protection:protection)
                             .tag(0).tabItem { Label("Chats",systemImage:"bubble.left.and.bubble.right") }
                         if !model.maximumRequested {
-                            DayScreen(model:model)
+                            DayScreen(model:model, inbox: { tab = 0 })
                                 .tag(1).tabItem { Label("My day",systemImage:"checklist") }
                         }
                         HardenedScreen(model:model,protection:protection)

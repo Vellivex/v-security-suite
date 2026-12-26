@@ -16,6 +16,8 @@ import SwiftUI
     @State private var removing: VxScheduledText?
     @State private var text = ""
     @State private var when = Date.now.addingTimeInterval(3600)
+    @State private var otherScreens = false
+    @AppStorage(ProtectionReadPreference.key) private var concealed = false
     @State private var working = false
     @State private var note: String?
     @State private var loaded = false
@@ -67,7 +69,8 @@ import SwiftUI
         working = true
         defer { working = false }
         do {
-            try await model.saveSchedule(text,when:chosen,room:room,reviewed:reviewed,replacing:editing,panel:panel)
+            try await model.saveSchedule(text,when:chosen,room:room,reviewed:reviewed,replacing:editing,
+                                         otherScreens:otherScreens,panel:panel)
             guard visible else { return }
             saved(editing == nil ? initial : nil)
         } catch {
@@ -88,6 +91,7 @@ import SwiftUI
     private func restoreComposer() {
         text = initial
         editing = nil
+        otherScreens = false
         when = Date.now.addingTimeInterval(3600)
     }
 
@@ -107,6 +111,10 @@ import SwiftUI
                 ProtectedTextComposer(text:$text,protection:protection,hardened:model.hardened,prompt:"Text message")
                 DatePicker("Send after",selection:$when,displayedComponents:[.date,.hourAndMinute])
                 Text(TimeZone.current.identifier).font(.caption).foregroundStyle(.secondary)
+                Toggle("Send from other Messenger screens",isOn:$otherScreens)
+                    .accessibilityIdentifier("schedule-other-screens")
+                Text(otherScreens ? "Keep Messenger open and unlocked. You can leave this chat." :
+                     "Keep this verified chat open and unlocked.").font(.footnote).foregroundStyle(.secondary)
                 if chosen == nil {
                     Text("This time occurs twice or is unavailable. Choose another time.").foregroundStyle(.orange)
                 } else if (chosen ?? 0) <= model.clock {
@@ -117,7 +125,8 @@ import SwiftUI
                 }
                 Button(editing == nil ? "Schedule text" : "Save changes") { Task { await submit() } }
                     .disabled(!canEdit || working || model.delivering || (chosen ?? 0) <= model.clock ||
-                              !VxScheduledText.valid(text) || (editing?.when == chosen && editing?.body == text))
+                              !VxScheduledText.valid(text) || (editing?.when == chosen && editing?.body == text &&
+                              (editing?.otherScreens == true) == otherScreens))
                     .accessibilityIdentifier("confirm-schedule")
                 if editing != nil {
                     Button("Stop editing") { restoreComposer() }
@@ -140,17 +149,18 @@ import SwiftUI
                 .font(.headline.monospacedDigit())
             switch item.status {
             case .pending:
-                if item.when <= model.clock {
-                    Text("Waiting for the verified chat.").font(.footnote).foregroundStyle(.secondary)
-                }
+                Text(item.otherScreens == true ? "While Messenger is open and unlocked" : "Only with this chat open")
+                    .font(.footnote).foregroundStyle(.secondary)
                 if current, let body = item.body {
                     ProtectedMessageText(text:body, maximum:model.maximumRequested).lineLimit(3)
                     Button("Edit text or time") {
                         editing = item
+                        otherScreens = item.otherScreens == true
                         text = body
                         when = Date(timeIntervalSince1970:Double(max(item.when,vxNow()+60_000))/1000)
                         reader.scrollTo("new-schedule",anchor:.top)
-                    }.buttonStyle(.borderless)
+                    }.buttonStyle(.borderless).disabled(concealed)
+                    if concealed { Text("Turn off Hold to read to edit a saved text.").font(.caption) }
                 } else {
                     Text("Open the verified chat to review or edit this text.").font(.footnote)
                 }
@@ -170,7 +180,7 @@ import SwiftUI
             List {
                 if visible {
                     Section {
-                        Text("This iPhone sends only while it’s unlocked, online and the verified chat is open. Sending pauses while you review this list.")
+                        Text("Keep Messenger open, unlocked and online. Sending pauses during calls, while reviewing this list and in Maximum Protection.")
                         Text("A contact or timer change stops delivery. Drafts expire 24 hours after their scheduled time.")
                     }.font(.footnote).foregroundStyle(.secondary).id("new-schedule")
                     if working { ProgressView("Checking…") }
@@ -190,6 +200,7 @@ import SwiftUI
         .task { restoreComposer(); await refresh() }
         .onDisappear { close() }
         .onChange(of:visible) { _,active in if !active { close(); dismiss() } }
+        .onChange(of:concealed) { _,enabled in if enabled && editing != nil { restoreComposer() } }
         .onChange(of:model.clock) { _,now in
             if !working, rows.contains(where:{ $0.action(now:now,matching:$0.target) == .hold }) {
                 if let editing, editing.action(now:now,matching:editing.target) == .hold { restoreComposer() }

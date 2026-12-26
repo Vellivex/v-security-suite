@@ -39,6 +39,9 @@ struct VxScheduledText: Codable, Equatable, Identifiable, CustomStringConvertibl
     let created, when: Int64
     let target: VxScheduleTarget
     fileprivate(set) var body: String?
+    // Absent in older schedules. A saved open-chat restriction must survive
+    // an upgrade, a restart and any future edit of the scheduled time.
+    fileprivate(set) var otherScreens: Bool?
     fileprivate(set) var status: Status = .pending
     var description: String { "Scheduled text" }
     static let maximumAge: Int64 = 86_400_000
@@ -138,12 +141,14 @@ struct VxTextSchedule: Codable, Equatable, CustomStringConvertible {
     }
 
     @discardableResult mutating func save(text: String, when: Int64, matching target: VxScheduleTarget,
-                                          replacing old: VxScheduledText? = nil, now: Int64) throws -> VxScheduledText {
+                                          replacing old: VxScheduledText? = nil, otherScreens: Bool = false,
+                                          now: Int64) throws -> VxScheduledText {
         guard when > now, now > 0 else { throw VxFailure.expired }
-        let item = VxScheduledText(id:UUID(),created:now,when:when,target:target,body:text)
+        let item = VxScheduledText(id:UUID(),created:now,when:when,target:target,body:text,
+                                    otherScreens:otherScreens ? true : nil)
         try item.validate(session:session,owner:owner)
         guard !items.contains(where:{ $0.id == item.id ||
-            ($0.target.pair.room == target.pair.room && $0.when == when && $0.body == text) })
+            ($0.id != old?.id && $0.target.pair.room == target.pair.room && $0.when == when && $0.body == text) })
         else { throw VxFailure.changed }
         if let old {
             let position = try index(old)
@@ -157,6 +162,23 @@ struct VxTextSchedule: Codable, Equatable, CustomStringConvertible {
         }
         items.sort { $0.when < $1.when }
         return item
+    }
+
+    // Choose the earliest eligible draft in a room. A delayed or busy room
+    // cannot consume every tick or reorder two drafts for the same person.
+    func next(selected: String?, now: Int64, after: String? = nil) -> VxScheduledText? {
+        var seen = Set<String>()
+        var eligible = [VxScheduledText]()
+        for item in items where item.status == .pending {
+            let room = item.target.pair.room
+            guard seen.insert(room).inserted, room == selected || item.otherScreens == true else { continue }
+            eligible.append(item)
+        }
+        if let after, let prior = eligible.firstIndex(where:{ $0.target.pair.room == after }),
+           eligible.indices.contains(prior+1), eligible[prior+1].when <= now {
+            return eligible[prior+1]
+        }
+        return eligible.first
     }
 
     mutating func cancel(_ expected: VxScheduledText) throws {

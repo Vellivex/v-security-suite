@@ -10,12 +10,62 @@ import AVFoundation
     @State private var schedules = false
     @State private var search = ""
     @State private var invite: VxMatrixRoom?
+    @State private var marks: VxInboxMarks?
+    @State private var filter = VxInboxMarks.Filter.chats
+    @State private var unreadable = false
 
     private var visible: [VxMatrixRoom] {
-        matrix.rooms.filter { item in
-            (!model.maximumRequested || (item.trusted && !item.invited)) &&
-            !model.blocked.contains(item.peer) && (search.isEmpty || item.title.localizedCaseInsensitiveContains(search) ||
-                                                   item.peer.localizedCaseInsensitiveContains(search))
+        guard let marks, marks.session == model.inboxSession else { return [] }
+        return marks.visible(matrix.rooms,filter:filter,blocked:model.blocked,maximum:model.maximumRequested,query:search)
+    }
+    private func loadMarks() {
+        marks = nil
+        unreadable = false
+        guard model.inboxSession != nil else { return }
+        do { marks = try model.inboxMarks() }
+        catch { unreadable = true }
+    }
+    private func mark(_ action: VxInboxMarks.Action, _ room: VxMatrixRoom) {
+        guard let prior = marks else { return }
+        do { marks = try model.changeInboxMark(action,room:room,replacing:prior) }
+        catch { loadMarks(); model.notice = model.explain(error) }
+    }
+    @ViewBuilder private func row(_ room: VxMatrixRoom) -> some View {
+        let pinned = marks?.pinned.contains(room.id) == true
+        let archived = marks?.archived.contains(room.id) == true
+        let unread = marks?.unread.contains(room.id) == true
+        Button {
+            if room.invited { invite = room }
+            else {
+                Task { await model.perform {
+                    try await model.choose(room)
+                    if unread, !model.maximumRequested, model.chat?.verified == true, model.selected?.id == room.id,
+                       model.paused == nil { mark(.unread,room) }
+                } }
+            }
+        } label: {
+            HStack(spacing:13) {
+                Image(systemName:room.invited ? "person.badge.plus" : "person.fill")
+                    .foregroundStyle(Brand.ice).frame(width:44,height:44).background(Brand.ice.opacity(0.12),in:Circle())
+                VStack(alignment:.leading,spacing:4) {
+                    Text(room.title.isEmpty ? room.peer : room.title).font(.headline).lineLimit(1).foregroundStyle(.primary)
+                    Text(room.invited ? "Check invitation" : room.peer).font(.footnote).lineLimit(1)
+                        .truncationMode(.middle).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if unread { Image(systemName:"circle.fill").font(.caption2).accessibilityLabel("Marked unread") }
+                if pinned { Image(systemName:"pin.fill").font(.caption).accessibilityLabel("Pinned") }
+                Image(systemName:room.trusted ? "lock" : "chevron.right").foregroundStyle(.secondary)
+            }.padding(.vertical,5)
+        }
+        .disabled(model.maximumRequested && !model.maximumReady)
+        .listRowBackground(Brand.panel)
+        .contextMenu {
+            if !room.invited && !model.maximumRequested {
+                Button(pinned ? "Unpin chat" : "Pin chat",systemImage:pinned ? "pin.slash" : "pin") { mark(.pin,room) }
+                Button(unread ? "Mark as read" : "Mark as unread",systemImage:"envelope") { mark(.unread,room) }
+                Button(archived ? "Move to chats" : "Archive on this iPhone",systemImage:"archivebox") { mark(.archive,room) }
+            }
         }
     }
     var body: some View {
@@ -35,8 +85,22 @@ import AVFoundation
                         Label(model.maximumStatus.explanation, systemImage: "shield.lefthalf.filled")
                         Text("Only chats with an existing contact code comparison can open.").font(.footnote)
                     }
+                } else if model.forwarding != nil {
+                    Section {
+                        Text("Open a different verified chat to review and confirm your forward.").font(.footnote)
+                        Button("Cancel forward") { model.cancelForward() }
+                    }
                 }
-                if search.isEmpty && !model.maximumRequested {
+                if unreadable {
+                    Button("Retry loading chat settings",action:loadMarks)
+                } else {
+                    Picker("Show chats",selection:$filter) {
+                        ForEach(VxInboxMarks.Filter.allCases,id:\.self) { choice in
+                            if choice != .requests || !model.maximumRequested { Text(choice.rawValue).tag(choice) }
+                        }
+                    }.pickerStyle(.segmented).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+                }
+                if filter == .chats && search.isEmpty && !model.maximumRequested {
                     Section {
                         NavigationLink {
                             PrivateGroupsHome(model:model,protection:protection)
@@ -48,12 +112,12 @@ import AVFoundation
                             .accessibilityIdentifier("private-groups")
                     }.listRowBackground(Brand.panel)
                 }
-                if visible.isEmpty {
+                if visible.isEmpty && !unreadable {
                     Section {
                         VStack(spacing:14) {
                             Image(systemName:"bubble.left.and.text.bubble.right").font(.system(size:42)).foregroundStyle(Brand.ice)
-                            Text(search.isEmpty && !model.maximumRequested ? "Start a private chat" : "No matching chats").font(.title3.bold())
-                            if search.isEmpty && !model.maximumRequested {
+                            Text(filter == .chats && search.isEmpty && !model.maximumRequested ? "Start a private chat" : "No matching chats").font(.title3.bold())
+                            if filter == .chats && search.isEmpty && !model.maximumRequested {
                                 Text("Use a friend’s username, link or Vellivex ID. To finish setup, both of you need to open the conversation.")
                                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
                                 Button("New chat") { adding = true }.buttonStyle(VxPrimary())
@@ -62,28 +126,16 @@ import AVFoundation
                     }
                 } else {
                     Section {
-                        ForEach(visible) { room in
-                            Button {
-                                if room.invited { invite = room }
-                                else { Task { await model.perform { try await model.choose(room) } } }
-                            } label: {
-                                HStack(spacing:13) {
-                                    Image(systemName:room.invited ? "person.badge.plus" : "person.fill")
-                                        .foregroundStyle(Brand.ice).frame(width:44,height:44).background(Brand.ice.opacity(0.12),in:Circle())
-                                    VStack(alignment:.leading,spacing:4) {
-                                        Text(room.title.isEmpty ? room.peer : room.title).font(.headline).lineLimit(1).foregroundStyle(.primary)
-                                        Text(room.invited ? "Check invitation" : room.peer).font(.footnote).lineLimit(1)
-                                            .truncationMode(.middle).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName:room.trusted ? "lock" : "chevron.right").foregroundStyle(.secondary)
-                                }.padding(.vertical,5)
-                            }.disabled(model.maximumRequested && !model.maximumReady).listRowBackground(Brand.panel)
-                        }
+                        ForEach(visible) { room in row(room) }
                     }
                 }
             }
             .navigationTitle("Chats")
+            .onChange(of:model.inboxSession,initial:true) { _,_ in
+                filter = .chats; search = ""; invite = nil; schedules = false; adding = false
+                loadMarks()
+            }
+            .onChange(of:model.maximumRequested) { _,_ in filter = .chats; search = ""; invite = nil; adding = false; schedules = false }
             .searchable(text:$search,prompt:"Contact name or ID")
             .scrollContentBackground(.hidden).background(VxBackdrop())
             .refreshable { try? await matrix.refresh() }
@@ -121,7 +173,7 @@ import AVFoundation
 }
 
 private enum ComposerTool: String, Identifiable {
-    case studio, cipher, compare, standardMedia, scheduled
+    case studio, cipher, compare, standardMedia, scheduled, location
     var id: String { rawValue }
 }
 @MainActor private struct ConversationScreen: View {
@@ -137,18 +189,26 @@ private enum ComposerTool: String, Identifiable {
     @State private var attachment: StudioOutput?
     @State private var initialCipher: String?
     @State private var viewing: VxLine?
+    @State private var responding: VxInteractionDraft?
+    @State private var sharedMedia = false
+    @State private var wallpaperEditor = false
+    @State private var wallpaperRevision = UUID()
     @State private var sendOnce = false
     @State private var confirmBlock = false
     @State private var discard = false
     @State private var search = ""
     @State private var searching = false
+    @State private var searchFilter = VxMessageSearch.Filter.all
     @AppStorage(ProtectionReadPreference.key) private var holdToRead = false
     private var concealed: Bool { model.maximumRequested || holdToRead }
 
-    private var rows: [VxLine] {
+    private var rows: [VxDirectItem] {
         guard !model.maximumRequested || model.maximumReady, let chat = model.chat, chat.verified, chat.pair.room == room.id else { return [] }
-        return chat.receipts.filter {
-            VxMessageSearch.include($0.text,expires:$0.expires,now:model.clock,query:search,concealed:concealed)
+        let timeline = VxDirectItem.timeline(chat.receipts,now:model.clock)
+        guard searching && !concealed else { return timeline }
+        return timeline.filter {
+            VxMessageSearch.match($0,now:model.clock,query:search,filter:searchFilter,
+                                  sender:$0.row.own ? chat.pair.owner : chat.pair.peer,concealed:concealed)
         }
     }
     private var status: String {
@@ -166,10 +226,26 @@ private enum ComposerTool: String, Identifiable {
         attachment = output
     }
     @ViewBuilder private var timeline: some View {
+        let projected = rows
+        let pinned = projected.filter(\.pinned)
+        let visible = Set(projected.map(\.id))
         ScrollViewReader { reader in
+            if !concealed && !pinned.isEmpty {
+                Menu {
+                    ForEach(pinned) { item in
+                        Button {
+                            reader.scrollTo(item.id,anchor:.center)
+                        } label: {
+                            Text(Date(timeIntervalSince1970:Double(item.row.at)/1000),format:.dateTime.month().day().hour().minute().second())
+                        }
+                    }
+                } label: {
+                    Label("Pinned messages (\(pinned.count))",systemImage:"pin.fill").font(.footnote)
+                }.padding(.bottom,8)
+            }
             ScrollView {
                 LazyVStack(spacing:9) {
-                    if rows.isEmpty {
+                    if projected.isEmpty {
                         VStack(spacing:10) {
                             Image(systemName:"lock.shield.fill").font(.largeTitle).foregroundStyle(Brand.ice)
                             Text(searching && !model.maximumRequested ? "No matches" : "Your conversation").font(.headline)
@@ -185,20 +261,28 @@ private enum ComposerTool: String, Identifiable {
                             }
                         }.padding(.horizontal,32).padding(.vertical,55)
                     }
-                    ForEach(rows) { row in bubble(row).id(row.id) }
+                    ForEach(projected) { item in
+                        bubble(item,reader:reader,visible:visible).id(item.id)
+                    }
                 }.padding(.horizontal,14).padding(.bottom,8)
             }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom)
-            .onChange(of:rows.last?.id) { _,id in if let id { reader.scrollTo(id,anchor:.bottom) } }
+            .onChange(of:projected.last?.id) { _,id in if let id { reader.scrollTo(id,anchor:.bottom) } }
         }
     }
-    @ViewBuilder private func bubble(_ row: VxLine) -> some View {
+    @ViewBuilder private func bubble(_ item: VxDirectItem,reader: ScrollViewProxy,visible: Set<String>) -> some View {
+        let row = item.row
         HStack {
             if row.own { Spacer(minLength:36) }
             VStack(alignment:.leading,spacing:5) {
+                if !concealed, let target = item.replyTo {
+                    Button("Reply",systemImage:"arrowshape.turn.up.left") {
+                        reader.scrollTo(target,anchor:.center)
+                    }.font(.caption).disabled(!visible.contains(target)).accessibilityLabel("Go to original message")
+                }
                 if model.maximumRequested {
-                    if let text = row.text, VGuardMaximum.canDisplay(text) {
+                    if let text = item.text, VGuardMaximum.canDisplay(text) {
                         ProtectedMessageText(text: text, maximum: model.maximumRequested).font(.body)
                     } else { Label("Content held by Maximum Protection",systemImage:"lock.shield") }
                 } else if row.onceClosed == true {
@@ -215,7 +299,13 @@ private enum ComposerTool: String, Identifiable {
                     }
                     Button(row.expires == .max ? "Open encrypted media" : "Open disappearing media",
                            systemImage:"photo.on.rectangle") { viewing = row }
-                } else if let text = row.text {
+                } else if let point = row.location {
+                    Label("Shared location",systemImage:"mappin").font(.caption)
+                    ProtectedMessageText(text:point.label).font(.body.monospaced()).privacySensitive()
+                } else if let text = item.text {
+                    if !concealed && row.forwarded {
+                        Label("Forwarded",systemImage:"arrowshape.turn.up.right").font(.caption)
+                    }
                     if row.expires == .max && (try? VCipherTransfer(text)) != nil {
                         Button("View V Cipher package",systemImage:"qrcode") {
                             initialCipher = text
@@ -223,11 +313,19 @@ private enum ComposerTool: String, Identifiable {
                         }.disabled(!model.hardened)
                     } else { ProtectedMessageText(text: text, maximum: model.maximumRequested).font(.body) }
                 } else { Label("Unsupported message",systemImage:"lock") }
+                if !concealed && (!item.mine.isEmpty || !item.theirs.isEmpty) {
+                    Text(verbatim:item.reactions).font(.callout).privacySensitive()
+                }
                 HStack(spacing:6) {
                     Text(Date(timeIntervalSince1970:Double(row.at)/1000),style:.time)
+                    if !concealed && item.pinned { Image(systemName:"pin.fill").accessibilityLabel("Pinned") }
+                    if !concealed && item.edited != nil { Text("Edited") }
                     if row.expires < Int64.max {
                         Image(systemName:"timer")
                         Text(Date(timeIntervalSince1970:Double(row.expires)/1000),style:.timer)
+                    }
+                    if !concealed && row.canRespond {
+                        VxDirectActions(model:model,room:room.id,item:item,editor:$responding)
                     }
                 }.font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
             }.padding(.horizontal,14).padding(.vertical,10)
@@ -238,6 +336,20 @@ private enum ComposerTool: String, Identifiable {
     }
     private var composer: some View {
         VStack(spacing:8) {
+            if let intent = model.forwarding, !concealed {
+                HStack {
+                    Button("Review forward",systemImage:"arrowshape.turn.up.right") {
+                        do {
+                            guard let pair = model.chat?.pair, pair.room == room.id else { throw VxFailure.changed }
+                            let value = try model.reviewForward(intent,to:pair)
+                            responding = VxInteractionDraft(mode:.forward(intent,pair,value))
+                        } catch { model.notice = model.explain(error) }
+                    }
+                    .disabled(!model.channelReady || model.delivering || room.id == intent.source.room)
+                    Spacer()
+                    Button("Cancel forward") { model.cancelForward() }
+                }
+            }
             if model.chat?.verified == true, model.chat?.groupFlight != nil {
                 Text(model.maximumRequested ? "Another delivery is pending. Maximum Protection holds group delivery." :
                      "A private group delivery is pending. Open Private groups to resume.").font(.footnote)
@@ -249,10 +361,14 @@ private enum ComposerTool: String, Identifiable {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
                     .buttonStyle(VxPrimary()).disabled(model.maximumRequested || model.link == nil || model.paused != nil)
             } else if model.chat?.pendingLine != nil {
-                Text(model.maximumRequested ? "Delivery unconfirmed. Maximum Protection holds retries." :
-                     "Delivery unconfirmed. Retrying reuses the original encrypted packet.").font(.footnote)
+                if !model.maximumRequested, model.chat?.pendingLine?.location != nil {
+                    Text("Location delivery unconfirmed. Discard this copy before reviewing a fresh location.").font(.footnote)
+                } else {
+                    Text(model.maximumRequested ? "Delivery unconfirmed. Maximum Protection holds retries." :
+                         "Delivery unconfirmed. Retrying reuses the original encrypted packet.").font(.footnote)
+                }
                 HStack {
-                    if !model.maximumRequested && model.chat?.hasPending == true {
+                    if !model.maximumRequested && model.chat?.hasPending == true && model.chat?.pendingLine?.location == nil {
                         Button("Retry delivery") { Task { await model.perform { try await model.retryDelivery() } } }
                     }
                     Button("Discard pending copy",role:.destructive) { discard = true }
@@ -278,7 +394,7 @@ private enum ComposerTool: String, Identifiable {
                             if model.chat?.pendingLine != nil { self.attachment = nil }
                         }
                     }
-                        .disabled(!model.channelReady || model.busy || (sendOnce && (!attachment.allowsOnce || timer != 0)) || (timer != 0 && attachment.mimeType == "text/plain") || (attachment.requiresHardened && !model.entitlementCurrent))
+                        .disabled(!model.channelReady || model.busy || (sendOnce && (!attachment.allowsOnce || timer != 0)) || (timer != 0 && attachment.isCourier) || (attachment.requiresHardened && !model.entitlementCurrent))
                 }
             } else {
                 if timer > 0 { Label(duration(timer),systemImage:"timer").font(.footnote) }
@@ -289,7 +405,9 @@ private enum ComposerTool: String, Identifiable {
                             .disabled(model.maximumRequested || model.delivering || model.lockedOut)
                         Button("Disappearing messages",systemImage:"timer") { showTimer = true }
                             .disabled(model.chat == nil)
-                        Button("Photo, video or voice note",systemImage:"photo.on.rectangle") { tool = .standardMedia }
+                        Button("Share a location",systemImage:"mappin") { tool = .location }
+                            .disabled(concealed || !model.channelReady || !model.interactionsAvailable)
+                        Button("Photo, video, voice or document",systemImage:"paperclip") { tool = .standardMedia }
                             .disabled(model.maximumRequested || !model.channelReady)
                         if !model.maximumRequested && model.hardened {
                             Button("Voice and media studio",systemImage:"waveform") { tool = .studio }
@@ -348,7 +466,17 @@ private enum ComposerTool: String, Identifiable {
                 Button("Compare contact codes",systemImage:"checkmark.shield") { tool = .compare }
                     .disabled(model.maximumRequested)
                 NavigationLink { DayChatView(model:model) } label: { Label("Tasks and games",systemImage:"gamecontroller") }.disabled(model.maximumRequested || !model.channelReady)
-                Button("Search chat",systemImage:"magnifyingglass") { searching.toggle(); search = "" }
+                if !model.maximumRequested && model.chat?.verified == true {
+                    if !concealed {
+                        Button("Chat background",systemImage:"photo") { wallpaperEditor = true }
+                            .disabled(!model.channelReady)
+                    }
+                    Button("Shared media and files",systemImage:"paperclip") { sharedMedia = true }
+                        .disabled(model.delivering || model.calls.visible)
+                }
+                Button(searching ? "Close search" : "Search chat",systemImage:"magnifyingglass") {
+                    searching.toggle(); search = ""; searchFilter = .all
+                }
                     .disabled(concealed || model.chat?.verified != true)
                 if concealed { Text("Message search is off while Hold to read is on.") }
                 Button("Sync now",systemImage:"arrow.clockwise") { Task { await model.sync() } }
@@ -364,25 +492,51 @@ private enum ComposerTool: String, Identifiable {
                     .padding(.vertical,10).padding(.horizontal,14)
             }.disabled(model.maximumRequested && model.paused == nil)
             if searching && !concealed {
+                HStack {
+                    Picker("Search in",selection:$searchFilter) {
+                        ForEach(VxMessageSearch.Filter.allCases,id:\.self) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }.pickerStyle(.menu)
+                    Spacer()
+                    Button("Done") { search = ""; searching = false; searchFilter = .all }
+                }.padding(.horizontal)
                 ProtectedTextComposer(text:$search,protection:protection,hardened:model.hardened,prompt:"Find messages")
                     .padding(.horizontal)
+                Text("Disappearing and view-once messages are excluded.").font(.caption).foregroundStyle(.secondary)
             }
             timeline
             if !searching { composer }
         }
-        .background(VxBackdrop())
+        .background(ChatBackground(model:model,room:room.id,hidden:concealed,revision:wallpaperRevision))
         .navigationTitle(room.title.isEmpty ? "Private chat" : room.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { tools }
         .onChange(of: concealed) { _, _ in
             search = ""
             searching = false
+            searchFilter = .all
+            responding = nil
+            model.cancelForward()
         }
         .onDisappear { search = ""; searching = false }
+        .sheet(isPresented:$wallpaperEditor) {
+            ChatWallpaperEditor(model:model,revision:$wallpaperRevision)
+        }
+        .sheet(isPresented:$sharedMedia) {
+            if !model.maximumRequested, model.chat?.verified == true, model.chat?.pair.room == room.id {
+                StudioSharedMedia(model:model)
+            }
+        }
+        .sheet(item:$responding) { draft in
+            VxInteractionEditor(model:model,protection:protection,room:room.id,draft:draft,close:{ responding = nil })
+        }
         .sheet(item:$tool) { item in
             NavigationStack {
                 Group {
                     switch item {
+                    case .location:
+                        VxLocationComposer(model:model,protection:protection,room:room.id,close:{ tool = nil })
                     case .scheduled:
                         ScheduledTextsView(model:model,protection:protection,room:room,initial:draft) { old in
                             if let old, draft == old { draft = "" }
@@ -440,7 +594,9 @@ private enum ComposerTool: String, Identifiable {
         .onChange(of:model.clock) { _,now in
             if let row = viewing, row.expires <= now || now < row.at { viewing = nil }
         }
-        .onChange(of:model.calls.visible) { _,live in if live { tool = nil; viewing = nil } }
+        .onChange(of:model.calls.visible) { _,live in
+            if live { tool = nil; viewing = nil; responding = nil; sharedMedia = false }
+        }
         .onChange(of:model.hardened) { _,enabled in
             if !enabled {
                 if tool == .studio || tool == .cipher { tool = nil }

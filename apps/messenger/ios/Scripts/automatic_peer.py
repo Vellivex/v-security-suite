@@ -40,6 +40,11 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.math.BigDecimal
+import java.math.RoundingMode
+import kotlin.math.max
+import kotlin.math.ceil
+import java.util.Locale
 import java.util.Base64
 import java.util.UUID
 import javax.crypto.Cipher
@@ -50,18 +55,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal class MessengerRoom(val peerId: String?)
-private class ExcludedFeature(val expiresAt: Long?)
 internal class MessengerProtectedStore {
     fun readRoster(owner: String): ByteArray? = error("Memory fixture only")
     fun saveRoster(owner: String, data: ByteArray) { error("Memory fixture only") }
 }
-private fun parseTimedCard(content: JSONObject, at: Long, now: Long): ExcludedFeature? = error("No timers")
 internal fun messengerTransferName(text: String): String? {
-    require(text in setOf("photo.jpg", "video.mp4", "voice.m4a", "View-once media"))
+    require(text in setOf("photo.jpg", "video.mp4", "voice.m4a", "document.txt", "document.pdf", "View-once media"))
     return null
 }
 internal fun privateCopyTextAllowed(text: String): Boolean = error("No group posts")
-private object MessengerLocation { fun parse(text: String): String? = error("No locations") }
 """
 
 
@@ -75,7 +77,13 @@ def helpers():
     timed = (ANDROID / "MessengerTimedMedia.kt").read_text(encoding="utf8")
     if timed.count("internal class TimedMedia(") != 1:
         raise SystemExit("Review Android timed media parser")
+    cards = (ANDROID / "MessengerSharedTimer.kt").read_text(encoding="utf8")
+    if cards.count("private const val TIMED_LOCATION_VERSION =") != 1:
+        raise SystemExit("Review Android card parser")
     result = [SUPPORT,
+              part("Location", "internal const val LOCATION_MAX_AGE_MS =", "internal fun MessengerRoom.sameLocationAudience"),
+              part("Poll", "internal const val POLL_START_BODY =", "internal fun readPollVote("),
+              cards[cards.index("private const val TIMED_LOCATION_VERSION ="):],
               part("Models", "internal fun normalizedGroupName", "data class MessengerGroupMember("),
               part("GroupProfile", "internal fun validPrivateGroupName", "internal data class GroupProfileText"),
               part("PrivateConference", "internal const val PRIVATE_CALL_FIELD", "// The direct room is an SDK rendering context"),

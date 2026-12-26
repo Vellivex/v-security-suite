@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AVFoundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct VCipherFrames: View {
     let transfer: VCipherTransfer
-    @State private var page = 0
+    @Environment(\.scenePhase) private var phase
+    @State private var playback = VCipherPlayback()
+    private var page: Int { playback.page }
     @State private var image: CGImage?
 
     var body: some View {
@@ -26,13 +29,35 @@ struct VCipherFrames: View {
             .padding(6)
             .background(.white, in: RoundedRectangle(cornerRadius: 12))
             HStack {
-                Button("Previous") { page -= 1 }.disabled(page == 0)
+                Button("Previous") { playback.move(to: page - 1, total: transfer.frames.count) }.disabled(page == 0)
                 Spacer()
                 Text("\(page + 1) of \(transfer.frames.count)").monospacedDigit().font(.subheadline)
                 Spacer()
-                Button("Next") { page += 1 }.disabled(page >= transfer.frames.count - 1)
+                Button("Next") { playback.move(to: page + 1, total: transfer.frames.count) }.disabled(page >= transfer.frames.count - 1)
             }
             .buttonStyle(.bordered)
+            if transfer.frames.count > 1 {
+                Button {
+                    playback.toggle(total: transfer.frames.count)
+                } label: {
+                    Label(playback.playing ? "Pause" : "Play frames", systemImage: playback.playing ? "pause.fill" : "play.fill")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .onDisappear { playback.stop() }
+        .onChange(of: phase) { _, new in if new != .active { playback.stop() } }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+            playback.stop()
+        }
+        .task(id: playback.playing) {
+            while playback.playing && !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                guard !Task.isCancelled else { return }
+                playback.tick(total: transfer.frames.count,
+                    visible: phase == .active && UIApplication.shared.applicationState == .active &&
+                        !UIScreen.main.isCaptured && image != nil)
+            }
         }
         .task(id: page) {
             image = nil
@@ -47,18 +72,21 @@ struct VCipherCapture: View {
     let accept: (VCipherTransfer) -> Void
     @Environment(\.scenePhase) private var phase
     @State private var collecting = VCipherTransfer.Collector()
-    @State private var camera = false
+    @State private var access = VCipherCameraAccess()
+    private var camera: Bool { access.running }
+    private var visible: Bool {
+        phase == .active && UIApplication.shared.applicationState == .active && !UIScreen.main.isCaptured
+    }
     @State private var picking = false
-    @State private var permission: UUID?
     @State private var notice: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if camera {
                 VCipherScanner(read: { value in
-                    if camera { read(value, frameOnly: true) }
+                    if camera && visible { read(value, frameOnly: true) }
                 }, unavailable: {
-                    camera = false
+                    access.stop()
                     notice = "Camera unavailable. Check the camera permission in Settings."
                 })
                 .aspectRatio(1, contentMode: .fit)
@@ -70,7 +98,7 @@ struct VCipherCapture: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(permission != nil)
+            .disabled(access.pending != nil)
             if relay && !camera {
                 HStack {
                     Button("Open file", systemImage: "doc") { picking = true }
@@ -103,20 +131,30 @@ struct VCipherCapture: View {
         }
         .onChange(of: phase) { _, new in
             if new == .background { reset() }
-            else if new != .active { camera = false }
+            else if new != .active { access.stop() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
+            if UIScreen.main.isCaptured { reset() }
+        }
+        .task(id: collecting.received > 0) {
+            while collecting.received > 0 && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                if !Task.isCancelled && collecting.expireIfNeeded() {
+                    access.stop()
+                    notice = "The collection expired. Scan again from the first frame."
+                    return
+                }
+            }
         }
         .onDisappear { reset() }
     }
 
     private func toggleCamera() {
-        if camera { camera = false; return }
-        let token = UUID()
-        permission = token
+        if camera { access.stop(); return }
+        guard let token = access.request(visible: visible) else { return }
         Task { @MainActor in
             let allowed = await AVCaptureDevice.requestAccess(for: .video)
-            guard token == permission else { return }
-            permission = nil
-            camera = allowed
+            guard access.complete(token, granted: allowed, visible: visible) else { return }
             notice = allowed ? nil : "Allow camera access in Settings to scan QR frames."
         }
     }
@@ -144,8 +182,7 @@ struct VCipherCapture: View {
     }
 
     private func reset() {
-        camera = false
-        permission = nil
+        access.stop()
         collecting = VCipherTransfer.Collector()
         notice = nil
     }

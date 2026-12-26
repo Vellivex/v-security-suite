@@ -26,6 +26,17 @@ final class ScheduledTextTests: XCTestCase {
         return copy
     }
 
+    func testForegroundDraftRotationKeepsRoomOrder() throws {
+        var list = VxTextSchedule(session:session,owner:owner)
+        let first = try list.save(text:"First",when:due,matching:target(),otherScreens:true,now:start)
+        let next = try list.save(text:"Second",when:due+1,matching:target(),otherScreens:true,now:start)
+        let third = try list.save(text:"Other room",when:due+2,matching:target(room:"!two:fixture.test"),otherScreens:true,now:start)
+        XCTAssertEqual(list.next(selected:nil,now:due+1,after:first.target.pair.room),first)
+        XCTAssertEqual(list.next(selected:nil,now:due+2,after:first.target.pair.room),third)
+        try list.cancel(first)
+        XCTAssertEqual(list.next(selected:nil,now:due+2,after:third.target.pair.room),next)
+    }
+
     func testScheduleReservationPersistsBeforeOneAttempt() throws {
         var list = VxTextSchedule(session:session,owner:owner)
         let row = try list.save(text:"Private draft",when:due,matching:target(),now:start)

@@ -161,7 +161,7 @@ extension VxMessenger {
                         PrivateConferenceControls(group:item,messenger:model)
                         if let note = model.groupWarning { Text(note).font(.caption).foregroundStyle(.orange) }
                         if searching && !holdToRead {
-                            ProtectedTextComposer(text:$query,protection:protection,hardened:model.hardened,prompt:"Find group messages")
+                            ProtectedTextComposer(text:$query,protection:protection,hardened:model.hardened,prompt:"Filter by sender")
                                 .padding(.horizontal)
                         }
                         timeline(item)
@@ -181,7 +181,7 @@ extension VxMessenger {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement:.topBarTrailing) {
-                Button(searching ? "Close search" : "Search messages",systemImage:searching ? "xmark" : "magnifyingglass") {
+                Button(searching ? "Close search" : "Filter by sender",systemImage:searching ? "xmark" : "magnifyingglass") {
                     query = ""
                     searching.toggle()
                 }.disabled(holdToRead || model.group(id)?.status != .joined)
@@ -195,6 +195,10 @@ extension VxMessenger {
             model.conference.stop()
         }
         .onChange(of:holdToRead) { _,_ in query = ""; searching = false }
+        .onChange(of:model.clock) { _,now in
+            if let reply, reply.expires <= now { self.reply = nil }
+            if let viewing, viewing.expires <= now { self.viewing = nil }
+        }
         .onDisappear { query = ""; searching = false }
         .sheet(isPresented:$people) {
             NavigationStack { PrivateGroupPeople(model:model,id:id,closed:{ people = false; dismiss() }) }
@@ -245,7 +249,8 @@ extension VxMessenger {
 
     private func timeline(_ group: VxRoster) -> some View {
         let rows = group.messages.filter {
-            VxMessageSearch.include($0.text,expires:$0.expires,now:model.clock,query:query,
+            // Private-roster messages always expire. Filter by sender only.
+            VxMessageSearch.include($0.sender,expires:$0.expires,now:model.clock,query:query,
                                     concealed:holdToRead || model.maximumRequested)
         }
         return ScrollViewReader { reader in
@@ -282,7 +287,7 @@ extension VxMessenger {
             } else if StudioAttachment.recognizes(row.content) {
                 Button("Open encrypted media",systemImage:"play.circle") { viewing = row }
             }
-            if !row.reactions.isEmpty { Text(row.reactions.values.sorted().joined(separator:" ")) }
+            if !holdToRead && !row.reactions.isEmpty { Text(row.reactions.values.sorted().joined(separator:" ")) }
             HStack(spacing:5) {
                 Text(Date(timeIntervalSince1970:Double(row.at)/1000),style:.time)
                 if row.uncertain { Text("Delivery unconfirmed") }
@@ -291,7 +296,7 @@ extension VxMessenger {
         }
         .padding(12).background(row.sender == owner ? Brand.ice.opacity(0.14) : Brand.panel,in:RoundedRectangle(cornerRadius:16))
         .contextMenu {
-            if row.canRespond && group.canPost(owner) {
+            if !holdToRead && row.canRespond && group.canPost(owner) {
                 Button("Reply",systemImage:"arrowshape.turn.up.left") { pending = nil; reply = row }
                 ForEach(["👍","❤️","😂","👏"],id:\.self) { icon in
                     Button(row.reactions[owner] == icon ? "Remove \(icon)" : icon) {
@@ -308,7 +313,7 @@ extension VxMessenger {
 
     private func review(_ output: StudioOutput) {
         media = nil
-        if output.mimeType != "text/plain" { pending = output; reply = nil }
+        if !output.isCourier { pending = output; reply = nil }
         else { model.notice = "Use a direct chat for V Cipher packages." }
     }
 
@@ -322,7 +327,7 @@ extension VxMessenger {
             }
             HStack {
                 Menu {
-                    Button("Photo, voice or video") { media = .standard }
+                    Button("Photo, voice, video or document") { media = .standard }
                     if model.entitlementCurrent { Button("Privacy studio") { media = .studio } }
                     Picker("Disappear after",selection:$timer) {
                         Text("30 seconds").tag(Int64(30_000))
@@ -357,6 +362,9 @@ extension VxMessenger {
                     transport:model.groupMedia(id,revision:group.revision))
                 guard !selected.requiresHardened || model.entitlementCurrent else { throw VxFailure.receipt }
             } else {
+                if let response {
+                    guard response.expires > vxNow(), group.messages.contains(response) else { throw VxFailure.expired }
+                }
                 content = try VxRosterBook.text(text,replyTo:response)
             }
             try await model.postGroup(id,content:content,expires:vxNow()+duration,revision:group.revision,

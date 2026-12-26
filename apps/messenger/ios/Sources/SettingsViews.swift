@@ -50,6 +50,9 @@ import SwiftUI
                     Text("Use a separate offline phone for Vault. Choose Open offline Vault before signing in on that phone. Keep the keys and original text there.")
                 }
                 Section("On this iPhone") {
+                    NavigationLink { PrivateNotes(model: model, protection: protection) } label: {
+                        Label("Private notes", systemImage:"note.text")
+                    }
                     NavigationLink {
                         ProtectionSettings(protection:protection,hardened:model.hardened)
                     } label: { Label("PIN, keyboard and erasure",systemImage:"lock.shield") }
@@ -77,16 +80,27 @@ import SwiftUI
                         copied = ProtectionClipboard.copy(model.userID ?? "")
                     }.disabled(model.maximumRequested)
                     LabeledContent("This phone",value:model.deviceID)
+                    NavigationLink { LinkedDevicesView(model:model,protection:protection) } label: {
+                        Label("Linked devices",systemImage:"iphone.gen3")
+                    }
                     NavigationLink { ContactSettings(model:model) } label: {
                         Label("Username and contact link",systemImage:"at")
                     }.disabled(model.maximumRequested)
                 }
                 Section("Privacy") {
+                    NavigationLink { PrivateNotes(model: model, protection: protection) } label: {
+                        Label("Private notes", systemImage:"note.text")
+                    }
                     NavigationLink {
                         ProtectionSettings(protection:protection,hardened:model.hardened)
                     } label: { Label("Device protection",systemImage:"lock.shield") }
                     NavigationLink { VoicePreferenceScreen(model:model) } label: {
                         Label("Voice and camera",systemImage:"waveform")
+                    }
+                    if !model.maximumRequested {
+                        NavigationLink { HistoryScreen(model:model,protection:protection) } label: {
+                            Label("Chat backups",systemImage:"lock.doc")
+                        }
                     }
                     NavigationLink { CallPermissionSettings() } label: { Label("Call permissions",systemImage:"video") }
                     NavigationLink { SecurityDetails(model:model) } label: { Label("Encryption and screen privacy",systemImage:"checkmark.shield") }
@@ -108,7 +122,7 @@ import SwiftUI
                         Text("Finish pending account changes and turn off the emergency PIN before signing out.").font(.footnote)
                     }
                 } footer: {
-                    Text("Vellivex Messenger · iPhone test build 22\nThis version is for disposable test accounts.")
+                    Text("Vellivex Messenger · iPhone test build 23\nThis version is for disposable test accounts.")
                 }
             }
             .scrollContentBackground(.hidden).background(VxBackdrop())

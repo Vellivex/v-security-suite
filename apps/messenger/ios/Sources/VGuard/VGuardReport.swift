@@ -66,6 +66,7 @@ enum VGuardHardware { case verifiedOperation, unavailable, inconclusive }
 struct VGuardAccess: Sendable {
     let microphone, camera, photos: VGuardPermission
     let history: VGuardHistory
+    var photoExport: VGuardPermission = .unknown
 }
 
 struct VGuardDevice {
@@ -75,6 +76,7 @@ struct VGuardDevice {
     var microphone, camera, photos: VGuardPermission
     var history: VGuardHistory
     var hardware: VGuardHardware = .unavailable
+    var photoExport: VGuardPermission = .unknown
 }
 
 enum VGuardEvent: Sendable {
@@ -125,7 +127,8 @@ struct VGuardReport: Identifiable {
         case .access(let sample):
             for (label, old, new) in [("Microphone", phone.microphone, sample.microphone),
                                       ("Camera", phone.camera, sample.camera),
-                                      ("Photos", phone.photos, sample.photos)] {
+                                      ("Photos", phone.photos, sample.photos),
+                                      ("Save to Photos", phone.photoExport, sample.photoExport)] {
                 if old != .unknown && new != .unknown && old != new {
                     let expanded = new == .allowed || (new == .selected && old != .allowed)
                     notify(label + (expanded ? " access expanded" : " access changed"))
@@ -136,6 +139,7 @@ struct VGuardReport: Identifiable {
             phone.microphone = sample.microphone
             phone.camera = sample.camera
             phone.photos = sample.photos
+            phone.photoExport = sample.photoExport
         case .route(let path, let setting):
             if observedRoute && route != path {
                 changed = true
@@ -200,11 +204,14 @@ struct VGuardReport: Identifiable {
 
         for (id, title, permission) in [("mic", "Microphone", phone.microphone),
                                         ("camera", "Camera", phone.camera),
-                                        ("photos", "Photos", phone.photos)] {
+                                        ("photos", "Read photos", phone.photos),
+                                        ("photoExport", "Save to Photos", phone.photoExport)] {
             let accessTitle = "Messenger · " + title
             switch permission {
             case .allowed where id == "photos":
                 add(id, .review, accessTitle, "Full photo library access is enabled. Choose selected photos in Settings if you prefer to limit access.")
+            case .allowed where id == "photoExport":
+                add(id, .information, accessTitle, "iOS permits saving to Photos. Exports can remain in the photo library after Messenger data is removed.")
             case .allowed:
                 add(id, .information, accessTitle, "Allowed for Messenger. Permission alone does not indicate recording. Review it if you no longer use this feature.")
             case .selected:
@@ -263,6 +270,8 @@ struct VGuardReport: Identifiable {
         add("threats", .notChecked, "Apple threat notifications", "On a trusted device, type account.apple.com yourself and sign in to check for Apple threat notifications. Never follow instructions to install software from an unexpected alert.")
         add("forensics", .notChecked, "Private logs and other apps", "VGuard cannot inspect iOS logs, backups or other apps. If you suspect targeted surveillance, use another trusted device to seek specialist help before erasing evidence or changing settings.")
         add("privacy", .notChecked, "App activity", "In Settings › Privacy & Security › App Privacy Report, review Data & Sensor Access and App Network Activity. If enabled now, the report starts collecting from now on. Check a hostname here without opening it.")
+        add("otherApps", .notChecked, "Other apps’ permissions", "Review camera, microphone, location and photo access by app in Settings › Privacy & Security. VGuard only reads Vellivex’s own permissions.")
+        add("mobileData", .notChecked, "Mobile data by app", "Review per-app mobile data use in Settings › Mobile Service or Cellular. Turning off mobile data for an app leaves Wi-Fi access available. VGuard cannot block other apps’ traffic.")
         add("management", .notChecked, "VPN and management profiles", "Review Settings › General › VPN & Device Management. Check with the owner or administrator before changing any unfamiliar profile.")
         add("wifi", .notChecked, "Wi-Fi and router security", "In Settings › Wi-Fi, tap the info button beside the network. Review warnings, Configure DNS and Configure Proxy. This scan cannot verify access points, mobile towers or other devices.")
         return rows

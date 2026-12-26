@@ -23,7 +23,10 @@ struct DayGameView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(kind.instructions).font(.headline)
-                    if kind == .stars { lanes } else { action }
+                    if kind == .stars { lanes }
+                    else if kind.arcadeName != nil {
+                        DayArcadeView(kind:kind,key:key,solo:solo) { result in finish(result); dismiss() }
+                    } else { action }
                 }.padding()
             }
             .navigationTitle(kind.rawValue)

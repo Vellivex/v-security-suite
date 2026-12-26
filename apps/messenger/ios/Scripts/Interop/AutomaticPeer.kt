@@ -46,6 +46,7 @@ private class AndroidPeer {
             val size = data.size.toLong()
             val meta = when (input.getString("kind")) {
                 "photo" -> attachmentMetadata("photo.jpg","image/jpeg",size,false,null)
+                "document" -> attachmentMetadata("document.txt","text/plain",size,false,null)
                 "voice" -> attachmentMetadata("voice.m4a","audio/mp4",size,true,1000)
                 "video" -> attachmentMetadata("video.mp4","video/mp4",size,false,null)
                 else -> error("Expected synthetic media")
@@ -91,10 +92,19 @@ private class AndroidPeer {
             return ""
         }
         if (row.content.has(EXPIRY_FIELD)) {
+            val card = parseTimedCard(row.content, row.at, now)
+            if (card != null) {
+                check(card.expiresAt == row.expires)
+                result.put("duration", (row.expires - row.at).toString())
+                return checkNotNull(card.point).geoUri
+            }
             val timed = checkNotNull(parseTimedText(row.content, row.at))
             check(timed.expiresAt == row.expires)
             result.put("duration", (row.expires - row.at).toString())
             return timed.text
+        }
+        if (row.content.optString("msgtype") == "m.location") {
+            return checkNotNull(MessengerLocation.parse(row.content.getString("geo_uri"))).geoUri
         }
         return row.content.getString("body")
     }

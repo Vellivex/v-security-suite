@@ -198,6 +198,37 @@ final class AndroidInteropTests: XCTestCase {
             XCTAssertTrue(repeated.messages.isEmpty)
             XCTAssertEqual(try vxObject(repeated.ack)["ids"] as? [String],[id])
         }
+        // Android's sealed mailbox must accept these ordinary text envelopes
+        // without routing a single relation, target or emoji in room state.
+        let row = VxLine(id:outbound.eventID,own:true,body:try VxConversation.text(a,timer:0),
+                         at:outbound.at,expires:outbound.expires)
+        let controls: [(VxDirectAction.Kind,Int64,String)] = [
+            (.edit("Corrected"),0,"* Corrected"), (.reply("Private reply"),37_000,"Private reply"),
+            (.reaction("👍",true),0,"Reacted to a message"), (.reaction("👍",false),0,"Reacted to a message"),
+            (.pin(true,2_592_000_000),0,"Updated pinned messages"), (.pin(false,0),0,"Updated pinned messages")
+        ]
+        for (kind,timer,fallback) in controls {
+            let payload = try VxDirectAction(target:row.id,kind:kind).packet(in:[row],timer:timer,now:vxNow())
+            let mail = try box.prepare(payload,checkpoint:note,reference:VxMailbox.reference(),ratchet:&ratchet)
+            let request = String(decoding:mail.body,as:UTF8.self)
+            XCTAssertFalse(request.contains(row.id))
+            XCTAssertFalse(request.contains(fallback))
+            let response = try peer.call("sealedReceive",["packet":request])
+            XCTAssertEqual(response["text"] as? String,fallback)
+            if timer > 0 { XCTAssertEqual(response["duration"] as? String,String(timer)) }
+            try box.sent(mail.id)
+        }
+        let point = try XCTUnwrap(VxLocationPoint(uri:"geo:52.58,-0.24;u=1500"))
+        for timer: Int64 in [0,37_000] {
+            let mail = try box.prepare(point.packet(timer:timer),checkpoint:note,reference:VxMailbox.reference(),ratchet:&ratchet)
+            let request = String(decoding:mail.body,as:UTF8.self)
+            XCTAssertFalse(request.contains(point.uri))
+            let response = try peer.call("sealedReceive",["packet":request])
+            XCTAssertEqual(response["text"] as? String,point.uri)
+            if timer > 0 { XCTAssertEqual(response["duration"] as? String,String(timer)) }
+            try box.sent(mail.id)
+        }
+        XCTAssertEqual(try peer.call("reload")["sealed"] as? Bool,true)
     }
 }
 #endif

@@ -6,9 +6,11 @@ typealias ProtectionOperation = @MainActor () async throws -> Void
 
 @MainActor
 final class DeviceProtection: ObservableObject {
+    let linkedDevices = LinkedDeviceSignOut()
     @Published private(set) var mode: ProtectionMode = .checking
     @Published private(set) var busy = false
     @Published private(set) var captured = false
+    @Published private(set) var screenshotNotice = false
     @Published private(set) var error: ProtectionFailure?
     @Published private(set) var hardened = false
     @Published private var record: ProtectionRecord?
@@ -97,8 +99,10 @@ final class DeviceProtection: ObservableObject {
 
     var isUnlocked: Bool { mode == .open }
     var isEnabled: Bool { record != nil }
-    var shuffledTextEnabled: Bool { hardened && record?.shuffleTyping == true }
-    var shuffledPINEnabled: Bool { hardened && record?.shufflePIN == true }
+    // A receipt is required to opt in. Expiry must never move a draft to
+    // the system keyboard, or expose a previously shuffled PIN layout.
+    var shuffledTextEnabled: Bool { record?.shuffleTyping == true }
+    var shuffledPINEnabled: Bool { record?.shufflePIN == true }
     var emergencyConfigured: Bool { record?.emergency != nil }
     var biometricEnabled: Bool { record?.biometricTag != nil }
     var canOfferBiometry: Bool { biometricEnabled || biometric.available }
@@ -175,7 +179,7 @@ final class DeviceProtection: ObservableObject {
             invalidate()
         }
         if captured != nowCaptured { captured = nowCaptured }
-        if beganCapture { requiresReturn = true }
+        if beganCapture { requiresReturn = true; linkedDevices.discard() }
         if settingsReview != nil && (nowCaptured || !entitled) { settingsReview = nil }
         if hardened != entitled {
             hardened = entitled
@@ -204,14 +208,30 @@ final class DeviceProtection: ObservableObject {
         display()
     }
 
+    /// iOS reports a screenshot only after taking it. No PIN is evaluated
+    /// here. A screenshot over the lock screen cannot trigger an operation.
+    @discardableResult
+    func screenshotTaken() -> Bool {
+        guard foreground, !captured, isUnlocked, isEnabled else { return false }
+        invalidate()
+        settingsReview = nil
+        linkedDevices.discard()
+        screenshotNotice = true
+        requiresReturn = true
+        display()
+        return true
+    }
+
     func returnAfterCapture() {
         guard foreground, !captured, requiresReturn else { return }
         requiresReturn = false
+        screenshotNotice = false
         invalidate()
         display()
     }
 
     func lock() {
+        linkedDevices.discard()
         if settingsReview != nil { settingsReview = nil }
         invalidate()
         display()
@@ -320,10 +340,12 @@ final class DeviceProtection: ObservableObject {
                 // Keep the real session locked. Do not touch deletion tickets,
                 // call the account service or run the local removal callback.
                 invalidate()
+                linkedDevices.discard()
                 showingDecoy = true
                 display()
             case .emergency:
                 guard hardened, var value = record else { return }
+                linkedDevices.discard()
                 value.removing = true
                 try persist(value)
                 invalidate()
@@ -377,12 +399,12 @@ final class DeviceProtection: ObservableObject {
         busy = true
         defer { busy = false }
         approval = nil
-        let owner = change == .decoy ? featureOwner : nil
-        guard change != .decoy || owner != nil else { throw ProtectionFailure.unavailable }
+        let owner = change.needsFeatureOwner ? featureOwner : nil
+        guard !change.needsFeatureOwner || owner != nil else { throw ProtectionFailure.unavailable }
         if change != .create {
             guard try await verify(pin, onLockScreen: false) == .normal else { throw ProtectionFailure.denied }
         }
-        guard change != .decoy || owner == featureOwner else { throw ProtectionFailure.blocked }
+        guard !change.needsFeatureOwner || owner == featureOwner else { throw ProtectionFailure.blocked }
         approval = (change, revision, ProcessInfo.processInfo.systemUptime + 90, owner)
     }
 
@@ -393,6 +415,9 @@ final class DeviceProtection: ObservableObject {
               !change.needsHardened || hardened else { throw ProtectionFailure.blocked }
         approval = nil
         guard confirmed else { throw ProtectionFailure.blocked }
+        if change.needsFeatureOwner {
+            guard let owner = grant.owner, owner == featureOwner else { throw ProtectionFailure.blocked }
+        }
         if maximumRequested() && (change == .disable || change.replacesAccount) {
             throw ProtectionFailure.blocked
         }

@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 
+// A second, already established conversation may send when the user explicitly
+// permitted foreground delivery. It never opens a room, authorises new keys,
+// writes a background job or changes the conversation the user is viewing.
+extension VxScheduledText {
+    func requireForegroundRoute(selected: String?, rooms: [VxMatrixRoom], blocked: Set<String>,
+                                session: VxSession, now: Int64) throws {
+        let pair = target.pair
+        guard otherScreens == true, selected != pair.room,
+              session.maximumProtection != true, !session.conflict,
+              session.id == target.session, pair.owner == session.userID, pair.mine == session.deviceID,
+              action(now:now,matching:target) == .send,
+              !blocked.contains(pair.peer) else { throw VxFailure.changed }
+        let matches = rooms.filter { $0.id == pair.room }
+        guard matches.count == 1, let room = matches.first, room.trusted, !room.invited, room.peer == pair.peer
+        else { throw VxFailure.changed }
+    }
+}
+
 extension VxScheduleTarget {
     // The caller has checked the signed directory and checkpoint. Keep both
     // the long-lived contact binding and the exact current automatic session.

@@ -14,6 +14,16 @@ struct StudioOutput: Sendable {
     let requiresHardened: Bool
     var allowsOnce: Bool { mimeType == StudioKind.photo.mimeType || mimeType == StudioKind.video.mimeType }
 
+    var isCourier: Bool { requiresHardened && mimeType == "text/plain" }
+
+    init(document: StudioDocument) {
+        requiresHardened = false
+        data = document.data
+        filename = document.type == "application/pdf" ? "document.pdf" : "document.txt"
+        mimeType = document.type
+        durationMillis = nil
+    }
+
     init(transfer: VCipherTransfer) {
         requiresHardened = true
         data = Data(transfer.text.utf8)

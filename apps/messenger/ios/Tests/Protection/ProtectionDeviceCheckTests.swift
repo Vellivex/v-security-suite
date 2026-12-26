@@ -17,6 +17,10 @@ final class ProtectionDeviceCheckTests: XCTestCase {
         XCTAssertEqual(try check([["device_id": "*"]]), .unavailable)
         XCTAssertEqual(try check([]), .unavailable)
         XCTAssertEqual(try check("LOCAL"), .unavailable)
+        for key in ["errcode", "next_batch"] {
+            let malformed: VXJSON = [key: "fixture", "devices": [["device_id": "LOCAL"]]]
+            XCTAssertEqual(try Outcome.inspect(vxData(malformed), current: "LOCAL"), .unavailable)
+        }
         XCTAssertEqual(Outcome.inspect(nil, current: "LOCAL"), .unavailable)
         XCTAssertEqual(Outcome.inspect(Data("{}".utf8), current: "LOCAL"), .unavailable)
         XCTAssertEqual(Outcome.inspect(Data(repeating: 0, count: 262_145), current: "LOCAL"), .unavailable)

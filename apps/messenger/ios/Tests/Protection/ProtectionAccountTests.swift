@@ -658,7 +658,7 @@ final class ProtectionReviewTests: XCTestCase {
         XCTAssertTrue(server.calls.isEmpty)
     }
 
-    @MainActor func testReviewExpiresAfterTenMinutesAndLimitsSystemShortcuts() throws {
+    @MainActor func testReviewExpiresAfterTenMinutesAndLimitsSystemShortcuts() async throws {
         let grant = try scope()
         let start = ContinuousClock().now
         let review = VGuardSettingsReview(grant: grant, start: start)
@@ -688,5 +688,84 @@ final class ProtectionReviewTests: XCTestCase {
         device.lock()
         XCTAssertFalse(device.isUnlocked)
         XCTAssertTrue(server.calls.isEmpty)
+    }
+}
+
+extension ProtectionAccountTests {
+    @MainActor func testKeyboardPreservesOptInAfterExpiryButRequiresSameLiveOwnerToEnable() async throws {
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        try await remote.createPIN(device)
+        let owner = remote.user
+        for change in [ProtectionChange.shuffleTyping(true), .shufflePIN(true)] {
+            remote.user = ("fixture", "simulated", false)
+            do {
+                try await device.authorize(change, pin: "123456")
+                XCTFail("Expired receipt")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .unavailable) }
+            remote.user = owner
+            try await device.authorize(change, pin: "123456")
+            remote.user = ("fixture", "changed", true)
+            do {
+                try await device.apply(change, confirmed: true)
+                XCTFail("Another device reused the approval")
+            } catch { XCTAssertEqual(error as? ProtectionFailure, .blocked) }
+            remote.user = owner
+            try await device.authorize(change, pin: "123456")
+            try await device.apply(change, confirmed: true)
+        }
+        remote.user = ("fixture", "simulated", false)
+        device.update(active: true, captured: false, hardened: false)
+        XCTAssertTrue(device.shuffledTextEnabled)
+        XCTAssertTrue(device.shuffledPINEnabled)
+        let reopened = remote.build()
+        reopened.update(active: true, captured: false, hardened: false)
+        XCTAssertTrue(reopened.shuffledPINEnabled)
+        await reopened.unlock("123456") { XCTFail() }
+        XCTAssertTrue(reopened.shuffledTextEnabled)
+        for change in [ProtectionChange.shuffleTyping(false), .shufflePIN(false)] {
+            try await reopened.authorize(change, pin: "123456")
+            try await reopened.apply(change, confirmed: true)
+        }
+        XCTAssertFalse(reopened.shuffledTextEnabled)
+        XCTAssertFalse(reopened.shuffledPINEnabled)
+        XCTAssertTrue(remote.calls.isEmpty)
+    }
+
+    @MainActor func testScreenshotLocksOpenSessionAndNeverActsOnLockedOrDecoyScreens() async throws {
+        let remote = ProtectionFixtureRemote()
+        let device = remote.build()
+        XCTAssertFalse(device.screenshotTaken())
+        try await remote.enable(device)
+        try await device.authorize(.decoy, pin: "123456")
+        try await device.apply(.decoy, pin: "246810", confirmation: "246810", confirmed: true)
+        let before = remote.calls
+        let ticket = remote.vault.saved
+        try await device.authorize(.removeDecoy, pin: "123456")
+        XCTAssertTrue(device.screenshotTaken())
+        XCTAssertEqual(device.mode, .capture)
+        XCTAssertTrue(device.screenshotNotice)
+        XCTAssertFalse(device.screenshotTaken())
+        device.update(active: true, captured: true, hardened: true)
+        device.returnAfterCapture()
+        XCTAssertEqual(device.mode, .capture)
+        device.update(active: true, captured: false, hardened: true)
+        device.returnAfterCapture()
+        XCTAssertFalse(device.screenshotNotice)
+        XCTAssertEqual(device.mode, .locked)
+        XCTAssertFalse(device.screenshotTaken())
+        await device.unlock("246810") { XCTFail() }
+        XCTAssertEqual(device.mode, .decoy)
+        XCTAssertFalse(device.screenshotTaken())
+        XCTAssertEqual(device.mode, .decoy)
+        device.lock()
+        await device.unlock("123456") { XCTFail() }
+        do {
+            try await device.apply(.removeDecoy, confirmed: true)
+            XCTFail("Approval survived a screenshot")
+        } catch { XCTAssertEqual(error as? ProtectionFailure, .blocked) }
+        XCTAssertTrue(device.decoyConfigured)
+        XCTAssertEqual(before, remote.calls)
+        XCTAssertEqual(ticket, remote.vault.saved)
     }
 }

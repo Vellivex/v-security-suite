@@ -18,12 +18,14 @@ enum DayCategory: String, Codable, CaseIterable {
     case meeting = "Appointment", birthday = "Birthday", countdown = "Countdown"
     case habit = "Habit", goal = "Goal", notebook = "Notebook", chores = "Chores"
     case meals = "Meal plan", recipe = "Recipe", holiday = "Holiday", packing = "Packing"
-    case presents = "Gift list", wish = "Wish list"
+    case presents = "Gift list", wish = "Wish list", memory = "Photo memory"
 
     var list: Bool { [.todo, .shopping, .goal, .chores, .packing, .presents, .wish].contains(self) }
-    var shareable: Bool { self != .habit }
+    var shareable: Bool { self != .habit && self != .memory }
+    var canRepeat: Bool { [.meeting,.reminder,.birthday,.habit,.meals].contains(self) }
     var icon: String {
         switch self {
+        case .memory: return "photo"
         case .todo, .chores: return "checklist"
         case .shopping: return "cart"
         case .goal: return "flag"
@@ -78,6 +80,8 @@ struct DayEntry: Identifiable, Equatable, Codable {
     var done = false
     var pinned = false
     var checkIns = [Date]()
+    var photo: Data?
+    var cycle: DayCycle?
 
     var complete: Bool {
         if category.list { return !rows.isEmpty && rows.allSatisfy(\.checked) }
@@ -99,6 +103,8 @@ struct DayEntry: Identifiable, Equatable, Codable {
 
     var valid: Bool {
         guard DayRules.title(title), checkIns.count <= 366,
+              (category == .memory ? photo.map(DayMemory.valid) == true : photo == nil),
+              cycle == nil || (category.canRepeat && cycle != .once),
               checkIns.isEmpty || category == .habit,
               (category != .habit && !category.list) || !done else { return false }
         if category.list { return note.isEmpty && DayRules.validRows(rows) }
@@ -126,30 +132,37 @@ struct DayArchive: Codable, Equatable {
     var entries = [DayEntry]()
     var hideGames = false
     var best = [String: Int]()
+    var records: LifeOffice?
+    var hidden: Set<LifeModule>?
+    static let maximumBytes = 4 * 1024 * 1024
 
     static func decode(_ bytes: Data?) throws -> DayArchive {
         guard let bytes else { return DayArchive() }
-        guard bytes.count <= 1_000_000, let value = try? JSONDecoder().decode(Self.self, from: bytes),
+        guard bytes.count <= Self.maximumBytes, let value = try? JSONDecoder().decode(Self.self, from: bytes),
               value.valid else { throw DayProblem.unavailable }
         return value
     }
 
     var valid: Bool {
         entries.count <= 500 && Set(entries.map(\.id)).count == entries.count && entries.allSatisfy(\.valid) &&
-            best.count <= 24 && best.allSatisfy { $0.key.utf8.count <= 48 && (0...1000).contains($0.value) }
+            entries.reduce(0, { $0 + ($1.photo?.count ?? 0) }) <= DayMemory.album &&
+            office.valid && best.count <= 24 && best.allSatisfy { $0.key.utf8.count <= 48 && (0...1000).contains($0.value) }
     }
 
     func encode() throws -> Data {
         guard valid else { throw DayProblem.invalid }
         let data = try JSONEncoder().encode(self)
-        guard data.count <= 1_000_000 else { throw DayProblem.capacity }
+        guard data.count <= Self.maximumBytes else { throw DayProblem.capacity }
         return data
     }
 
     mutating func update(_ item: DayEntry, replacing original: DayEntry?) throws {
         guard item.valid else { throw DayProblem.invalid }
+        let photos = entries.reduce(0) { $0 + ($1.photo?.count ?? 0) }
+        guard photos - (original?.photo?.count ?? 0) + (item.photo?.count ?? 0) <= DayMemory.album
+            else { throw DayProblem.capacity }
         if let original {
-            guard original.id == item.id, let index = entries.firstIndex(of: original) else { throw DayProblem.stale }
+            guard original.id == item.id, original.category == item.category, let index = entries.firstIndex(of: original) else { throw DayProblem.stale }
             entries[index] = item
         } else {
             guard !entries.contains(where: { $0.id == item.id }) else { throw DayProblem.stale }

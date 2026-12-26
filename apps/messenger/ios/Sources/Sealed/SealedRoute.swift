@@ -118,6 +118,7 @@ enum VxSealedRoute {
             "com.vellivex.call", "com.vellivex.group_call", "com.vellivex.private_thread", "com.vellivex.roster.v2"
         ]
         guard excluded.isDisjoint(with: object.keys) else { throw VxFailure.unsupported }
+        if let card = try VxLocationPoint.decode(object,at:at) { return card.expires }
         if StudioAttachment.recognizes(data) {
             guard let colon = owner.firstIndex(of: ":") else { throw VxFailure.unsupported }
             let server = String(owner[owner.index(after: colon)...])
@@ -135,7 +136,7 @@ enum VxSealedRoute {
             try nonblank(vxText(timer, "text", limit: 4096))
             let duration = try vxInt(timer["duration_ms"])
             guard validTimer(duration),
-                  at <= Int64.max - duration else { throw VxFailure.invalid }
+                  at < Int64.max - duration else { throw VxFailure.invalid }
             return at + duration
         }
         try nonblank(body, limit: 24_576)

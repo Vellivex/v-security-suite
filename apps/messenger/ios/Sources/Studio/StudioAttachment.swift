@@ -15,8 +15,20 @@ enum StudioAttachment {
     private static let audio = "org.matrix.msc1767.audio"
     private static let binary = "application/octet-stream"
 
+    enum Kind {
+        case photo, note, video, document
+        var filename: String {
+            switch self {
+            case .photo: return "photo.jpg"
+            case .video: return "video.mp4"
+            case .note: return "voice.m4a"
+            case .document: return "document"
+            }
+        }
+    }
+
     struct Descriptor: CustomStringConvertible, CustomDebugStringConvertible {
-        let kind: StudioKind
+        let kind: Kind
         let mime: String
         let byteCount: Int
         let caption: String
@@ -98,8 +110,10 @@ enum StudioAttachment {
                   (sound["waveform"] as? [Any])?.isEmpty == true,
                   try vxInt(sound["duration"]) == vxInt(info["duration"]) else { throw VxFailure.invalid }
         }
-        let kind: StudioKind
+        let kind: Kind
         switch (type, mime) {
+        case ("m.file", _) where info["duration"] == nil && StudioDocument.accepts(mime,Int(size)):
+            kind = .document
         case ("m.image", "image/jpeg"), ("m.image", "image/png"), ("m.image", "image/heif"),
              ("m.image", "image/heic"), ("m.image", "image/webp"), ("m.image", "image/avif"),
              ("m.image", "image/gif"): kind = .photo
@@ -127,6 +141,9 @@ enum StudioAttachment {
         _ = try encodedServer(server)
         let type: String
         switch output.mimeType {
+        case "application/pdf", "text/plain":
+            guard !output.isCourier, output.durationMillis == nil else { throw VxFailure.unsupported }
+            type = "m.file"
         case "image/jpeg": type = "m.image"
         case "video/mp4": type = "m.video"
         case "audio/mp4": type = "m.audio"

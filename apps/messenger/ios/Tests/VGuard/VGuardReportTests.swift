@@ -61,9 +61,16 @@ final class VGuardReportTests: XCTestCase {
         XCTAssertEqual(flags(report, .notChecked),
                        ["auth", "keys", "mic", "camera", "photos", "route", "alerts",
                         "updates", "spyware", "management", "wifi", "enclave",
-                        "integrity", "threats", "forensics", "privacy"])
+                        "integrity", "threats", "forensics", "privacy", "photoExport", "otherApps", "mobileData"])
         XCTAssertEqual(flags(report, .checked), ["pin", "capture"])
         XCTAssertTrue(VGuardReport.limit.contains("miss spyware"))
+        var writing = report
+        let access = VGuardAccess(microphone: .denied, camera: .denied, photos: .denied,
+                                  history: .unknown, photoExport: .allowed)
+        writing.accept(.access(access), run: report.id, current: report.scope)
+        XCTAssertTrue(flags(writing, .information).contains("photoExport"))
+        XCTAssertTrue(writing.findings.contains { $0.id == "photoExport" && $0.detail.contains("Exports") })
+        XCTAssertTrue(writing.findings.contains { $0.id == "photos" && $0.detail.contains("denied") })
         XCTAssertTrue(report.findings.contains { $0.id == "updates" && $0.detail.contains("17.1") })
     }
 

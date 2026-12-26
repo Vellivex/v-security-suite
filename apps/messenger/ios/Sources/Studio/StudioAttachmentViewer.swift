@@ -170,6 +170,7 @@ struct StudioAttachmentViewer: View {
     @State private var directory: StudioDirectory?
     @State private var job: Task<Void, Never>?
     @State private var failed = false
+    @State private var document: StudioDocument?
 
     init(content: Data, server: String, expires: Int64, transport: @escaping StudioTransport) {
         _lifetime = State(initialValue: StudioAttachmentLifetime(expires: expires))
@@ -190,7 +191,9 @@ struct StudioAttachmentViewer: View {
                     Label(label(info.kind), systemImage: symbol(info.kind)).font(.headline)
                     Text(ByteCountFormatter.string(fromByteCount: Int64(info.byteCount), countStyle: .file))
                         .foregroundStyle(.secondary)
-                    if let image {
+                    if let document {
+                        StudioDocumentPages(file:document)
+                    } else if let image {
                         Image(decorative: image, scale: 1).resizable().scaledToFit()
                             .accessibilityLabel("Verified photo")
                             .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -223,8 +226,8 @@ struct StudioAttachmentViewer: View {
                         Button("Download and open", systemImage: "arrow.down.circle") { open(info) }
                             .buttonStyle(.borderedProminent)
                     }
-                    if !info.caption.isEmpty { Text(verbatim: info.caption).font(.callout).textSelection(.disabled) }
-                    if image != nil || player != nil { Button("Clear preview", role: .destructive) { close() } }
+                    if !info.caption.isEmpty { ProtectedMessageText(text:info.caption).font(.callout).textSelection(.disabled) }
+                    if document != nil || image != nil || player != nil { Button("Clear preview", role: .destructive) { close() } }
                 } else {
                     Label("This protected item can’t be opened here.", systemImage: "lock.fill")
                 }
@@ -261,12 +264,12 @@ struct StudioAttachmentViewer: View {
         .onChange(of: server) { _, _ in close() }
     }
 
-    private func label(_ kind: StudioKind) -> String {
-        switch kind { case .photo: return "Photo"; case .video: return "Video"; case .note: return "Audio" }
+    private func label(_ kind: StudioAttachment.Kind) -> String {
+        switch kind { case .photo: return "Photo"; case .video: return "Video"; case .note: return "Audio"; case .document: return "Document" }
     }
 
-    private func symbol(_ kind: StudioKind) -> String {
-        switch kind { case .photo: return "photo"; case .video: return "video"; case .note: return "waveform" }
+    private func symbol(_ kind: StudioAttachment.Kind) -> String {
+        switch kind { case .photo: return "photo"; case .video: return "video"; case .note: return "waveform"; case .document: return "doc.text" }
     }
 
     private var active: Bool {
@@ -335,6 +338,15 @@ struct StudioAttachmentViewer: View {
                 }
                 defer { bytes.resetBytes(in: 0..<bytes.count) }
                 try check()
+                if info.kind == .document {
+                    let payload = bytes
+                    let decoded = try await Task.detached(priority:.userInitiated) {
+                        try StudioDocument(payload,type:info.mime)
+                    }.value
+                    try check()
+                    document = decoded
+                    return
+                }
                 if info.kind == .photo {
                     let decoded = try await Self.decodePhoto(bytes, lifetime: deadline)
                     try check()
@@ -398,6 +410,7 @@ struct StudioAttachmentViewer: View {
         job?.cancel()
         job = nil
         image = nil
+        document = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil

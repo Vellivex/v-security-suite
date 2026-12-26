@@ -10,6 +10,7 @@ struct VGuardLinkedDevice {
         static func inspect(_ response: Data?, current: String) -> Self {
             guard VxMatrixRules.device(current), let response,
                   let body = try? vxObject(response, limit: 262_144),
+                  body["errcode"] == nil, body["next_batch"] == nil,
                   let devices = body["devices"] as? [[String: Any]], !devices.isEmpty else {
                 return .unavailable
             }

@@ -105,6 +105,42 @@ final class ScheduledDeliveryTests: XCTestCase {
         XCTAssertTrue(list.items.isEmpty)
     }
 
+    func testForegroundOnlyScheduleRequiresExplicitChoiceTrustedRoomAndCurrentSession() throws {
+        var session = try account()
+        var source = try chat().0
+        try source.recordComparison(for:source.pair)
+        let link = VxMatrixPair(roomID:room,owner:owner,peer:peer,ownerKey:vxDigest("abc"),peerKey:vxDigest("xyz"))
+        let target = try VxScheduleTarget.capture(source,account:session,link:link,reference:nil)
+        let trusted = VxMatrixRoom(id:room,title:"",peer:peer,invited:false,trusted:true)
+        let now = vxNow()
+        var list = VxTextSchedule(session:session.id,owner:owner)
+        let old = try list.save(text:"Legacy",when:now,matching:target,now:now-1000)
+        let before = try JSONDecoder().decode(VxTextSchedule.self,from:JSONEncoder().encode(list))
+        XCTAssertNil(before.next(selected:nil,now:now))
+        XCTAssertEqual(before.next(selected:room,now:now),old)
+        XCTAssertThrowsError(try old.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:session,now:now))
+        let chosen = try list.save(text:"Legacy",when:now,matching:target,replacing:old,otherScreens:true,now:now-500)
+        let reopened = try JSONDecoder().decode(VxTextSchedule.self,from:JSONEncoder().encode(list))
+        XCTAssertEqual(reopened.next(selected:nil,now:now),chosen)
+        XCTAssertNoThrow(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:session,now:now))
+        XCTAssertNoThrow(try chosen.requireForegroundRoute(selected:"!other",rooms:[trusted],blocked:[],session:session,now:now))
+        XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:room,rooms:[trusted],blocked:[],session:session,now:now))
+        XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[peer],session:session,now:now))
+        XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:session,now:now-1))
+        XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:account(),now:now))
+        let invalidRooms: [[VxMatrixRoom]] = [[],[trusted,trusted],[VxMatrixRoom(id:room,title:"",peer:owner,invited:false,trusted:true)],
+                      [VxMatrixRoom(id:room,title:"",peer:peer,invited:true,trusted:true)],
+                      [VxMatrixRoom(id:room,title:"",peer:peer,invited:false,trusted:false)]]
+        for rooms in invalidRooms {
+            XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:rooms,blocked:[],session:session,now:now))
+        }
+        session.maximumProtection = true
+        XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:session,now:now))
+        session.maximumProtection = false
+        session.conflict = true
+        XCTAssertThrowsError(try chosen.requireForegroundRoute(selected:nil,rooms:[trusted],blocked:[],session:session,now:now))
+    }
+
     func testScheduleUsesOnlyEncryptedAccountStorage() throws {
         let store = VxStore(service:"com.vellivex.iphone.xctest."+UUID().uuidString)
         let account = try account()

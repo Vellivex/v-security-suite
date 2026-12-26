@@ -44,6 +44,13 @@ enum ProtectionChange: Equatable, Identifiable {
         }
     }
 
+    var needsFeatureOwner: Bool {
+        switch self {
+        case .decoy, .shufflePIN(true), .shuffleTyping(true): return true
+        default: return false
+        }
+    }
+
     var replacesAccount: Bool { self == .differentAccount || self == .sameEmail }
 }
 

@@ -235,10 +235,22 @@ struct OfflineVaultView: View {
         .textInputAutocapitalization(.never)
         .onAppear { vault.watch() }
         .onDisappear { vault.stop() }
-        .onChange(of: phase) { _, new in if new != .active { vault.lock() } }
+        .onChange(of: phase) { _, new in
+            if new != .active {
+                deleting = false
+                vault.lock()
+            } else {
+                cameraAllowed = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            deleting = false
+            vault.lock()
+            vault.notice = "Vault locked after a screenshot. Review the screenshot in Photos."
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             captured = UIScreen.main.isCaptured
-            if captured { vault.lock() }
+            if captured { deleting = false; vault.lock() }
         }
         .alert("Delete this Vault?", isPresented: $deleting) {
             Button("Delete identity", role: .destructive) { vault.erase() }
@@ -259,6 +271,9 @@ struct OfflineVaultView: View {
                 Text("If you declined camera access, allow it in Settings before unlocking.").font(.footnote)
             }
             Toggle("I have isolated this phone and will keep it offline.", isOn: $vault.isolated)
+                .onChange(of: vault.isolated) { _, isolated in
+                    if !isolated { vault.password = ""; vault.confirmation = "" }
+                }
             if vault.isolated {
                 SecureField("Vault passphrase", text: $vault.password)
                 if !vault.existing { SecureField("Repeat passphrase", text: $vault.confirmation) }
@@ -269,7 +284,7 @@ struct OfflineVaultView: View {
                     .disabled(!(14...1024).contains(vault.password.utf16.count) ||
                               (!vault.existing && !vault.password.utf8.elementsEqual(vault.confirmation.utf8)))
             }
-            Text("The Vault locks after five minutes or when you leave. It checks repeated messages only until lock. There is no forward secrecy.")
+            Text("The Vault locks after five minutes, when you leave or after iOS reports a screenshot. It checks repeated messages only until lock. There is no forward secrecy.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .textFieldStyle(.roundedBorder)
@@ -313,7 +328,7 @@ struct OfflineVaultView: View {
     @ViewBuilder
     private var message: some View {
         if let text = vault.opened {
-            Text(verbatim: text).font(.title3).privacySensitive()
+            ProtectedMessageText(text: text, maximum: true).font(.title3).privacySensitive()
             Button("Close message") { vault.clearMessage() }
         } else if vault.page == .write, let transfer = vault.transfer {
             Text("Scan these encrypted frames on your relay phone.")

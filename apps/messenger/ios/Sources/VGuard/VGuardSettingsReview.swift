@@ -6,13 +6,15 @@ import UIKit
 /// leaves memory and is independent of the actual Messenger unlock decision.
 struct VGuardSettingsReview {
     enum Page: String, CaseIterable, Identifiable {
-        case permissions, alerts, privacy, sharing, management, wireless, updates, passcode
+        case permissions, alerts, privacy, apps, mobile, sharing, management, wireless, updates, passcode
         var id: String { rawValue }
         var title: String {
             switch self {
             case .permissions: return "Vellivex permissions"
             case .alerts: return "Lock Screen previews"
             case .privacy: return "App Privacy Report"
+            case .apps: return "Other apps’ permissions"
+            case .mobile: return "Mobile data by app"
             case .sharing: return "Safety Check"
             case .management: return "VPN and device management"
             case .wireless: return "Wi-Fi and proxy"
@@ -25,6 +27,8 @@ struct VGuardSettingsReview {
             case .permissions: return "In Settings, search for Vellivex. Check Camera, Microphone and Photos."
             case .alerts: return "Settings → Notifications → Vellivex → Show Previews. Review which alerts can appear while locked."
             case .privacy: return "Settings → Privacy & Security → App Privacy Report. Review sensor and network activity."
+            case .apps: return "Settings → Privacy & Security. Check access by app for Camera, Microphone, Photos and Location Services."
+            case .mobile: return "Settings → Mobile Service or Cellular. Review usage by app. Disabling mobile data still leaves access over Wi-Fi."
             case .sharing: return "Settings → Privacy & Security → Safety Check. Review who has access before making changes."
             case .management: return "Settings → General → VPN & Device Management. Confirm unfamiliar profiles with their administrator."
             case .wireless: return "Settings → Wi-Fi → info beside the connected network. Review Configure DNS and Configure Proxy."
@@ -47,11 +51,11 @@ struct VGuardSettingsReview {
     private(set) var reviewed = Set<Page>()
     private(set) var returning = false
 
-    init(grant: VGuardScope, start: ContinuousClock.Instant = .now) {
+    init(grant: VGuardScope, start: ContinuousClock.Instant = ContinuousClock().now) {
         self.grant = grant
         self.start = start
     }
-    func current(at stamp: ContinuousClock.Instant = .now) -> Bool {
+    func current(at stamp: ContinuousClock.Instant = ContinuousClock().now) -> Bool {
         stamp >= start && stamp < start.advanced(by: .seconds(600))
     }
     mutating func toggle(_ page: Page) {

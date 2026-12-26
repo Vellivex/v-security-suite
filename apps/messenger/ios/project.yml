@@ -16,7 +16,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: minimal
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "22"
+    CURRENT_PROJECT_VERSION: "23"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
     VELLIVEX_ID: com.vellivex.messenger.iphone
@@ -32,6 +32,7 @@ targets:
     platform: iOS
     sources:
       - path: ../Sources
+      - path: ../Keyboard/ProtectionTypingLayout.swift
       - path: AppAssets.xcassets
         buildPhase: resources
       - path: Resources/messenger-call
@@ -75,6 +76,7 @@ targets:
         UIUserInterfaceStyle: Dark
         UIApplicationSupportsIndirectInputEvents: true
         NSCameraUsageDescription: Use your camera for calls, media and QR messages when you choose.
+        NSLocationWhenInUseUsageDescription: Use your position once to prepare a location message. You review it before sending.
         NSMicrophoneUsageDescription: Use your microphone for voice notes, previews and calls when you choose.
         NSPhotoLibraryUsageDescription: Select photos and videos to edit and share in Messenger.
         NSPhotoLibraryAddUsageDescription: Save only the edited media you choose.

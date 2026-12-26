@@ -126,7 +126,13 @@ struct ProtectionGate<Content: View>: View {
                         VStack(spacing: 18) {
                             ProtectionMark()
                             Text("Messenger hidden").font(.title2.bold())
-                            Text("Stop screen recording or mirroring to continue.")
+                            if protection.captured {
+                                Text("Stop screen recording or mirroring to continue.")
+                            } else if protection.screenshotNotice {
+                                Text("iOS took a screenshot before Messenger could lock. Review it in Photos.").padding(.horizontal)
+                            } else {
+                                Text("Screen recording or mirroring has stopped.")
+                            }
                             if !protection.captured {
                                 Button("Return to Messenger") { protection.returnAfterCapture() }
                                     .buttonStyle(.borderedProminent)
@@ -190,6 +196,14 @@ struct ProtectionGate<Content: View>: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             sync(active: scene == .active)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+            if protection.screenshotTaken() {
+                shield.hide()
+                ProtectionNotices.clearAll()
+                onCapture()
+                shield.revealAfterUpdate()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             sync(active: scene == .active)

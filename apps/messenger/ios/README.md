@@ -1,6 +1,17 @@
 # Vellivex Messenger for iPhone
 
-This development build includes direct chats, view-once photos and videos, version 3 private groups, foreground calls, experimental group calling and Hardened tools. Use disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+This development build targets the Android Alpha 59 release. It includes direct chats, version 3 private groups, foreground calls, experimental group calling, My day, Hardened and VGuard. Use disposable accounts with one phone per account. Keep the phones unlocked in the foreground. Do not use private messages, real documents or irreplaceable data during testing.
+
+## Compare the two platforms
+
+- In **Hardened → VGuard** run a scan and review settings with Messenger locked. See [the iPhone VGuard guide](VGuard.md) for its limits, signed indicators, locked review and Maximum Protection. Verify the signed account grant first. The app includes no purchase or receipt override.
+- In a verified direct chat, compare contact codes in both directions, test the search filters and try a reply, author edit, reaction, pin and forward. Use a second phone to check the results. Reopen the inbox after pinning, marking unread and archiving a chat. A chat background is a small local copy. Test replacing and clearing it.
+- Review the coordinates before sharing a location. Test manual entry with GPS permission refused, a one-time fix and a timed location. The app has no continuous location sharing. Use synthetic coordinates in cross-platform tests.
+- Choose a UTF-8 document or PDF, review its original content and send it with and without a timer. Only the name is replaced. A document can still include location, metadata or hidden content. The iPhone renders PDF pages with Core Graphics in the app. Check the file list after an expiry and verify that no view-once file appears. Use synthetic files only.
+- Under **Settings → Chat backups**, write down the generated code separately and save a copy from a verified direct chat. The export includes up to 512 permanent plain text messages. Replace an original with an edit and confirm the latest text appears. Check an Android backup from the same account. Imported history up to 32 MiB is read-only and attachments stay closed. A backup cannot restore account keys or live sessions. Copies saved to Files are outside the app and survive account deletion.
+- Open **Settings → Linked devices** on a disposable test account. Check the current device is protected and cancel a removal. Verify changed-device handling and a failed challenge with synthetic service data. Never send a removal request for a production device during these checks.
+- Test a private note, calendar, shared plan, local memory, business record and game challenge. World Alerts is an optional foreground reader for selected public feeds. These feeds and signed list updates make external requests only when chosen. Neither replaces official emergency notices.
+- Calls can show a foreground alert. Test quiet, haptic and audible choices. Check that requiring a relay prevents a direct connection and that Maximum Protection rejects unsuitable routes. Keep real calls within your existing allowance.
 
 ## Build on a Mac
 
@@ -34,7 +45,7 @@ The script prepares the pinned inputs, generates a separate project and builds t
 
 ## Automated checks
 
-Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 21, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
+Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs JDK 21, Python with a working virtual environment, Node.js and Chrome. The fixture runs a separate local Synapse instance, an Android Kotlin/JVM message peer and a browser media peer. Run `python3 -B apps/messenger/ios/Scripts/verify_android.py` to check pinned Android Alpha 59 inputs and extracted protocol functions. The test setup runs this check automatically. The Android comparison covers these protocol paths. It does not run a complete Android phone. The test suite creates disposable keys and uses generated tones and pictures. Simulator tests are separate from tests of physical phones. Do not copy the build directory or simulator data into a release.
 
 ## Two-phone checks
 
@@ -48,7 +59,7 @@ Run `bash apps/messenger/ios/Scripts/ci.sh` on the macOS test runner. It needs J
 
 ## Scheduled texts and media settings
 
-Schedule ordinary text from an established, verified direct chat. Set a near-future time and confirm the contact and expiry timer. Edit one draft and cancel a second one. Keep the first conversation open and unlocked until the send. Check both phones for a single copy. Repeat while offline or away from the conversation. Only the open chat can submit a due text. There is no scheduled background delivery. A changed identity or timer holds the message. Check an uncertain delivery with the other tester before choosing to send a new message.
+Schedule ordinary text from an established, verified direct chat. Set a near-future time and confirm the contact and expiry timer. Edit one draft and cancel a second one. Keep the first conversation open and unlocked until the send. Check both phones for a single copy. Repeat while offline or away from the conversation. By default the verified chat must remain open. An individual schedule can also allow an attempt from other screens while Messenger stays open and unlocked. There is no scheduled background delivery. A changed identity or timer holds the message. Check an uncertain delivery with the other tester before choosing to send a new message.
 
 Choose separate settings for voice calls, video calls, voice notes and recorded videos under **Voice and camera**. Restart and check the choices for the same account. Old recording preferences shared across accounts require a fresh choice. Review every effect on both phones. If you intentionally select natural audio, check that the next protected recording still uses the saved preference.
 

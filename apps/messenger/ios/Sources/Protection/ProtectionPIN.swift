@@ -37,6 +37,7 @@ struct ProtectionPINEntry: View {
     let blockedUntil: TimeInterval
     let busy: Bool
     let note: String?
+    var requiredCount: Int? = nil
     let submit: (String) -> Void
     @State private var pin = ""
     @State private var keys = ProtectionKeyLayout.digits
@@ -46,7 +47,7 @@ struct ProtectionPINEntry: View {
             let wait = ceil(max(0, blockedUntil - tick.date.timeIntervalSince1970))
             VStack(spacing: 15) {
                 Text(title).font(.title2.bold())
-                Text(pin.isEmpty ? "6–12 digits" : String(repeating: "●", count: pin.count))
+                Text(pin.isEmpty ? (requiredCount.map { "\($0) digits" } ?? "6–12 digits") : String(repeating: "●", count: pin.count))
                     .font(.headline.monospacedDigit()).tracking(pin.isEmpty ? 0 : 4)
                     .foregroundStyle(pin.isEmpty ? Color.secondary : ProtectionStyle.aqua)
                     .frame(maxWidth: .infinity, minHeight: 48)
@@ -61,7 +62,7 @@ struct ProtectionPINEntry: View {
                         Button {
                             if index == 9 { pin = "" }
                             else if index == 11 { if !pin.isEmpty { pin.removeLast() } }
-                            else if pin.count < 12 { pin.append(keys[index == 10 ? 9 : index]) }
+                            else if pin.count < (requiredCount ?? 12) { pin.append(keys[index == 10 ? 9 : index]) }
                             if shuffled { shuffle() }
                         } label: {
                             Group {
@@ -84,7 +85,7 @@ struct ProtectionPINEntry: View {
                     Text(action).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.borderedProminent).foregroundStyle(ProtectionStyle.ink)
-                .disabled(!ProtectionRecord.valid(pin))
+                .disabled(!ProtectionRecord.valid(pin) || (requiredCount != nil && pin.count != requiredCount))
             }
             .disabled(wait > 0 || busy)
         }
@@ -195,13 +196,18 @@ struct ProtectionSettings: View {
             Section {
                 Toggle("Shuffle PIN digits", isOn: Binding(get: { protection.shuffledPINEnabled },
                     set: { edit = .shufflePIN($0) }))
+                    .disabled(!protection.shuffledPINEnabled && !protection.canEnableCover)
                 Toggle("Use shuffled typing", isOn: Binding(get: { protection.shuffledTextEnabled },
                     set: { edit = .shuffleTyping($0) }))
+                    .disabled(!protection.shuffledTextEnabled && !protection.canEnableCover)
             } header: { Text("Hardened keyboard") } footer: {
-                Text(hardened && protection.isEnabled
-                     ? "Keys change position after each tap. A shuffled layout cannot stop someone who can see your screen."
-                     : "Enable App Lock and Hardened to configure shuffled keys.")
-            }.disabled(!hardened || !protection.isEnabled)
+                Text("Enable with App Lock and Hardened. Your choices stay on until you turn them off or remove App Lock. The shuffled keyboard enters text directly in Messenger. A camera can still film your screen.")
+            }.disabled(!protection.isEnabled)
+            Section("Use Vellivex Keyboard in other apps") {
+                Text("Open iPhone Settings → General → Keyboard → Keyboards → Add New Keyboard. Choose Vellivex Keyboard, then hold the globe key to switch.")
+                Text("Full Access is off. Some apps, secure password fields and phone pads require the system keyboard. The app where you type receives your text.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if let actions = protection.accountActions, actions.hasAccount || actions.ticket != nil {
                 ProtectionRemoteControls(protection: protection, actions: actions, hardened: hardened,
                                          editPIN: { edit = .emergency })
@@ -230,7 +236,7 @@ struct ProtectionSettings: View {
                 }.disabled(!hardened || !protection.isEnabled)
             }
             Section("Screen privacy") {
-                Text("Messenger hides the app switcher preview and covers the app when iOS reports recording or mirroring. iOS can still take screenshots. Software with access to the phone may see what you see.")
+                Text("Messenger hides the app switcher preview and covers the app when iOS reports recording or mirroring. iOS can still take screenshots. With App Lock, Messenger locks after iOS reports one. This cannot remove the screenshot.")
                 Text("Copies made with Messenger’s copy button stay on this iPhone and are set to expire after 30 seconds. Other apps can keep content you paste.")
             }
         }

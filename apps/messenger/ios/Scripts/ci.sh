@@ -296,68 +296,45 @@ xcodebuild "${options[@]}" -resultBundlePath "$bundle" -only-testing:VellivexTes
 grep -Ei 'error:|failed|exception|skipped|test [Cc]ase .*passed|Executed .* tests|TEST SUCCEEDED' build/test.log | cut -c1-410 | tail -180 || true
 if ((result)); then tail -20 build/test.log | cut -c1-410; fi
 required=(
-    testMaximumAcceptsOnlyOneCurrentSignedInDevice
-    testMaximumRechecksAtFourMinutesAndClosesAtFive
-    testMaximumDropsDeviceProofOnRouteChangeOrStaleReading
+    testAndroidSignalsRequireAuthenticatedOrderedDirection
+    testExpiredOrForwardedInviteIgnored
+    testTurnGrantRequiresShortLivedApprovedURIs
+    testAnswerAndMediaSetupHaveIndependentBoundedClocks
+    testAnswerDeadlineSurvivesWallClockChanges
+    testExplicitPermissionBeforePreviewOrCall
+    testOnlyRelayCallsCanClaimNoDirectRouteWasAttempted
+    testPrecallConsentMatrix
+    testPinnedPageIncludesWebKitTransformsAndNoRemoteScripts
+    testCallUsesAuthenticatedSignalingAndEncryptedRoom
+    testCancellationDuringCreateNeverPostsAnInvitation
+    testLostReceiptRetriesTheIdenticalSealedPacket
+    testPollRetryKeepsPositionAndImmediateAccountChecks
+    testTurnRefreshRechecksContactAndNeverRetriesARefusal
+    testNoFallbackOrMediaInvitationAfterRelayRefusal
+    testConnectedTimeExcludesRingingAndSurvivesReconnect
+    testAudioControlsOnlyActOnTheCurrentBuiltInRoute
+    testCleanupRetiresOnlyTheExistingInvitationOnce
+    testAcknowledgedWorkerStartupAndBoundedFailureBeforeCapture
+    testGeneratedVoiceFromIPhoneToAndroid
+    testProtectedVideoFromAndroidToIPhoneWithLocalEffects
+    testGeneratedVoiceFromAndroidToIPhone
+    testProtectedVideoFromIPhoneToAndroidWithLocalEffects
+    testAnswerVideoWithoutCamera
+    testCallOptionsKeepBooleanAndNullTypes
     testOldPreferencesRetainEffectsAndCorruptionCannotRemoveRelayPolicy
     testCallAlertRequiresLiveInvitationAndProtectionState
     testShortLocalAlertDecodesWithoutStartingPlayback
     testMaximumOnlyAcceptsRelayForVoiceVideoAndCameraOffAnswers
     testRequiredRelayNeverAttemptsDirectOrSendsWithoutGrant
     testValidGrantAllowsOneInvitationAndPolicyChangeStopsReuse
-    testPersonalTimerPersistsAndOnlyTheShorterLimitApplies
-    testTimedVoiceUsesRevocableMemoryWithoutAFileURL
-    testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval
-    testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery
-    testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened
-    testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
-    testContactCheckAndReconfirmationAreSeparate
-    testSwiftInitiatesAndroidReplies
-    testAndroidInitiatesSwiftReplies
-    testAndroidAttachmentInteroperability
-    testAndroidViewOnceInteroperability
-    testAndroidPrivateRosterInteroperability
-    testAndroidPrivateRosterSealedDelivery
-    testSealedGroupQueueSurvivesReopenAndNeverLeaksIntoDirectChat
-    testRosterRevocationAndRejoinNeedFreshConsent
-    testViewOnceRowsDropKeysOnSubmissionAndOpening
-    testMarkersSurviveReopenAndAreExclusiveAndRoomScoped
-    testVideoPlaysOnceAndRevokesMemoryOnCompletion
-    testOnlyVerifiedPhotoCanReachProtectedLayer
-    testDirectEncryptedExchange
-    testBundledConferenceBootsWithoutACall
-    testConnectedTimeExcludesRingingAndSurvivesReconnect
-    testDecoyNeverOpensAccountOrRunsEmergencyAndRelocksOnCapture
-    testHoldToReadIsLocalIndependentAndStaysOnAfterExpiry
-    testRosterHundredSeatsAndIndependentFanout
-    testRosterProtectionSurvivesInterruptionsAndStaysLocal
-    testConfirmedSeatsExchangeOnlyProtectedDeviceKeys
-    testStopWakesBlockedReaderAndDropsLateReply
-    testGroupCallVerifiesPairAndRequiresLargerRosterClaim
-    testBiometryBlocksStaleMatchesCaptureAndBackground
-    testBiometryRequiresPINForChangesAndInvalidatesOnNewPIN
-    testBiometryRespectsPINRetryHoldAndCanBeRevoked
-    testBiometrySheetIsShieldedAndErasureRevokesGrant
-    testManualVideoMaskProtectsEachDecodedFrameAndStripsPrivateMetadata
-    testMovingAreasRejectMissingCrossClipOrInvalidTimesEvenWithFixedRegions
-    testScheduledTextStagedOnceWithoutManualRetry
-    testScheduleUsesOnlyEncryptedAccountStorage
-    testScheduleReservationPersistsBeforeOneAttempt
-    testSavedChoicesFollowKeychainSessionAndAreErasedOnSignOut
+    testAccountDefaultsAndIndependentCallChoices
+    testMalformedOrUnsupportedChoiceNeverDecodesAsOriginal
     testReceiptLapsePreservesSelectionsButPermitsExplicitRemoval
+    testMediaReviewRequiresMatchingBaselineAndActiveAccess
     testCameraOffOnlyExemptsTheUnusedCameraTreatment
-    testGeneratedVoiceFromIPhoneToAndroid
-    testProtectedVideoFromAndroidToIPhoneWithLocalEffects
-    testGeneratedVoiceFromAndroidToIPhone
-    testProtectedVideoFromIPhoneToAndroidWithLocalEffects
-    testAnswerVideoWithoutCamera
-    testAcknowledgedWorkerStartupAndBoundedFailureBeforeCapture
-    testContactComparisonRequiredForSealedDeliveryAndRetry
-    testHoldToReadCannotChangeDuringCaptureOrInBackground
-    testMaximumForcesHoldToReadWithoutChangingStandardChoice
-    testHoldToReadConcealsTextOnReleaseFocusLossBackgroundOrCapture
-    testPinnedWitnessFreshnessIdentityAndCoverage
-    testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
+    testStudioPresetsAndSingleItemOriginalConsent
+    testGlobalRecordingPreferencesRequireAccountReview
+    testSavedChoicesFollowKeychainSessionAndAreErasedOnSignOut
     testConferenceRequiresExistingComparisonAndBothPinnedDevices
     testNoGroupOrConferenceBeforeSessionAndOutsideForeground
     testMaximumHoldsGroupsAndConferenceEvenWithComparedContacts
@@ -365,12 +342,50 @@ required=(
     testMalformedOrRelabelledInvitesRejected
     testMembershipPermissionsAndConfirmationAreLive
     testPinnedServiceAndTokenOnly
+    testTwentyDistinctSeatsOnlyFromReviewedRoster
     testSeatAndDeviceBindingAndFrameShape
     testNoRoomWritesOrUnverifiedParticipants
+    testBundledConferenceBootsWithoutACall
+    testConfirmedSeatsExchangeOnlyProtectedDeviceKeys
     testDeviceSessionsCannotBeConstructedForDirectRooms
+    testStopWakesBlockedReaderAndDropsLateReply
+    testAllEighteenGameHeadersRoundTripAndRejectTamperedDescriptions
+    testDailyUTCRotationCourseAndParticipantLimits
+    testSportsRejectTimeoutsOffTableInputsAndPrematureReactions
+    testPhysicsAllowWinningShotsOnBothRailsAndVaryBySeed
+    testCardsQuizAndFleetReproduceOnTheSameCourse
+    testHockeyStepsAreBoundedAndFinalResultFreezesThePuck
+    testEnglishPlansRequireOneFutureDateAndOneTime
+    testClockChangesNeedManualReview
+    testPrivateImportsAreBoundedCleanAndUnchecked
+    testPlannerRejectsCorruptAndConflictingSaves
+    testPrivateHabitsNeverShareAndOneCheckPerDate
+    testAndroidPlanRowsAndIndependentChanges
+    testDatedShareMaintainsInstantAndDoesNotCopyLocalFlags
+    testOriginalCourseMatchesAndroidSeedAndRejectsLateShots
+    testAndroidGameHeadersBoundsAndMessageOwnership
+    testBoardRequiresLegalAlternatingExtensions
+    testPriorArchiveDecodesAndCustomisationKeepsPrivateEntries
+    testIntegerPenceOnlyAndNoSplitRoundingLoss
+    testBillCreatesOneExpenseAndAdvancesFromOriginalAnchor
+    testRejectedEditsAndOneTimePaymentsAreAtomic
+    testQuoteConversionOmitsPrivateNotesAndNumbersNeverRepeat
+    testWorkAndDocumentsRejectInvalidValues
+    testCalendarUsesAnchoredLocalDatesWithoutChangingWirePlans
+    testOnlySmallRenderedPhotoPreviewsEnterPrivateMemories
+    testNoRequestWithoutConsentAndAuthorisationAndNoRedirects
+    testArticlesAreFixedOriginWithoutTrackingOrPathEscapes
+    testNewestMatchingAtomUpdateWinsAndStaleOrFutureResultsAreExcluded
+    testTopicLabelsAndRSSDoNotTurnUnrelatedStoriesIntoWarnings
+    testEmptyMalformedOversizedOrExternalDocumentsFailClosed
+    testAndroidPrivateRosterInteroperability
+    testAndroidPrivateRosterSealedDelivery
+    testGroupCallVerifiesPairAndRequiresLargerRosterClaim
     testRosterBoundedNamesAndReservations
+    testRosterProtectionSurvivesInterruptionsAndStaysLocal
     testRosterAuthenticatesEveryCopyAndDeadline
     testRosterFuturePostWaitsForExactSnapshotAndRetry
+    testRosterRevocationAndRejoinNeedFreshConsent
     testRosterDelegatedPermissionsBindReviewedRevision
     testRosterBlockConsumesReplayAndCancelsOutbox
     testRosterMismatchHoldsAcrossExpiryAndRestart
@@ -378,10 +393,218 @@ required=(
     testRosterCallRequiresExactAudienceAndOneSubmission
     testRosterMediaRequiresStrictDescriptorAndFiniteExpiry
     testRosterStoragePressurePreservesQueueAndRevocations
+    testRosterHundredSeatsAndIndependentFanout
     testRosterReplayWindowSurvivesReorderingAndRestart
     testRosterMasterKeysAreCanonicalUniqueAndNeverShared
+    testAuthenticatedAndroidHistoryWithUnicodeAndClosedMedia
+    testHistoryNeverAcceptsPartialOrDifferentAccount
+    testHistoryMultipleSegmentsAndUniqueRows
+    testHistoryRequiresComparedPermanentText
+    testExactNamesAndAndroidLinks
+    testProfileRevisionAndLinkReplacement
+    testContactCheckAndReconfirmationAreSeparate
+    testDirectEncryptedExchange
+    testIdentityContinuity
+    testOnlyFirstContactGetsIdentityException
+    testRejectsRawTextAndWrongAudience
+    testTimerReferencesRequireCurrentCreatorState
+    testRecoveryRequiresTheOriginalStoreAndBoundCutoff
+    testServiceClientNeverAcceptsAnAlternateHomeserver
+    testSwiftInitiatesAndroidReplies
+    testAndroidInitiatesSwiftReplies
+    testBoundHandshakeAndOutOfOrder
+    testCrossRoomAndNoDowngrade
+    testDeviceEncodingAndCanonicalJSON
+    testWallpaperRejectsStaleAccountChangedPairAndUnreviewedImage
+    testAndroidAndIPhoneAcceptEachOthersContactCards
+    testContactCardChecksOppositeSideAndLiveSelectionOnly
+    testConcealedMessageSearchNeverInspectsBodyOrRevealsMatches
+    testOnlyOriginalAuthorCanEditAndRepliesDoNotQuoteSource
+    testEmojiChangesArePerAuthorAndRequireRealBooleans
+    testSharedPinsFollowAndroidLimitRemovalAndDuration
+    testDisappearingMessagesAndProtectedPackagesNeverBecomePermanentControls
+    testForwardRechecksVisibleRevisionAndCannotCopySourceMetadata
+    testSearchFiltersUseCurrentRevisionAndNeverMatchTemporaryOrClosedRows
+    testPinUnreadAndArchiveSurviveAccountReopenAndNeverRevealBlockedContacts
+    testSealedLocalHistoryDeletionAndNoStaleWrites
+    testStorageRejectsUnexpectedKeychainProtectionWithoutReplacingSession
+    testInterruptedCleanupResumesWithoutSessionAndCannotRemoveDifferentAccount
+    testOnlyReceiptRoutesCanUseTheAnonymousCredential
+    testSignedInAndAnonymousRoutesAreSeparate
+    testFixRespectsAndroidPrecisionUncertaintyAndPermissionChanges
+    testLocationCardsUseSealedExpiryAndNeverBecomeTextOrForwardTargets
+    testRejectsExtraFieldsLinksOutOfRangeAndInvalidDurations
+    testScheduledTextStagedOnceWithoutManualRetry
+    testForegroundOnlyScheduleRequiresExplicitChoiceTrustedRoomAndCurrentSession
+    testScheduleUsesOnlyEncryptedAccountStorage
+    testForegroundDraftRotationKeepsRoomOrder
+    testScheduleReservationPersistsBeforeOneAttempt
+    testScheduleEditCancellationAndStaleSnapshots
+    testScheduleRejectsChangedContactSessionOrTimer
+    testScheduleDeadlineClockReversalAndAmbiguousMinutes
+    testScheduleRejectsUnsupportedPayloadsAndDuplicateStorageIDs
+    testContactCodeChecksEverySignedKey
+    testSignedLogTamperRollbackAndRevocation
+    testPinnedWitnessFreshnessIdentityAndCoverage
+    testHardenedPassCannotMoveAccountsOrOutliveExpiry
+    testCaptureRequiresExplicitReturnAndNormalPIN
+    testEmergencyOnlyAtLockWithHardenedAndPersistsFailure
+    testLockoutSurvivesRestartAndUnreadableKeychainStaysClosed
+    testReplacementNeedsNamedAuthorizationAndConfirmation
+    testPINAndShuffleBounds
+    testBiometryRequiresPINForChangesAndInvalidatesOnNewPIN
+    testBiometryBlocksStaleMatchesCaptureAndBackground
+    testBiometrySheetIsShieldedAndErasureRevokesGrant
+    testBiometryRespectsPINRetryHoldAndCanBeRevoked
+    testMaximumOnlyNormalPINAndNoCapture
+    testMaximumBlocksLockRemovalAndAccountReplacement
+    testMaximumRejectsUnstartedMessengerWithSyntheticGrant
+    testMaximumPreferencePersistsWithoutGrantingAccess
+    testInventoryValidatesEveryIDAndSanitizesDisplayMetadata
+    testRemovalRefetchesBeforeBothPostsAndChecksAfterwards
+    testCurrentDeviceAndInvalidInputsCannotSubmit
+    testAccountAndSessionChangesOrExpiryDiscardChallenge
+    testMissingTargetChangedOwnerOrCancelledRequestCannotAdvance
+    testNoFalseSuccessOrReplayAfterLostOrConflictingResponse
+    testUnsupportedServerOrMalformedChallengeLeavesNoRemovalAuthority
+    testNotesKeepOnlyEncryptedAccountDataAndRejectStaleChanges
+    testNotesBoundTextCountExpiryAndClockChanges
+    testNotesNeverOpenBeforeSignIn
+    testEmergencyCommitsBeforePurgeAndResumesWithoutAuth
+    testRevocationAfterExpiryDoesNotTriggerErase
+    testEnrollmentAmbiguityOnlyChecksStatus
+    testCloseRequiresConsentAndNeverReplaysACode
+    testIncompletePurgeRetainsReceiptAndSkipsExecuteUntilFinished
+    testSameEmailRequiresExplicitCapabilityAndNoEmergencyTicket
+    testReplacementUsesDistinctConsentAndSurvivesLostResponse
+    testReplacementRefusesUnmarkedStatusAndPermitsCorrectionAfterExplicitRefusal
+    testReplacementRechecksEntitlementBeforeIssuingOrConfirmingACode
+    testHoldToReadIsLocalIndependentAndStaysOnAfterExpiry
+    testMaximumForcesHoldToReadWithoutChangingStandardChoice
+    testHoldToReadConcealsTextOnReleaseFocusLossBackgroundOrCapture
+    testHoldToReadCannotChangeDuringCaptureOrInBackground
+    testMaximumAllowsArmedEmergencyButHoldsPendingAccountChanges
+    testMaximumDeniesRemoteStartFreshBeforeAnyRequest
+    testDecoyNeverOpensAccountOrRunsEmergencyAndRelocksOnCapture
+    testDecoyPreservesTheNormalPINRetryLimitAcrossRelaunch
+    testDecoyNeedsStableEntitledOwnerToSetButStillWorksAfterExpiry
+    testDecoyMustDifferFromBothPinsAndDisablingAppLockRemovesIt
+    testLegacyLockAndInvalidDecoyRecords
+    testReviewRoundTripsKeepChatsLockedUntilExplicitUnlock
+    testReviewClearsOnCaptureLockRevocationAndAccountChanges
+    testReviewExpiresAfterTenMinutesAndLimitsSystemShortcuts
+    testReviewCannotBypassDecoyOrNormalPINPolicy
+    testKeyboardPreservesOptInAfterExpiryButRequiresSameLiveOwnerToEnable
+    testScreenshotLocksOpenSessionAndNeverActsOnLockedOrDecoyScreens
+    testMaximumAcceptsOnlyOneCurrentSignedInDevice
+    testMaximumRechecksAtFourMinutesAndClosesAtFive
+    testMaximumDropsDeviceProofOnRouteChangeOrStaleReading
+    testKeychainRoundTripUsesAnIsolatedService
+    testNoticeContainsNoConversationOrInlineActions
+    testEveryLanguageAndPageFitsExtensionAndKeepsEveryKey
+    testPrintablesAndMultiScalarEmojiAreSingleKeys
+    testShuffleCadenceAndPageSwitching
+    testFixedLayoutDoesNotMoveOrChangeDuringConcealment
+    testCredentialsStayOnTheirOwnRoute
+    testRollbackAndMalformedIntroductionCannotReactivateAnOldDestination
+    testTimedPayloadBoundsAndControlSeparation
+    testRecoveredDepositCheckpointRejectionAndLostAck
+    testContactComparisonRequiredForSealedDeliveryAndRetry
+    testPendingAccessSurvivesRestartAndClearsOnDiscardOrDelivery
+    testViewOnceRowsDropKeysOnSubmissionAndOpening
+    testExpiredPendingTextReleasesTheComposerAndRemovesTheDeposit
+    testPersonalTimerPersistsAndOnlyTheShorterLimitApplies
+    testCustomSharedTimerCannotRollbackOrDisappear
+    testExpiredTimedMessageIsAcknowledgedWithoutDisplay
+    testSealedGroupQueueSurvivesReopenAndNeverLeaksIntoDirectChat
+    testBundledResourcesAndNativeQRPixels
+    testOriginalOfflineEngineTwoIdentitiesRestoreMessageAndReplay
+    testBackwardClockAndPausedPlaybackCannotExtendLifetime
+    testForwardClockShortensDeadlinePermanentlyIncludingDuringDownload
+    testExpiredDataCannotReopenAndOrdinaryMediaHasNoDeadline
+    testMediaRangesClampAtEOFAndRejectInvalidOffsets
+    testDownloadFinishingAtDeadlineCannotReachDecoderOrMakeAnotherRequest
+    testTimedVoiceUsesRevocableMemoryWithoutAFileURL
+    testPrivateDocumentBoundariesAndContentChecks
+    testRasterisedPDFPreviewAndLimits
+    testOnlyCiphertextUploadedAndDownloadRejectsCorruptedOrTruncatedBytes
+    testBlockedControlsAndForeignReferencesFailBeforeTransport
+    testAndroidViewOnceInteroperability
+    testAndroidAttachmentInteroperability
+    testCodecOnlyAcceptsUntimedPhotosAndVideos
+    testMixedOrMalformedControlsCannotBecomeOrdinaryMedia
+    testEpochAndAuthenticatedRouteAreStrict
+    testMarkersSurviveReopenAndAreExclusiveAndRoomScoped
     testReceiptDirectoryCannotBeReplacedByASymlink
-    testCallOptionsKeepBooleanAndNullTypes
+    testAndroidRecipientClaimAndNoSecondOpen
+    testNoClaimForOwnExpiredCancelledChangedOrDamagedMedia
+    testDeniedMalformedOrStaleGrantNeverReleasesPlaintext
+    testNoUneditedPhotoVideoOrNote
+    testTopLeftSelectionsMapToUprightPixelsAndRejectInvalidRegions
+    testDetectionMissesAndInvalidDetectionsCoverTheWholeFrame
+    testMediaContainerHeaderRejectsPlaylistsEmptyAndTruncatedImports
+    testManualVideoAreaInterpolatesBothCornersAndHoldsOutsideTheMove
+    testMovingAreasRejectMissingCrossClipOrInvalidTimesEvenWithFixedRegions
+    testMovingAreaRespectsTheEightAreaLimitAndNormalizedBounds
+    testProtectedPhotoHasOnlyChosenAreaCoveredAndNoOriginalPath
+    testWholePhotoBlurChangesEdges
+    testOfflinePitchAltersFrequencyAndCreatesPlayableVoice
+    testVideoRejectsRemoteInputAndDisguisedPlaylistBeforePlayback
+    testStandardPhotoAndVoiceAreFreshCopiesWithoutDowngradingHardened
+    testStandardVideoPreservesVisibleContentWithoutImplicitAudioOrFallback
+    testVideoMasksEverySampleAndNeverFallsBackToMissingAudio
+    testManualVideoMaskProtectsEachDecodedFrameAndStripsPrivateMetadata
+    testMovingBlurRequiresAFrameAndUsesItsInterpolatedArea
+    testChangingManualMaskOrLeavingClearsReview
+    testSharedIndexRechecksExpiryAndOmitsClosedAndInvalidFiles
+    testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval
+    testAndroidForwardedFlagMustBeAnExplicitTrueBoolean
+    testInvalidTimerOrFileCannotBecomePermanentMedia
+    testDeadlineMustNotOverflowOrCollideWithUntimedSentinel
+    testExpiredInactiveAndAudioNeverAskForAnOpening
+    testCancellationBeforeAndDuringClaimIsTerminal
+    testReentrantOpeningAndLateReplyCannotRestoreDismissedMedia
+    testCaptureAndDeadlineDuringClaimStopBeforeDisplay
+    testRejectedClaimInvalidBytesAndMismatchedTypesAreTerminal
+    testFinalClockCorrectionAndEndNotificationBothCompleteOnlyPlayedVideo
+    testEarlyJumpsRewindsAndPlaybackErrorsRemainTerminal
+    testOnlyVerifiedPhotoCanReachProtectedLayer
+    testNoDeadlineNeedsExplicitSingleUseAndOnlyAcceptsVideo
+    testVideoPlaysOnceAndRevokesMemoryOnCompletion
+    testScannerRefusesLatePermissionAfterDismissalOrBackground
+    testPlaybackStopsAtLastFrameAndManualNavigationCancelsIt
+    testPartialTransferIsDiscardedWithoutReceivingAnotherFrame
+    testStrictPublicCardAndEncryptedOnly
+    testReverseOrderDuplicateAndMaximumSize
+    testRejectsClockReversalMixesCorruptionAndInvalidSequence
+    testVGuardSignedBundleAndExactDomains
+    testVGuardRejectsURLsAddressesWildcardsAndOversizedHostnames
+    testVGuardTamperingTruncationAndExpiredDownloads
+    testVGuardAntiRollbackAndSerialConflicts
+    testVGuardStrictSyntaxDatesOrderAndUniqueRows
+    testVGuardUpdateRequiresConsentAndMatchingGrant
+    testVGuardUpdateRejectsRedirectsWrongTargetsAndOversize
+    testMaximumRequiresGrantPINNoConflictIdleAndNoAccountChange
+    testMaximumRequiresComparedTrustedDirectChatForTextAndCalls
+    testMaximumRejectsStaleSessionDeviceRenewalAndLateCallbacks
+    testMaximumBlocksUnknownDNSProxyAndOffline
+    testMaximumStaleOrInvalidMonotonicSamplesHoldText
+    testMaximumInvalidSampleRevokesPreviousPermissionUntilFreshReading
+    testMaximumDetectsInterfaceProxyAndSamplingBreaks
+    testMaximumOnlyShowsBoundedPlainText
+    testUnstartedMessengerCannotOpenVGuardOrReadDeviceState
+    testVGuardRequiresCurrentHardenedAndVisibleUnlockedAccountBeforeReading
+    testVGuardIgnoresStaleDeviceAccountRenewalExpiryAndReplacedScan
+    testVGuardNoBlanketSafetyResultAndMissingDataIsNeverAPass
+    testVGuardReviewOnlyForSpecificSignals
+    testVGuardNoStaleNetworkResultAfterLosingConnectivity
+    testVGuardProxyChangeAndNotificationVisibility
+    testVGuardNetworkAndPermissionMatrixKeepsLimitsAndStableRowIDs
+    testVGuardHardwareResultNeverCertifiesSystemIntegrity
+    testVGuardPermissionChangesRefreshRowsWithoutStaleOrRepeatedAlerts
+    testVGuardProxyReplacementsAndLostRoutesClearHostnameResult
+    testVGuardPreviewAndNetworkChangesBoundedToForegroundReport
+    testVGuardProxySnapshotHidesEndpointsAndDoesNotFetchScripts
 )
 python3 -IB Scripts/verify_vguard.py "$bundle" full "${required[@]}" || result=1
 tail -10 build/media-peer.log | cut -c1-300

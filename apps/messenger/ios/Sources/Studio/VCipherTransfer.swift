@@ -115,6 +115,16 @@ struct VCipherTransfer: Sendable {
         private(set) var total = 0
         var received: Int { parts.count }
 
+        @discardableResult
+        mutating func expireIfNeeded(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+            guard !parts.isEmpty else { return false }
+            guard now.isFinite, now >= last, now - start <= 300 else {
+                self = Collector()
+                return true
+            }
+            return false
+        }
+
         mutating func add(_ frame: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> VCipherTransfer? {
             guard now.isFinite, frame.utf8.count <= 470 else { throw Failure.invalid }
             let fields = frame.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
@@ -127,10 +137,7 @@ struct VCipherTransfer: Sendable {
                       (48...57).contains($0) || [43, 47, 61].contains($0) }) else { throw Failure.invalid }
 
             if !parts.isEmpty {
-                guard now >= last, now - start <= 300 else {
-                    self = Collector()
-                    throw Failure.expired
-                }
+                if expireIfNeeded(now: now) { throw Failure.expired }
                 guard fields[1] == digest, total == count, parts[index] == nil || parts[index] == fields[4]
                 else { throw Failure.sequence }
             } else {

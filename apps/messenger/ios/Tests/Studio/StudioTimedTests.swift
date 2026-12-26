@@ -34,6 +34,29 @@ final class StudioTimedTests: XCTestCase {
         try vxData(["msgtype":"m.text","body":fallback,timer:fields] as VXJSON)
     }
 
+    func testSharedIndexRechecksExpiryAndOmitsClosedAndInvalidFiles() throws {
+        let file = try ordinary("m.file",mime:"text/plain",name:"private.txt")
+        let photo = try ordinary()
+        let wrapped = try StudioTimed.wrap(file,duration:37_000,server:server)
+        let rows = [
+            VxLine(id:"first",own:true,body:photo,at:at,expires:.max),
+            VxLine(id:"file",own:false,body:wrapped,at:at+1,expires:at+37_001),
+            VxLine(id:"stale",own:false,body:wrapped,at:at+1,expires:.max),
+            VxLine(id:"closed",own:false,body:photo,at:at,expires:.max,onceClosed:true),
+            VxLine(id:"invalid",own:false,body:Data(),at:at,expires:.max)
+        ]
+        let items = StudioSharedItem.index(rows,now:at+10,server:server)
+        XCTAssertEqual(items.map(\.category),[.files,.photos])
+        let first = try XCTUnwrap(items.first)
+        XCTAssertFalse(first.description.contains("private"))
+        XCTAssertNoThrow(try first.open(rows,now:at+37_000,server:server))
+        XCTAssertThrowsError(try first.open(rows,now:at+37_001,server:server))
+        XCTAssertThrowsError(try first.open(rows+rows,now:at+10,server:server))
+        XCTAssertThrowsError(try first.open([],now:at+10,server:server))
+        XCTAssertTrue(StudioSharedItem.index(rows,now:at+10,server:"other.test").isEmpty)
+        XCTAssertEqual(StudioSharedItem.index(rows,now:at+37_001,server:server).map(\.category),[.photos])
+    }
+
     func testAndroidV2OnlyExposesMediaDuringAuthenticatedInterval() throws {
         let samples = try [
             ordinary(), ordinary("m.video",mime:"video/mp4",name:"video.mp4"),
@@ -90,7 +113,13 @@ final class StudioTimedTests: XCTestCase {
 
     func testInvalidTimerOrFileCannotBecomePermanentMedia() throws {
         let photo = try ordinary()
-        let file = try ordinary("m.file",mime:"application/pdf",name:"note.pdf")
+        let file = try ordinary("m.file",mime:"application/octet-stream",name:"unreviewed.bin")
+        for mime in ["application/pdf","text/plain"] {
+            let document = try ordinary("m.file",mime:mime,name:"sample")
+            let wrapped = try StudioTimed.wrap(document,duration:37_000,server:server)
+            XCTAssertEqual(try VxSealedRoute.expiry(wrapped,at:at,owner:owner),at+37_000)
+            XCTAssertThrowsError(try StudioTimed.view(wrapped,sentAt:at,expires:at+37_000,server:server,now:at+37_000))
+        }
         let base: VXJSON = ["version":2,"duration_ms":37_000,"media":try vxObject(photo)]
         let valid = try packet(base)
         for duration: Int64 in [-1,0,999,1_001,2_419_201_000,.max] {

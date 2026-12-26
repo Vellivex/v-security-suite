@@ -6,14 +6,14 @@ final class DayLibrary: ObservableObject {
     @Published private(set) var book = DayArchive()
     @Published private(set) var ready = false
     @Published var notice: String?
-    private var owner: String?
+    private var owner: UUID?
 
     func load(_ model: VxMessenger) {
-        owner = model.userID
+        owner = model.voiceAccount
         book = DayArchive()
         ready = false
         do {
-            guard owner != nil else { throw DayProblem.unavailable }
+            guard owner != nil, !model.maximumRequested else { throw DayProblem.unavailable }
             book = try DayArchive.decode(model.readDay())
             ready = true
             notice = nil
@@ -23,7 +23,7 @@ final class DayLibrary: ObservableObject {
     @discardableResult
     func change(_ model: VxMessenger, _ action: (inout DayArchive) throws -> Void) -> Bool {
         do {
-            guard ready, owner != nil, owner == model.userID else { throw DayProblem.stale }
+            guard ready, owner != nil, owner == model.voiceAccount, !model.maximumRequested else { throw DayProblem.stale }
             var latest = try DayArchive.decode(model.readDay())
             try action(&latest)
             try model.writeDay(latest.encode())
@@ -48,18 +48,25 @@ struct DayEditor: View {
     @State private var entry: DayEntry
     @State private var drafts: [DayDraft]
     @State private var failed = false
+    @State private var busy = false
+    private let categories: [DayCategory]
     @Environment(\.dismiss) private var dismiss
 
-    init(item: DayEntry?, save: @escaping (DayEntry) -> Bool) {
+    init(item: DayEntry?, seed: DayEntry? = nil, categories: [DayCategory] = DayCategory.allCases,
+         save: @escaping (DayEntry) -> Bool) {
         original = item
         self.save = save
-        _entry = State(initialValue: item ?? DayEntry())
-        _drafts = State(initialValue: (item?.rows.isEmpty == false ? item?.rows ?? [] : [DayCheck(name: "")]).map { DayDraft(row: $0) })
+        self.categories = categories
+        let initial = item ?? seed ?? DayEntry(category:categories.first ?? .todo)
+        _entry = State(initialValue: initial)
+        _drafts = State(initialValue: (initial.rows.isEmpty ? [DayCheck(name:"")] : initial.rows).map { DayDraft(row:$0) })
     }
 
     private var cleaned: DayEntry {
         var item = entry
         item.title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if item.category != .memory { item.photo = nil }
+        if !item.category.canRepeat { item.cycle = nil }
         item.note = item.category.list ? "" : item.note.trimmingCharacters(in: .whitespacesAndNewlines)
         item.rows = item.category.list ? drafts.map { draft in
             var row = draft.row
@@ -76,7 +83,7 @@ struct DayEditor: View {
                 Section {
                     if original == nil {
                         Picker("Type", selection: $entry.category) {
-                            ForEach(DayCategory.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            ForEach(categories, id: \.self) { Text($0.rawValue).tag($0) }
                         }
                     }
                     TextField("Title", text: $entry.title)
@@ -99,12 +106,18 @@ struct DayEditor: View {
                             .disabled(drafts.count >= 40)
                     } footer: { Text("Use up to 40 unique entries. Swipe to remove an item.") }
                 } else {
+                    if entry.category == .memory { DayMemoryPicker(photo:$entry.photo,busy:$busy) }
                     Section {
                         DatePicker("Date", selection: $entry.date)
+                        if entry.category.canRepeat {
+                            Picker("Repeat",selection:Binding(get:{ entry.cycle ?? .once },set:{ entry.cycle = $0 == .once ? nil : $0 })) {
+                                ForEach(DayCycle.allCases,id:\.self) { cycle in Text(cycle.rawValue).tag(cycle) }
+                            }
+                        }
                         TextField("Notes", text: $entry.note, axis: .vertical).lineLimit(3...12)
-                    } footer: { Text("Dates appear here only. This build does not schedule system alerts.") }
+                    } footer: { Text("Repeated dates appear in the private calendar. Only the original date is included in a shared plan. There are no system notifications.") }
                 }
-                if !cleaned.valid {
+                if !cleaned.valid && (entry.category != .memory || entry.photo != nil) {
                     Text("Use a title and item names up to 100 characters, names of people up to 40, and notes up to 2,400.")
                         .font(.footnote)
                 }
@@ -115,7 +128,7 @@ struct DayEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { if save(cleaned) { dismiss() } else { failed = true } }.disabled(!cleaned.valid)
+                    Button("Save") { if save(cleaned) { dismiss() } else { failed = true } }.disabled(!cleaned.valid || busy)
                 }
             }
         }
@@ -123,21 +136,32 @@ struct DayEditor: View {
 }
 
 @MainActor
-struct DayScreen: View {
+struct DayOrganizer: View {
     @ObservedObject var model: VxMessenger
-    @StateObject private var library = DayLibrary()
+    @ObservedObject var library: DayLibrary
+    let section: LifeModule?
+    @State private var date = Date()
     @State private var scope = "Open"
     @State private var query = ""
     @State private var creating = false
     @State private var editing: DayEntry?
     @State private var removing: DayEntry?
     @State private var playing: DayActivity?
+    @State private var practiceKey = DayRules.key()
+
+    private var kinds: [DayCategory] {
+        guard let section, !section.kinds.isEmpty else { return DayCategory.allCases }
+        return section.kinds
+    }
 
     private var items: [DayEntry] {
         library.book.entries.filter { item in
+            if section == .today {
+                guard item.occurs(on:date) else { return false }
+            } else if !kinds.contains(item.category) { return false }
             let wanted = scope == "All" || (scope == "Open" && !item.complete) ||
                 (scope == "Done" && item.complete) ||
-                (scope == "Today" && !item.category.list && Calendar.current.isDateInToday(item.date))
+                (scope == "Today" && item.occurs(on:Date()))
             let words = [item.title, item.category.rawValue, item.note] + item.rows.map(\.line)
             return wanted && (query.isEmpty || words.contains { $0.localizedCaseInsensitiveContains(query) })
         }.sorted { left, right in
@@ -147,13 +171,20 @@ struct DayScreen: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
             List {
                 if let notice = library.notice { Text(notice) }
-                if library.ready {
+                if library.ready && section == .today {
+                    Section {
+                        DatePicker("Calendar",selection:$date,displayedComponents:.date).datePickerStyle(.graphical)
+                        Button("Today") { date = Date() }
+                    }
+                    calendarRecords
+                }
+                if library.ready && section != .games {
                     Section {
                         Picker("Show", selection: $scope) {
-                            ForEach(["Open", "Today", "Done", "All"], id: \.self) { Text($0).tag($0) }
+                            ForEach(section == .today ? ["Open","Done","All"] : ["Open","Today","Done","All"], id: \.self) { Text($0).tag($0) }
                         }.pickerStyle(.segmented)
                         if items.isEmpty {
                             Label("No matching plans", systemImage: "checklist").foregroundStyle(.secondary)
@@ -163,13 +194,15 @@ struct DayScreen: View {
                     } footer: {
                         Text("Private to this account on this iPhone. To share a copy, open Tasks and games inside a direct chat.")
                     }
+                }
+                if library.ready && (section == nil || section == .games) {
                     Section("Games") {
                         Toggle("Hide games", isOn: Binding(get: { library.book.hideGames }, set: { enabled in
                             library.change(model) { $0.hideGames = enabled }
                         }))
                         if !library.book.hideGames {
                             ForEach(DayActivity.allCases.filter(\.game)) { kind in
-                                Button { playing = kind } label: {
+                                Button { practiceKey = DayRules.key(); playing = kind } label: {
                                     HStack {
                                         Label(kind.rawValue, systemImage: kind.icon)
                                         Spacer()
@@ -183,20 +216,25 @@ struct DayScreen: View {
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
-                } else { Button("Reload plans") { library.load(model) } }
+                }
+                if !library.ready { Button("Reload plans") { library.load(model) } }
             }
-            .navigationTitle("My day")
+            .navigationTitle(section?.rawValue ?? "My day")
             .searchable(text: $query, prompt: "Search private plans")
-            .toolbar { Button("Add", systemImage: "plus") { creating = true }.disabled(!library.ready) }
+            .toolbar {
+                if section != .games {
+                    Button("Add", systemImage: "plus") { creating = true }.disabled(!library.ready)
+                }
+            }
             .sheet(isPresented: $creating) {
-                DayEditor(item: nil) { item in library.change(model) { try $0.update(item, replacing: nil) } }
+                DayEditor(item:nil,seed:seed,categories:kinds) { item in library.change(model) { try $0.update(item,replacing:nil) } }
             }
             .sheet(item: $editing) { old in
                 DayEditor(item: old) { item in library.change(model) { try $0.update(item, replacing: old) } }
             }
             .sheet(item: $playing) { kind in
-                DayGameView(kind: kind, key: DayRules.key(), moves: "", solo: true) { score in
-                    if let points = Int(score), kind != .stars {
+                DayGameView(kind: kind, key: practiceKey, moves: "", solo: true) { score in
+                    if let points = Int(score), kind != .stars && kind != .draw {
                         library.change(model) { $0.best[kind.rawValue] = max(points, $0.best[kind.rawValue] ?? 0) }
                     }
                 }
@@ -211,7 +249,10 @@ struct DayScreen: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in Text("Copies shared in chats will remain there.") }
-            .onAppear { library.load(model) }
+            .onAppear {
+                if section == .today || section == .memories { scope = "All" }
+                library.load(model)
+            }
             .onChange(of: model.userID) { _, _ in
                 editing = nil
                 playing = nil
@@ -219,6 +260,32 @@ struct DayScreen: View {
                 removing = nil
                 query = ""
                 library.load(model)
+            }
+        }
+    }
+
+    private var seed: DayEntry {
+        let start = section == .today ? date : Date()
+        return DayEntry(category:kinds.first ?? .todo,date:start)
+    }
+
+    @ViewBuilder private var calendarRecords: some View {
+        let records = library.book.office.rows.filter {
+            $0.kind.canFinish && !$0.done && Calendar.current.isDate($0.date,inSameDayAs:date)
+        }.sorted { $0.date < $1.date }
+        if !records.isEmpty {
+            Section("Money and business") {
+                ForEach(records) { entry in
+                    NavigationLink {
+                        LifeOfficeView(model:model,library:library,business:entry.kind.business)
+                    } label: {
+                        VStack(alignment:.leading) {
+                            ProtectedMessageText(text:entry.title)
+                            Text(entry.kind.rawValue + " · " + entry.date.formatted(date:.omitted,time:.shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
         }
     }
@@ -233,11 +300,18 @@ struct DayScreen: View {
                 Image(systemName: item.complete ? "checkmark.circle.fill" : "circle").font(.title2)
             }.buttonStyle(.borderless).accessibilityLabel(item.complete ? "Reopen" : "Complete")
             Button { editing = item } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: item.title).font(.headline).strikethrough(item.complete).foregroundStyle(.primary)
+                HStack {
+                    if let data = item.photo, let image = UIImage(data:data) {
+                        Image(uiImage:image).resizable().scaledToFill().frame(width:52,height:52)
+                            .clipShape(RoundedRectangle(cornerRadius:10)).accessibilityLabel("Private photo")
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim:item.title).font(.headline).strikethrough(item.complete).foregroundStyle(.primary)
+                    if let cycle = item.cycle { Text(cycle.rawValue).font(.caption).foregroundStyle(.tint) }
                     Label(item.category.rawValue + " · " + item.detail, systemImage: item.category.icon)
                         .font(.caption).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
             }.buttonStyle(.plain)
             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.tint) }
         }

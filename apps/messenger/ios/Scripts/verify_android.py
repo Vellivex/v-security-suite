@@ -10,7 +10,7 @@ import hashlib
 from automatic_peer import helpers, sha
 
 ROOT = Path(__file__).resolve().parents[2] / "android/app/src/main"
-HELPERS = "d3bfec1a3bb63ae743dc0b31bf58aab45b558cf60021bc29f1a1557b74d8f2de"
+HELPERS = "3c9ea73fec188f77ad9744075392c043efbdbcad90a76c8ba2b985e1f7e15bb0"
 PINS = {
     "assets/messenger-call/camera-mask.js": "eefd0ea20e2f1e1f8b0c702afb74a2e7b9da4b8bcb4fc207860128480bce4516",
     "assets/messenger-call/client.js": "887db1060f1646fb5813d2dfefc64d09aa40ff28b8ca3b0ab86f2636f923bda6",

@@ -79,7 +79,7 @@ enum StudioOnce {
         let file = try StudioAttachment.descriptor(media, server: server)
         guard file.caption.isEmpty, file.kind == .video || (file.kind == .photo && file.mime != "image/gif")
         else { throw VxFailure.unsupported }
-        return Info(kind: file.kind, mime: file.mime, byteCount: file.byteCount)
+        return Info(kind: file.kind == .photo ? .photo : .video, mime: file.mime, byteCount: file.byteCount)
     }
 
     static func wrap(_ ordinary: Data, epoch: String, server: String, timer: Int64) throws -> Data {

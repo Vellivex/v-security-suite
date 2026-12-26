@@ -17,6 +17,7 @@ import Combine
     @Published private(set) var link: VxMatrixPair?
     @Published private(set) var chat: VxConversation?
     @Published private(set) var selected: VxMatrixRoom?
+    @Published private(set) var forwarding: VxForwardIntent?
     @Published private(set) var blocked = Set<String>()
     @Published private(set) var logSize: Int?
     @Published private(set) var lockedOut = false
@@ -43,6 +44,7 @@ import Combine
     private var scope = UUID()
     private var selectedScope = UUID()
     private var scheduleCheck: Int64 = 0
+    private var lastDeferredRoom: String?
     private var scheduleCleanup: Int64 = 0
     private var schedulePanel: UUID?
     private var pumping = false
@@ -93,6 +95,24 @@ import Combine
     func savedRoom(_ id: String) throws -> VxConversation? {
         try store.load(VxConversation.self,key:"room/"+id,session:current())
     }
+    var inboxSession: UUID? { (try? current())?.id }
+    func inboxMarks() throws -> VxInboxMarks {
+        let account = try current()
+        let value = try store.load(VxInboxMarks.self,key:VxInboxMarks.key,session:account)
+            ?? VxInboxMarks(session:account.id)
+        try value.validate(account.id)
+        return value
+    }
+    func changeInboxMark(_ action: VxInboxMarks.Action, room: VxMatrixRoom,
+                         replacing previous: VxInboxMarks) throws -> VxInboxMarks {
+        let account = try current(previous.session)
+        guard !maximumRequested, !lockedOut, ready, matrix.rooms.contains(room),
+              !blocked.contains(room.peer), try inboxMarks() == previous else { throw VxFailure.changed }
+        var revised = previous
+        try revised.toggle(action,room:room)
+        try store.write(revised,key:VxInboxMarks.key,session:account)
+        return revised
+    }
     func takingIncoming(_ event: VxMatrixEvent) async throws {
         guard !maximumRequested, permits(.call) else { throw VxFailure.access }
         guard !busy, !pumping, !delivering, !calls.visible, !conference.busy, ready, !lockedOut,
@@ -101,6 +121,7 @@ import Combine
                   $0.id == event.pair.roomID && $0.peer == event.sender && $0.trusted && !$0.invited
               }) else { throw VxFailure.access }
         _ = try current()
+        forwarding = nil
         leave()
         selected = room
         capturedEvents = [event]
@@ -110,7 +131,7 @@ import Combine
         if active == visible { return }
         active = visible
         matrix.watchForeground(visible)
-        if !visible { clearInvites(); forgetGroups(); clearMaximumChecks() }
+        if !visible { forwarding = nil; clearInvites(); forgetGroups(); clearMaximumChecks() }
         if visible {
             if let live { configureCalls(live) }
         } else {
@@ -153,7 +174,7 @@ import Combine
         let end = live?.expiry()
         let wanted = live?.maximumProtection == true
         if wanted != maximumRequested || (wanted && (end != expiry || (lockedOut && (selected != nil || maximumNetwork != nil)))) {
-            if wanted { vguardUpdatesFor = nil }
+            if wanted { vguardUpdatesFor = nil; forwarding = nil }
             maximumRequested = wanted
             forgetGroups()
             clearMaximumChecks()
@@ -401,6 +422,7 @@ import Combine
         try OfflineVaultStore().erase()
     }
     private func purge() async throws {
+        forwarding = nil
         clearInvites()
         forgetGroups()
         guard let account = live ?? (try? store.read()) else {
@@ -453,6 +475,9 @@ import Combine
     func tick(_ unlocked: Bool) async {
         clock = vxNow()
         accessChanged()
+        if let forwarding, !unlocked || !interactionsAvailable || !forwarding.current(clock) {
+            self.forwarding = nil
+        }
         if maximumRequested && selected != nil && !maximumReady { leave() }
         if var c = chat, !pumping, !delivering, c.pendingExpired(clock) || c.receipts.contains(where:{ $0.expires <= clock }) {
             c.expire(clock)
@@ -547,6 +572,7 @@ import Combine
         groupSession = UUID()
         selectedScope = UUID()
         schedulePanel = nil
+        lastDeferredRoom = nil
         scheduleCheck = 0
         scheduleCleanup = 0
         matrix.closeRoom()
@@ -577,6 +603,7 @@ import Combine
         blocked = list
         forgetGroups()
         if block {
+            forwarding = nil
             clearInvites()
             try? holdSchedules(account,where:{ $0.target.pair.peer == peer })
         }
@@ -847,6 +874,45 @@ extension VxMessenger {
         guard text.utf8.count <= 4096 else { throw VxFailure.size }
         try await deliver(text:text,timer:timer)
     }
+    var interactionsAvailable: Bool {
+        !maximumRequested && !lockedOut && active && ready && !conference.busy && calls.stage == .idle &&
+            !UserDefaults.standard.bool(forKey:ProtectionReadPreference.key)
+    }
+    func sendInteraction(_ action: VxDirectAction, room: String) async throws {
+        guard interactionsAvailable, channelReady, selected?.id == room, link?.roomID == room,
+              chat?.pair.room == room else { throw VxFailure.changed }
+        try await deliver(related:action)
+    }
+    func sendLocation(_ location: VxOutgoingPoint) async throws {
+        guard interactionsAvailable, permits(.attachment), channelReady, chat?.pair == location.recipient,
+              selected?.id == location.recipient.room, location.current() else { throw VxFailure.changed }
+        try await deliver(location:location)
+    }
+    func cancelForward() { forwarding = nil }
+    func beginForward(_ item: VxDirectItem, room: String) throws {
+        let account = try current()
+        guard interactionsAvailable, channelReady, !delivering, !busy, forwarding == nil,
+              selected?.id == room, let chat, chat.pair.room == room, !blocked.contains(chat.pair.peer),
+              item.row.canRespond else { throw VxFailure.changed }
+        let intent = VxForwardIntent(session:account.id,source:chat.pair,id:item.id,revision:item.lastEdit,created:vxNow())
+        _ = try intent.value(in:chat,now:vxNow())
+        leave()
+        forwarding = intent
+    }
+    func reviewForward(_ intent: VxForwardIntent, to recipient: VxPair) throws -> String {
+        let account = try current(intent.session)
+        guard interactionsAvailable, channelReady, intent == forwarding, recipient == chat?.pair,
+              recipient.room == selected?.id, recipient.owner == account.userID, intent.source.owner == account.userID,
+              recipient.room != intent.source.room, !blocked.contains(recipient.peer), !blocked.contains(intent.source.peer),
+              matrix.rooms.contains(where:{ $0.id == intent.source.room && $0.peer == intent.source.peer &&
+                  $0.trusted && !$0.invited }), let source = try savedRoom(intent.source.room)
+        else { throw VxFailure.changed }
+        return try intent.value(in:source,now:vxNow())
+    }
+    func sendForward(_ intent: VxForwardIntent, to recipient: VxPair, reviewed: String) async throws {
+        guard try reviewForward(intent,to:recipient) == reviewed else { throw VxFailure.changed }
+        try await deliver(text:reviewed,forward:intent)
+    }
     private func onceTransport() throws -> StudioTransport {
         guard permits(.attachment) else { throw VxFailure.access }
         let epoch = selectedScope, account = try current()
@@ -908,7 +974,7 @@ extension VxMessenger {
     func sendAttachment(_ output: StudioOutput, timer: Int64, once: Bool = false) async throws {
         guard permits(.attachment) else { throw VxFailure.access }
         guard calls.stage == .idle, !output.requiresHardened || entitlementCurrent else { throw VxFailure.receipt }
-        if output.mimeType == "text/plain" {
+        if output.isCourier {
             guard !once, timer == 0, output.requiresHardened, entitlementCurrent, let text = String(data:output.data,encoding:.utf8) else { throw VxFailure.invalid }
             try await deliver(text:text, courier:true)
         } else { try await deliver(timer:timer,media:output,once:once) }
@@ -919,12 +985,14 @@ extension VxMessenger {
         try save(state,account:current())
     }
     func retryDelivery() async throws {
-        guard permits(.retry) else { throw VxFailure.access }
+        guard permits(.retry), chat?.pendingLine?.location == nil else { throw VxFailure.access }
         try await deliver()
     }
     private func deliver(text: String? = nil, timer: Int64 = 0, media: StudioOutput? = nil, courier: Bool = false,
-                         once: Bool = false, scheduled: VxScheduledText? = nil) async throws {
-        guard !maximumRequested || (permits(.text) && text != nil && media == nil && !once && !courier && scheduled == nil) else { throw VxFailure.access }
+                         once: Bool = false, scheduled: VxScheduledText? = nil, related: VxDirectAction? = nil,
+                         forward: VxForwardIntent? = nil, location: VxOutgoingPoint? = nil) async throws {
+        guard !maximumRequested || (permits(.text) && text != nil && media == nil && !once && !courier &&
+                                    scheduled == nil && related == nil && forward == nil && location == nil) else { throw VxFailure.access }
         let account = try current(), epoch = selectedScope
         try await claim(epoch,account)
         defer { delivering = false }
@@ -949,10 +1017,23 @@ extension VxMessenger {
                 else { throw VxFailure.changed }
             }
             state.expire(vxNow())
-            if text != nil || media != nil {
+            if text != nil || media != nil || related != nil || location != nil {
                 guard state.canSend else { throw VxFailure.waiting }
                 let content: Data
-                if let text {
+                if let location {
+                    guard interactionsAvailable, permits(.attachment), text == nil, media == nil, !once, !courier,
+                          related == nil, scheduled == nil, forward == nil, location.recipient == state.pair,
+                          location.current() else { throw VxFailure.changed }
+                    content = try location.point.packet(timer:duration)
+                } else if let related {
+                    guard interactionsAvailable, text == nil, media == nil, !once, !courier, scheduled == nil,
+                          forward == nil else { throw VxFailure.access }
+                    content = try related.packet(in:state.receipts,timer:duration,now:vxNow())
+                } else if let forward {
+                    guard let text, media == nil, !once, !courier, scheduled == nil,
+                          try reviewForward(forward,to:state.pair) == text else { throw VxFailure.changed }
+                    content = try VxForwardIntent.packet(text,timer:duration)
+                } else if let text {
                     if courier {
                         guard duration == 0, calls.stage == .idle, entitlementCurrent else { throw VxFailure.receipt }
                         content = try VCipherTransfer.chatContent(text)
@@ -978,6 +1059,7 @@ extension VxMessenger {
                 try checkEpoch(epoch,account)
                 try state.queue(content,checkpoint:log.checkpoint,requiresHardened:courier || media?.requiresHardened == true)
                 if scheduled == nil { try save(state,account:account) }
+                if forward != nil { forwarding = nil }
             }
             guard let message = state.box.pending(), let line = state.pendingLine, message.eventID == line.id,
                   duration == 0 || line.expires - line.at <= duration else { throw VxFailure.changed }
@@ -989,6 +1071,16 @@ extension VxMessenger {
                   try await matrix.timerReference(roomID:target.roomID) == reference else { throw VxFailure.changed }
             try checkEpoch(epoch,account)
             try state.checkPendingAccess(entitlementCurrent)
+            if let control = try VxDirectAction.parse(line,vxObject(line.body)) {
+                guard interactionsAvailable else { throw VxFailure.access }
+                let limit = line.expires == .max ? 0 : line.expires-line.at
+                _ = try control.packet(in:state.receipts,timer:limit,now:vxNow())
+            }
+            if line.forwarded && !interactionsAvailable { throw VxFailure.access }
+            if let point = line.location {
+                guard let location, location.recipient == state.pair, point == location.point,
+                      interactionsAvailable, permits(.attachment), location.current() else { throw VxFailure.expired }
+            } else if location != nil { throw VxFailure.changed }
             var reservation: VxScheduledText?
             if let scheduled {
                 try scheduleContext(target,panel:nil,epoch:epoch,account:account)
@@ -1097,9 +1189,11 @@ extension VxMessenger {
 
 extension VxMessenger {
     func readDay() throws -> Data? {
-        try store.load(Data.self,key:"my-day",session:current())
+        guard !maximumRequested else { throw VxFailure.access }
+        return try store.load(Data.self,key:"my-day",session:current())
     }
     func writeDay(_ data: Data) throws {
+        guard !maximumRequested else { throw VxFailure.access }
         guard data.count <= 4*1024*1024 else { throw VxFailure.size }
         try store.write(data,key:"my-day",session:current())
     }
@@ -1446,8 +1540,8 @@ extension VxMessenger {
     }
 }
 
-// The active, unlocked room is the only authorised delivery context. The
-// normal foreground tick and the manual composer share the same send gate.
+// Delivery requires an active, unlocked app. The current chat uses the same
+// send gate as manual texts. Other rooms require a separate per-draft opt-in.
 extension VxMessenger {
     private func readSchedule(_ account: VxSession) throws -> VxTextSchedule {
         guard active, !lockedOut, !account.conflict, !matrix.authRejected,
@@ -1536,36 +1630,107 @@ extension VxMessenger {
     }
 
     func saveSchedule(_ text: String, when: Int64, room: VxMatrixRoom, reviewed: VxScheduleTarget,
-                      replacing: VxScheduledText?, panel: UUID) async throws {
+                      replacing: VxScheduledText?, otherScreens: Bool = false, panel: UUID) async throws {
         let checked = try await reviewScheduleTarget(room,panel:panel)
         guard checked == reviewed, panel == schedulePanel else { throw VxFailure.changed }
         let account = try current(checked.session)
         var list = try readSchedule(account)
-        try list.save(text:text,when:when,matching:checked,replacing:replacing,now:vxNow())
+        try list.save(text:text,when:when,matching:checked,replacing:replacing,otherScreens:otherScreens,now:vxNow())
+        try writeSchedule(list,account:account)
+    }
+
+    private func deliverFromOtherScreen(_ entry: VxScheduledText, epoch: UUID, account: VxSession) async throws {
+        guard !delivering, let body = entry.body else { throw VxFailure.busy }
+        delivering = true
+        defer { delivering = false }
+        let pair = entry.target.pair
+        let key = "room/" + pair.room
+        func check() throws {
+            guard epoch == selectedScope, active, ready, !maximumRequested, !lockedOut, !busy,
+                  !Task.isCancelled, !pumping, !groupSyncing, !groupMutation, schedulePanel == nil,
+                  calls.stage == .idle, !conference.busy, (pendingCall?.expires ?? 0) <= vxNow()
+            else { throw VxFailure.busy }
+            try entry.requireForegroundRoute(selected:selected?.id,rooms:matrix.rooms,blocked:blocked,
+                                              session:current(account.id),now:vxNow())
+        }
+        try check()
+        guard var state = try savedRoom(pair.room), state.verified, state.pair == pair else { throw VxFailure.changed }
+        // Earlier unconfirmed attempts retain their own schedule markers.
+        state.expire(vxNow())
+        guard state.canSend, state.pendingAck == nil, state.moreMail != true,
+              state.box.pending() == nil, let note = state.box.peerCheckpoint else { throw VxFailure.waiting }
+        let route = try await matrix.checkedPair(roomID:pair.room)
+        try check()
+        guard route.owner == pair.owner, route.peer == pair.peer, route.roomID == pair.room,
+              try await signedDirectory(route) == pair else { throw VxFailure.changed }
+        try check()
+        let log = try await logFor(route)
+        try check()
+        try log.compare(note)
+        let reference = try await matrix.timerReference(roomID:pair.room)
+        try check()
+        guard reference == entry.target.sharedID else { throw VxFailure.changed }
+        let exact = try VxScheduleTarget.capture(state,account:account,link:route,reference:reference)
+        guard entry.action(now:vxNow(),matching:exact) == .send else { throw VxFailure.changed }
+        let duration = try state.effectiveTimer(0,reference:reference)
+        let content = try VxConversation.text(body,timer:duration)
+        try state.queue(content,checkpoint:log.checkpoint,requiresHardened:false)
+        guard let mail = state.box.pending() else { throw VxFailure.expired }
+        try log.compare(mail.checkpoint)
+        guard try await signedDirectory(route) == pair else { throw VxFailure.changed }
+        try check()
+        guard try await matrix.timerReference(roomID:pair.room) == reference else { throw VxFailure.changed }
+        try check()
+        guard log.current(at:vxNow()/1000) else { throw VxLog.Issue.stale }
+        try state.checkPendingAccess(entitlementCurrent)
+        let advanced = try state.reservedScheduleState(mail,expected:entry,now:vxNow())
+        var list = try readSchedule(account)
+        let reservation = try list.reserve(entry,matching:exact,now:vxNow())
+        try writeSchedule(list,account:account)
+        try store.write(advanced,key:key,session:account)
+        try check()
+        guard mail.validUntil > vxNow() else { throw VxFailure.expired }
+        // The recipient and draft stay inside the existing encrypted deposit.
+        try await VxHTTP.deposit(mail.body)
+        try check()
+        try state.submitted(mail,at:vxNow())
+        try store.write(state,key:key,session:account)
+        list = try readSchedule(account)
+        try list.cancel(reservation)
         try writeSchedule(list,account:account)
     }
 
     private func sendDueText() async {
         let now = vxNow()
         guard active, !maximumRequested, !lockedOut, ready, !busy, !pumping, !delivering, schedulePanel == nil,
-              now >= scheduleCheck, let target = link, let account = try? current(), chat?.verified == true,
-              channelReady, calls.stage == .idle, !conference.busy, !groupSyncing, !groupMutation,
-              chat?.pendingAck == nil, chat?.moreMail != true, chat?.scheduledPacket == nil,
-              capturedEvents.isEmpty else { return }
+              now >= scheduleCheck, let account = try? current(), (pendingCall?.expires ?? 0) <= now,
+              calls.stage == .idle, !conference.busy, !groupSyncing, !groupMutation else { return }
         let epoch = selectedScope
         scheduleCheck = now + 15_000
         var candidate: VxScheduledText?
         do {
             var list = try readSchedule(account)
             if list.expire(now:now) { try writeSchedule(list,account:account) }
-            guard let entry = list.items.first(where:{ $0.target.pair.room == target.roomID && $0.status == .pending }),
+            guard let entry = list.next(selected:selected?.id,now:now,after:lastDeferredRoom),
                   let body = entry.body else { scheduleCheck = .max; return }
             guard entry.when <= now else { scheduleCheck = entry.when; return }
             candidate = entry
+            lastDeferredRoom = entry.target.pair.room
+            if entry.target.pair.room != selected?.id {
+                try await deliverFromOtherScreen(entry,epoch:epoch,account:account)
+                lastDeferredRoom = nil
+                return
+            }
+            guard let target = link, chat?.verified == true, channelReady, chat?.pendingAck == nil,
+                  chat?.moreMail != true, chat?.scheduledPacket == nil, capturedEvents.isEmpty
+            else { throw VxFailure.waiting }
             guard entry.target.pair == chat?.pair, entry.target.pair.peer == target.peer else { throw VxFailure.changed }
             try scheduleContext(target,panel:nil,epoch:epoch,account:account)
             try await deliver(text:body,scheduled:entry)
+            lastDeferredRoom = nil
         } catch {
+            if case VxLog.Issue.conflict = error, live?.id == account.id { conflict() }
+            if case VxLog.Issue.stale = error { cachedLog = nil }
             guard active, !lockedOut, live?.id == account.id, selectedScope == epoch, !Task.isCancelled else { return }
             do {
                 if let candidate {
@@ -1585,5 +1750,49 @@ extension VxMessenger {
             } catch { notice = VxFailure.storage.localizedDescription }
             scheduleCheck = vxNow() + 15_000
         }
+    }
+}
+
+// Local notes share the current account's encrypted store, never its outbox.
+// Recheck the session each time so a stale screen cannot read or change notes.
+extension VxMessenger {
+    func notesSession(_ protection: DeviceProtection) -> UUID? {
+        guard protection === maximumDevice, active, ready, !lockedOut, protection.isUnlocked,
+              !protection.captured, calls.stage == .idle, !conference.busy,
+              !maximumRequested || (maximumReady && VGuardPhone.directNow()) else { return nil }
+        return live?.id
+    }
+
+    func readNotes(_ protection: DeviceProtection) throws -> PrivateNotebook {
+        guard let id = notesSession(protection) else { throw VxFailure.access }
+        let session = try current(id)
+        return try PrivateNotebook.read(store: store, session: session)
+            .commit(.prune, store: store, session: session, now: vxNow())
+    }
+
+    func changeNotes(_ protection: DeviceProtection, snapshot: PrivateNotebook,
+                     action: PrivateNotebook.Change) throws -> PrivateNotebook {
+        guard notesSession(protection) == snapshot.owner else { throw VxFailure.access }
+        return try snapshot.commit(action, store: store, session: current(snapshot.owner), now: vxNow())
+    }
+}
+
+extension VxMessenger {
+    func wallpaper(_ pair: VxPair) throws -> ChatWallpaper {
+        let session = try current()
+        guard !maximumRequested, channelReady, selected?.id == pair.room, chat?.verified == true,
+              chat?.pair == pair, !blocked.contains(pair.peer) else { throw VxFailure.changed }
+        let empty = ChatWallpaper(session:session.id,pair:pair,picture:nil)
+        guard let value = try store.load(ChatWallpaper.self,key:empty.key,session:session),
+              value.pair == pair else { return empty }
+        try value.validate(session.id,pair)
+        return value
+    }
+    func saveWallpaper(_ previous: ChatWallpaper, picture: Data?) throws {
+        let account = try current(previous.session)
+        guard try wallpaper(previous.pair) == previous else { throw VxFailure.changed }
+        let next = ChatWallpaper(session:account.id,pair:previous.pair,picture:picture)
+        try next.validate(account.id,previous.pair)
+        try store.write(next,key:previous.key,session:account)
     }
 }

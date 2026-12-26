@@ -57,6 +57,9 @@ struct StandardMediaView: View {
                         Text("Review your saved choices before recording or keeping the sound in a video.")
                         NavigationLink("Voice and camera defaults") { VoicePreferenceScreen(model:messenger) }
                     }
+                    NavigationLink {
+                        StudioDocumentPicker(onUse:onUse)
+                    } label: { Label("Choose a PDF or text file",systemImage:"doc.text") }
                     PhotosPicker(selection: $pick, matching: .any(of: [.images, .videos]),
                                  preferredItemEncoding: .current) {
                         Label("Choose a photo or video", systemImage: "photo").frame(maxWidth: .infinity)

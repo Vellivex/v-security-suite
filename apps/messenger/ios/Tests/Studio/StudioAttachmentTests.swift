@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 import XCTest
+import UIKit
 @testable import Vellivex
 
 private actor StudioTestTransport {
@@ -20,6 +21,54 @@ private actor StudioTestTransport {
 }
 
 final class StudioAttachmentTests: XCTestCase {
+    func testPrivateDocumentBoundariesAndContentChecks() throws {
+        let prefix = String(repeating:"a",count:4095)
+        for suffix in ["🌍", "\r\nNext"] {
+            let document = try StudioDocument(Data((prefix+suffix).utf8),type:"text/plain")
+            XCTAssertEqual(document.count,2)
+            XCTAssertEqual(document.text(at:0),prefix)
+            XCTAssertEqual(document.text(at:1),suffix)
+            XCTAssertNil(document.text(at:2))
+            XCTAssertNil(document.text(at:-1))
+            XCTAssertThrowsError(try document.image(at:0))
+            let output = StudioOutput(document:document)
+            XCTAssertFalse(output.isCourier)
+            XCTAssertFalse(output.allowsOnce)
+            XCTAssertEqual(output.filename,"document.txt")
+        }
+        for separator in ["\r","\n","\r\n","\u{2028}","\u{2029}"] {
+            let content = String(repeating:"Row"+separator,count:256)
+            let doc = try StudioDocument(Data((content+"End").utf8),type:"text/csv")
+            XCTAssertEqual(doc.count,2)
+            XCTAssertEqual(doc.text(at:1),"End")
+        }
+        for bytes in [Data(),Data([0xff]),Data([65,0]),Data("  \n".utf8),Data("report\u{202e}txt".utf8)] {
+            XCTAssertThrowsError(try StudioDocument(bytes,type:"text/plain"))
+        }
+        XCTAssertThrowsError(try StudioDocument(Data("markup".utf8),type:"text/html"))
+        XCTAssertFalse(StudioDocument.accepts("text/plain",StudioAttachment.maximumBytes+1))
+        XCTAssertFalse(StudioDocument.accepts("application/pdf",4_194_305))
+        XCTAssertThrowsError(try StudioDocument(Data(repeating:65,count:128),type:"application/pdf"))
+    }
+
+    @MainActor
+    func testRasterisedPDFPreviewAndLimits() throws {
+        let writer = UIGraphicsPDFRenderer(bounds:CGRect(x:0,y:0,width:300,height:400))
+        let data = writer.pdfData { output in
+            for _ in 0..<2 {
+                output.beginPage()
+                output.cgContext.fill(CGRect(x:5,y:5,width:175,height:99))
+            }
+        }
+        let doc = try StudioDocument(data,type:"application/pdf")
+        XCTAssertEqual(doc.count,2)
+        XCTAssertNil(doc.text(at:0))
+        XCTAssertEqual(try doc.image(at:1).width,1152)
+        XCTAssertThrowsError(try doc.image(at:2))
+        XCTAssertEqual(StudioOutput(document:doc).filename,"document.pdf")
+        XCTAssertThrowsError(try StudioDocument(data.prefix(75),type:"application/pdf"))
+    }
+
     private func photo() async throws -> StudioOutput {
         let source = try StudioRendererTests.photo()
         let rendered = try await StudioRenderer.render(source, options: StudioOptions(mask: .whole, treatment: .cover))
@@ -168,8 +217,22 @@ final class StudioAttachmentTests: XCTestCase {
         ])
         XCTAssertEqual(short["bytes"] as? String, input.data.base64EncodedString())
         XCTAssertEqual(short["duration"] as? String, "37000")
-        for kind in ["photo", "video", "voice"] {
-            let sample = Data((0..<513).map { UInt8(truncatingIfNeeded: $0) })
+        let text = Data("Reviewed document • test content".utf8)
+        let inputText = StudioOutput(document:try StudioDocument(text,type:"text/plain"))
+        let document = try await StudioAttachment.upload(inputText,server:"fixture.test") {
+            try await storage.upload($0, $1, $2, $3)
+        }
+        let bytes = await storage.bytes()
+        XCTAssertNotEqual(bytes,text)
+        for timer in [false,true] {
+            let value = timer ? try StudioTimed.wrap(document,duration:37_000,server:"fixture.test") : document
+            var request = ["bytes":bytes.base64EncodedString(),"packet":String(decoding:value,as:UTF8.self)]
+            if timer { request["duration"] = "37000" }
+            let result = try peer.call("mediaOpen",request)
+            XCTAssertEqual(result["bytes"] as? String,text.base64EncodedString())
+        }
+        for kind in ["photo", "video", "voice", "document"] {
+            let sample = kind == "document" ? text : Data((0..<513).map { UInt8(truncatingIfNeeded: $0) })
             let response = try peer.call("mediaSeal", ["kind": kind, "bytes": sample.base64EncodedString()])
             let ciphertext = try XCTUnwrap(Data(base64Encoded: try vxText(response, "bytes")))
             let envelope = Data(try vxText(response, "packet").utf8)

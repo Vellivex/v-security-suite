@@ -4,6 +4,9 @@ import Foundation
 enum DayActivity: String, CaseIterable, Identifiable {
     case target = "Target range", arm = "Arm wrestling", goal = "Penalty shootout"
     case reaction = "Reaction sprint", darts = "Darts", stars = "Four in a row"
+    case box = "Boxing", pool = "Pool", bowl = "Bowling", golf = "Golf", reel = "Fishing"
+    case shift = "Drag racing", fleet = "Naval search", hockey = "Air hockey", putt = "Mini golf"
+    case draw = "Five-card poker", trivia = "General knowledge", cup = "Group tournament"
     case task = "Team task", meet = "Meet up", decide = "Quick decision", call = "Catch up"
 
     var id: String { rawValue }
@@ -15,6 +18,18 @@ enum DayActivity: String, CaseIterable, Identifiable {
         case .reaction: return "bolt.fill"
         case .darts: return "target"
         case .stars: return "star.fill"
+        case .box: return "figure.boxing"
+        case .pool: return "8.circle"
+        case .bowl: return "figure.bowling"
+        case .golf: return "figure.golf"
+        case .reel: return "fish"
+        case .shift: return "car.fill"
+        case .fleet: return "sailboat"
+        case .hockey: return "hockey.puck"
+        case .putt: return "flag.checkered"
+        case .draw: return "suit.spade"
+        case .trivia: return "questionmark.bubble"
+        case .cup: return "trophy"
         case .task: return "person.crop.circle.badge.checkmark"
         case .meet: return "calendar"
         case .decide: return "checkmark.bubble"
@@ -32,12 +47,24 @@ enum DayActivity: String, CaseIterable, Identifiable {
     }
     var game: Bool { answers.isEmpty }
     var rounds: Int { self == .target ? 8 : 5 }
-    var maxScore: Int { rounds * ([.reaction, .darts].contains(self) ? 200 : 100) }
+    var maxScore: Int { self == .cup ? 3000 : arcadeName == nil ? rounds * 100 : 1000 }
     var arcadeName: String? {
         switch self {
         case .stars: return "Stars"
         case .reaction: return "Reaction"
         case .darts: return "Darts"
+        case .box: return "Box"
+        case .pool: return "Pool"
+        case .bowl: return "Bowl"
+        case .golf: return "Golf"
+        case .reel: return "Reel"
+        case .shift: return "Shift"
+        case .fleet: return "Fleet"
+        case .hockey: return "Hockey"
+        case .putt: return "Putt"
+        case .draw: return "Draw"
+        case .trivia: return "Trivia"
+        case .cup: return "Cup"
         default: return nil
         }
     }
@@ -48,26 +75,53 @@ enum DayActivity: String, CaseIterable, Identifiable {
         case .goal: return "Tap inside the goal, away from the moving keeper. Corners are worth 100."
         case .reaction: return "Tap when the board turns green. Early taps lose the round."
         case .darts: return "Tap once to set the vertical line, then again for the horizontal line. Aim for the centre."
+        case .box: return "Wait for the opening. Tap the cyan circle or duck below the ropes when the gloves turn red."
+        case .pool: return "Tap to send the white ball along that line. Clip the orange ball into the glowing pocket."
+        case .bowl: return "Tap a starting lane, then tap again when the moving guide lines up with the head pin."
+        case .golf: return "Tap a landing spot. Allow for the wind shown by the arrow."
+        case .reel: return "Wait for a bite, tap once, then tap again as the marker crosses the cyan band."
+        case .shift: return "Launch on green, then tap once per gear as the marker reaches the cyan band."
+        case .fleet: return "Find seven boat tiles in 14 scans. Numbers count nearby boat tiles including diagonals."
+        case .hockey: return "Drag the cyan paddle. Score in the top goal for 200 or defend for 12 seconds for 80."
+        case .putt: return "Tap either side to bank off the rail at that height. Avoid the sand and aim for the cup."
+        case .draw: return "Select the cards to keep, then draw once. No money or prizes."
+        case .trivia: return "Answer five questions. Each correct answer earns 200 points."
+        case .cup: return "Complete reaction sprint, darts and a quiz. All three results count."
         case .stars: return "Drop a star in any lane. Connect four stars across, down or diagonally."
         default: return ""
         }
     }
 }
 
-struct DayPost: Equatable {
+struct DayPost: Equatable, CustomStringConvertible {
+    var description: String { "Private activity" }
     let kind: DayActivity
     let key: String
     let reply: Bool
     let value: String
+    var day = "-"
+    var course: String { day == "-" ? key : "daily-" + day }
+    var label: String {
+        guard day.count == 8 else { return kind.rawValue }
+        return kind.rawValue + " · Daily " + day.suffix(2) + "/" + day.dropFirst(4).prefix(2) + "/" + day.prefix(4)
+    }
+    var result: String {
+        if kind == .draw { return DayTable.hand(course,mask:Int(value) ?? 0).name }
+        if kind == .cup {
+            let sum = value.split(separator:".").compactMap { Int($0) }.reduce(0,+)
+            return "Three events · \(sum) / 3000"
+        }
+        return kind.game ? "\(value) / \(kind.maxScore) points" : value
+    }
 
     var text: String {
         let mark = reply ? "Reply" : (kind.game ? "Challenge" : "Invitation")
-        let header = kind.rawValue + " · " + mark
-        let detail = kind.game ? "\(value) / \(kind.maxScore) points" : value
+        let header = label + " · " + mark
+        let detail = result
         if let mode = kind.arcadeName {
             let action = reply ? "Play" : "Open"
             let line = kind == .stars ? "Move \(value.count) · lane \(String(value.suffix(1)))" : detail
-            return "\(header)\n\(line)\nVA1 \(mode) \(key) \(action) - \(value)"
+            return "\(header)\n\(line)\nVA1 \(mode) \(key) \(action) \(day) \(value)"
         }
         return "\(header)\n\(detail)\nVX1 \(key)"
     }
@@ -81,9 +135,12 @@ struct DayPost: Equatable {
         let tokens = lines[2].components(separatedBy: " ")
         let key: String
         let value: String
+        var day = "-"
         if kind.arcadeName != nil {
             guard tokens.count == 6 else { return nil }
             key = tokens[2]
+            day = tokens[4]
+            guard day == "-" || DayTable.daily(day) == kind else { return nil }
             value = tokens[5]
         } else {
             guard tokens.count == 2 else { return nil }
@@ -93,12 +150,20 @@ struct DayPost: Equatable {
         guard DayRules.validKey(key) else { return nil }
         if kind == .stars {
             guard DayBoard(moves: value) != nil, (reply ? value.count > 1 : value.count == 1) else { return nil }
+        } else if kind == .draw {
+            guard let held = Int(value), (0...31).contains(held), String(held) == value else { return nil }
+        } else if kind == .cup {
+            let fields = value.components(separatedBy:".")
+            guard fields.count == 3, fields.allSatisfy({ field in
+                guard let points = Int(field) else { return false }
+                return (0...1000).contains(points) && String(points) == field
+            }) else { return nil }
         } else if kind.game {
             guard let points = Int(value), String(points) == value, (0...kind.maxScore).contains(points) else { return nil }
         } else {
             guard reply ? kind.answers.contains(value) : DayRules.title(value) else { return nil }
         }
-        let post = DayPost(kind: kind, key: key, reply: reply, value: value)
+        let post = DayPost(kind: kind, key: key, reply: reply, value: value,day:day)
         return post.text.utf8.elementsEqual(text.utf8) ? post : nil
     }
 }
@@ -150,6 +215,18 @@ struct DayRound: Identifiable {
     var board = DayBoard()
     var myMove: Bool { !board.over && (board.next == 1) == own }
 
+    static func accepts(_ post: DayPost, events: [DayEvent]) -> Bool {
+        guard DayPost.parse(post.text) == post else { return false }
+        if !post.reply { return !events.contains { DayPost.parse($0.text)?.key == post.key } }
+        guard let round = collect(events).first(where:{ $0.root.key == post.key }),
+              round.root.kind == post.kind, round.root.day == post.day else { return false }
+        if post.kind == .stars {
+            return round.myMove && post.value.count == round.board.moves.count + 1 &&
+                post.value.hasPrefix(round.board.moves)
+        }
+        return !post.kind.game || round.mine == nil
+    }
+
     static func collect(_ messages: [DayEvent]) -> [DayRound] {
         var seen = Set<String>()
         let parsed = messages.compactMap { event -> (DayEvent, DayPost)? in
@@ -161,7 +238,7 @@ struct DayRound: Identifiable {
         for (event, root) in parsed where !root.reply {
             guard let entries = all[root.key], entries.filter({ !$0.1.reply }).count == 1 else { continue }
             var round = DayRound(id: event.id, root: root, own: event.own)
-            for (line, post) in entries.drop(while: { $0.0.id != event.id }) where post.kind == root.kind {
+            for (line, post) in entries.drop(while: { $0.0.id != event.id }) where post.kind == root.kind && post.day == root.day {
                 if post.kind == .stars {
                     guard line.own == round.myMove, post.value.hasPrefix(round.board.moves),
                           post.value.count == round.board.moves.count + 1,
@@ -181,7 +258,7 @@ struct DayRound: Identifiable {
 
 /// Android uses java.util.Random to make a shared course. This generator is
 /// only for arcade positions. IDs and all private keys use system randomness.
-private struct DayGameSequence {
+struct DayGameSequence {
     private var state: UInt64
     private static let mask: UInt64 = (1 << 48) - 1
     init(seed: Int64) { state = (UInt64(bitPattern: seed) ^ 0x5deece66d) & Self.mask }
@@ -190,11 +267,21 @@ private struct DayGameSequence {
         return state >> (48 - bits)
     }
     mutating func unit() -> Float { Float(next(24)) / 16_777_216 }
-    mutating func cue() -> Int {
-        var usable = next(31)
-        while usable >= (1 << 31) / 1550 * 1550 { usable = next(31) }
-        return 950 + Int(usable % 1550)
+    init(_ key: String,_ part: String) {
+        let path = part + "/" + key
+        self.init(seed:path.utf16.reduce(Int64(7)) { ($0 &* 101) &+ Int64($1) })
     }
+    mutating func bound(_ n: Int) -> Int {
+        precondition((1...Int(Int32.max)).contains(n))
+        let count = UInt64(n)
+        if n.nonzeroBitCount == 1 { return Int((count * next(31)) >> 31) }
+        var usable = next(31)
+        while usable >= (1 << 31) / count * count { usable = next(31) }
+        return Int(usable % count)
+    }
+    mutating func cue() -> Int { 950 + bound(1550) }
+    mutating func span(_ start: Int,_ end: Int) -> Float { Float(start + bound(end - start + 1)) }
+    mutating func sign() -> Float { next(1) == 1 ? 1 : -1 }
 }
 
 struct DayCourse {
@@ -208,9 +295,7 @@ struct DayCourse {
         self.kind = kind
         self.turn = turn
         if let name = kind.arcadeName {
-            let path = "\(name)-\(turn)/\(key)"
-            let seed = path.utf16.reduce(Int64(7)) { ($0 &* 101) &+ Int64($1) }
-            var sequence = DayGameSequence(seed: seed)
+            var sequence = DayGameSequence(key,"\(name)-\(turn)")
             cue = sequence.cue()
             phase = sequence.unit() * 6.28
             height = 0
