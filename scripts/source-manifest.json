@@ -1135,6 +1135,7 @@
   "scripts/test-messenger-large-group.py",
   "scripts/test-messenger-relay-probe.mjs",
   "scripts/test-messenger-turn-relay.mjs",
+  "scripts/test-vguard-settings-api26.sh",
   "scripts/validate-artifact.mjs",
   "scripts/vdecoy-browser-capture.mjs",
   "scripts/verify-vendor.mjs",

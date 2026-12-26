@@ -34,7 +34,11 @@ class VGuardSettingsReturnTest {
         org.junit.Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("maximumFixture") == "isolated")
         check(BuildConfig.DEBUG && Build.HARDWARE in setOf("ranchu","goldfish"))
         val screen = InstrumentationRegistry.getInstrumentation()
-        val ui = screen.uiAutomation
+        // Android 8's Accessibility page is itself under test. Keep UiAutomation out
+        // of this process there. The emulator host verifies both component names and
+        // presses Back only on their focused windows, in order.
+        val externalBack = Build.VERSION.SDK_INT == 26
+        if (externalBack) check(InstrumentationRegistry.getArguments().getString("settingsObserver") == "host")
         var left = CountDownLatch(1)
         var returned = CountDownLatch(1)
         var locked by mutableStateOf(false)
@@ -70,13 +74,10 @@ class VGuardSettingsReturnTest {
             if (trip != null && (!locked || trip.visibleBeforeUnlock())) review.Render(trip,active,locked)
             else Text(if (locked) "Regular PIN gate" else "Starting test")
         } }
-        fun backFromSettings(label: String, action: String) {
-            assertTrue("Settings did not open", left.await(15,TimeUnit.SECONDS))
+        fun returnWithUiAutomation(target: String) {
+            val ui = screen.uiAutomation
             // When no accessibility root is available, check the foreground window
             // directly on this fresh emulator as a second signal. Never log window contents.
-            val target = requireNotNull(vGuardSystemSetting(screen.targetContext,action)?.component).packageName
-            assertNotEquals(screen.targetContext.packageName,target)
-            assertTrue(target.contains("settings"))
             fun settingsHasFocus(): Boolean {
                 val window = ui.executeShellCommand("dumpsys window windows")
                 return android.os.ParcelFileDescriptor.AutoCloseInputStream(window).bufferedReader().useLines { lines ->
@@ -107,7 +108,26 @@ class VGuardSettingsReturnTest {
             assertTrue("No focused system Settings page. Root=" + lastRoot + ", resumed=" + (returned.count == 0L),shown)
             ui.waitForIdle(300L, 6000L)
             assertTrue(ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
-            assertTrue("Settings did not return to the test activity", returned.await(20, TimeUnit.SECONDS))
+        }
+        fun backFromSettings(label: String, action: String) {
+            assertTrue("Settings did not open", left.await(15, TimeUnit.SECONDS))
+            val target = requireNotNull(vGuardSystemSetting(screen.targetContext, action)?.component)
+            assertNotEquals(screen.targetContext.packageName, target.packageName)
+            assertTrue(target.packageName.contains("settings"))
+            assertEquals("Early return from system Settings", 1L, returned.count)
+            if (externalBack) {
+                val page = when (action) {
+                    Settings.ACTION_ACCESSIBILITY_SETTINGS -> "AccessibilitySettingsActivity"
+                    Settings.ACTION_WIFI_SETTINGS -> "WifiSettingsActivity"
+                    else -> error("Unexpected Settings page")
+                }
+                assertEquals("com.android.settings", target.packageName)
+                assertEquals("com.android.settings.Settings\$$page", target.className)
+            } else {
+                returnWithUiAutomation(target.packageName)
+            }
+            assertTrue("Settings did not return to the test activity",
+                returned.await(if (externalBack) 65L else 20L, TimeUnit.SECONDS))
             compose.waitUntil(20000L) {
                 compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
             }
